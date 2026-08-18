@@ -920,11 +920,60 @@ fn isolate_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("Failed to create current-thread runtime: {}", e))
 }
 
+struct OperatorScripts<'a> {
+    init_script: Option<&'a str>,
+    pre_run_script: Option<&'a str>,
+}
+
+async fn evaluate_module(
+    runtime: &mut JsRuntime,
+    code: &str,
+    name: &str,
+    main_module_specifier: Option<&str>,
+) -> Result<deno_core::ModuleId, String> {
+    let main_url = if let Some(specifier) = main_module_specifier {
+        ModuleSpecifier::parse(specifier)
+            .map_err(|e| format!("invalid main module specifier: {}", e))?
+    } else {
+        // Snapshots retain the module map across process restarts and hosts.
+        // A process-local counter can reuse a saved entry's URL, corrupting
+        // deno_core's name/handle mapping when the next snapshot is taken.
+        let id = uuid::Uuid::new_v4();
+        ModuleSpecifier::parse(&format!("file:///{name}_{id}.js"))
+            .map_err(|e| format!("internal specifier error: {}", e))?
+    };
+
+    // Restored sessions may already contain a main module. Only native
+    // harnesses with an explicit entry URL designate a new main module.
+    let mod_id = if main_module_specifier.is_some() {
+        runtime
+            .load_main_es_module_from_code(&main_url, code.to_string())
+            .await
+    } else {
+        runtime
+            .load_side_es_module_from_code(&main_url, code.to_string())
+            .await
+    }
+    .map_err(|e| format!("{}", e))?;
+
+    let eval_future = runtime.mod_evaluate(mod_id);
+
+    runtime
+        .run_event_loop(Default::default())
+        .await
+        .map_err(|e| format!("{}", e))?;
+
+    eval_future.await.map_err(|e| format!("{}", e))?;
+
+    Ok(mod_id)
+}
+
 fn execute_module(
     rt: &tokio::runtime::Runtime,
     runtime: &mut JsRuntime,
     code: &str,
     bootstrap_script: Option<&str>,
+    operator_scripts: &OperatorScripts<'_>,
     main_module_specifier: Option<&str>,
     compile_module: Option<(&str, &str, CompileMode)>,
 ) -> Result<String, String> {
@@ -934,18 +983,6 @@ fn execute_module(
             .map_err(|error| format!("{}", error))?;
     }
 
-    let main_url = if let Some(specifier) = main_module_specifier {
-        ModuleSpecifier::parse(specifier)
-            .map_err(|e| format!("invalid main module specifier: {}", e))?
-    } else {
-        // Snapshots retain the module map across process restarts and hosts.
-        // A process-local counter can reuse a saved entry's URL, corrupting
-        // deno_core's name/handle mapping when the next snapshot is taken.
-        let id = uuid::Uuid::new_v4();
-        ModuleSpecifier::parse(&format!("file:///main_{}.js", id))
-            .map_err(|e| format!("internal specifier error: {}", e))?
-    };
-
     // CRITICAL: run the load, module evaluation, AND event loop inside ONE
     // `block_on`. `mod_evaluate` runs the module's top-level synchronous code
     // immediately (up to the first await), which submits async ops — so it must
@@ -953,28 +990,21 @@ fn execute_module(
     // `block_on` calls (where the ambient multi-thread runtime is current and
     // deno_unsync's op spawn would panic/deadlock).
     rt.block_on(async move {
-        // Restored sessions may already contain a main module. Only native
-        // harnesses with an explicit entry URL designate a new main module.
-        let mod_id = if main_module_specifier.is_some() {
-            runtime
-                .load_main_es_module_from_code(&main_url, code.to_string())
+        if let Some(script) = operator_scripts.init_script
+            && !init_marker_present(runtime)?
+        {
+            evaluate_module(runtime, script, "init_script", None)
                 .await
-        } else {
-            runtime
-                .load_side_es_module_from_code(&main_url, code.to_string())
-                .await
+                .map_err(|e| format!("init script failed: {e}"))?;
+            set_init_marker(runtime)?;
         }
-        .map_err(|e| format!("{}", e))?;
+        if let Some(script) = operator_scripts.pre_run_script {
+            evaluate_module(runtime, script, "pre_run_script", None)
+                .await
+                .map_err(|e| format!("pre-run script failed: {e}"))?;
+        }
 
-        let eval_future = runtime.mod_evaluate(mod_id);
-
-        runtime
-            .run_event_loop(Default::default())
-            .await
-            .map_err(|e| format!("{}", e))?;
-
-        eval_future.await.map_err(|e| format!("{}", e))?;
-
+        let mod_id = evaluate_module(runtime, code, "main", main_module_specifier).await?;
         if let Some((specifier, source, mode)) = compile_module {
             compile_source(runtime, specifier, source, mode)?;
         }
@@ -1000,6 +1030,43 @@ fn execute_module(
         }
         Ok(value.to_rust_string_lossy(scope))
     })
+}
+
+/// Global set after the init script (`--init-script`) runs successfully.
+/// Persisted through heap snapshots, so each stateful heap lineage runs the
+/// script once. Presence-only: it does not track the script's content, and
+/// user code can `delete` it to force a re-init on the next execution.
+pub const INIT_MARKER_GLOBAL: &str = "__mcpV8InitDone";
+
+/// True when a previous successful init-script run set the marker (persisted
+/// via the heap snapshot for stateful lineages).
+fn init_marker_present(runtime: &mut JsRuntime) -> Result<bool, String> {
+    deno_core::scope!(scope, runtime);
+    let global = scope.get_current_context().global(scope);
+    let key =
+        v8::String::new(scope, INIT_MARKER_GLOBAL).ok_or("Failed to create init-marker key")?;
+    Ok(global.get(scope, key.into()).is_some_and(|v| v.is_true()))
+}
+
+/// Set from Rust only after the init module evaluated to completion, so the
+/// script cannot skip or fake its own success. DONT_ENUM keeps the marker out
+/// of `Object.keys(globalThis)`; it stays configurable so an operator can
+/// force a re-init with `delete globalThis.__mcpV8InitDone`.
+fn set_init_marker(runtime: &mut JsRuntime) -> Result<(), String> {
+    deno_core::scope!(scope, runtime);
+    let global = scope.get_current_context().global(scope);
+    let key =
+        v8::String::new(scope, INIT_MARKER_GLOBAL).ok_or("Failed to create init-marker key")?;
+    let val = v8::Boolean::new(scope, true);
+    global
+        .define_own_property(
+            scope,
+            key.into(),
+            val.into(),
+            v8::PropertyAttribute::DONT_ENUM,
+        )
+        .ok_or("Failed to set init marker")?;
+    Ok(())
 }
 
 /// Configuration bundle for `execute_stateless` / `execute_stateful`.
@@ -1038,6 +1105,13 @@ pub struct ExecutionConfig<'a> {
     /// When present, the `artifact(key, mime, bytes)` global is available and
     /// writes into this store, recording emitted keys for the execution.
     pub artifact_state: Option<ArtifactState>,
+    /// Operator init script: runs before the user code whenever the isolate
+    /// lacks the `__mcpV8InitDone` marker (fresh isolates and restored heaps
+    /// that never ran it). TypeScript already stripped.
+    pub init_script: Option<&'a str>,
+    /// Operator pre-run script: runs before the user code on every execution,
+    /// after the init script when both fire. TypeScript already stripped.
+    pub pre_run_script: Option<&'a str>,
 }
 
 impl<'a> ExecutionConfig<'a> {
@@ -1066,6 +1140,8 @@ impl<'a> ExecutionConfig<'a> {
             mcp_config: None,
             hardening: console::HardeningConfig::default(),
             artifact_state: None,
+            init_script: None,
+            pre_run_script: None,
         }
     }
 
@@ -1197,6 +1273,16 @@ impl<'a> ExecutionConfig<'a> {
         self.artifact_state = state;
         self
     }
+
+    pub fn maybe_init_script(mut self, script: Option<&'a str>) -> Self {
+        self.init_script = script;
+        self
+    }
+
+    pub fn maybe_pre_run_script(mut self, script: Option<&'a str>) -> Self {
+        self.pre_run_script = script;
+        self
+    }
 }
 
 /// Stateless execution — creates a fresh JsRuntime (no snapshot).
@@ -1230,7 +1316,13 @@ pub fn execute_stateless(
         mcp_config,
         hardening,
         artifact_state,
+        init_script,
+        pre_run_script,
     } = config;
+    let operator_scripts = OperatorScripts {
+        init_script,
+        pre_run_script,
+    };
     let oom_flag = Arc::new(AtomicBool::new(false));
 
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -1461,6 +1553,7 @@ pub fn execute_stateless(
                         &mut runtime,
                         code,
                         bootstrap_script,
+                        &operator_scripts,
                         main_module_specifier,
                         compile_module,
                     )
@@ -1525,7 +1618,13 @@ pub fn execute_stateful(
         mcp_config,
         hardening,
         artifact_state,
+        init_script,
+        pre_run_script,
     } = config;
+    let operator_scripts = OperatorScripts {
+        init_script,
+        pre_run_script,
+    };
     let oom_flag = Arc::new(AtomicBool::new(false));
     let _ = compile_module;
 
@@ -1698,6 +1797,7 @@ pub fn execute_stateful(
                 &mut runtime,
                 code,
                 bootstrap_script,
+                &operator_scripts,
                 main_module_specifier,
                 None,
             )
@@ -1800,6 +1900,7 @@ pub fn execute_stateful(
                         &mut runtime,
                         code,
                         bootstrap_script,
+                        &operator_scripts,
                         main_module_specifier,
                         None,
                     )
@@ -1963,6 +2064,14 @@ pub struct Engine {
     shutdown_lock: Arc<tokio::sync::Mutex<()>>,
     /// Keeps an ephemeral data directory alive for the engine's lifetime.
     _ephemeral_data_dir: Option<Arc<tempfile::TempDir>>,
+    /// Operator init script (`--init-script`): runs before an execution
+    /// whenever the isolate lacks the `__mcpV8InitDone` marker. TypeScript is
+    /// stripped at startup.
+    init_script: Option<Arc<str>>,
+    /// Operator pre-run script (`--pre-run-script`): runs before every
+    /// execution, after the init script when both fire. TypeScript is
+    /// stripped at startup.
+    pre_run_script: Option<Arc<str>>,
 }
 
 /// Builder for `Engine::run_js()`. Only `code` is required; everything else
@@ -2169,6 +2278,8 @@ impl Engine {
             lifecycle: Arc::new(AtomicU8::new(RuntimeLifecycleState::Running as u8)),
             shutdown_lock: Arc::new(tokio::sync::Mutex::new(())),
             _ephemeral_data_dir: None,
+            init_script: None,
+            pre_run_script: None,
         }
     }
 
@@ -2223,6 +2334,8 @@ impl Engine {
             lifecycle: Arc::new(AtomicU8::new(RuntimeLifecycleState::Running as u8)),
             shutdown_lock: Arc::new(tokio::sync::Mutex::new(())),
             _ephemeral_data_dir: None,
+            init_script: None,
+            pre_run_script: None,
         }
     }
 
@@ -2377,6 +2490,22 @@ impl Engine {
     /// Override the `run_js` tool description advertised in `tools/list`.
     pub fn with_run_js_description_override(mut self, text: String) -> Self {
         self.run_js_description_override = Some(Arc::from(text));
+        self
+    }
+
+    /// Set the init script (`--init-script`): runs before an execution
+    /// whenever the isolate lacks the `__mcpV8InitDone` marker. Expects
+    /// JavaScript (TypeScript already stripped).
+    pub fn with_init_script(mut self, js: String) -> Self {
+        self.init_script = Some(Arc::from(js));
+        self
+    }
+
+    /// Set the pre-run script (`--pre-run-script`): runs before every
+    /// execution, right before the submitted code. Expects JavaScript
+    /// (TypeScript already stripped).
+    pub fn with_pre_run_script(mut self, js: String) -> Self {
+        self.pre_run_script = Some(Arc::from(js));
         self
     }
 
@@ -2837,6 +2966,8 @@ impl Engine {
                     });
                 let fm = fs_mount.clone();
                 let ast = artifact_state.clone();
+                let init = self.init_script.clone();
+                let pre_run = self.pre_run_script.clone();
                 // Cloned for the post-run session-log entry, since `code` is
                 // moved into the spawn_blocking closure below.
                 let code_for_log = code.clone();
@@ -2863,7 +2994,9 @@ impl Engine {
                             .maybe_host_console_writer(hcw)
                             .module_loader_config(&mlc)
                             .maybe_mcp_config(mc.as_ref())
-                            .maybe_artifact_state(ast),
+                            .maybe_artifact_state(ast)
+                            .maybe_init_script(init.as_deref())
+                            .maybe_pre_run_script(pre_run.as_deref()),
                     )
                 });
 
@@ -2977,6 +3110,8 @@ impl Engine {
                 let fm = fs_mount.clone();
                 let ast = artifact_state.clone();
                 let blocking_activity = activity.clone();
+                let init = self.init_script.clone();
+                let pre_run = self.pre_run_script.clone();
                 let mut join_handle = tokio::task::spawn_blocking(move || {
                     let _activity = blocking_activity;
                     let _guard = snap_mutex.blocking_lock();
@@ -3000,7 +3135,9 @@ impl Engine {
                             .maybe_host_console_writer(host_console_writer)
                             .module_loader_config(&mlc)
                             .maybe_mcp_config(mc.as_ref())
-                            .maybe_artifact_state(ast),
+                            .maybe_artifact_state(ast)
+                            .maybe_init_script(init.as_deref())
+                            .maybe_pre_run_script(pre_run.as_deref()),
                     )
                 });
 

@@ -24,6 +24,7 @@ use crate::engine::opa::OperationPolicies;
 use crate::engine::wasm_stub::WasmStubConfig;
 use crate::engine::{
     DEFAULT_WASM_MAX_BYTES, Engine, HardeningConfig, RuntimeError, WasmModule, initialize_v8,
+    strip_typescript_types,
 };
 
 /// Embedded-feature configuration (hardening, WASM modules, prompt overrides),
@@ -35,6 +36,8 @@ pub struct FeatureBootstrapConfig {
     pub wasm_stubs: WasmStubConfig,
     pub instructions_override: Option<String>,
     pub run_js_description_override: Option<String>,
+    pub init_script: Option<String>,
+    pub pre_run_script: Option<String>,
     pub public_url: Option<String>,
 }
 
@@ -47,6 +50,8 @@ impl Default for FeatureBootstrapConfig {
             wasm_stubs: WasmStubConfig::default(),
             instructions_override: None,
             run_js_description_override: None,
+            init_script: None,
+            pre_run_script: None,
             public_url: None,
         }
     }
@@ -131,6 +136,20 @@ impl RuntimeBootstrap {
         }
         if let Some(text) = config.run_js_description_override {
             self.engine = self.engine.with_run_js_description_override(text);
+        }
+        if let Some(source) = config.init_script {
+            let js = strip_typescript_types(&source).map_err(|error| RuntimeError::InvalidConfig {
+                message: format!("--init-script: {error}"),
+            })?;
+            tracing::info!("Init script configured ({} bytes)", js.len());
+            self.engine = self.engine.with_init_script(js);
+        }
+        if let Some(source) = config.pre_run_script {
+            let js = strip_typescript_types(&source).map_err(|error| RuntimeError::InvalidConfig {
+                message: format!("--pre-run-script: {error}"),
+            })?;
+            tracing::info!("Pre-run script configured ({} bytes)", js.len());
+            self.engine = self.engine.with_pre_run_script(js);
         }
         if let Some(url) = config.public_url {
             self.engine = self.engine.with_public_url(url);

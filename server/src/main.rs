@@ -129,6 +129,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             ("--allow-external-modules", cli.allow_external_modules),
             ("--instructions", cli.instructions.is_some()),
             ("--run-js-description", cli.run_js_description.is_some()),
+            ("--init-script", cli.init_script.is_some()),
+            ("--pre-run-script", cli.pre_run_script.is_some()),
         ]
         .into_iter()
         .filter(|(_, set)| *set)
@@ -457,6 +459,16 @@ async fn async_main(cli: Cli) -> Result<()> {
         },
         instructions_override,
         run_js_description_override,
+        init_script: cli
+            .init_script
+            .as_deref()
+            .map(|value| resolve_text_or_file(value, "--init-script"))
+            .transpose()?,
+        pre_run_script: cli
+            .pre_run_script
+            .as_deref()
+            .map(|value| resolve_text_or_file(value, "--pre-run-script"))
+            .transpose()?,
         public_url: cli.public_url.clone(),
     };
     let runtime_builder = runtime_builder.with_feature_config(feature_config)?;
