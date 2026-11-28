@@ -20,6 +20,7 @@ jobs:
       - uses: cachix/install-nix-action@v30
         with:
           extra_nix_config: experimental-features = nix-command flakes
+      - uses: ./.github/actions/use-nix-cache
       - name: Read pinned Node version
         id: node-version
         run: echo "version=$(jq -r '.deno_node_test.node_version' server/tests/node_compat/versions.json)" >> "$GITHUB_OUTPUT"

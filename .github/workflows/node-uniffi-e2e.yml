@@ -61,6 +61,7 @@ jobs:
           node node/scripts/release-tag.mjs --stage clients/typescript "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
       - name: Build the HTTP npm tarball as a Nix derivation
         run: nix build .#npm-client
       - name: Verify the exact Nix tarball with an outside-Nix consumer
@@ -99,6 +100,7 @@ jobs:
           node node/scripts/release-tag.mjs --stage node "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
       - name: Restore native library build cache
         uses: actions/cache@v4
         with:

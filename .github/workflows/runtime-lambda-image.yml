@@ -10,6 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
+      - uses: ./.github/actions/use-nix-cache
       - name: Build exact checkout with Nix
         run: nix build --extra-experimental-features 'nix-command flakes' .#default --out-link result
       - name: Package Nix runtime closure

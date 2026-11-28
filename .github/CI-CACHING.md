@@ -100,3 +100,26 @@ Pure Nix package/VM jobs are outside this action's scope: they need their own
 rooted output/binary-cache setup, not an unnecessary Rust development shell.
 Measure the shared setup on cold and warm runs before claiming a speedup. Consider
 safe test grouping/sharding separately for the remaining execution time.
+
+## Project binary cache
+
+The public [mcp-js Cachix cache](https://app.cachix.org/cache/mcp-js)
+is separate from the GitHub dev-shell and Cargo caches above. CI uses it as a
+read-only Nix substituter alongside the upstream Nix cache. Local users can
+opt in with `cachix use mcp-js`. The standalone build-framework comparison
+does not use this cache, so it can still measure cold builds.
+
+The **Publish Nix binary cache** workflow seeds Linux x86-64 packages from
+`main` only. It publishes the vendor bundle and Crane dependency layers
+explicitly: they aren't part of the executable's runtime closure, but can be
+reused on PRs that only change source. It also publishes the server (including
+docs generators), scheduler runner, npm HTTP client, and SQLite WASM. Other
+architectures fall back to building if there is no matching cached output.
+The publisher does not build or upload NixOS VM test results.
+
+In GitHub, restrict the `nix-cache-publish` environment to the branch `main`
+and add a Cachix write token scoped to `mcp-js` as the environment secret
+`CACHIX_AUTH_TOKEN`. Do not add it as a repository-wide secret. After the
+workflow runs on `main`, its **Verify read-only cache hits** job uses a fresh
+runner without a write token and forbids local compilation. It requires actual
+Cachix downloads for the server, vendor bundle, and both Crane dependency layers.
