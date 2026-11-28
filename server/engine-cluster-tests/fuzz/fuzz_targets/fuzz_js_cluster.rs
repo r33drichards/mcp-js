@@ -141,14 +141,26 @@ fn js_write_file(n: usize, payload: &str) -> String {
 /// commits and every node converges on it.
 async fn push_and_check(
     store: &LabelStore,
+    isolated_store: Option<&LabelStore>,
     expect_success: bool,
     ca_id: CaId,
     label: &str,
 ) -> bool {
     // Repeat pushes must build on the current head; a blind expect=None
     // would falsely conflict with the label this target created earlier.
-    let expect = store.resolve(label).await.ok().flatten();
-    let cas = store.cas(label, expect, ca_id, None).await;
+    // When the leader is fully isolated, the must-fail push goes through the
+    // isolated leader's own store: with no quorum it cannot commit, and after
+    // a survivor re-election it is a stale leader that must refuse.
+    let (push_store, expect) = if expect_success {
+        let expect = store.resolve(label).await.ok().flatten();
+        (store, expect)
+    } else {
+        let isolated = isolated_store
+            .expect("partitioned push needs the isolated leader's store");
+        let expect = isolated.resolve(label).await.ok().flatten();
+        (isolated, expect)
+    };
+    let cas = push_store.cas(label, expect, ca_id, None).await;
     let applied = matches!(&cas, Ok(true));
     if expect_success {
         assert!(applied, "{label}: push must succeed (got {cas:?})");
@@ -158,7 +170,7 @@ async fn push_and_check(
             "{label}: partitioned push must fail (got {cas:?})"
         );
         assert!(
-            store.resolve(label).await.ok().flatten().is_none(),
+            push_store.resolve(label).await.ok().flatten().is_none(),
             "{label}: partitioned push must not move the head"
         );
     }
@@ -315,11 +327,13 @@ fuzz_target!(|data: &[u8]| {
         let leader_engine = engine_with_cluster(nodes[leader].clone(), &registry_path);
         let follower_store =
             Arc::new(LabelStore::in_memory().with_cluster(nodes[follower].clone()));
+        let leader_store =
+            Arc::new(LabelStore::in_memory().with_cluster(nodes[leader].clone()));
 
         // The observer host hosts the client code: turmoil attributes sockets
         // to the opening host, so partitioning the observer from the leader is
         // part of every partition action.
-        let mut partitioned = std::collections::HashSet::new();
+        let mut leader_isolated = false;
         let mut committed: Option<CaId> = None;
         // Nodes stopped by an injected storage failure, with the head they
         // durably hold (frozen at failure time).
@@ -345,7 +359,8 @@ fuzz_target!(|data: &[u8]| {
                     let applied = if failed.is_empty() {
                         push_and_check(
                             &follower_store,
-                            !partitioned.contains("leader"),
+                            Some(&leader_store),
+                            !leader_isolated,
                             ca_id,
                             "push",
                         )
@@ -368,17 +383,35 @@ fuzz_target!(|data: &[u8]| {
                 1 => {
                     let (a, b) = pair(pick, leader, follower);
                     turmoil::partition(a, b);
-                    partitioned.insert(a.to_string());
-                    if b == leader {
-                        partitioned.insert("leader".to_string());
+                    if a == leader || b == leader {
+                        // Cutting ONE leader link is not an isolation: with
+                        // the other follower link intact the leader still
+                        // holds a 2/3 majority, and with it cut the survivor
+                        // side re-elects and serves writes. Isolate the
+                        // leader from BOTH followers so "partitioned push
+                        // must fail" is a real invariant.
+                        let other = ["n0", "n1", "n2"]
+                            .into_iter()
+                            .find(|n| *n != leader && *n != a && *n != b)
+                            .expect("three nodes");
+                        turmoil::partition(leader, other);
+                        leader_isolated = true;
                     }
                 }
                 // Repair a pair chosen from the input.
                 2 => {
                     let (a, b) = pair(pick, leader, follower);
                     turmoil::repair(a, b);
-                    if b == leader {
-                        partitioned.clear();
+                    if a == leader || b == leader {
+                        // Mirror the partition action: a leader-involving
+                        // repair restores both follower links and ends the
+                        // isolation.
+                        let other = ["n0", "n1", "n2"]
+                            .into_iter()
+                            .find(|n| *n != leader && *n != a && *n != b)
+                            .expect("three nodes");
+                        turmoil::repair(leader, other);
+                        leader_isolated = false;
                     }
                 }
                 // Invariant: the committed head is visible on every node.
@@ -417,7 +450,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        partitioned.clear();
         if let Some(head) = committed {
             let names: Vec<String> = failed.iter().map(|(n, _)| n.clone()).collect();
             converge_all(&nodes, "push", head, &names).await;
