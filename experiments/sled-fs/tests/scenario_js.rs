@@ -2,8 +2,65 @@
 #![cfg(feature = "scenario")]
 
 use engine_cluster_tests::scenario::{
-    Assertion, CrashTarget, Fault, Op, Program, Recovery, Scenario, Step, Topology, Workload,
+    Assertion, CrashTarget, Fault, Op, Program, Recovery, Scenario, ScenarioEvent, Step, Topology,
+    Workload, replay_file,
 };
+
+#[test]
+fn two_simulated_clients_write_to_the_same_session_file() {
+    let scenario = Scenario::from_json(r#"{
+        "seed": 42,
+        "topology": { "voters": ["n0", "n1", "n2"], "clients": ["observer", "writer"] },
+        "workload": {
+            "every_ms": 0,
+            "count": 1,
+            "op": { "concurrent_session_writes": {
+                "node": "leader",
+                "session": "shared-session",
+                "initial": [
+                    { "write": { "path": "/work/shared", "bytes": "base" } },
+                    { "write": { "path": "/work/base-only", "bytes": "preserved" } }
+                ],
+                "writers": [
+                    [
+                        { "write": { "path": "/work/shared", "bytes": "first" } },
+                        { "write": { "path": "/work/first-only", "bytes": "first" } }
+                    ],
+                    [
+                        { "write": { "path": "/work/shared", "bytes": "second" } },
+                        { "write": { "path": "/work/second-only", "bytes": "second" } }
+                    ]
+                ]
+            } }
+        },
+        "recovery": {
+            "stop_workload": true,
+            "heal_all": false,
+            "restart_crashed": false,
+            "deadline_ms": 10000
+        },
+        "asserts": ["published_snapshot_matches_model"]
+    }"#).expect("concurrent session scenario");
+    let result = scenario.run_and_dump("two-clients-same-session-file");
+    result.expect_status("all assertions passed");
+    assert_eq!(result.acked.len(), 2);
+
+    let mut clients: Vec<_> = result.events.iter()
+        .take_while(|event| !matches!(event, ScenarioEvent::Respond { .. }))
+        .filter_map(|event| match event {
+            ScenarioEvent::Invoke { client, .. } => client.as_deref(),
+            _ => None,
+        })
+        .collect();
+    clients.sort_unstable();
+    assert_eq!(clients, ["observer", "writer"], "{:?}", result.events);
+
+    let path = format!("{}/scenario.json", result.artifact_dir.as_deref().unwrap());
+    let replayed = replay_file(&path).expect("replay persisted scenario");
+    replayed.expect_status("all assertions passed");
+    assert_eq!(replayed.acked, result.acked);
+    assert_eq!(replayed.final_heads, result.final_heads);
+}
 
 #[test]
 fn real_sled_reopens_after_crash_and_acknowledges_new_js_write() {

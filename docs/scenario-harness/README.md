@@ -34,6 +34,12 @@ deadline), and explicit assertions. The same object drives three consumers:
    may call Sim::crash/Sim::bounce; the observer and hosts exchange
    serialized RPC messages (ScenarioHost), never sled/engine handles.
 
+The real-I/O track also supports a `concurrent_session_writes` workload with
+two simulated clients targeting one session. The host waits for both requests
+before starting either run, then holds publication until both runs have
+written their overlays. It publishes the two snapshots in fixture order.
+The oracle checks each snapshot's bytes and which snapshot the next run mounts.
+
 ## Why the real track matters
 
 It is the proof that the production code paths — Raft appends, label CAS,

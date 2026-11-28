@@ -7,9 +7,8 @@
 //! an event log plus artifacts record exactly what happened so a failure
 //! replays without fuzzing.
 //!
-//! Documented scope gaps: the topology is bounded to voters n0/n1/n2 plus
-//! one observer client; storage faults and the sled/Turmoil filesystem
-//! integration are separate milestones (#317), not covered here.
+//! The topology is bounded to voters n0/n1/n2 plus an observer client. The
+//! real-sled session-write workload adds a second client.
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use server::cluster::{
     AppendEntriesRequest, AppendEntriesResponse, CasRequest, CasResponse, ClusterConfig,
@@ -129,6 +128,13 @@ pub enum Op {
     RunJs { node: String, program: Program },
     /// Broader JS track: no exact filesystem oracle is claimed.
     RunJsUnmodeled { node: String, source: String },
+    /// One overlapping pair of session writes, published in fixture order under real-sled.
+    ConcurrentSessionWrites {
+        node: String,
+        session: String,
+        initial: Program,
+        writers: [Program; 2],
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,11 +221,19 @@ impl Program {
 impl Op {
     /// Resolve the dynamic `leader` selector against the recorded election.
     pub fn resolve_node(&self, leader: &str) -> String {
+        let node = match self {
+            Op::RunJs { node, .. }
+            | Op::RunJsUnmodeled { node, .. }
+            | Op::ConcurrentSessionWrites { node, .. } => node,
+        };
+        if node == "leader" { leader.to_owned() } else { node.clone() }
+    }
+
+    fn render_label_js(&self, iteration: usize) -> String {
         match self {
-            Op::RunJs { node, .. } if node == "leader" => leader.to_string(),
-            Op::RunJs { node, .. } => node.clone(),
-            Op::RunJsUnmodeled { node, .. } if node == "leader" => leader.to_string(),
-            Op::RunJsUnmodeled { node, .. } => node.clone(),
+            Op::RunJs { program, .. } => program.render_js(iteration),
+            Op::RunJsUnmodeled { source, .. } => source.clone(),
+            Op::ConcurrentSessionWrites { .. } => unreachable!("session writes use the session log"),
         }
     }
 }
@@ -239,7 +253,7 @@ impl Scenario {
         serde_json::to_string_pretty(self).expect("scenario serializes")
     }
 
-    /// Bounded topology: exactly the three fixed voters and one observer.
+    /// Bounded topology: three fixed voters and at most two clients.
     fn validate(&self) -> Result<(), String> {
         if self.topology.voters != vec!["n0".to_string(), "n1".to_string(), "n2".to_string()] {
             return Err(format!(
@@ -247,9 +261,23 @@ impl Scenario {
                 self.topology.voters
             ));
         }
-        if self.topology.clients != vec!["observer".to_string()] {
+        let clients: &[&str] = if let Op::ConcurrentSessionWrites { node, session, .. } = &self.workload.op {
+            if session.is_empty() || (node != "leader" && !self.topology.voters.contains(node)) {
+                return Err("concurrent session writes require a named session on a voter".into());
+            }
+            if self.workload.count != 1
+                || !self.faults.is_empty()
+                || self.asserts != [Assertion::PublishedSnapshotMatchesModel]
+            {
+                return Err("concurrent session writes require one batch, no faults, and published_snapshot_matches_model".into());
+            }
+            &["observer", "writer"]
+        } else {
+            &["observer"]
+        };
+        if self.topology.clients.iter().map(String::as_str).ne(clients.iter().copied()) {
             return Err(format!(
-                "unsupported topology: clients must be exactly [observer], got {:?}",
+                "unsupported topology: clients must be {clients:?}, got {:?}",
                 self.topology.clients
             ));
         }
@@ -303,7 +331,13 @@ pub fn replay_file(path: &str) -> Result<ScenarioResult, String> {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ScenarioEvent {
     Election { at_ms: u64, leader: String, term: u64 },
-    Invoke { at_ms: u64, op_id: u64, node: String },
+    Invoke {
+        at_ms: u64,
+        op_id: u64,
+        node: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+    },
     Respond { at_ms: u64, op_id: u64, node: String, outcome: Outcome },
     Partition { at_ms: u64, a: String, b: String },
     Heal { at_ms: u64, a: String, b: String },
@@ -474,7 +508,25 @@ fn engine_with_cluster(node: Arc<ClusterNode>, path: &std::path::Path) -> (Arc<E
 pub fn engine_with_cluster_host(
     node: Arc<ClusterNode>,
     db: sled::Db,
-) -> (Arc<Engine>, Arc<FsStore>, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>, Arc<server::engine::console::HostConsoleBridge>) {
+) -> HostEngine {
+    build_host_engine(node, db, None)
+}
+
+#[cfg(feature = "real-sled")]
+type HostEngine = (
+    Arc<Engine>,
+    Arc<FsStore>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+    Arc<server::engine::console::HostConsoleBridge>,
+);
+
+#[cfg(feature = "real-sled")]
+fn build_host_engine(
+    node: Arc<ClusterNode>,
+    db: sled::Db,
+    gate: Option<&Arc<session_writes::PublicationGate>>,
+) -> HostEngine {
     use server::engine::heap_storage::{HostBlobStorage, SledHeapStorage};
     use server::engine::console::HostConsoleBridge;
 
@@ -485,7 +537,11 @@ pub fn engine_with_cluster_host(
     let storage = Arc::new(SledHeapStorage::new(db).expect("host blob tree"));
     let (worker_storage, pump) = HostBlobStorage::bridge(storage);
     let pump = tokio::spawn(pump);
-    let store = Arc::new(FsStore::new(Arc::new(worker_storage)));
+    let storage = match gate {
+        Some(gate) => gate.wrap_storage(worker_storage),
+        None => Arc::new(worker_storage),
+    };
+    let store = Arc::new(FsStore::new(storage));
     let fs_config = FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All)));
     let engine = Engine::from_engine(
         Engine::new_stateless(64 * 1024 * 1024, 30, 4)
@@ -506,6 +562,11 @@ enum HostRequest {
     Status,
     Generation,
     RunJs { code: String },
+    RunSessionJs {
+        session: String,
+        code: String,
+        writer: Option<session_writes::Writer>,
+    },
     ReadFile { head: String, path: String },
     Resolve { label: String },
     Cas { label: String, expect: Option<CaId>, new: CaId },
@@ -518,6 +579,7 @@ enum HostResponse {
     Status(Role, u64),
     Generation(u64),
     RunJs(JsResult),
+    RunSessionJs(Result<String, String>),
     ReadFile(Result<Option<Vec<u8>>, String>),
     Resolve(Result<Option<CaId>, String>),
     Cas(Result<bool, String>),
@@ -535,6 +597,7 @@ pub struct ScenarioHost {
     _pump: tokio::task::JoinHandle<()>,
     _console_pump: tokio::task::JoinHandle<()>,
     console_bridge: Arc<server::engine::console::HostConsoleBridge>,
+    session_writes: Option<Arc<session_writes::PublicationGate>>,
 }
 
 #[cfg(feature = "real-sled")]
@@ -544,7 +607,17 @@ impl ScenarioHost {
     }
 
     pub fn new_with_generation(node: Arc<ClusterNode>, db: sled::Db, generation: u64) -> Self {
-        let (engine, store, pump, console_pump, console_bridge) = engine_with_cluster_host(node.clone(), db);
+        Self::build(node, db, generation, None)
+    }
+
+    fn build(
+        node: Arc<ClusterNode>,
+        db: sled::Db,
+        generation: u64,
+        gate: Option<Arc<session_writes::PublicationGate>>,
+    ) -> Self {
+        let (engine, store, pump, console_pump, console_bridge) =
+            build_host_engine(node.clone(), db, gate.as_ref());
         Self {
             node,
             engine,
@@ -553,7 +626,25 @@ impl ScenarioHost {
             _pump: pump,
             _console_pump: console_pump,
             console_bridge,
+            session_writes: gate,
         }
+    }
+
+    async fn new_with_session_writes(
+        node: Arc<ClusterNode>,
+        db: sled::Db,
+        generation: u64,
+        initial: &Program,
+        writers: &[Program; 2],
+    ) -> Result<Self, String> {
+        use server::engine::session_log::SessionLog;
+
+        let gate = session_writes::PublicationGate::new(initial, writers).await?;
+        let config = sled::Config::new().path("/scenario-sessions").flush_every_ms(None);
+        let log = SessionLog::from_config(config)?.with_cluster(node.clone());
+        let mut host = Self::build(node, db, generation, Some(Arc::new(gate)));
+        host.engine = Arc::new(host.engine.as_ref().clone().with_session_log(log));
+        Ok(host)
     }
 
     /// Diagnostic handle for verifying the owning host stops its blob pump.
@@ -609,6 +700,13 @@ impl ScenarioHost {
             }
             HostRequest::Generation => HostResponse::Generation(self.generation),
             HostRequest::RunJs { code } => HostResponse::RunJs(run_js(&self.engine, &code).await),
+            HostRequest::RunSessionJs { session, code, writer } => {
+                let result = match &self.session_writes {
+                    Some(gate) => gate.run_js(&self.engine, session, code, writer).await,
+                    None => Err("session writes are not configured on this host".into()),
+                };
+                HostResponse::RunSessionJs(result)
+            }
             HostRequest::ReadFile { head, path } => {
                 HostResponse::ReadFile(read_file_at_checked(&self.store, &head, &path).await)
             }
@@ -685,6 +783,19 @@ impl ScenarioHostClient {
         {
             HostResponse::RunJs(result) => Ok(result),
             _ => Err("unexpected host JS response".into()),
+        }
+    }
+
+    async fn run_session_js(
+        &self,
+        session: &str,
+        code: String,
+        writer: Option<session_writes::Writer>,
+    ) -> Result<String, String> {
+        let request = HostRequest::RunSessionJs { session: session.into(), code, writer };
+        match self.call(request, Duration::from_secs(35)).await? {
+            HostResponse::RunSessionJs(result) => result,
+            _ => Err("unexpected host session JS response".into()),
         }
     }
 
@@ -823,11 +934,18 @@ type Err2 = Result<String, String>;
 mod real;
 
 #[cfg(feature = "real-sled")]
+#[path = "scenario_session_writes.rs"]
+mod session_writes;
+
+#[cfg(feature = "real-sled")]
 fn run_scenario(scenario: &Scenario) -> ScenarioResult { real::run_scenario(scenario) }
 
 /// Ordinary sled control: the original scenario runner remains unchanged.
 #[cfg(not(feature = "real-sled"))]
 fn run_scenario(scenario: &Scenario) -> ScenarioResult {
+    if matches!(scenario.workload.op, Op::ConcurrentSessionWrites { .. }) {
+        return blank(Err("concurrent session writes require the real-sled feature".into()));
+    }
     let root = match tempfile::tempdir() {
         Ok(root) => root,
         Err(error) => return blank(Err(format!("scenario storage directory: {error}"))),
@@ -1098,11 +1216,8 @@ async fn run_client(
             let i = ops_done;
             op_id += 1;
             let node = sc.workload.op.resolve_node(&leader);
-            events.push(ScenarioEvent::Invoke { at_ms: now_ms(start), op_id, node: node.clone() });
-            let code = match &sc.workload.op {
-                Op::RunJs { program, .. } => program.render_js(i),
-                Op::RunJsUnmodeled { source, .. } => source.clone(),
-            };
+            events.push(ScenarioEvent::Invoke { at_ms: now_ms(start), op_id, node: node.clone(), client: None });
+            let code = sc.workload.op.render_label_js(i);
             let head = run_js(&op_engine, &code).await;
             let unmodeled = matches!(sc.workload.op, Op::RunJsUnmodeled { .. });
             let outcome = match head {
@@ -1199,7 +1314,7 @@ async fn run_client(
             }
             let iteration = sc.workload.count + retry;
             op_id += 1;
-            events.push(ScenarioEvent::Invoke { at_ms: now_ms(start), op_id, node: target.clone() });
+            events.push(ScenarioEvent::Invoke { at_ms: now_ms(start), op_id, node: target.clone(), client: None });
             let mut fresh_head_advanced = false;
             let outcome = if crashed.iter().any(|n| n == &target || n == &follower) {
                 // Old handles are not generation-fenced after a crash. Fail
@@ -1301,7 +1416,7 @@ async fn run_client(
         let name = format!("{assertion:?}");
         let program = match &sc.workload.op {
             Op::RunJs { program, .. } => Some(program),
-            Op::RunJsUnmodeled { .. } => None,
+            _ => None,
         };
         let passed = if *assertion == Assertion::NoUnexpectedJsFailure {
             failed.is_empty()
