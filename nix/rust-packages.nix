@@ -10,7 +10,8 @@ let
     cargo = rustToolchain;
   } {
     src = ../server;
-    hash = "sha256-pVdGRkOBTcHoMH4xcsf+qmLmuB61ZnpKug9/3GCJDWU=";
+    # The staging output includes a copy of the standalone Cargo.lock.
+    hash = "sha256-URyO2kl8iMo0sJZ34+ti74O6sZvBGNQQu/oTWXE1IY8=";
   });
   serverVendorDir = pkgs.runCommand "mcp-js-crane-vendor" { } ''
     mkdir -p "$out"
