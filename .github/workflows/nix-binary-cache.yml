@@ -25,6 +25,8 @@ jobs:
     if: github.repository == 'r33drichards/mcp-js' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: nix-cache-publish
+    outputs:
+      enabled: ${{ steps.credential.outputs.enabled }}
     steps:
       - name: Check for a cache publish credential
         id: credential
@@ -57,3 +59,26 @@ jobs:
           CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
         shell: bash
         run: cachix push mcp-js < cache-paths.txt
+
+  verify:
+    name: Verify read-only cache hits
+    needs: publish
+    if: needs.publish.outputs.enabled == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
+      - name: Require downloads from the project cache
+        shell: bash
+        run: |
+          # A fresh runner has no write secret. -j0 forbids local builds.
+          set -euo pipefail
+          nix build --no-link --max-jobs 0 -L \
+            .#server-vendor .#server-deps .#scheduler-runner-deps .#default \
+            2>&1 | tee cache-verify.log
+          for attr in server-vendor server-deps scheduler-runner-deps default; do
+            path="$(nix eval --raw ".#$attr.outPath")"
+            grep -F "copying path '$path' from 'https://mcp-js.cachix.org'" cache-verify.log
+          done

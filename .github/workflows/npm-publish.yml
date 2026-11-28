@@ -93,6 +93,7 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@main
         if: steps.select.outputs.selected == 'true'
       - uses: ./.github/actions/use-nix-cache
+        if: steps.select.outputs.selected == 'true'
       - uses: actions/setup-node@v4
         if: steps.select.outputs.selected == 'true'
         with:

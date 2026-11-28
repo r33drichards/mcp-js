@@ -120,5 +120,6 @@ The publisher does not build or upload NixOS VM test results.
 In GitHub, restrict the `nix-cache-publish` environment to the branch `main`
 and add a Cachix write token scoped to `mcp-js` as the environment secret
 `CACHIX_AUTH_TOKEN`. Do not add it as a repository-wide secret. After the
-workflow is merged, dispatch it on `main`, then check a separate runner for
-`copying path … from 'https://mcp-js.cachix.org'` on a matching output.
+workflow runs on `main`, its **Verify read-only cache hits** job uses a fresh
+runner without a write token and forbids local compilation. It requires actual
+Cachix downloads for the server, vendor bundle, and both Crane dependency layers.
