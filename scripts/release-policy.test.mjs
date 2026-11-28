@@ -223,6 +223,7 @@ test('PR fails with a useful explanation when no complete stable release exists'
 
 for (const [name, values] of [
   ['main refresh', { EVENT_NAME: 'push', LATEST_INCOMPLETE: 'true' }],
+  ['default manual refresh', { EVENT_NAME: 'workflow_dispatch', LATEST_INCOMPLETE: 'true' }],
   ['explicit release', { EVENT_NAME: 'workflow_dispatch', INPUT_VERSION: 'v0.23.0', EXPLICIT_INCOMPLETE: 'true' }],
 ]) {
   test(`Docker never substitutes for an incomplete ${name}`, () => {
@@ -233,6 +234,26 @@ for (const [name, values] of [
     assert.ok(!result.calls.some(call => call.command === 'curl' && new URL(call.args.at(-1)).search));
   });
 }
+
+test('an incomplete release can be retried for the exact tag after its binaries arrive', () => {
+  const tag = 'v0.23.0';
+  const dispatch = { EVENT_NAME: 'workflow_dispatch', INPUT_VERSION: tag };
+  const incomplete = runStep('docker-publish.yml', 'Resolve release to package', {
+    ...dispatch, EXPLICIT_INCOMPLETE: 'true',
+  });
+  assert.notEqual(incomplete.status, 0);
+  assert.deepEqual(incomplete.output, {});
+
+  const complete = runStep('docker-publish.yml', 'Resolve release to package', dispatch);
+  assert.equal(complete.status, 0, complete.stderr);
+  assert.deepEqual(complete.output, {
+    tag, is_release: 'true', source_sha: sha, push_latest: 'true',
+    stable_aliases: 'true', publish_mcp: 'true',
+  });
+  assert.deepEqual(complete.calls.filter(call => call.command === 'curl').map(call => call.args.at(-1)), [
+    `https://api.github.com/repos/example/mcp-js/releases/tags/${tag}`,
+  ]);
+});
 
 test('cut release accepts only an exact commit contained in main', () => {
   const good = runStep('cut-release.yml', 'Validate release policy and exact main commit', { VERSION: 'v0.23.0-rc.1', SHA: sha });

@@ -1,5 +1,20 @@
 # Validation record
 
+## Scenario snapshot recovery acceptance
+
+The supported fault is a process crash followed by an exclusive reopen of
+the same owner's durable sled storage. The controller suppresses destructor
+flushes when it crashes the owner. A surviving observer must read the exact
+bytes of a pre-crash acknowledged snapshot from the reopened owner before
+the workload publishes again. The two-crash fixture also reads a superseded
+acknowledged snapshot by content ID after the second reopen.
+
+Permanent loss of the owner volume is outside the sled proof's fault model.
+The experiment has per-host blob stores, so a replica can resolve the Raft
+label even when its own store lacks the bytes. The separate production
+shared-blob backend supplies cross-node access. [Scenario fixtures](tests/scenario_js.rs) ·
+[Production snapshot storage](../../site-docs/concepts/fs-snapshots.md#in-a-cluster)
+
 ## Three-node follow-up: 2026-11-18
 
 A new opt-in test runs three real sled-backed Raft nodes on separate Turmoil

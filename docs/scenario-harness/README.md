@@ -44,6 +44,17 @@ whose fenced handles make pre-crash writers fail closed. The modeled track
 can assert "the oracle says X"; the real track demonstrates "the shipped
 code did X under a real fs fault".
 
+## Snapshot recovery scope
+
+The sled scenario proof covers a crash and restart with the blob owner's
+durable storage retained. After the owner reopens that storage, a surviving
+observer reads the pre-crash acknowledged snapshot bytes by content ID over
+RPC. Each simulated owner has its own blob store. Permanent owner-storage
+loss is outside this recovery guarantee. Raft replicates label pointers and
+history. Production cluster deployments use the shared blob backend for the
+snapshot bytes. [Validation record](../../experiments/sled-fs/VALIDATION.md) ·
+[Production snapshot storage](../../site-docs/concepts/fs-snapshots.md#in-a-cluster)
+
 ## Failure artifacts: replay and minimize
 
 Each call to `Scenario::run_and_dump` writes three replay files:
@@ -66,8 +77,8 @@ without fuzzing; the minimized case is the regression.
 
 ## Evidence
 
-Measured results and the hook-retirement audit live in
-experiments/sled-fs/VALIDATION.md. Headline: scenario_js 13/13, cluster
-suite green, storage/multi_node/recovery disk-full+eio suites green, patched
-sled lib/log/tree 66/66, server lib 299/299, turmoil_engine real-sled 1/1.
+GitHub Actions records qualification per commit in the **Sled filesystem
+proof** workflow. The validation record preserves the earlier measurements
+and the hook-retirement audit. [Proof runs](https://github.com/r33drichards/mcp-js/actions/workflows/sled-fs-proof.yml) ·
+[Validation record](../../experiments/sled-fs/VALIDATION.md)
 

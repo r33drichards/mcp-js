@@ -8,7 +8,9 @@ use std::cell::RefCell;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+    mpsc::RecvTimeoutError,
 };
+use std::time::{Duration, Instant};
 
 use deno_core::{JsRuntime, OpState, op2, v8};
 use tokio::sync::mpsc;
@@ -22,6 +24,10 @@ use super::execution::ExecutionRegistry;
 /// execution end.
 pub const BLOB_PAGE_SIZE: usize = 256 * 1024;
 const INLINE_PAGE_SIZE: usize = 4096;
+// The V8 worker can be blocked inside a synchronous console op. Use wall-clock
+// time so a stalled owner cannot hold the worker even if simulated time stops.
+const HOST_CONSOLE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const HOST_CONSOLE_ACK_DEADLINE_ERROR: &str = "console owner acknowledgement deadline exceeded";
 
 #[derive(Clone, Default)]
 pub struct ProcessExitState {
@@ -218,6 +224,7 @@ struct ConsolePage {
     execution_id: String,
     seq: u64,
     bytes: Vec<u8>,
+    deadline: Instant,
     reply: std::sync::mpsc::SyncSender<Result<(), String>>,
 }
 
@@ -233,10 +240,13 @@ impl HostConsoleBridge {
         let service = Arc::new(Self { tx, alive: alive.clone() });
         let pump = async move {
             while let Some(page) = rx.recv().await {
-                let result = if alive.load(Ordering::SeqCst) {
-                    registry.write_console_page(&page.execution_id, page.seq, &page.bytes)
-                } else {
+                let result = if !alive.load(Ordering::SeqCst) {
                     Err("console owner generation revoked".to_string())
+                } else if Instant::now() >= page.deadline {
+                    // A queued write may outlive the worker's acknowledgement wait.
+                    Err(HOST_CONSOLE_ACK_DEADLINE_ERROR.to_string())
+                } else {
+                    registry.write_console_page(&page.execution_id, page.seq, &page.bytes)
                 };
                 let _ = page.reply.send(result);
             }
@@ -260,10 +270,22 @@ impl HostConsoleWriter {
         if !self.alive.load(Ordering::SeqCst) {
             return Err("console owner generation revoked".to_string());
         }
+        let deadline = Instant::now() + HOST_CONSOLE_ACK_TIMEOUT;
         let (reply, response) = std::sync::mpsc::sync_channel(1);
-        self.tx.send(ConsolePage { execution_id: self.execution_id.clone(), seq, bytes, reply })
+        self.tx
+            .send(ConsolePage {
+                execution_id: self.execution_id.clone(),
+                seq,
+                bytes,
+                deadline,
+                reply,
+            })
             .map_err(|_| "console owner stopped".to_string())?;
-        response.recv().map_err(|_| "console owner stopped".to_string())?
+        match response.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(HOST_CONSOLE_ACK_DEADLINE_ERROR.to_string()),
+            Err(RecvTimeoutError::Disconnected) => Err("console owner stopped".to_string()),
+        }
     }
 }
 

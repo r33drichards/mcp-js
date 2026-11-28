@@ -88,7 +88,10 @@ jobs:
               # binaries exist. PR checks never publish, so they may validate
               # the Dockerfile using the next complete stable release. Main
               # and manual refreshes must not move published tags backwards.
-              [ "$EVENT_NAME" = pull_request ] || exit 1
+              if [ "$EVENT_NAME" != pull_request ]; then
+                echo "::error::Once both Linux server binaries are available, run Build and Push Docker Image from main with the intended release tag in the version input."
+                exit 1
+              fi
               # An empty page makes the policy helper fail the search.
               for ((page = 1; ; page++)); do
                 releases=$(release_api "?per_page=100&page=$page")

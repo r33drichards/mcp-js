@@ -336,18 +336,30 @@ fn observer_runs_js_and_publishes_label_on_host() {
 fn owner_two_crashes_keep_distinct_acknowledged_js_snapshots() {
     use engine_cluster_tests::scenario::{JsResult, ScenarioHost, ScenarioHostClient};
     use server::cluster::{ClusterConfig, ClusterNode, Role};
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
     use std::time::Duration;
     use turmoil::net::TcpListener;
 
     let stage = Arc::new(AtomicUsize::new(0));
     let generation = Arc::new(AtomicUsize::new(0));
-    let mut sim = turmoil::Builder::new().simulation_duration(Duration::from_secs(80)).build();
+    let power_loss = Rc::new(RefCell::new(Arc::new(AtomicBool::new(false))));
+    let mut builder = turmoil::Builder::new();
+    builder.fs().sync_probability(0.0);
+    let mut sim = builder.simulation_duration(Duration::from_secs(80)).build();
     let opened = generation.clone();
+    let host_power_loss = power_loss.clone();
     sim.host("n0", move || {
         let opened = opened.clone();
+        let power_loss = host_power_loss.borrow().clone();
         async move {
-            let db = sled::Config::new().path("/crash-js").flush_every_ms(None).open().unwrap();
+            let db = sled::Config::new()
+                .path("/crash-js")
+                .flush_every_ms(None)
+                .simulated_power_loss(power_loss)
+                .open()
+                .unwrap();
             let incarnation = opened.fetch_add(1, Ordering::SeqCst) + 1;
             let node = ClusterNode::new(ClusterConfig {
                 node_id: "n0".into(),
@@ -411,6 +423,11 @@ fn owner_two_crashes_keep_distinct_acknowledged_js_snapshots() {
         assert_eq!(client.generation().await.unwrap(), 3);
         assert_eq!(client.resolve("main").await.unwrap(), Some(new_ca));
         assert_eq!(client.read_file(&new_head, "/data/iteration").await.unwrap(), Some(b"after-recovery".to_vec()));
+        assert_eq!(
+            client.read_file(&old_head, "/data/iteration").await.unwrap(),
+            Some(b"before-crash".to_vec()),
+            "the superseded acknowledged snapshot must also survive the second reopen"
+        );
         signal.store(5, Ordering::SeqCst);
         Ok(())
     });
@@ -421,7 +438,9 @@ fn owner_two_crashes_keep_distinct_acknowledged_js_snapshots() {
         }
         assert_eq!(stage.load(Ordering::SeqCst), target, "phase {target} did not finish");
         if target < 5 {
+            power_loss.borrow().store(true, Ordering::Release);
             sim.crash("n0");
+            *power_loss.borrow_mut() = Arc::new(AtomicBool::new(false));
             stage.store(target + 1, Ordering::SeqCst);
             sim.bounce("n0");
         }
@@ -679,6 +698,70 @@ fn dropping_scenario_host_stops_its_blob_pump() {
         Ok(())
     });
     sim.run().unwrap();
+}
+
+#[test]
+fn stalled_console_owner_fails_execution_and_releases_worker() {
+    use server::engine::{Engine, console::HostConsoleBridge, execution::ExecutionRegistry};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let (finished, wait_for_finish) = std::sync::mpsc::channel();
+    let (deadline, wait_for_deadline) = tokio::sync::oneshot::channel();
+    // A regression can stop simulated time. Release the pump from a wall-clock
+    // watchdog in that case so the test fails and can still shut down the worker.
+    let watchdog = std::thread::spawn(move || {
+        if wait_for_finish.recv_timeout(Duration::from_secs(12)).is_err() {
+            let _ = deadline.send(());
+        }
+    });
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .build();
+    let started = Instant::now();
+    sim.client("console-owner", async move {
+        let db = sled::Config::new()
+            .path("/stalled-console")
+            .flush_every_ms(None)
+            .open()
+            .unwrap();
+        let registry = Arc::new(ExecutionRegistry::from_db(db).unwrap());
+        // Hold the receiver open without polling it until execution finishes.
+        let (bridge, _pump) = HostConsoleBridge::new(registry.clone());
+        let engine = Engine::new_stateless(64 << 20, 30, 1)
+            .with_execution_registry(registry)
+            .with_host_console_bridge(bridge);
+        let id = engine
+            .run_js("console.log('x'.repeat(5000));")
+            .execute()
+            .await
+            .unwrap();
+        let wait_for_execution = async {
+            loop {
+                let info = engine.get_execution(id.clone()).unwrap();
+                if !matches!(info.status.as_str(), "queued" | "pending" | "running") {
+                    break info;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let info = tokio::select! {
+            info = wait_for_execution => info,
+            _ = wait_for_deadline => return Err("execution hung while the console owner was stalled".into()),
+        };
+        assert_eq!(info.status, "failed");
+        assert_eq!(
+            info.error.as_deref(),
+            Some("console persistence failed: console owner acknowledgement deadline exceeded")
+        );
+        Ok(())
+    });
+    let result = sim.run();
+    drop(sim);
+    let _ = finished.send(());
+    watchdog.join().unwrap();
+    result.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(15));
 }
 
 #[test]
