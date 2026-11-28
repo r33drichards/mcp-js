@@ -32,6 +32,7 @@ jobs:
           cache: npm
           cache-dependency-path: clients/typescript/package-lock.json
       - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
       - name: Build the HTTP npm tarball as a Nix derivation
         run: nix build .#npm-client
       - name: Install locked package tooling

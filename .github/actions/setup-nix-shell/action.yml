@@ -22,6 +22,7 @@ runs:
           keep-env-derivations = true
           keep-outputs = true
           ${{ inputs.extra-conf }}
+    - uses: ./.github/actions/use-nix-cache
     - uses: DeterminateSystems/flake-checker-action@5b2d34ccdd3612df34a20066f6170a6480746220 # main
     - name: Restore Nix shell and flake inputs
       id: cache

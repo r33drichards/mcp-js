@@ -47,6 +47,7 @@ jobs:
           extra-conf: |
             system-features = nixos-test benchmark big-parallel kvm
             sandbox = false
+      - uses: ./.github/actions/use-nix-cache
 
       - name: Enable KVM
         run: |

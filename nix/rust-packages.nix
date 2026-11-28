@@ -70,7 +70,19 @@ let
     buildInputs = [ pkgs.openssl ];
     doCheck = false;
   };
+  runnerDeps = craneLib.buildDepsOnly (builtins.removeAttrs runnerCommon [ "src" ] // {
+    dummySrc = craneLib.mkDummySrc {
+      src = runnerSrc;
+      # Crane preserves only a root Cargo.lock by default. This workspace
+      # lives below the shared source root and Cargo runs from that directory.
+      extraDummyScript = ''
+        cp ${../scheduler-runner/Cargo.lock} "$out/scheduler-runner/Cargo.lock"
+      '';
+    };
+  });
 in {
+  inherit serverVendorDir serverDeps runnerDeps;
+
   server = craneLib.buildPackage (serverCommon // {
     cargoArtifacts = serverDeps;
     # Both default and docs-tools expose this build, including the generators.
@@ -79,16 +91,7 @@ in {
   });
 
   schedulerRunner = craneLib.buildPackage (runnerCommon // {
-    cargoArtifacts = craneLib.buildDepsOnly (builtins.removeAttrs runnerCommon [ "src" ] // {
-      dummySrc = craneLib.mkDummySrc {
-        src = runnerSrc;
-        # Crane preserves only a root Cargo.lock by default. This workspace
-        # lives below the shared source root and Cargo runs from that directory.
-        extraDummyScript = ''
-          cp ${../scheduler-runner/Cargo.lock} "$out/scheduler-runner/Cargo.lock"
-        '';
-      };
-    });
+    cargoArtifacts = runnerDeps;
     meta.mainProgram = "mcp-js-scheduler-runner";
   });
 }

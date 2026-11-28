@@ -48,6 +48,7 @@ jobs:
           df -h /
 
       - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
       - uses: DeterminateSystems/flake-checker-action@main
 
       - name: Build the large-file test

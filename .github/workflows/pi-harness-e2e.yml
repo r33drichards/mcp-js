@@ -38,6 +38,7 @@ jobs:
           cache: npm
           cache-dependency-path: node/package-lock.json
       - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
       - name: Restore native library build cache
         uses: actions/cache@v4
         with:

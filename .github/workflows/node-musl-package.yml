@@ -57,6 +57,7 @@ jobs:
           fi
           node node/scripts/release-tag.mjs --stage node "$version"
       - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
       - uses: actions/cache@v4
         with:
           path: |

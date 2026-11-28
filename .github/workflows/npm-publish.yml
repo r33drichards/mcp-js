@@ -92,6 +92,7 @@ jobs:
           test "$(node -p "require('./${{ matrix.directory }}/package-lock.json').version")" = "$requested_version"
       - uses: DeterminateSystems/nix-installer-action@main
         if: steps.select.outputs.selected == 'true'
+      - uses: ./.github/actions/use-nix-cache
       - uses: actions/setup-node@v4
         if: steps.select.outputs.selected == 'true'
         with:

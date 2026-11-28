@@ -26,6 +26,7 @@ jobs:
         with:
           extra-conf: |
             sandbox = relaxed
+      - uses: ./.github/actions/use-nix-cache
 
       - uses: DeterminateSystems/flake-checker-action@main
 

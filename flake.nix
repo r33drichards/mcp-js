@@ -160,6 +160,11 @@
 
         packages.scheduler-runner = rustPackages.schedulerRunner;
         packages.default = rustPackages.server;
+        # Build-time outputs are not in the server's runtime closure. Publish
+        # them explicitly so a source edit can reuse the cached dependencies.
+        packages.server-vendor = rustPackages.serverVendorDir;
+        packages.server-deps = rustPackages.serverDeps;
+        packages.scheduler-runner-deps = rustPackages.runnerDeps;
 
         packages.docs = pkgs.stdenvNoCC.mkDerivation {
           pname = "mcp-js-docs";
