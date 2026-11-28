@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   # rusty_v8 version must match the deno_core rev in Cargo.toml
@@ -85,6 +85,7 @@ jobs:
         with:
           name: ${{ matrix.bin_name }}
           path: target/${{ matrix.target }}/release/mcp-v8-cli
+          if-no-files-found: error
 
   # ── Pass 2: Server binary builds with embedded CLI ────────────────────────
   # Uses cargo-zigbuild for glibc-floored Linux binaries (floor = 2.17).
@@ -181,7 +182,11 @@ jobs:
           echo "MCP_V8_CLI_LINUX_AARCH64=$(pwd)/cli-bins/linux-arm64/mcp-v8-cli"   >> $GITHUB_ENV
           echo "MCP_V8_CLI_MACOS_AARCH64=$(pwd)/cli-bins/macos-arm64/mcp-v8-cli"   >> $GITHUB_ENV
           # Strip leading 'v' from tag for CARGO_PKG_VERSION (e.g. v0.10.21 → 0.10.21)
-          echo "RELEASE_VERSION=${GITHUB_REF_NAME#v}"                               >> $GITHUB_ENV
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "RELEASE_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "RELEASE_VERSION=0.0.0-release-dry-run" >> "$GITHUB_ENV"
+          fi
 
       - name: Build server – Linux (cargo-zigbuild, glibc ${{ env.GLIBC_FLOOR_SERVER }})
         if: ${{ matrix.use_zigbuild }}
@@ -193,11 +198,24 @@ jobs:
         if: ${{ !matrix.use_zigbuild }}
         run: cargo build --release -p server --target ${{ matrix.target }}
 
+      - name: Smoke-test macOS server and embedded CLI downloads
+        if: ${{ !matrix.use_zigbuild }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/${{ matrix.target }}/release/server --version
+          cli-bins/macos-arm64/mcp-v8-cli --version
+          target/${{ matrix.target }}/release/server --bind-host 127.0.0.1 --http-port 18080 &
+          trap 'kill "$!" 2>/dev/null || true' EXIT
+          bash scripts/verify-release-cli-downloads.sh http://127.0.0.1:18080 \
+            cli-bins/linux-x86_64/mcp-v8-cli cli-bins/linux-arm64/mcp-v8-cli cli-bins/macos-arm64/mcp-v8-cli
+
       - name: Upload server binary
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.bin_name }}
           path: target/${{ matrix.target }}/release/server
+          if-no-files-found: error
 
   # ── Publish mcp-v8-client to crates.io ────────────────────────────────────
   publish-crate:
@@ -233,50 +251,66 @@ jobs:
           cargo publish --token "$CARGO_REGISTRY_TOKEN"
         continue-on-error: true
 
-  # ── Assemble GitHub Release ────────────────────────────────────────────────
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
+  # Build and verify the same bundle for a dry run and a real tag.
+  assemble:
     needs: [build-cli, build-server]
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
           path: dist
+      - name: Assemble and verify release assets
+        run: bash scripts/assemble-rust-release.sh dist mcp-v8-client/openapi.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-release-bundle
+          path: dist/final
+          if-no-files-found: error
+          compression-level: 0
 
-      - name: Rename and organize binaries
+  docker-smoke:
+    name: Docker smoke – ${{ matrix.platform }}
+    needs: assemble
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            os: ubuntu-latest
+          - platform: linux/arm64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-release-bundle
+          path: dist/final
+      - uses: docker/setup-buildx-action@v3
+      - name: Package and run the new release binary
+        shell: bash
         run: |
-          mkdir -p dist/final
+          set -euo pipefail
+          docker buildx build --platform ${{ matrix.platform }} --load \
+            --build-context release_assets=dist/final --build-arg MCP_V8_USE_LOCAL_ASSETS=1 \
+            -t mcp-js-release-smoke .
+          docker run -d --name mcp-js-release-smoke -p 127.0.0.1:18080:8080 mcp-js-release-smoke
+          trap 'docker logs mcp-js-release-smoke; docker rm -f mcp-js-release-smoke' EXIT
+          bash scripts/verify-release-cli-downloads.sh http://127.0.0.1:18080 \
+            dist/final/mcp-v8-cli-linux-x86_64 dist/final/mcp-v8-cli-linux-arm64 dist/final/mcp-v8-cli-macos-arm64
 
-          # CLI binaries
-          for dir in dist/mcp-v8-cli-linux-x86_64 dist/mcp-v8-cli-linux-arm64 dist/mcp-v8-cli-macos-arm64; do
-            [ -d "$dir" ] || continue
-            name=$(basename "$dir")
-            cp "$dir/mcp-v8-cli" "dist/final/$name"
-          done
-
-          # Server binaries (with embedded CLI)
-          for dir in dist/mcp-v8-linux dist/mcp-v8-linux-arm64 dist/mcp-v8-macos-arm64; do
-            [ -d "$dir" ] || continue
-            name=$(basename "$dir")
-            cp "$dir/server" "dist/final/$name"
-          done
-
-          # Include openapi.json
-          cp mcp-v8-client/openapi.json dist/final/openapi.json
-
-          # Gzip each binary
-          for file in dist/final/*; do
-            if [ -f "$file" ] && [[ "$file" != *.json ]] && [[ "$file" != *.gz ]]; then
-              gzip -c "$file" > "$file.gz"
-            fi
-          done
-
-          echo "Release assets:"
-          ls -lh dist/final/
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [assemble, docker-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-release-bundle
+          path: dist/final
 
       - name: Classify GitHub release
         id: policy
@@ -292,6 +326,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/final/*
+          fail_on_unmatched_files: true
           prerelease: ${{ steps.policy.outputs.prerelease == 'true' }}
           make_latest: ${{ steps.policy.outputs.make_latest }}
         env:

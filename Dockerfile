@@ -13,12 +13,16 @@
 ARG MCP_V8_VERSION=latest
 ARG MCP_V8_REPO=r33drichards/mcp-js
 
+# A dry run can override this empty named context with freshly built assets.
+FROM scratch AS release_assets
+
 # ── Fetch stage ──────────────────────────────────────────────────────────────
 FROM debian:trixie-slim AS fetch
 
 ARG MCP_V8_VERSION
 ARG MCP_V8_REPO
 # Populated by BuildKit from --platform (amd64 / arm64); defaults to the host.
+ARG MCP_V8_USE_LOCAL_ASSETS=0
 ARG TARGETARCH
 ARG BUILDPLATFORM
 ARG TARGETPLATFORM
@@ -31,20 +35,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Release assets are named per release.yml: mcp-v8-linux.gz (x86_64) and
 # mcp-v8-linux-arm64.gz (aarch64). Both are glibc-floored (2.27) dynamic
 # binaries linked against rustls, so they need no OpenSSL at runtime.
-RUN set -eu; \
+RUN --mount=type=bind,from=release_assets,target=/release-assets set -eu; \
     case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
       amd64) asset="mcp-v8-linux.gz" ;; \
       arm64) asset="mcp-v8-linux-arm64.gz" ;; \
       *) echo "mcp-v8 has no release binary for architecture '${TARGETARCH}'" >&2; exit 1 ;; \
     esac; \
-    case "$MCP_V8_VERSION" in \
-      latest) url="https://github.com/${MCP_V8_REPO}/releases/latest/download/${asset}" ;; \
-      v*)     url="https://github.com/${MCP_V8_REPO}/releases/download/${MCP_V8_VERSION}/${asset}" ;; \
-      *)      url="https://github.com/${MCP_V8_REPO}/releases/download/v${MCP_V8_VERSION}/${asset}" ;; \
-    esac; \
-    echo "Downloading ${url}"; \
-    curl --fail --silent --show-error --location --retry 5 --retry-delay 2 \
-      -o /tmp/mcp-v8.gz "$url"; \
+    if [ "$MCP_V8_USE_LOCAL_ASSETS" = 1 ]; then \
+      cp "/release-assets/$asset" /tmp/mcp-v8.gz; \
+    else \
+      case "$MCP_V8_VERSION" in \
+        latest) url="https://github.com/${MCP_V8_REPO}/releases/latest/download/${asset}" ;; \
+        v*)     url="https://github.com/${MCP_V8_REPO}/releases/download/${MCP_V8_VERSION}/${asset}" ;; \
+        *)      url="https://github.com/${MCP_V8_REPO}/releases/download/v${MCP_V8_VERSION}/${asset}" ;; \
+      esac; \
+      echo "Downloading ${url}"; \
+      curl --fail --silent --show-error --location --retry 5 --retry-delay 2 \
+        -o /tmp/mcp-v8.gz "$url"; \
+    fi; \
     gunzip -c /tmp/mcp-v8.gz > /mcp-v8; \
     chmod 0755 /mcp-v8; \
     rm /tmp/mcp-v8.gz; \
