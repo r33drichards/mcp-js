@@ -8,9 +8,14 @@ use std::cell::RefCell;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+    mpsc::RecvTimeoutError,
 };
+use std::time::{Duration, Instant};
 
 use deno_core::{JsRuntime, OpState, op2, v8};
+use tokio::sync::mpsc;
+
+use super::execution::ExecutionRegistry;
 
 // ── Configuration ────────────────────────────────────────────────────────
 
@@ -19,6 +24,10 @@ use deno_core::{JsRuntime, OpState, op2, v8};
 /// execution end.
 pub const BLOB_PAGE_SIZE: usize = 256 * 1024;
 const INLINE_PAGE_SIZE: usize = 4096;
+// The V8 worker can be blocked inside a synchronous console op. Use wall-clock
+// time so a stalled owner cannot hold the worker even if simulated time stops.
+const HOST_CONSOLE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const HOST_CONSOLE_ACK_DEADLINE_ERROR: &str = "console owner acknowledgement deadline exceeded";
 
 #[derive(Clone, Default)]
 pub struct ProcessExitState {
@@ -48,7 +57,8 @@ impl ProcessExitState {
 /// Per-execution console output state, stored in deno_core's `OpState`.
 /// Buffers console output bytes and persists them in fixed-size pages.
 pub struct ConsoleLogState {
-    tree: mcp_metadata_store::RuntimeTree,
+    tree: Option<mcp_metadata_store::RuntimeTree>,
+    host_writer: Option<HostConsoleWriter>,
     page_size: usize,
     error: RefCell<Option<String>>,
     seq: AtomicU64,
@@ -73,7 +83,8 @@ impl ConsoleLogState {
             INLINE_PAGE_SIZE
         };
         Self {
-            tree,
+            tree: Some(tree),
+            host_writer: None,
             page_size,
             error: RefCell::new(None),
             seq: AtomicU64::new(0),
@@ -93,13 +104,29 @@ impl ConsoleLogState {
         state
     }
 
+    /// Host-owned console: pages are routed through the owning host's pump
+    /// instead of being written from the V8 thread.
+    pub fn new_with_host(writer: HostConsoleWriter) -> Self {
+        Self {
+            tree: None,
+            host_writer: Some(writer),
+            page_size: INLINE_PAGE_SIZE,
+            error: RefCell::new(None),
+            seq: AtomicU64::new(0),
+            buffer: RefCell::new(Vec::with_capacity(INLINE_PAGE_SIZE)),
+            stderr_tree: None,
+            stderr_seq: AtomicU64::new(0),
+            stderr_buffer: RefCell::new(Vec::new()),
+        }
+    }
+
     fn write_buffer(
-        tree: &mcp_metadata_store::RuntimeTree,
+        &self,
+        tree: Option<&mcp_metadata_store::RuntimeTree>,
         seq: &AtomicU64,
         buffer: &RefCell<Vec<u8>>,
         data: &[u8],
         error: &RefCell<Option<String>>,
-        page_size: usize,
     ) {
         if error.borrow().is_some() {
             return;
@@ -107,13 +134,20 @@ impl ConsoleLogState {
         let mut buffer = buffer.borrow_mut();
         let mut remaining = data;
         while !remaining.is_empty() {
-            let count = (page_size - buffer.len()).min(remaining.len());
+            let count = (self.page_size - buffer.len()).min(remaining.len());
             buffer.extend_from_slice(&remaining[..count]);
             remaining = &remaining[count..];
-            if buffer.len() == page_size {
-                let page = std::mem::replace(&mut *buffer, Vec::with_capacity(page_size));
+            if buffer.len() == self.page_size {
+                let page = std::mem::replace(&mut *buffer, Vec::with_capacity(self.page_size));
                 let index = seq.fetch_add(1, Ordering::Relaxed);
-                if let Err(e) = tree.insert(index.to_be_bytes(), page) {
+                let res = match (&self.host_writer, tree) {
+                    (Some(w), _) => w.write_page(index, page),
+                    (None, Some(tree)) => tree
+                        .insert(index.to_be_bytes(), page)
+                        .map_err(|e| e.to_string()),
+                    (None, None) => Err("no console sink for this execution".to_string()),
+                };
+                if let Err(e) = res {
                     *error.borrow_mut() = Some(e);
                     break;
                 }
@@ -123,26 +157,12 @@ impl ConsoleLogState {
 
     /// Append bytes to the stdout buffer, persisting full pages.
     pub fn write(&self, data: &[u8]) {
-        Self::write_buffer(
-            &self.tree,
-            &self.seq,
-            &self.buffer,
-            data,
-            &self.error,
-            self.page_size,
-        );
+        self.write_buffer(self.tree.as_ref(), &self.seq, &self.buffer, data, &self.error);
     }
 
     pub fn write_stderr(&self, data: &[u8]) {
         if let Some(tree) = &self.stderr_tree {
-            Self::write_buffer(
-                tree,
-                &self.stderr_seq,
-                &self.stderr_buffer,
-                data,
-                &self.error,
-                self.page_size,
-            );
+            self.write_buffer(Some(tree), &self.stderr_seq, &self.stderr_buffer, data, &self.error);
         } else {
             self.write(data);
         }
@@ -153,7 +173,8 @@ impl ConsoleLogState {
     }
 
     fn flush_buffer(
-        tree: &mcp_metadata_store::RuntimeTree,
+        &self,
+        tree: Option<&mcp_metadata_store::RuntimeTree>,
         seq: &AtomicU64,
         buffer: &RefCell<Vec<u8>>,
         error: &RefCell<Option<String>>,
@@ -165,7 +186,14 @@ impl ConsoleLogState {
         if !buffer.is_empty() {
             let page: Vec<u8> = buffer.drain(..).collect();
             let seq = seq.fetch_add(1, Ordering::Relaxed);
-            if let Err(e) = tree.insert(seq.to_be_bytes(), page) {
+            let res = match (&self.host_writer, tree) {
+                (Some(w), _) => w.write_page(seq, page),
+                (None, Some(tree)) => tree
+                    .insert(seq.to_be_bytes(), page)
+                    .map_err(|e| e.to_string()),
+                (None, None) => Err("no console sink for this execution".to_string()),
+            };
+            if let Err(e) = res {
                 *error.borrow_mut() = Some(e);
             }
         }
@@ -173,13 +201,90 @@ impl ConsoleLogState {
 
     /// Flush any remaining buffered bytes (call on execution end).
     pub fn flush(&self) -> Result<(), String> {
-        Self::flush_buffer(&self.tree, &self.seq, &self.buffer, &self.error);
+        self.flush_buffer(self.tree.as_ref(), &self.seq, &self.buffer, &self.error);
         if let Some(tree) = &self.stderr_tree {
-            Self::flush_buffer(tree, &self.stderr_seq, &self.stderr_buffer, &self.error);
+            self.flush_buffer(Some(tree), &self.stderr_seq, &self.stderr_buffer, &self.error);
         }
         match self.error.borrow().as_ref() {
             Some(e) => Err(format!("console persistence failed: {e}")),
             None => Ok(()),
+        }
+    }
+}
+
+/// DB-free worker client. The owner-host pump alone opens and writes console trees.
+#[derive(Clone)]
+pub struct HostConsoleWriter {
+    tx: mpsc::UnboundedSender<ConsolePage>,
+    alive: Arc<AtomicBool>,
+    execution_id: String,
+}
+
+struct ConsolePage {
+    execution_id: String,
+    seq: u64,
+    bytes: Vec<u8>,
+    deadline: Instant,
+    reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+}
+
+pub struct HostConsoleBridge {
+    tx: mpsc::UnboundedSender<ConsolePage>,
+    alive: Arc<AtomicBool>,
+}
+
+impl HostConsoleBridge {
+    pub fn new(registry: Arc<ExecutionRegistry>) -> (Arc<Self>, impl std::future::Future<Output = ()>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<ConsolePage>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let service = Arc::new(Self { tx, alive: alive.clone() });
+        let pump = async move {
+            while let Some(page) = rx.recv().await {
+                let result = if !alive.load(Ordering::SeqCst) {
+                    Err("console owner generation revoked".to_string())
+                } else if Instant::now() >= page.deadline {
+                    // A queued write may outlive the worker's acknowledgement wait.
+                    Err(HOST_CONSOLE_ACK_DEADLINE_ERROR.to_string())
+                } else {
+                    registry.write_console_page(&page.execution_id, page.seq, &page.bytes)
+                };
+                let _ = page.reply.send(result);
+            }
+        };
+        (service, pump)
+    }
+
+    pub fn for_execution(&self, execution_id: String) -> HostConsoleWriter {
+        HostConsoleWriter {
+            tx: self.tx.clone(),
+            alive: self.alive.clone(),
+            execution_id,
+        }
+    }
+
+    pub fn revoke(&self) { self.alive.store(false, Ordering::SeqCst); }
+}
+
+impl HostConsoleWriter {
+    pub fn write_page(&self, seq: u64, bytes: Vec<u8>) -> Result<(), String> {
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err("console owner generation revoked".to_string());
+        }
+        let deadline = Instant::now() + HOST_CONSOLE_ACK_TIMEOUT;
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(ConsolePage {
+                execution_id: self.execution_id.clone(),
+                seq,
+                bytes,
+                deadline,
+                reply,
+            })
+            .map_err(|_| "console owner stopped".to_string())?;
+        match response.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(HOST_CONSOLE_ACK_DEADLINE_ERROR.to_string()),
+            Err(RecvTimeoutError::Disconnected) => Err("console owner stopped".to_string()),
         }
     }
 }
