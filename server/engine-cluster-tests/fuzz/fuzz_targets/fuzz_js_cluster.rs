@@ -403,15 +403,17 @@ fuzz_target!(|data: &[u8]| {
                     if a == leader || b == leader {
                         // Cutting ONE leader link is not an isolation: with
                         // the other follower link intact the leader still
-                        // holds a 2/3 majority, and with it cut the survivor
-                        // side re-elects and serves writes. Isolate the
-                        // leader from BOTH followers so "partitioned push
-                        // must fail" is a real invariant.
-                        let other = ["n0", "n1", "n2"]
-                            .into_iter()
-                            .find(|n| *n != leader && *n != a && *n != b)
-                            .expect("three nodes");
-                        turmoil::partition(leader, other);
+                        // holds a 2/3 majority and its CAS commits (that is
+                        // crash d271ccaf: pair ("observer", leader) names the
+                        // client host, so the pair call itself never touched a
+                        // follower link). A leader-involving partition cuts
+                        // the leader from BOTH other nodes, so "partitioned
+                        // push must not move the head" is a real invariant.
+                        for n in ["n0", "n1", "n2"] {
+                            if n != leader {
+                                turmoil::partition(leader, n);
+                            }
+                        }
                         leader_isolated = true;
                     }
                 }
@@ -420,14 +422,13 @@ fuzz_target!(|data: &[u8]| {
                     let (a, b) = pair(pick, leader, follower);
                     turmoil::repair(a, b);
                     if a == leader || b == leader {
-                        // Mirror the partition action: a leader-involving
-                        // repair restores both follower links and ends the
-                        // isolation.
-                        let other = ["n0", "n1", "n2"]
-                            .into_iter()
-                            .find(|n| *n != leader && *n != a && *n != b)
-                            .expect("three nodes");
-                        turmoil::repair(leader, other);
+                        // Mirror the partition action: restore every
+                        // leader-to-node link and end the isolation.
+                        for n in ["n0", "n1", "n2"] {
+                            if n != leader {
+                                turmoil::repair(leader, n);
+                            }
+                        }
                         leader_isolated = false;
                     }
                 }
