@@ -3,6 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # v0.21.3 supports the current nixpkgs pin (25.05). The separate
+    # comparison harness uses its own newer nixpkgs and Crane pair.
+    crane.url = "github:ipetkov/crane/v0.21.3";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -10,7 +13,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, rust-overlay, ... }:
+  outputs = { self, crane, nixpkgs, flake-utils, rust-overlay, ... }:
     let
       # NixOS module – importable by any NixOS configuration
       nixosModules.mcp-js = import ./nix/module.nix;
@@ -34,45 +37,12 @@
           extensions = [ "rust-src" "rustfmt" "clippy" ];
         };
 
-        rustPlatform = pkgs.makeRustPlatform {
-          cargo = rustToolchain;
-          rustc = rustToolchain;
-        };
-
-        serverCargoDeps = (pkgs.callPackage ./nix/fetch-cargo-vendor.nix {
-          cargo = rustToolchain;
-        } {
-          src = ./server;
-          # Vendor hash for the merged server dependency graph (including UniFFI).
-          hash = "sha256-pVdGRkOBTcHoMH4xcsf+qmLmuB61ZnpKug9/3GCJDWU=";
-        });
-
         docsPython = pkgs.python3.withPackages (
           ps: with ps; [
             mkdocs
             mkdocs-mermaid2-plugin
           ]
         );
-
-        docsToolCargoFlags = [
-          "--bin" "server"
-          "--bin" "generate-cli-markdown"
-          "--bin" "generate-config-markdown"
-          "--bin" "generate-mcp-tools-markdown"
-          "--bin" "generate-nix-options"
-        ];
-
-        # Patched replace-workspace-values that handles the 'version' key
-        # in workspace-inherited dependencies.  Upstream nixpkgs script
-        # does not handle this, causing builds to fail for crates (like
-        # rmcp) that specify  version = "X"  alongside  workspace = true.
-        patchedReplaceWorkspaceValues = pkgs.writers.writePython3Bin
-          "replace-workspace-values"
-          {
-            libraries = with pkgs.python3Packages; [ tomli tomli-w ];
-            flakeIgnore = [ "E501" "W503" ];
-          }
-          (builtins.readFile ./nix/replace-workspace-values.py);
 
         # Pre-fetched rusty_v8 static library.
         # The v8 crate's build.rs tries to download this at build time,
@@ -102,31 +72,10 @@
             flake-utils.outPath flake-utils.inputs.systems.outPath ];
         };
 
-        docsTools = rustPlatform.buildRustPackage {
-          pname = "mcp-js-docs-tools";
-          version = "0.1.0";
-          src = ./server;
-
-          cargoDeps = serverCargoDeps;
-
-          cargoBuildFlags = docsToolCargoFlags;
-          cargoInstallFlags = docsToolCargoFlags;
-
-          nativeBuildInputs = with pkgs; [
-            clang
-            git
-            llvmPackages.bintools
-            pkg-config
-          ];
-
-          buildInputs = with pkgs; [
-            openssl
-          ];
-
-          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-          RUSTY_V8_ARCHIVE = "${rustyV8Archive}";
-          doCheck = false;
+        rustPackages = import ./nix/rust-packages.nix {
+          inherit crane pkgs rustToolchain rustyV8Archive;
         };
+        docsTools = rustPackages.server;
 
         npmClient = pkgs.buildNpmPackage {
           pname = "mcp-js-client-npm";
@@ -209,54 +158,8 @@
         packages.benchmark-tests = comparison.benchmark-tests;
         packages.benchmark-runner = comparison.benchmark-runner;
 
-        packages.scheduler-runner = rustPlatform.buildRustPackage {
-          pname = "mcp-js-scheduler-runner";
-          version = "0.1.0";
-          # The runner imports consensus and protocol source from ../server.
-          src = self;
-          postUnpack = ''sourceRoot="$sourceRoot/scheduler-runner"'';
-          cargoLock.lockFile = ./scheduler-runner/Cargo.lock;
-          nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.openssl ];
-          # Socket/process integration belongs in the VM checks below.
-          doCheck = false;
-          meta.mainProgram = "mcp-js-scheduler-runner";
-        };
-
-        packages.default = rustPlatform.buildRustPackage {
-          pname = "mcp-js-server";
-          version = "0.1.0";
-          src = ./server;
-
-          # Use a local copy of fetchCargoVendor so the staging helper fetches
-          # crates from the registry CDN instead of the crates.io API endpoint.
-          cargoDeps = serverCargoDeps;
-
-          nativeBuildInputs = with pkgs; [
-            clang
-            git
-            llvmPackages.bintools
-            pkg-config
-          ];
-
-          buildInputs = with pkgs; [
-            openssl
-          ];
-
-          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-
-          # Point v8 build.rs to the pre-fetched static library so it
-          # doesn't try to download during the sandboxed build.
-          RUSTY_V8_ARCHIVE = "${rustyV8Archive}";
-
-          # Integration/e2e tests start servers and make HTTP requests,
-          # which does not work inside the Nix build sandbox.  The NixOS
-          # VM test (checks.x86_64-linux.cluster-test) covers integration
-          # testing instead.
-          doCheck = false;
-
-          meta.mainProgram = "server";
-        };
+        packages.scheduler-runner = rustPackages.schedulerRunner;
+        packages.default = rustPackages.server;
 
         packages.docs = pkgs.stdenvNoCC.mkDerivation {
           pname = "mcp-js-docs";
