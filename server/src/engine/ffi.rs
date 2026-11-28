@@ -2051,6 +2051,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_session_runs_publish_independent_filesystem_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = snapshot_engine(dir.path(), false);
+        let session = "concurrent-writers";
+        let view = engine.clone().fs_view(Some(session.into())).unwrap();
+        view.write_file("/work/shared".into(), b"base".to_vec()).await.unwrap();
+
+        // Both submissions resolve the implicit session snapshot before either
+        // can execute and publish its changes.
+        let permits = engine.v8_semaphore.available_permits();
+        assert!(permits > 0);
+        let gate = engine
+            .v8_semaphore
+            .acquire_many(permits.try_into().unwrap())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for writer in ["first", "second"] {
+            let code = format!(r#"
+                if (await fs.readFile('/work/shared', 'utf8') !== 'base') {{
+                    throw new Error('writer did not start from the original snapshot');
+                }}
+                await fs.writeFile('/work/shared', '{writer}');
+                await fs.writeFile('/work/{writer}', '{writer}');
+            "#);
+            let id = engine
+                .run_js(code)
+                .maybe_session(Some(session.into()))
+                .execute()
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        drop(gate);
+
+        let mut snapshots = Vec::new();
+        for (id, writer) in ids.into_iter().zip(["first", "second"]) {
+            let info = engine.clone().await_execution(id).await.unwrap();
+            assert_eq!(info.status, "completed", "{:?}", info.error);
+            let snapshot = info.fs.expect("writer snapshot");
+            let mount = engine.build_fs_mount(&Some(snapshot.clone())).await.unwrap().unwrap();
+            let mount = mount.0.lock().await;
+            let shared = std::path::Path::new("/work/shared");
+            let marker = format!("/work/{writer}");
+            assert_eq!(mount.read(shared).await.unwrap(), writer.as_bytes());
+            assert_eq!(
+                mount.read(std::path::Path::new(&marker)).await.unwrap(),
+                writer.as_bytes(),
+            );
+            snapshots.push(snapshot);
+        }
+        assert_ne!(snapshots[0], snapshots[1]);
+
+        let latest = engine
+            .session_log
+            .as_ref()
+            .unwrap()
+            .get_latest(session)
+            .await
+            .unwrap()
+            .unwrap()
+            .output_fs
+            .unwrap();
+        let winner = if latest == snapshots[0] {
+            "first"
+        } else {
+            assert_eq!(latest, snapshots[1]);
+            "second"
+        };
+        let observed = run_js_in_session(
+            &engine,
+            session,
+            "console.log(JSON.stringify([await fs.readFile('/work/shared', 'utf8'), (await fs.readdir('/work')).sort()]));",
+        )
+        .await;
+        let observed: Value = serde_json::from_str(&observed).unwrap();
+        assert_eq!(observed, serde_json::json!([winner, [winner, "shared"]]));
+    }
+
+    #[tokio::test]
     async fn session_file_views_share_the_snapshot_with_guest_runs() {
         let dir = tempfile::tempdir().unwrap();
         let engine = snapshot_engine(dir.path(), true);
