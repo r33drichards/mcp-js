@@ -138,6 +138,15 @@ pub(super) fn run_scenario(sc: &Scenario) -> ScenarioResult {
         .max_message_latency(Duration::from_millis(3))
         .simulation_duration(Duration::from_secs(total_secs))
         .build();
+    let session_programs = match &sc.workload.op {
+        Op::ConcurrentSessionWrites { initial, writers, overlap_write_path, .. } => {
+            if let Err(error) = sc.validate() {
+                return blank(Err(error));
+            }
+            Some(Arc::new((initial.clone(), writers.clone(), overlap_write_path.clone())))
+        }
+        _ => None,
+    };
     let mut crash_flags = BTreeMap::new();
     for (i, name) in ["n0", "n1", "n2"].into_iter().enumerate() {
         let peers: Vec<_> = ["n0", "n1", "n2"]
@@ -165,17 +174,25 @@ pub(super) fn run_scenario(sc: &Scenario) -> ScenarioResult {
         let opened = Arc::new(AtomicU64::new(0));
         let crash_flag = Rc::new(RefCell::new(Arc::new(AtomicBool::new(false))));
         crash_flags.insert(name, crash_flag.clone());
+        let session_programs = session_programs.clone();
         sim.host(name, move || {
             let cfg = cfg.clone();
             let opened = opened.clone();
             let crash_flag = crash_flag.borrow().clone();
+            let session_programs = session_programs.clone();
             async move {
                 // Turmoil gives each named host its own persistent simulated FS.
                 let db = sled::Config::new().path("/scenario-db")
                     .flush_every_ms(None).simulated_power_loss(crash_flag).open()?;
                 let generation = opened.fetch_add(1, Ordering::SeqCst) + 1;
                 let node = ClusterNode::new(cfg, db.clone()).with_peer_rpc(Arc::new(SimRpc));
-                let host = Arc::new(ScenarioHost::new_with_generation(node.clone(), db, generation));
+                let host = match session_programs.as_deref() {
+                    Some((initial, writers, overlap_write_path)) => ScenarioHost::new_with_session_writes(
+                        node.clone(), db, generation, initial, writers, overlap_write_path.as_deref(),
+                    ).await?,
+                    None => ScenarioHost::new_with_generation(node.clone(), db, generation),
+                };
+                let host = Arc::new(host);
                 let raft = TcpListener::bind(("0.0.0.0", PORT)).await?;
                 let observer = TcpListener::bind(("0.0.0.0", HOST_PORT)).await?;
                 node.start_background_tasks().expect("start election and heartbeat loops");
@@ -208,8 +225,14 @@ pub(super) fn run_scenario(sc: &Scenario) -> ScenarioResult {
     let scenario = sc.clone();
     let observer_control = control.clone();
     let observer_finished = finished.clone();
+    let second_client = match &sc.workload.op {
+        Op::ConcurrentSessionWrites { writers, .. } => {
+            Some(session_writes::SecondClient::register(&mut sim, &writers[1]))
+        }
+        _ => None,
+    };
     sim.client("observer", async move {
-        let result = run_client(&scenario, observer_control).await;
+        let result = run_client(&scenario, observer_control, second_client).await;
         store_result(result);
         observer_finished.set(true);
         Ok(())
@@ -274,10 +297,7 @@ async fn publish(
     failed: &mut Vec<String>,
     model: &mut Model,
 ) -> Outcome {
-    let code = match &sc.workload.op {
-        Op::RunJs { program, .. } => program.render_js(iteration),
-        Op::RunJsUnmodeled { source, .. } => source.clone(),
-    };
+    let code = sc.workload.op.render_label_js(iteration);
     let unmodeled = matches!(&sc.workload.op, Op::RunJsUnmodeled { .. });
     let result = match client.run_js(&code).await {
         Ok(result) => result,
@@ -337,7 +357,11 @@ async fn publish(
     }
 }
 
-async fn run_client(sc: &Scenario, control: Rc<RefCell<Control>>) -> ScenarioResult {
+async fn run_client(
+    sc: &Scenario,
+    control: Rc<RefCell<Control>>,
+    second_client: Option<session_writes::SecondClient>,
+) -> ScenarioResult {
     let start = tokio::time::Instant::now();
     let mut events = Vec::new();
     let mut acked = Vec::new();
@@ -356,6 +380,9 @@ async fn run_client(sc: &Scenario, control: Rc<RefCell<Control>>) -> ScenarioRes
         term,
     });
     let op_node = sc.workload.op.resolve_node(&leader);
+    if let Some(second_client) = second_client {
+        return second_client.observe(sc, op_node, events).await;
+    }
     let client = ScenarioHostClient::new(&op_node);
     let mut generation_before = std::collections::HashMap::new();
     for name in ["n0", "n1", "n2"] {
@@ -396,6 +423,7 @@ async fn run_client(sc: &Scenario, control: Rc<RefCell<Control>>) -> ScenarioRes
                 at_ms: now_ms(start),
                 op_id,
                 node: op_node.clone(),
+                client: None,
             });
             let publication = publish(
                 sc,
@@ -522,6 +550,7 @@ async fn run_client(sc: &Scenario, control: Rc<RefCell<Control>>) -> ScenarioRes
                 at_ms: now_ms(start),
                 op_id,
                 node: op_node.clone(),
+                client: None,
             });
             let outcome = publish(
                 sc,
@@ -612,7 +641,7 @@ async fn run_client(sc: &Scenario, control: Rc<RefCell<Control>>) -> ScenarioRes
                         let mut matches = true;
                         let program = match &sc.workload.op {
                             Op::RunJs { program, .. } => Some(program),
-                            Op::RunJsUnmodeled { .. } => None,
+                            _ => None,
                         };
                         for (path, expected) in model_at_head(program, &model, &acked, &unresolved, &head) {
                             if client
@@ -630,6 +659,7 @@ async fn run_client(sc: &Scenario, control: Rc<RefCell<Control>>) -> ScenarioRes
                     }
                 }
             }
+            Assertion::SessionFilesEqual { .. } => false, // handled by the session runner
         };
         events.push(ScenarioEvent::Assert {
             at_ms: now_ms(start),

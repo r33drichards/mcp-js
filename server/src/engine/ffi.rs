@@ -2010,6 +2010,7 @@ mod tests {
                 ExecutionLimitsBuilder::new()
                     .heap_memory_max_mb(64)
                     .execution_timeout_secs(5)
+                    .max_concurrent_executions(2)
                     .build()
                     .unwrap(),
             )
@@ -2048,6 +2049,102 @@ mod tests {
         let info = engine.clone().await_execution(id.clone()).await.unwrap();
         assert_eq!(info.status, "completed", "{:?}", info.error);
         output_of(engine, &id)
+    }
+
+    #[tokio::test]
+    async fn overlapping_http_clients_publish_independent_session_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = snapshot_engine(dir.path(), false);
+        let session = "concurrent-writers";
+        let view = engine.clone().fs_view(Some(session.into())).unwrap();
+        view.write_file("/work/shared".into(), b"base".to_vec()).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/api/exec", listener.local_addr().unwrap());
+        let router = crate::api::api_router(engine.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let submit = |writer| {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap();
+            let code = format!(r#"
+                if (await fs.readFile('/work/shared', 'utf8') !== 'base') {{
+                    throw new Error('writer did not start from the original snapshot');
+                }}
+                await fs.writeFile('/work/shared', '{writer}');
+                await fs.writeFile('/work/{writer}', '{writer}');
+            "#);
+            let request = client
+                .post(&endpoint)
+                .json(&serde_json::json!({ "code": code, "session": session }));
+            async move {
+                let response = request.send().await.unwrap();
+                let status = response.status();
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{body}");
+                body["execution_id"].as_str().expect("execution ID").to_owned()
+            }
+        };
+
+        // Both submissions resolve the implicit session snapshot before either
+        // can execute and publish its changes.
+        let permits = engine.v8_semaphore.available_permits();
+        assert!(permits > 0);
+        let gate = engine
+            .v8_semaphore
+            .acquire_many(permits.try_into().unwrap())
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(submit("first"), submit("second"));
+        assert_ne!(first, second);
+        drop(gate);
+
+        let mut snapshots = Vec::new();
+        for (id, writer) in [(first, "first"), (second, "second")] {
+            let info = engine.clone().await_execution(id).await.unwrap();
+            assert_eq!(info.status, "completed", "{:?}", info.error);
+            let snapshot = info.fs.expect("writer snapshot");
+            let mount = engine.build_fs_mount(&Some(snapshot.clone())).await.unwrap().unwrap();
+            let mount = mount.0.lock().await;
+            let shared = std::path::Path::new("/work/shared");
+            let marker = format!("/work/{writer}");
+            assert_eq!(mount.read(shared).await.unwrap(), writer.as_bytes());
+            assert_eq!(
+                mount.read(std::path::Path::new(&marker)).await.unwrap(),
+                writer.as_bytes(),
+            );
+            snapshots.push(snapshot);
+        }
+        assert_ne!(snapshots[0], snapshots[1]);
+
+        let latest = engine
+            .session_log
+            .as_ref()
+            .unwrap()
+            .get_latest(session)
+            .await
+            .unwrap()
+            .unwrap()
+            .output_fs
+            .unwrap();
+        let winner = if latest == snapshots[0] {
+            "first"
+        } else {
+            assert_eq!(latest, snapshots[1]);
+            "second"
+        };
+        let observed = run_js_in_session(
+            &engine,
+            session,
+            "console.log(JSON.stringify([await fs.readFile('/work/shared', 'utf8'), (await fs.readdir('/work')).sort()]));",
+        )
+        .await;
+        let observed: Value = serde_json::from_str(&observed).unwrap();
+        assert_eq!(observed, serde_json::json!([winner, [winner, "shared"]]));
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]

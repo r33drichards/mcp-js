@@ -197,6 +197,31 @@ fn unmodeled_js_ordinary_result_with_marker_is_not_exception() {
 }
 
 #[test]
+fn concurrent_writes_to_one_overlay_leave_one_complete_payload() {
+    let mut scenario = parse_known_answer();
+    scenario.workload.count = 1;
+    scenario.workload.op = Op::RunJsUnmodeled {
+        node: "leader".into(),
+        source: r#"
+            const path = '/data/shared';
+            const a = 'a'.repeat(128 * 1024);
+            const b = 'b'.repeat(96 * 1024);
+            await Promise.all([fs.writeFile(path, a), fs.writeFile(path, b)]);
+            const actual = await fs.readFile(path, 'utf8');
+            if (actual !== a && actual !== b) {
+                throw new Error('concurrent writes left a partial or mixed payload');
+            }
+        "#.into(),
+    };
+    scenario.faults.clear();
+    scenario.asserts = vec![Assertion::NoUnexpectedJsFailure];
+    let scenario = Scenario::from_json(&scenario.to_json()).expect("replayable scenario");
+    let result = scenario.run_and_dump("concurrent-overlay-writes");
+    result.expect_status("all assertions passed");
+    assert_eq!(result.acked.len(), 1, "{:?}", result.events);
+}
+
+#[test]
 fn unmodeled_js_rejects_unbounded_source_and_exact_model_assertion() {
     let mut scenario = parse_known_answer();
     scenario.workload.op = Op::RunJsUnmodeled { node: "leader".into(), source: "x".repeat(513) };

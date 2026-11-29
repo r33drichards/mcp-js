@@ -73,6 +73,17 @@ pub const HOOK_CAPS: super::hooks::HookCaps = super::hooks::HookCaps {
     post: false,
 };
 
+/// A scheduling checkpoint for asynchronous overlay writes in the simulator.
+#[cfg(feature = "simulation-test-hooks")]
+#[async_trait::async_trait]
+pub trait FsWriteCheckpoint: std::fmt::Debug + Send + Sync {
+    async fn reach(
+        &self,
+        path: &str,
+        mcp_headers: Option<&serde_json::Value>,
+    ) -> Result<(), String>;
+}
+
 /// Configuration for the fs module. Stored in deno_core's `OpState`.
 #[derive(Clone, Debug)]
 pub struct FsConfig {
@@ -84,6 +95,8 @@ pub struct FsConfig {
     /// real filesystem as a read-only lower layer (still policy-gated), so
     /// bundled paths like `/opt/languages` resolve while `/work` stays per-session.
     pub passthrough: bool,
+    #[cfg(feature = "simulation-test-hooks")]
+    write_checkpoint: Option<Arc<dyn FsWriteCheckpoint>>,
 }
 
 impl FsConfig {
@@ -93,6 +106,8 @@ impl FsConfig {
             hooks,
             mcp_headers: None,
             passthrough: false,
+            #[cfg(feature = "simulation-test-hooks")]
+            write_checkpoint: None,
         }
     }
 
@@ -103,6 +118,12 @@ impl FsConfig {
 
     pub fn with_mcp_headers(mut self, mcp_headers: Option<serde_json::Value>) -> Self {
         self.mcp_headers = mcp_headers;
+        self
+    }
+
+    #[cfg(feature = "simulation-test-hooks")]
+    pub fn with_write_checkpoint(mut self, checkpoint: Arc<dyn FsWriteCheckpoint>) -> Self {
+        self.write_checkpoint = Some(checkpoint);
         self
     }
 
@@ -615,10 +636,15 @@ impl FsService {
     pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
         let path = self.gate("writeFile", path, None, None, None).await?.path;
         if let Some(m) = &self.mount {
-            return m
-                .0
-                .lock()
-                .await
+            let mut mount = m.0.lock().await;
+            #[cfg(feature = "simulation-test-hooks")]
+            if let Some(checkpoint) = &self.config.write_checkpoint {
+                checkpoint
+                    .reach(&path, self.config.mcp_headers.as_ref())
+                    .await
+                    .map_err(FsError::gate)?;
+            }
+            return mount
                 .write(Path::new(&path), data)
                 .await
                 .map_err(|e| FsError::overlay("writeFile", &path, e));

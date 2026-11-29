@@ -34,6 +34,17 @@ deadline), and explicit assertions. The same object drives three consumers:
    may call Sim::crash/Sim::bounce; the observer and hosts exchange
    serialized RPC messages (ScenarioHost), never sled/engine handles.
 
+The real-I/O track also supports a `concurrent_session_writes` workload with
+two simulated clients targeting one session. The host waits for both requests
+before starting either run. With `overlap_write_path`, each writer's
+`fs.writeFile` pauses after acquiring its overlay lock. The runner releases
+both calls once each is inside the write. This uses the same rendezvous as
+request arrival and works with inline and chunked files. After both writes,
+a separate barrier publishes the two snapshots in fixture order. The
+`session_files_equal` assertion compares file values in both snapshots and
+reads them again in the next JavaScript run. A null expectation checks that
+the file is absent.
+
 ## Why the real track matters
 
 It is the proof that the production code paths — Raft appends, label CAS,
