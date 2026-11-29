@@ -201,9 +201,14 @@ async fn push_with_retry(store: &LabelStore, label: &str, ca_id: CaId) -> bool {
 async fn converge_all(
     nodes: &HashMap<String, Arc<ClusterNode>>,
     label: &str,
-    head: CaId,
+    allowed: &[CaId],
     exclude: &[String],
 ) {
+    // Every live node must show SOME cluster-accepted head for the label:
+    // the last applied value, or a later successor whose write was accepted
+    // with an unknown outcome and committed once quorum returned. Requiring
+    // equality with the last applied push is wrong - a legal
+    // unknown-outcome commit moves the head forward forever.
     for name in ["n0", "n1", "n2"] {
         if exclude.contains(&name.to_string()) {
             // A node stopped by an injected storage failure keeps its durable
@@ -213,12 +218,13 @@ async fn converge_all(
         let s = Arc::new(LabelStore::in_memory().with_cluster(nodes[name].clone()));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if s.resolve(label).await.ok().flatten() == Some(head) {
+            let got = s.resolve(label).await.ok().flatten();
+            if got.is_some_and(|h| allowed.contains(&h)) {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{label}: head never converged on {name}"
+                "{label}: head never converged on {name} (got {got:?}, allowed {allowed:?})"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -338,6 +344,12 @@ fuzz_target!(|data: &[u8]| {
         // part of every partition action.
         let mut leader_isolated = false;
         let mut committed: Option<CaId> = None;
+        // Pushes with an UNKNOWN outcome: an isolated leader may accept the
+        // write locally and commit it once quorum returns (await_commit
+        // answers Err("outcome may be unknown")), and a retry push can hit
+        // its deadline the same way. Such a write legitimately moves the
+        // head past the last applied value after the network heals.
+        let mut provisional: Vec<CaId> = Vec::new();
         // Nodes stopped by an injected storage failure, with the head they
         // durably hold (frozen at failure time).
         let mut failed: Vec<(String, Option<CaId>)> = Vec::new();
@@ -380,6 +392,8 @@ fuzz_target!(|data: &[u8]| {
                                 st.role, st.term, st.commit_index, st.last_applied, st.log_length
                             );
                         }
+                    } else {
+                        provisional.push(ca_id);
                     }
                 }
                 // Partition a pair chosen from the input.
@@ -418,11 +432,21 @@ fuzz_target!(|data: &[u8]| {
                         leader_isolated = false;
                     }
                 }
-                // Invariant: the committed head is visible on every node.
+                // Invariant: the committed head (or a later cluster-accepted
+                // successor) is visible on every node. Not checkable while
+                // the leader is isolated: cut followers cannot learn the
+                // commit index until the links are repaired.
                 3 => {
-                    if let Some(head) = committed {
-                        let names: Vec<String> = failed.iter().map(|(n, _)| n.clone()).collect();
-                        converge_all(&nodes, "push", head, &names).await;
+                    if !leader_isolated
+                        && (committed.is_some() || !provisional.is_empty())
+                    {
+                        let mut allowed: Vec<CaId> = provisional.clone();
+                        if let Some(head) = committed {
+                            allowed.push(head);
+                        }
+                        let names: Vec<String> =
+                            failed.iter().map(|(n, _)| n.clone()).collect();
+                        converge_all(&nodes, "push", &allowed, &names).await;
                     }
                 }
                 // Inject an fs fault: the leader's next durable write fails
@@ -454,9 +478,13 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
+        let mut allowed: Vec<CaId> = provisional.clone();
         if let Some(head) = committed {
+            allowed.push(head);
+        }
+        if !allowed.is_empty() {
             let names: Vec<String> = failed.iter().map(|(n, _)| n.clone()).collect();
-            converge_all(&nodes, "push", head, &names).await;
+            converge_all(&nodes, "push", &allowed, &names).await;
         } else {
             // No successful push happened; a final push must succeed. A
             // definite conflict (Ok(false)) is a real bug; a transport Err can
@@ -470,7 +498,7 @@ fuzz_target!(|data: &[u8]| {
                 match &cas {
                     Ok(true) => {
                         let names: Vec<String> = failed.iter().map(|(n, _)| n.clone()).collect();
-                        converge_all(&nodes, "final", ca_id, &names).await;
+                        converge_all(&nodes, "final", &[ca_id], &names).await;
                     }
                     Ok(false) => panic!("final push conflicted on a fresh label: {cas:?}"),
                     Err(_) => {}
