@@ -2,13 +2,14 @@
 
 use super::{
     Assertion, ExpectedFileValues, Model, Op, Outcome, Program, Scenario, ScenarioEvent,
-    ScenarioHostClient, ScenarioResult, blank,
+    ScenarioHostClient, ScenarioResult, blank, rendezvous::Rendezvous,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use server::engine::{
-    Engine, ToolCallRequest,
+    Engine, McpRequestHeaders, ToolCallRequest,
+    fs::{FsConfig, FsWriteCheckpoint},
     fs_mount::SessionMount,
     fs_store::FsStore,
     fs_tree::{TREE_PREFIX, tree_key},
@@ -16,7 +17,7 @@ use server::engine::{
 };
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::Path,
     rc::Rc,
     sync::{
@@ -30,10 +31,21 @@ use tokio::{
     time::timeout,
 };
 
+const WRITER_HEADER: &str = "scenario-writer";
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) enum Writer {
     First,
     Second,
+}
+
+impl Writer {
+    fn client_name(self) -> &'static str {
+        match self {
+            Self::First => "observer",
+            Self::Second => "writer",
+        }
+    }
 }
 
 fn branch_models(initial: &Program, writers: &[Program; 2]) -> (Model, [Model; 2]) {
@@ -59,20 +71,65 @@ async fn snapshot_key(model: &Model) -> Result<String, String> {
     Ok(tree_key(snapshot.as_bytes()))
 }
 
-/// Both requests enter the engine before either can publish a new session head.
-/// The two writers select the seeded base and can run in either V8 worker order.
-/// Waiting at the blob boundary keeps the V8 workers free to finish: a waiting
-/// blocking worker would stop Tokio's paused clock from auto-advancing.
+#[derive(Debug)]
+struct WriteOverlap {
+    path: String,
+    writers: Rendezvous,
+}
+
+#[async_trait]
+impl FsWriteCheckpoint for WriteOverlap {
+    async fn reach(&self, path: &str, mcp_headers: Option<&Value>) -> Result<(), String> {
+        if path != self.path {
+            return Ok(());
+        }
+        let Some(client) = mcp_headers.and_then(|headers| headers[WRITER_HEADER].as_str()) else {
+            // The initial seed run and follow-up reader are outside the race.
+            return Ok(());
+        };
+        let writer = [Writer::First, Writer::Second]
+            .into_iter()
+            .find(|writer| writer.client_name() == client)
+            .ok_or("unrecognized scenario writer")?;
+        // Both RPCs are already on this host. The V8 workers can wait here
+        // without needing any further traffic on Turmoil's paused network.
+        if !self
+            .writers
+            .arrive(writer as usize, Duration::from_secs(5))
+            .await
+        {
+            return Err(format!(
+                "both fs.writeFile calls for {} did not overlap",
+                self.path
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Receive both requests before starting either V8 worker. Publish in fixture
+/// order after both runs have produced their snapshots.
 pub(super) struct PublicationGate {
     root_keys: [String; 2],
     first_put: [AtomicBool; 2],
-    requests_ready: Barrier,
+    requests_ready: Rendezvous,
     snapshots_ready: Barrier,
     first_published: Notify,
+    write_overlap: Option<Arc<WriteOverlap>>,
 }
 
 impl PublicationGate {
-    pub(super) async fn new(initial: &Program, writers: &[Program; 2]) -> Result<Self, String> {
+    pub(super) async fn new(
+        initial: &Program,
+        writers: &[Program; 2],
+        overlap_write_path: Option<&str>,
+    ) -> Result<Self, String> {
+        let write_overlap = overlap_write_path.map(|path| {
+            Arc::new(WriteOverlap {
+                path: path.into(),
+                writers: Rendezvous::new(),
+            })
+        });
         let (base, branches) = branch_models(initial, writers);
         let base_key = snapshot_key(&base).await?;
         let root_keys = [
@@ -85,9 +142,10 @@ impl PublicationGate {
         Ok(Self {
             root_keys,
             first_put: [AtomicBool::new(true), AtomicBool::new(true)],
-            requests_ready: Barrier::new(2),
+            requests_ready: Rendezvous::new(),
             snapshots_ready: Barrier::new(2),
             first_published: Notify::new(),
+            write_overlap,
         })
     }
 
@@ -98,6 +156,13 @@ impl PublicationGate {
         })
     }
 
+    pub(super) fn configure_fs(&self, config: FsConfig) -> FsConfig {
+        match &self.write_overlap {
+            Some(overlap) => config.with_write_checkpoint(overlap.clone()),
+            None => config,
+        }
+    }
+
     pub(super) async fn run_js(
         &self,
         engine: &Engine,
@@ -105,16 +170,24 @@ impl PublicationGate {
         code: String,
         writer: Option<Writer>,
     ) -> Result<String, String> {
-        if writer.is_some() {
-            timeout(Duration::from_secs(5), self.requests_ready.wait())
+        if let Some(writer) = writer
+            && !self
+                .requests_ready
+                .arrive(writer as usize, Duration::from_secs(5))
                 .await
-                .map_err(|_| "both clients did not submit a write")?;
+        {
+            return Err("both clients did not submit a write".into());
         }
+        let mcp_headers = writer
+            .filter(|_| self.write_overlap.is_some())
+            .map(|writer| McpRequestHeaders {
+                values: HashMap::from([(WRITER_HEADER.into(), writer.client_name().into())]),
+            });
         let request = ToolCallRequest {
             name: "run_js".into(),
             arguments_json: json!({"code": code, "wait": true}).to_string(),
             session_id: Some(session.clone()),
-            mcp_headers: None,
+            mcp_headers,
             host_tools: None,
         };
         let response = timeout(
@@ -132,6 +205,14 @@ impl PublicationGate {
             .as_str()
             .ok_or("session run returned no filesystem snapshot")?;
         if let Some(writer) = writer {
+            if let Some(overlap) = &self.write_overlap
+                && !overlap.writers.released()
+            {
+                return Err(format!(
+                    "no overlapping fs.writeFile calls observed for {}",
+                    overlap.path
+                ));
+            }
             let expected = &self.root_keys[writer as usize];
             if expected.strip_prefix(TREE_PREFIX) != Some(head) {
                 return Err(format!(
@@ -193,15 +274,12 @@ struct SessionRace {
 
 impl SessionRace {
     async fn write(&self, writer: Writer, code: String) -> Result<String, String> {
-        let (op_id, client) = match writer {
-            Writer::First => (1, "observer"),
-            Writer::Second => (2, "writer"),
-        };
+        let op_id = writer as u64 + 1;
         self.events.borrow_mut().push(ScenarioEvent::Invoke {
             at_ms: turmoil::elapsed().as_millis() as u64,
             op_id,
             node: self.node.clone(),
-            client: Some(client.into()),
+            client: Some(writer.client_name().into()),
         });
         let result = ScenarioHostClient::new(&self.node)
             .run_session_js(&self.session, code, Some(writer))
@@ -251,6 +329,7 @@ impl SecondClient {
             session,
             initial,
             writers,
+            overlap_write_path,
             ..
         } = &scenario.workload.op
         else {
@@ -271,6 +350,14 @@ impl SecondClient {
             result.status = Err(error);
         }
         result.events = race.events.take();
+        if overlap_write_path.is_some() {
+            result.events.push(ScenarioEvent::Assert {
+                at_ms: turmoil::elapsed().as_millis() as u64,
+                name: "FileWritesOverlapped".into(),
+                // The host acknowledges writes only after confirming overlap.
+                passed: result.acked.len() == 2,
+            });
+        }
         result.events.push(ScenarioEvent::Assert {
             at_ms: turmoil::elapsed().as_millis() as u64,
             name: match assertion {

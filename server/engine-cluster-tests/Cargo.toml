@@ -7,7 +7,7 @@ edition = "2024"
 members = ["fuzz"]
 
 [features]
-real-sled = ["turmoil/unstable-fs", "sled/turmoil-fs", "dep:async-trait"]
+real-sled = ["turmoil/unstable-fs", "sled/turmoil-fs", "dep:async-trait", "server/simulation-test-hooks"]
 
 [dependencies]
 async-trait = { version = "0.1", optional = true }

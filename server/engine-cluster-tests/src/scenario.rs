@@ -134,6 +134,9 @@ pub enum Op {
         session: String,
         initial: Program,
         writers: [Program; 2],
+        /// Require both writeFile calls to this path to be in flight together.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlap_write_path: Option<String>,
     },
 }
 
@@ -556,6 +559,10 @@ fn build_host_engine(
     };
     let store = Arc::new(FsStore::new(storage));
     let fs_config = FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All)));
+    let fs_config = match gate {
+        Some(gate) => gate.configure_fs(fs_config),
+        None => fs_config,
+    };
     let engine = Engine::from_engine(
         Engine::new_stateless(64 * 1024 * 1024, 30, 4)
             .with_fs_config(fs_config)
@@ -649,10 +656,11 @@ impl ScenarioHost {
         generation: u64,
         initial: &Program,
         writers: &[Program; 2],
+        overlap_write_path: Option<&str>,
     ) -> Result<Self, String> {
         use server::engine::session_log::SessionLog;
 
-        let gate = session_writes::PublicationGate::new(initial, writers).await?;
+        let gate = session_writes::PublicationGate::new(initial, writers, overlap_write_path).await?;
         let config = sled::Config::new().path("/scenario-sessions").flush_every_ms(None);
         let log = SessionLog::from_config(config)?.with_cluster(node.clone());
         let mut host = Self::build(node, db, generation, Some(Arc::new(gate)));
@@ -949,6 +957,10 @@ mod real;
 #[cfg(feature = "real-sled")]
 #[path = "scenario_session_writes.rs"]
 mod session_writes;
+
+#[cfg(feature = "real-sled")]
+#[path = "scenario_rendezvous.rs"]
+mod rendezvous;
 
 #[cfg(feature = "real-sled")]
 fn run_scenario(scenario: &Scenario) -> ScenarioResult { real::run_scenario(scenario) }

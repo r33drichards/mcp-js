@@ -17,6 +17,7 @@ fn two_simulated_clients_write_to_the_same_session_file() {
             "op": { "concurrent_session_writes": {
                 "node": "leader",
                 "session": "shared-session",
+                "overlap_write_path": "/work/shared",
                 "initial": [
                     { "write": { "path": "/work/shared", "bytes": "base" } },
                     { "write": { "path": "/work/base-only", "bytes": "preserved" } }
@@ -67,6 +68,9 @@ fn two_simulated_clients_write_to_the_same_session_file() {
     let result = scenario.run_and_dump("two-clients-same-session-file");
     result.expect_status("all assertions passed");
     assert_eq!(result.acked.len(), 2);
+    assert!(result.events.iter().any(|event| matches!(
+        event, ScenarioEvent::Assert { name, passed: true, .. } if name == "FileWritesOverlapped"
+    )), "both same-file writes must reach the write checkpoint: {:?}", result.events);
 
     let mut clients: Vec<_> = result.events.iter()
         .take_while(|event| !matches!(event, ScenarioEvent::Respond { .. }))

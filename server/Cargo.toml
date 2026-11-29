@@ -11,6 +11,9 @@ path = "src/lib.rs"
 name = "server"
 path = "src/main.rs"
 
+[features]
+simulation-test-hooks = []
+
 [dependencies]
 hex = "0.4"
 mcp-metadata-store = { path = "metadata-store" }

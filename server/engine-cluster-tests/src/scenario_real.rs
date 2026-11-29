@@ -139,11 +139,11 @@ pub(super) fn run_scenario(sc: &Scenario) -> ScenarioResult {
         .simulation_duration(Duration::from_secs(total_secs))
         .build();
     let session_programs = match &sc.workload.op {
-        Op::ConcurrentSessionWrites { initial, writers, .. } => {
+        Op::ConcurrentSessionWrites { initial, writers, overlap_write_path, .. } => {
             if let Err(error) = sc.validate() {
                 return blank(Err(error));
             }
-            Some(Arc::new((initial.clone(), writers.clone())))
+            Some(Arc::new((initial.clone(), writers.clone(), overlap_write_path.clone())))
         }
         _ => None,
     };
@@ -187,9 +187,9 @@ pub(super) fn run_scenario(sc: &Scenario) -> ScenarioResult {
                 let generation = opened.fetch_add(1, Ordering::SeqCst) + 1;
                 let node = ClusterNode::new(cfg, db.clone()).with_peer_rpc(Arc::new(SimRpc));
                 let host = match session_programs.as_deref() {
-                    Some((initial, writers)) => {
-                        ScenarioHost::new_with_session_writes(node.clone(), db, generation, initial, writers).await?
-                    }
+                    Some((initial, writers, overlap_write_path)) => ScenarioHost::new_with_session_writes(
+                        node.clone(), db, generation, initial, writers, overlap_write_path.as_deref(),
+                    ).await?,
                     None => ScenarioHost::new_with_generation(node.clone(), db, generation),
                 };
                 let host = Arc::new(host);
