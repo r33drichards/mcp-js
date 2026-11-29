@@ -381,7 +381,7 @@ async fn run_client(
     });
     let op_node = sc.workload.op.resolve_node(&leader);
     if let Some(second_client) = second_client {
-        return second_client.observe(&sc.workload.op, op_node, events).await;
+        return second_client.observe(sc, op_node, events).await;
     }
     let client = ScenarioHostClient::new(&op_node);
     let mut generation_before = std::collections::HashMap::new();
@@ -659,6 +659,7 @@ async fn run_client(
                     }
                 }
             }
+            Assertion::SessionFilesEqual { .. } => false, // handled by the session runner
         };
         events.push(ScenarioEvent::Assert {
             at_ms: now_ms(start),

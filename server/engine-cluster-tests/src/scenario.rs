@@ -178,7 +178,9 @@ pub struct Recovery {
     pub deadline_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub type ExpectedFileValues = BTreeMap<String, Option<String>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Assertion {
     AckedCommitsInLegalHistory,
@@ -186,6 +188,11 @@ pub enum Assertion {
     PublishedSnapshotMatchesModel,
     FreshWriteSucceeds,
     NoUnexpectedJsFailure,
+    /// Compare file contents as UTF-8 strings. A null value expects a missing file.
+    SessionFilesEqual {
+        writer_snapshots: [ExpectedFileValues; 2],
+        next_run: ExpectedFileValues,
+    },
 }
 
 impl Program {
@@ -265,14 +272,20 @@ impl Scenario {
             if session.is_empty() || (node != "leader" && !self.topology.voters.contains(node)) {
                 return Err("concurrent session writes require a named session on a voter".into());
             }
-            if self.workload.count != 1
-                || !self.faults.is_empty()
-                || self.asserts != [Assertion::PublishedSnapshotMatchesModel]
-            {
-                return Err("concurrent session writes require one batch, no faults, and published_snapshot_matches_model".into());
+            if self.workload.count != 1 || !self.faults.is_empty() {
+                return Err("concurrent session writes require one batch and no faults".into());
+            }
+            if !matches!(
+                self.asserts.as_slice(),
+                [Assertion::SessionFilesEqual { .. } | Assertion::PublishedSnapshotMatchesModel]
+            ) {
+                return Err("concurrent session writes require one file assertion".into());
             }
             &["observer", "writer"]
         } else {
+            if self.asserts.iter().any(|assertion| matches!(assertion, Assertion::SessionFilesEqual { .. })) {
+                return Err("session_files_equal requires concurrent_session_writes".into());
+            }
             &["observer"]
         };
         if self.topology.clients.iter().map(String::as_str).ne(clients.iter().copied()) {
@@ -1476,6 +1489,7 @@ async fn check_assertion(
         }
         Assertion::NoUnexpectedJsFailure => true, // checked against runner failures above
         Assertion::FreshWriteSucceeds => false, // handled by the runner post-recovery probe
+        Assertion::SessionFilesEqual { .. } => false, // handled by the real-sled session runner
     }
 }
 

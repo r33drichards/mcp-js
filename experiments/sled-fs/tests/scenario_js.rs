@@ -39,7 +39,30 @@ fn two_simulated_clients_write_to_the_same_session_file() {
             "restart_crashed": false,
             "deadline_ms": 10000
         },
-        "asserts": ["published_snapshot_matches_model"]
+        "asserts": [{
+            "session_files_equal": {
+                "writer_snapshots": [
+                    {
+                        "/work/base-only": "preserved",
+                        "/work/shared": "first",
+                        "/work/first-only": "first",
+                        "/work/second-only": null
+                    },
+                    {
+                        "/work/base-only": "preserved",
+                        "/work/shared": "second",
+                        "/work/first-only": null,
+                        "/work/second-only": "second"
+                    }
+                ],
+                "next_run": {
+                    "/work/base-only": "preserved",
+                    "/work/shared": "second",
+                    "/work/first-only": null,
+                    "/work/second-only": "second"
+                }
+            }
+        }]
     }"#).expect("concurrent session scenario");
     let result = scenario.run_and_dump("two-clients-same-session-file");
     result.expect_status("all assertions passed");

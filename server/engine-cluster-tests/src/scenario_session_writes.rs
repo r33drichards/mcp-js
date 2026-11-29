@@ -1,8 +1,8 @@
 //! Exercise two real session executions over separate Turmoil connections.
 
 use super::{
-    Assertion, Model, Op, Outcome, Program, ScenarioEvent, ScenarioHostClient, ScenarioResult,
-    blank,
+    Assertion, ExpectedFileValues, Model, Op, Outcome, Program, Scenario, ScenarioEvent,
+    ScenarioHostClient, ScenarioResult, blank,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,8 @@ async fn snapshot_key(model: &Model) -> Result<String, String> {
     Ok(tree_key(snapshot.as_bytes()))
 }
 
-/// Keep both submissions in flight until each reaches snapshot publication.
+/// Both requests enter the engine before either can publish a new session head.
+/// The two writers select the seeded base and can run in either V8 worker order.
 /// Waiting at the blob boundary keeps the V8 workers free to finish: a waiting
 /// blocking worker would stop Tokio's paused clock from auto-advancing.
 pub(super) struct PublicationGate {
@@ -242,7 +243,7 @@ impl SecondClient {
 
     pub(super) async fn observe(
         self,
-        op: &Op,
+        scenario: &Scenario,
         node: String,
         events: Vec<ScenarioEvent>,
     ) -> ScenarioResult {
@@ -251,7 +252,7 @@ impl SecondClient {
             initial,
             writers,
             ..
-        } = op
+        } = &scenario.workload.op
         else {
             unreachable!("the second client belongs to the concurrent session workload");
         };
@@ -261,14 +262,22 @@ impl SecondClient {
             events: RefCell::new(events),
         });
         let mut result = blank(Ok("all assertions passed".into()));
-        if let Err(error) = self.run(&race, initial, writers, &mut result).await {
+        let assertion = &scenario.asserts[0];
+        if let Err(error) = self
+            .run(&race, initial, writers, assertion, &mut result)
+            .await
+        {
             result.failed.push(error.clone());
             result.status = Err(error);
         }
         result.events = race.events.take();
         result.events.push(ScenarioEvent::Assert {
             at_ms: turmoil::elapsed().as_millis() as u64,
-            name: format!("{:?}", Assertion::PublishedSnapshotMatchesModel),
+            name: match assertion {
+                Assertion::SessionFilesEqual { .. } => "SessionFilesEqual",
+                _ => "PublishedSnapshotMatchesModel",
+            }
+            .into(),
             passed: result.status.is_ok(),
         });
         result
@@ -279,6 +288,7 @@ impl SecondClient {
         race: &Rc<SessionRace>,
         initial: &Program,
         writers: &[Program; 2],
+        assertion: &Assertion,
         result: &mut ScenarioResult,
     ) -> Result<(), String> {
         let observer = ScenarioHostClient::new(&race.node);
@@ -302,21 +312,35 @@ impl SecondClient {
         }
 
         let (_, models) = branch_models(initial, writers);
-        let paths: BTreeSet<_> = models.iter().flat_map(|branch| branch.keys()).collect();
-        for (head, branch) in heads.iter().zip(&models) {
-            for path in &paths {
-                let bytes = observer.read_file(head, path).await?;
-                if bytes.as_ref() != branch.get(*path) {
-                    return Err(format!(
-                        "writer snapshot {head} differs from its branch at {path}"
-                    ));
+        let next_code = match assertion {
+            Assertion::SessionFilesEqual {
+                writer_snapshots,
+                next_run,
+            } => {
+                for (head, files) in heads.iter().zip(writer_snapshots) {
+                    let expected = files
+                        .iter()
+                        .map(|(path, value)| (path.as_str(), value.as_deref().map(str::as_bytes)));
+                    check_snapshot_files(&observer, head, expected).await?;
                 }
+                check_files_in_js(next_run)
             }
-        }
+            Assertion::PublishedSnapshotMatchesModel => {
+                let paths: BTreeSet<_> = models.iter().flat_map(|branch| branch.keys()).collect();
+                for (head, branch) in heads.iter().zip(&models) {
+                    let expected = paths
+                        .iter()
+                        .map(|path| (path.as_str(), branch.get(*path).map(Vec::as_slice)));
+                    check_snapshot_files(&observer, head, expected).await?;
+                }
+                "void 0;".into()
+            }
+            _ => unreachable!("this workload requires a session file assertion"),
+        };
 
         // Resolve the implicit session snapshot again, through a new run.
         let latest = observer
-            .run_session_js(&race.session, "void 0;".into(), None)
+            .run_session_js(&race.session, next_code, None)
             .await?;
         result
             .final_heads
@@ -331,4 +355,43 @@ impl SecondClient {
         result.model = latest_model;
         Ok(())
     }
+}
+
+async fn check_snapshot_files<'a>(
+    observer: &ScenarioHostClient,
+    head: &str,
+    files: impl Iterator<Item = (&'a str, Option<&'a [u8]>)>,
+) -> Result<(), String> {
+    for (path, expected) in files {
+        let actual = observer.read_file(head, path).await?;
+        if actual.as_deref() != expected {
+            return Err(format!(
+                "snapshot {head} file {path} expected {:?} but read {:?}",
+                expected.map(String::from_utf8_lossy),
+                actual.as_deref().map(String::from_utf8_lossy),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_files_in_js(files: &ExpectedFileValues) -> String {
+    let entries =
+        serde_json::to_string(&files.iter().collect::<Vec<_>>()).expect("file values serialize");
+    format!(
+        r#"
+        for (const [path, expected] of {entries}) {{
+            let actual;
+            try {{
+                actual = await fs.readFile(path, "utf8");
+            }} catch (error) {{
+                if (error.code !== "ENOENT") throw error;
+                actual = null;
+            }}
+            if (actual !== expected) {{
+                throw new Error(path + " expected " + JSON.stringify(expected) + " but read " + JSON.stringify(actual));
+            }}
+        }}
+    "#
+    )
 }
