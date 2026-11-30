@@ -36,6 +36,7 @@ nav:
       - Use mcp-js in a Node.js app: tutorials/node-package.md
       - Schedule your first run: tutorials/first-schedule.md
       - Create your first HTTP function: tutorials/first-http-function.md
+      - Screen MCP tool calls with Jev: tutorials/jev-tool-hooks.md
       - Run SQLite in WebAssembly: tutorials/sqlite-wasm.md
       - Render charts with Chart.js: tutorials/chartjs.md
       - Call Modal (serverless GPUs/sandboxes): tutorials/modal.md
