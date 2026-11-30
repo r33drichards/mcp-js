@@ -6,6 +6,12 @@ retry_wait_time = 2
 timeout = 20
 verbose = "info"
 
+# Check unfragmented GitHub file links against the raw content endpoint.
+# Links with fragments still use GitHub's rendered page for anchor checks.
+remap = [
+  '^https://github\.com/([^/?#]+/[^/?#]+)/blob/([^?#]+)$ https://raw.githubusercontent.com/$1/$2',
+]
+
 exclude = [
   "^http://localhost(:[0-9]+)?(/|$)",
   "^http://127\\.0\\.0\\.1(:[0-9]+)?(/|$)",

@@ -41,7 +41,7 @@ Pre-load the `.wasm` file under the global name `sqlite` with `--wasm-module`.
 Run over HTTP so we can submit the example with `curl`:
 
 ```bash
-mcp-v8 --stateless --http-port 8080 \
+mcp-v8 --heap-store none --http-port 8080 \
   --wasm-module sqlite=examples/sqlite-wasm/sqlite3.wasm
 ```
 
@@ -84,7 +84,7 @@ module from JavaScript via `run_js` (it's the `__wasm_sqlite` global, exactly as
 below). Add a human description so agents know what it's for:
 
 ```bash
-mcp-v8 --stateless --http-port 8080 \
+mcp-v8 --heap-store none --http-port 8080 \
   --wasm-module sqlite=examples/sqlite-wasm/sqlite3.wasm \
   --wasm-stub-description sqlite="In-memory SQLite database (exec/query SQL)."
 ```

@@ -14,6 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
       - name: Build docs package
         run: nix build .#packages.x86_64-linux.docs --print-build-logs -L
       - name: Check generated docs drift

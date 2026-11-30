@@ -1,0 +1,84 @@
+name: Publish Nix binary cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nix-binary-cache.yml'
+      - '.github/actions/use-nix-cache/**'
+      - '**/*.nix'
+      - 'flake.lock'
+      - 'server/**'
+      - 'scheduler-*/**'
+      - 'clients/typescript/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-nix-cache
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'r33drichards/mcp-js' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: nix-cache-publish
+    outputs:
+      enabled: ${{ steps.credential.outputs.enabled }}
+    steps:
+      - name: Check for a cache publish credential
+        id: credential
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -n "$CACHIX_AUTH_TOKEN" ]]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::Cache publishing is disabled until the nix-cache-publish environment has a CACHIX_AUTH_TOKEN secret.'
+          fi
+      - uses: actions/checkout@v4
+        if: steps.credential.outputs.enabled == 'true'
+      - uses: DeterminateSystems/nix-installer-action@main
+        if: steps.credential.outputs.enabled == 'true'
+      - uses: ./.github/actions/use-nix-cache
+        if: steps.credential.outputs.enabled == 'true'
+      - name: Build reusable packages
+        if: steps.credential.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          # Don't archive complete VM tests or per-PR outputs on the free tier.
+          nix build --no-link --print-out-paths -L \
+            .#server-vendor .#server-deps .#scheduler-runner-deps \
+            .#default .#scheduler-runner .#npm-client .#sqlite-wasm > cache-paths.txt
+      - name: Publish built paths
+        if: steps.credential.outputs.enabled == 'true'
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        shell: bash
+        run: cachix push mcp-js < cache-paths.txt
+
+  verify:
+    name: Verify read-only cache hits
+    needs: publish
+    if: needs.publish.outputs.enabled == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
+      - name: Require downloads from the project cache
+        shell: bash
+        run: |
+          # A fresh runner has no write secret. -j0 forbids local builds.
+          set -euo pipefail
+          nix build --no-link --max-jobs 0 -L \
+            .#server-vendor .#server-deps .#scheduler-runner-deps .#default \
+            2>&1 | tee cache-verify.log
+          for attr in server-vendor server-deps scheduler-runner-deps default; do
+            path="$(nix eval --raw ".#$attr.outPath")"
+            grep -F "copying path '$path' from 'https://mcp-js.cachix.org'" cache-verify.log
+          done

@@ -3,6 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # v0.21.3 supports the current nixpkgs pin (25.05). The separate
+    # comparison harness uses its own newer nixpkgs and Crane pair.
+    crane.url = "github:ipetkov/crane/v0.21.3";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -10,7 +13,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, rust-overlay, ... }:
+  outputs = { self, crane, nixpkgs, flake-utils, rust-overlay, ... }:
     let
       # NixOS module – importable by any NixOS configuration
       nixosModules.mcp-js = import ./nix/module.nix;
@@ -34,19 +37,6 @@
           extensions = [ "rust-src" "rustfmt" "clippy" ];
         };
 
-        rustPlatform = pkgs.makeRustPlatform {
-          cargo = rustToolchain;
-          rustc = rustToolchain;
-        };
-
-        serverCargoDeps = (pkgs.callPackage ./nix/fetch-cargo-vendor.nix {
-          cargo = rustToolchain;
-        } {
-          src = ./server;
-          # Vendor hash for the merged server dependency graph (including UniFFI).
-          hash = "sha256-UeWWI1gj6Xps95Ys6cBsyiWsPaQUpWgzlEgWgb6qqPI=";
-        });
-
         docsPython = pkgs.python3.withPackages (
           ps: with ps; [
             mkdocs
@@ -54,32 +44,12 @@
           ]
         );
 
-        docsToolCargoFlags = [
-          "--bin" "server"
-          "--bin" "generate-cli-markdown"
-          "--bin" "generate-config-markdown"
-          "--bin" "generate-mcp-tools-markdown"
-          "--bin" "generate-nix-options"
-        ];
-
-        # Patched replace-workspace-values that handles the 'version' key
-        # in workspace-inherited dependencies.  Upstream nixpkgs script
-        # does not handle this, causing builds to fail for crates (like
-        # rmcp) that specify  version = "X"  alongside  workspace = true.
-        patchedReplaceWorkspaceValues = pkgs.writers.writePython3Bin
-          "replace-workspace-values"
-          {
-            libraries = with pkgs.python3Packages; [ tomli tomli-w ];
-            flakeIgnore = [ "E501" "W503" ];
-          }
-          (builtins.readFile ./nix/replace-workspace-values.py);
-
         # Pre-fetched rusty_v8 static library.
         # The v8 crate's build.rs tries to download this at build time,
         # which fails inside the Nix sandbox and on network-restricted
         # CI runners.  Pre-fetching and setting RUSTY_V8_ARCHIVE avoids
         # any network access during build.
-        rustyV8Version = "146.9.0";
+        rustyV8Version = "152.2.0";
         rustyV8Target = {
           "x86_64-linux"   = "x86_64-unknown-linux-gnu";
           "aarch64-linux"  = "aarch64-unknown-linux-gnu";
@@ -89,38 +59,23 @@
         rustyV8Archive = pkgs.fetchurl {
           url = "https://github.com/denoland/rusty_v8/releases/download/v${rustyV8Version}/librusty_v8_release_${rustyV8Target}.a.gz";
           hash = {
-            "x86_64-linux"   = "sha256-Yu8vHivMad6I+uo1iXMIRBVrziVVUZ+7IiXYpbiB/pg=";
-            "aarch64-linux"  = "sha256-Jk7v/5DEnFmbLCGGzIaZVjtzeL6k66CY/p6mXZvFt9I=";
-            "x86_64-darwin"  = "sha256-YOv8BnCfL7vFkmiar+VDbxdiJ95OpXZvGKm9OfDjtP0=";
-            "aarch64-darwin" = "sha256-5N5IQxBpGKWBEemXd4Y7nLdXzCg+ZcBb11Td0mbjokI=";
+            "x86_64-linux"   = "sha256-tmg+mvy3f72MssOs9F001SApqyFrMyUiyVF5wS8P7Tw=";
+            "aarch64-linux"  = "sha256-xAGWu/GCUy5YP2W32vAZb9uzNU5vrFmzHQU5wg+THz0=";
+            "x86_64-darwin"  = "sha256-BMvBw2xM1UWcVASXddkoiTN8adk2+wsBH5sm8dRUYQ0=";
+            "aarch64-darwin" = "sha256-pKVIREStS18Q3HvtFBI23Z2+q/IAbRRSDxm5NdTbQic=";
           }.${system};
         };
 
-        docsTools = rustPlatform.buildRustPackage {
-          pname = "mcp-js-docs-tools";
-          version = "0.1.0";
-          src = ./server;
-
-          cargoDeps = serverCargoDeps;
-
-          cargoBuildFlags = docsToolCargoFlags;
-          cargoInstallFlags = docsToolCargoFlags;
-
-          nativeBuildInputs = with pkgs; [
-            clang
-            git
-            llvmPackages.bintools
-            pkg-config
-          ];
-
-          buildInputs = with pkgs; [
-            openssl
-          ];
-
-          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-          RUSTY_V8_ARCHIVE = "${rustyV8Archive}";
-          doCheck = false;
+        comparison = import ./nix/benchmarks/crane.nix {
+          inherit rustToolchain rustyV8Archive system;
+          sourceInputs = [ self.outPath nixpkgs.outPath rust-overlay.outPath
+            flake-utils.outPath flake-utils.inputs.systems.outPath ];
         };
+
+        rustPackages = import ./nix/rust-packages.nix {
+          inherit crane pkgs rustToolchain rustyV8Archive;
+        };
+        docsTools = rustPackages.server;
 
         npmClient = pkgs.buildNpmPackage {
           pname = "mcp-js-client-npm";
@@ -181,8 +136,14 @@
           generate-nix-options > nix/options.nix
         '';
       in {
-        devShells.default = import ./shell.nix { inherit pkgs rustToolchain rustyV8Archive; };
-        devShells.fuzz = import ./shell.nix { inherit pkgs rustyV8Archive; rustToolchain = rustNightly; };
+        devShells = {
+          default = import ./shell.nix { inherit pkgs rustToolchain rustyV8Archive; };
+          fuzz = import ./shell.nix { inherit pkgs rustyV8Archive; rustToolchain = rustNightly; };
+        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          musl-sdk = import ./nix/musl-sdk-shell.nix {
+            inherit pkgs rustToolchain rustyV8Version;
+          };
+        };
 
         # SQLite compiled to WASM via Emscripten — used by the sqlite-wasm example.
         packages.sqlite-wasm = import ./nix/sqlite-wasm.nix { inherit pkgs; };
@@ -190,54 +151,20 @@
         packages.npm-client = npmClient;
         packages.widdershins = widdershins;
 
-        packages.scheduler-runner = rustPlatform.buildRustPackage {
-          pname = "mcp-js-scheduler-runner";
-          version = "0.1.0";
-          # The runner imports consensus and protocol source from ../server.
-          src = self;
-          postUnpack = ''sourceRoot="$sourceRoot/scheduler-runner"'';
-          cargoLock.lockFile = ./scheduler-runner/Cargo.lock;
-          nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.openssl ];
-          # Socket/process integration belongs in the VM checks below.
-          doCheck = false;
-          meta.mainProgram = "mcp-js-scheduler-runner";
-        };
+        packages.benchmark-nix = comparison.benchmark-nix;
+        packages.benchmark-config = comparison.benchmark-config;
+        packages.benchmark-source-roots = comparison.benchmark-source-roots;
+        packages.benchmark-deps = comparison.benchmark-deps;
+        packages.benchmark-tests = comparison.benchmark-tests;
+        packages.benchmark-runner = comparison.benchmark-runner;
 
-        packages.default = rustPlatform.buildRustPackage {
-          pname = "mcp-js-server";
-          version = "0.1.0";
-          src = ./server;
-
-          # Use a local copy of fetchCargoVendor so the staging helper fetches
-          # crates from the registry CDN instead of the crates.io API endpoint.
-          cargoDeps = serverCargoDeps;
-
-          nativeBuildInputs = with pkgs; [
-            clang
-            git
-            llvmPackages.bintools
-            pkg-config
-          ];
-
-          buildInputs = with pkgs; [
-            openssl
-          ];
-
-          LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-
-          # Point v8 build.rs to the pre-fetched static library so it
-          # doesn't try to download during the sandboxed build.
-          RUSTY_V8_ARCHIVE = "${rustyV8Archive}";
-
-          # Integration/e2e tests start servers and make HTTP requests,
-          # which does not work inside the Nix build sandbox.  The NixOS
-          # VM test (checks.x86_64-linux.cluster-test) covers integration
-          # testing instead.
-          doCheck = false;
-
-          meta.mainProgram = "server";
-        };
+        packages.scheduler-runner = rustPackages.schedulerRunner;
+        packages.default = rustPackages.server;
+        # Build-time outputs are not in the server's runtime closure. Publish
+        # them explicitly so a source edit can reuse the cached dependencies.
+        packages.server-vendor = rustPackages.serverVendorDir;
+        packages.server-deps = rustPackages.serverDeps;
+        packages.scheduler-runner-deps = rustPackages.runnerDeps;
 
         packages.docs = pkgs.stdenvNoCC.mkDerivation {
           pname = "mcp-js-docs";

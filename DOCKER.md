@@ -40,6 +40,19 @@ This uses the Rust nightly toolchain and takes considerably longer. The compose
 stacks in the repository build with `Dockerfile.source`, which is how the
 integration-test workflows exercise the code under review.
 
+## Retrying an Image Refresh
+
+An npm-only release can become GitHub Latest before it has server binaries.
+The image workflow stops before publishing if either `mcp-v8-linux.gz` or
+`mcp-v8-linux-arm64.gz` is missing. A successful **Release Rust Server** run
+for the same tag starts packaging automatically after it uploads both files.
+
+If the binaries were attached separately or packaging failed, run **Build and
+Push Docker Image** from `main` with the intended release tag in the `version`
+input. The workflow checks both assets and packages that exact tag. A stable
+version also updates `latest` and the stable aliases, so use the stable release
+intended for those aliases. [Docker workflow](https://github.com/r33drichards/mcp-js/actions/workflows/docker-publish.yml)
+
 ## Running the Container
 
 ### Streamable HTTP Server (Default)

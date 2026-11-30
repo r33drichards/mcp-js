@@ -10,6 +10,11 @@ start with [Install](../install/overview.md).
 
 ## Available tutorials
 
+- Install the embedded engine with npm and call a Node.js host tool from guest
+  JavaScript. [Use mcp-js in a Node.js app](node-package.md)
+- [Deploy on Lambda with DynamoDB and S3](lambda-dynamodb.md) — package the
+  HTTP server with Lambda Web Adapter, configure durable metadata and virtual
+  filesystem storage, and verify recovery in another function.
 - [Run SQLite in WebAssembly](sqlite-wasm.md) — build the bundled SQLite `.wasm`
   module, load it into the server, and query an in-memory database from
   JavaScript.
@@ -18,6 +23,10 @@ start with [Install](../install/overview.md).
 - [Call Modal (serverless GPUs and sandboxes)](modal.md) — drive the stock Modal
   JS SDK over gRPC from the sandbox, deploy it to Railway behind Keycloak auth,
   and connect Claude Code.
+
+- [Run a stateful JavaScript interpreter on Modal](modal-code-interpreter.md) —
+  deploy the published image as a scale-to-zero Modal Server and run snippets
+  that share state through a named session.
 
 _More end-to-end use cases are on the way._
 
