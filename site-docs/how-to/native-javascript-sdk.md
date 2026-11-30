@@ -4,6 +4,9 @@ Use `@wholelottahoopla/mcp-js-node` to execute guest JavaScript inside your Node
 application. It loads the native engine through UniFFI; the separate
 `@wholelottahoopla/mcp-js-client` package is an HTTP client for a running server.
 
+For a complete npm project and a host-tool walkthrough, follow
+[Use mcp-js in a Node.js app](../tutorials/node-package.md).
+
 ## Install the package for your host
 
 Choose a published GitHub release containing SDK assets and replace `VERSION`

@@ -33,6 +33,7 @@ nav:
 
   - Tutorials:
       - Overview: tutorials/overview.md
+      - Use mcp-js in a Node.js app: tutorials/node-package.md
       - Schedule your first run: tutorials/first-schedule.md
       - Create your first HTTP function: tutorials/first-http-function.md
       - Run SQLite in WebAssembly: tutorials/sqlite-wasm.md

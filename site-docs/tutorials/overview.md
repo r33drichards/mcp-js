@@ -10,6 +10,8 @@ start with [Install](../install/overview.md).
 
 ## Available tutorials
 
+- Install the embedded engine with npm and call a Node.js host tool from guest
+  JavaScript. [Use mcp-js in a Node.js app](node-package.md)
 - [Deploy on Lambda with DynamoDB and S3](lambda-dynamodb.md) — package the
   HTTP server with Lambda Web Adapter, configure durable metadata and virtual
   filesystem storage, and verify recovery in another function.
