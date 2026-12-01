@@ -10,8 +10,8 @@ use super::ffi_config::{BlobStore, EngineConfig, ExecutionLimits, FilesystemAcce
 use super::fs_mount::SessionMount;
 use super::session_log::SessionLogEntry;
 use crate::bootstrap::{
-    build_storage_engine, CapabilityBootstrapConfig, FeatureBootstrapConfig, PolicyBootstrapConfig,
-    RuntimeBootstrap, StorageBootstrapConfig,
+    CapabilityBootstrapConfig, FeatureBootstrapConfig, PolicyBootstrapConfig, RuntimeBootstrap,
+    StorageBootstrapConfig, build_storage_engine_with_payloads,
 };
 use crate::cli::StoreKind;
 use uniffi_builder_derive::UniffiBuilder;
@@ -56,6 +56,13 @@ pub struct RuntimeShutdownResult {
     pub closed_mcp_connections: u64,
     pub cluster_shutdown: bool,
     pub already_shutdown: bool,
+}
+
+/// Binary artifact payload for embedded callers (no transport encoding).
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct EmbeddedArtifact {
+    pub metadata: ArtifactMeta,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -433,7 +440,37 @@ impl Engine {
         heap_memory_max_mb: u64,
         execution_timeout_secs: u64,
     ) -> Result<Arc<Self>, RuntimeError> {
-        Self::create(EngineConfig {
+        Self::create_stateless_with_payloads(heap_memory_max_mb, execution_timeout_secs, false)
+    }
+
+    /// A dedicated stateless engine with in-memory execution payloads. Use a
+    /// separate handle per request and close and destroy it at request end.
+    #[uniffi::constructor]
+    pub fn create_artifact_scope(
+        heap_memory_max_mb: u64,
+        execution_timeout_secs: u64,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        Self::create_stateless_with_payloads(heap_memory_max_mb, execution_timeout_secs, true)
+    }
+
+    /// Construct an engine from a builder-assembled [`EngineConfig`]. Each axis
+    /// is independent: limits, hook-gated filesystem access, heap persistence,
+    /// and filesystem snapshots. Storage lives under `data_dir`, or under a
+    /// temporary directory removed with the engine. The engine owns a Tokio
+    /// runtime, so synchronous foreign callers need no executor of their own.
+    #[uniffi::constructor]
+    pub fn create(config: EngineConfig) -> Result<Arc<Self>, RuntimeError> {
+        Self::create_with_payloads(config, false)
+    }
+}
+
+impl Engine {
+    fn create_stateless_with_payloads(
+        heap_memory_max_mb: u64,
+        execution_timeout_secs: u64,
+        in_memory_payloads: bool,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        let config = EngineConfig {
             limits: ExecutionLimits {
                 heap_memory_max_mb,
                 execution_timeout_secs,
@@ -446,16 +483,16 @@ impl Engine {
             fs_snapshot_store: None,
             fs_labels_db: None,
             wasm_modules: None,
-        })
+        };
+        Self::create_with_payloads(config, in_memory_payloads)
     }
 
-    /// Construct an engine from a builder-assembled [`EngineConfig`]. Each axis
-    /// is independent: limits, hook-gated filesystem access, heap persistence,
-    /// and filesystem snapshots. Storage lives under `data_dir`, or under a
-    /// temporary directory removed with the engine. The engine owns a Tokio
-    /// runtime, so synchronous foreign callers need no executor of their own.
-    #[uniffi::constructor]
-    pub fn create(config: EngineConfig) -> Result<Arc<Self>, RuntimeError> {
+    fn create_with_payloads(
+        config: EngineConfig,
+        in_memory_payloads: bool,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        let local_payloads: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>> =
+            in_memory_payloads.then(|| Arc::new(heap_storage::MemoryHeapStorage::new()) as _);
         let limits = config.limits;
         if !(16..=4096).contains(&limits.heap_memory_max_mb)
             || !(1..=300).contains(&limits.execution_timeout_secs)
@@ -597,7 +634,13 @@ impl Engine {
         let bootstrap = (|| -> Result<RuntimeBootstrap, RuntimeError> {
             let bootstrap = std::thread::scope(|scope| {
                 scope
-                    .spawn(|| runtime.block_on(build_storage_engine(storage, None)))
+                    .spawn(|| {
+                        runtime.block_on(build_storage_engine_with_payloads(
+                            storage,
+                            None,
+                            local_payloads,
+                        ))
+                    })
                     .join()
                     .map_err(|_| RuntimeError::Initialization {
                         message: "storage bootstrap panicked".into(),
@@ -662,7 +705,10 @@ impl Engine {
             ._ephemeral_data_dir = ephemeral.map(Arc::new);
         Ok(engine)
     }
+}
 
+#[uniffi::export]
+impl Engine {
     /// Synchronous counterpart of shutdown for Python callers.
     pub fn close(&self) -> Result<RuntimeShutdownResult, RuntimeError> {
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -1228,6 +1274,35 @@ impl Engine {
             session_id,
             mcp_headers,
             host_tools: None,
+        })
+        .await
+    }
+
+    /// Read the original bytes of an artifact written by host or guest code.
+    pub async fn read_artifact(&self, key: String) -> Result<EmbeddedArtifact, RuntimeError> {
+        let engine = self.clone();
+        self.run_native(async move {
+            let artifact = engine.get_artifact(&key).map_err(operation_message)?;
+            Ok(EmbeddedArtifact {
+                metadata: artifact.meta,
+                bytes: artifact.bytes,
+            })
+        })
+        .await
+    }
+
+    /// Store bytes from an embedded host callback without serializing them through JS.
+    pub async fn write_artifact(
+        &self,
+        key: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) -> Result<ArtifactMeta, RuntimeError> {
+        let engine = self.clone();
+        self.run_native(async move {
+            engine
+                .put_artifact(&key, &mime_type, &bytes)
+                .map_err(operation_message)
         })
         .await
     }

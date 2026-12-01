@@ -494,6 +494,14 @@ pub async fn build_storage_engine(
     config: StorageBootstrapConfig,
     cluster_node: Option<Arc<ClusterNode>>,
 ) -> Result<RuntimeBootstrap> {
+    build_storage_engine_with_payloads(config, cluster_node, None).await
+}
+
+pub(crate) async fn build_storage_engine_with_payloads(
+    config: StorageBootstrapConfig,
+    cluster_node: Option<Arc<ClusterNode>>,
+    local_payloads: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
+) -> Result<RuntimeBootstrap> {
     if config.sqlite_path.is_some() && (config.dynamodb_table.is_some() || cluster_node.is_some()) {
         bail!("SQLite metadata cannot be combined with DynamoDB metadata or Raft cluster mode");
     }
@@ -527,7 +535,7 @@ pub async fn build_storage_engine(
     let engine = attach_heap_tags(engine, &config, cluster_node.as_ref()).await?;
     let engine = attach_filesystem(engine, &config, cluster_node.as_ref()).await?;
     Ok(RuntimeBootstrap {
-        engine: attach_execution_registry(engine, &config).await?,
+        engine: attach_execution_registry(engine, &config, local_payloads).await?,
         cluster_node,
     })
 }
@@ -697,7 +705,11 @@ async fn runtime_blobs(
     Arc::new(config.build().await)
 }
 
-async fn attach_execution_registry(engine: Engine, config: &StorageBootstrapConfig) -> Result<Engine> {
+async fn attach_execution_registry(
+    engine: Engine,
+    config: &StorageBootstrapConfig,
+    local_payloads: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
+) -> Result<Engine> {
     let payload_directory = std::path::Path::new(&config.session_db_path).join("runtime-blobs");
     let cache_dir = config.cache_dir.clone();
     if config.sqlite_path.is_some() {
@@ -731,7 +743,10 @@ async fn attach_execution_registry(engine: Engine, config: &StorageBootstrapConf
         });
     let bucket = config.s3_bucket.clone();
     match ExecutionRegistry::new(&path).and_then(|registry| registry.with_local_blob_factory(async move {
-        Ok(Some(runtime_blobs(bucket, payload_directory, cache_dir).await))
+        Ok(Some(match local_payloads {
+            Some(blobs) => blobs,
+            None => runtime_blobs(bucket, payload_directory, cache_dir).await,
+        }))
     })) {
         Ok(registry) => {
             tracing::info!("Execution registry opened at {}", path);
