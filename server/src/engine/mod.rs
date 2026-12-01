@@ -1,4 +1,5 @@
 pub mod artifacts;
+mod bun;
 pub mod compression;
 pub mod console;
 pub mod crypto;
@@ -65,6 +66,7 @@ use swc_core::ecma::transforms::typescript::strip;
 use swc_core::ecma::visit::swc_ecma_ast::Pass;
 
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use self::artifacts::{
     Artifact, ArtifactMeta, ArtifactState, ArtifactStore, UploadGrant, UploadGrants,
@@ -101,6 +103,7 @@ pub const DEFAULT_WASM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// `FatalProcessOutOfMemory` → `abort()` or spurious OOM errors before
 /// user code runs.
 pub const MIN_HEAP_MEMORY_MB: usize = 16;
+const MIN_BUN_MEMORY_MB: usize = 64;
 
 // ── V8 initialization ───────────────────────────────────────────────────
 
@@ -1871,9 +1874,8 @@ pub struct WasmModule {
     pub description: Option<String>,
 }
 
-// The async driver and each blocking V8 task share this lifetime. Unwinding
-// the driver cannot certify a detached blocking task stopped: its Arc keeps
-// this guard alive until the isolate has actually been dropped.
+// The async driver and its guest worker share this lifetime. If the driver
+// unwinds, the worker keeps the guard alive until execution has stopped.
 struct ExecutionActivity {
     registry: Arc<ExecutionRegistry>,
     id: ExecutionId,
@@ -1893,7 +1895,8 @@ pub struct Engine {
     heap_tag_store: Option<HeapTagStore>,
     heap_memory_max_bytes: usize,
     execution_timeout_secs: u64,
-    v8_semaphore: Arc<Semaphore>,
+    execution_semaphore: Arc<Semaphore>,
+    bun_runtime: bool,
     /// V8's SnapshotCreator is not safe to run concurrently — multiple
     /// snapshot_creator instances on parallel threads cause SIGSEGV.
     /// This mutex serializes stateful V8 execution while stateless
@@ -2089,6 +2092,16 @@ impl Engine {
         self.heap_storage.is_some()
     }
 
+    pub fn uses_bun_runtime(&self) -> bool {
+        self.bun_runtime
+    }
+
+    /// Execute guest programs in an isolated Bun process.
+    pub fn with_bun_runtime(mut self) -> Self {
+        self.bun_runtime = true;
+        self
+    }
+
     /// Heap persistence (V8 heap snapshots) is configured. Alias of
     /// `is_stateful`, kept for readability now that heap and fs are independent.
     pub fn heap_enabled(&self) -> bool {
@@ -2132,7 +2145,8 @@ impl Engine {
             heap_tag_store: None,
             heap_memory_max_bytes,
             execution_timeout_secs,
-            v8_semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            execution_semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            bun_runtime: false,
             snapshot_mutex: Arc::new(tokio::sync::Mutex::new(())),
             native_fs_session_lock: Arc::new(tokio::sync::Mutex::new(())),
             wasm_default_max_bytes: DEFAULT_WASM_MAX_BYTES,
@@ -2186,7 +2200,8 @@ impl Engine {
             heap_tag_store,
             heap_memory_max_bytes,
             execution_timeout_secs,
-            v8_semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            execution_semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            bun_runtime: false,
             snapshot_mutex: Arc::new(tokio::sync::Mutex::new(())),
             native_fs_session_lock: Arc::new(tokio::sync::Mutex::new(())),
             wasm_default_max_bytes: DEFAULT_WASM_MAX_BYTES,
@@ -2584,6 +2599,36 @@ impl Engine {
             None => code,
         };
 
+        if self.uses_bun_runtime() {
+            if self.session_capable() || heap.is_some() || fs.is_some() {
+                return Err("Heap and filesystem snapshots require the V8 runtime".into());
+            }
+            if host_tools.is_some() {
+                return Err("Host tool bindings require the V8 runtime".into());
+            }
+            let memory_ceiling = self.heap_memory_max_bytes.max(MIN_BUN_MEMORY_MB * 1024 * 1024);
+            let memory_bytes = match heap_memory_max_mb {
+                Some(mb) => mb
+                    .max(MIN_BUN_MEMORY_MB)
+                    .checked_mul(1024 * 1024)
+                    .ok_or("Bun execution memory limit is too large")?,
+                None => memory_ceiling,
+            };
+            if memory_bytes > memory_ceiling || i64::try_from(memory_bytes).is_err() {
+                return Err("Bun execution memory limit exceeds the server limit".into());
+            }
+            let timeout = execution_timeout_secs.unwrap_or(self.execution_timeout_secs);
+            if timeout > self.execution_timeout_secs {
+                return Err("Bun execution timeout exceeds the server limit".into());
+            }
+            return self.submit_bun(
+                registry.clone(),
+                code,
+                memory_bytes,
+                Duration::from_secs(timeout),
+            );
+        }
+
         // Strip TypeScript types before V8 execution (no-op for plain JS)
         let code = strip_typescript_types(&code)?;
 
@@ -2693,6 +2738,79 @@ impl Engine {
         Ok(id)
     }
 
+    fn submit_bun(
+        &self,
+        registry: Arc<ExecutionRegistry>,
+        code: String,
+        memory_bytes: usize,
+        timeout: Duration,
+    ) -> Result<ExecutionId, String> {
+        use bun::ExecutionError;
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let cancelled = CancellationToken::new();
+        let console_tree = registry.register_with_cancellation(&id, Some(cancelled.clone()))?;
+        let host_console_writer = self
+            .host_console_bridge
+            .as_ref()
+            .map(|bridge| bridge.for_execution(id.clone()));
+        let activity = Arc::new(ExecutionActivity {
+            registry: registry.clone(),
+            id: id.clone(),
+        });
+        let semaphore = self.execution_semaphore.clone();
+        let execution_id = id.clone();
+        tokio::spawn(async move {
+            let _cancel_on_drop = cancelled.clone().drop_guard();
+            let permit = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => return,
+                permit = semaphore.acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        registry.fail(&execution_id, "Execution semaphore closed".into());
+                        return;
+                    }
+                },
+            };
+
+            // Console sinks can write to remote storage or await an owner
+            // acknowledgement. Keep these synchronous writes off Tokio workers.
+            let worker_activity = activity.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _activity = worker_activity;
+                let _permit = permit;
+                let runtime = isolate_runtime().map_err(ExecutionError::Failed)?;
+                let console = match host_console_writer {
+                    Some(writer) => ConsoleLogState::new_with_host(writer),
+                    None => ConsoleLogState::new(console_tree),
+                };
+                let result = runtime.block_on(bun::execute(
+                    code,
+                    memory_bytes,
+                    timeout,
+                    cancelled,
+                    &console,
+                ));
+                let flushed = console.flush().map_err(ExecutionError::Failed);
+                result.and_then(|output| flushed.map(|()| output))
+            })
+            .await;
+
+            match result {
+                Ok(Ok(result)) => registry.complete(&execution_id, result, None),
+                Ok(Err(ExecutionError::TimedOut)) => registry.timed_out(&execution_id),
+                Ok(Err(ExecutionError::Failed(error))) => registry.fail(&execution_id, error),
+                Ok(Err(ExecutionError::Cancelled)) => {
+                    let _ = registry.cancel(&execution_id);
+                }
+                Err(error) => registry.fail(&execution_id, format!("Bun task join error: {error}")),
+            }
+            drop(activity);
+        });
+        Ok(id)
+    }
+
     pub(crate) fn scheduled_execution_stopped(&self, id: &str) -> bool {
         self.execution_registry.as_ref().is_some_and(|registry| registry.is_stopped(id))
     }
@@ -2775,7 +2893,7 @@ impl Engine {
         let timeout_dur = Duration::from_secs(timeout);
 
         // Bound concurrent V8 executions to avoid OS thread exhaustion.
-        let permit = match self.v8_semaphore.acquire().await {
+        let permit = match self.execution_semaphore.acquire().await {
             Ok(p) => p,
             Err(_) => {
                 registry.fail(&id, "V8 semaphore closed".to_string());
@@ -3173,6 +3291,62 @@ pub use ffi::*;
 #[cfg(test)]
 mod execution_activity_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bun_rejects_unsupported_requests_before_registering_an_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ExecutionRegistry::new(dir.path().to_str().unwrap()).unwrap());
+        let engine = Engine::new_stateless(64 * 1024 * 1024, 2, 1)
+            .with_execution_registry(registry.clone())
+            .with_bun_runtime();
+
+        for (request, expected_error) in [
+            (
+                engine.run_js("").heap("heap-id"),
+                "Heap and filesystem snapshots require the V8 runtime",
+            ),
+            (
+                engine.run_js("").fs("filesystem-id"),
+                "Heap and filesystem snapshots require the V8 runtime",
+            ),
+            (
+                engine.run_js("").heap_memory_max_mb(128),
+                "Bun execution memory limit exceeds the server limit",
+            ),
+            (
+                engine.run_js("").execution_timeout_secs(3),
+                "Bun execution timeout exceeds the server limit",
+            ),
+        ] {
+            let error = request.execute().await.unwrap_err();
+            assert_eq!(error, expected_error);
+        }
+        assert!(registry.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bun_execution_can_be_cancelled_while_waiting_for_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ExecutionRegistry::new(dir.path().to_str().unwrap()).unwrap());
+        let engine = Engine::new_stateless(64 * 1024 * 1024, 2, 0)
+            .with_execution_registry(registry.clone())
+            .with_bun_runtime();
+        let id = engine
+            .run_js("console.log(Bun.version)")
+            .session("client-session")
+            .execute()
+            .await
+            .unwrap();
+
+        registry.cancel(&id).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::mcp_dispatch::wait_for_execution(&engine, id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "cancelled");
+    }
 
     #[tokio::test]
     async fn inline_wait_does_not_confuse_cancelled_with_stopped() {

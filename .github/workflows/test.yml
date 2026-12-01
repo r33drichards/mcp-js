@@ -14,25 +14,47 @@ concurrency:
 
 jobs:
   test:
-    name: Run Tests
+    name: ${{ matrix.runtime == 'v8' && 'Run Tests' || 'Run Tests (Bun)' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [v8, bun]
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - uses: ./.github/actions/setup-nix-shell
+        with:
+          shared-key: ${{ matrix.runtime == 'v8' && 'nix-server' || 'nix-server-bun' }}
 
       # cargo test builds the server binary and all test targets itself.
       # Cargo already prints captured output for failures; don't rerun the suite.
       - name: Run tests
+        if: matrix.runtime == 'v8'
         shell: bash
         run: nix develop "$MCP_CI_NIX_PROFILE" --command cargo test --locked -p server -- --test-threads=1 2>&1 | tee test-results.log
+
+      - name: Pull the Bun runtime image
+        if: matrix.runtime == 'bun'
+        run: docker pull oven/bun:1.4.4-alpine
+
+      - name: Run stateless and transport tests with Bun
+        if: matrix.runtime == 'bun'
+        env:
+          MCP_V8_RUNTIME: bun
+        shell: bash
+        run: |
+          nix develop "$MCP_CI_NIX_PROFILE" --command cargo test --locked -p server \
+            --test stateless_shell -- --include-ignored --test-threads=1 2>&1 | tee test-results.log
+          nix develop "$MCP_CI_NIX_PROFILE" --command cargo test --locked -p server \
+            --test sessionless_http_e2e bun_runtime -- --ignored 2>&1 | tee -a test-results.log
 
       - name: Preserve failure output
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: server-test-output-${{ github.run_attempt }}
+          name: server-test-output-${{ matrix.runtime }}-${{ github.run_attempt }}
           path: test-results.log
           if-no-files-found: ignore

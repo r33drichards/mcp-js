@@ -8,9 +8,15 @@ on:
 
 jobs:
   cli-e2e:
-    name: CLI E2E
+    name: ${{ matrix.runtime == 'v8' && 'CLI E2E' || 'CLI E2E (Bun)' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [v8, bun]
+    env:
+      MCP_V8_RUNTIME: ${{ matrix.runtime }}
 
     steps:
       - name: Checkout code
@@ -28,6 +34,10 @@ jobs:
             -p server -p mcp-v8-client --bin server --bin mcp-v8-cli
           cp target/release/server server-bin
           cp target/release/mcp-v8-cli cli-bin
+
+      - name: Pull the Bun runtime image
+        if: matrix.runtime == 'bun'
+        run: docker pull oven/bun:1.4.4-alpine
 
       - name: Run bash CLI E2E tests
         run: |

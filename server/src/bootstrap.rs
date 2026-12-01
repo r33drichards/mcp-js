@@ -91,6 +91,11 @@ pub struct RuntimeBootstrap {
 }
 
 impl RuntimeBootstrap {
+    pub fn with_bun_runtime(mut self) -> Self {
+        self.engine = self.engine.with_bun_runtime();
+        self
+    }
+
     pub fn with_feature_config(
         mut self,
         config: FeatureBootstrapConfig,

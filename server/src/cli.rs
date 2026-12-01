@@ -35,6 +35,13 @@ impl std::fmt::Display for StoreKind {
     }
 }
 
+/// JavaScript and TypeScript execution runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum RuntimeKind {
+    V8,
+    Bun,
+}
+
 /// Command line arguments. Heap snapshots and the content-addressed filesystem
 /// are two independent, opt-in axes of per-session state (see `StoreKind`).
 ///
@@ -62,6 +69,12 @@ pub struct Cli {
     /// Use this to regenerate openapi.json: `./server --print-openapi > openapi.json`
     #[arg(long, help_heading = "Core")]
     pub print_openapi: bool,
+
+    /// JavaScript and TypeScript execution runtime. `v8` uses the embedded V8
+    /// isolate. `bun` uses JavaScriptCore in a fresh Docker container per run
+    /// and requires the Bun image to be pulled locally.
+    #[arg(long, env = "MCP_V8_RUNTIME", value_enum, default_value = "v8", help_heading = "Core")]
+    pub runtime: RuntimeKind,
 
     /// JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL).
     /// When set, the HTTP transports ENFORCE auth: every request to /mcp and the
@@ -158,7 +171,8 @@ pub struct Cli {
     )]
     pub allowed_origins: Vec<String>,
 
-    /// Maximum V8 heap memory per isolate in megabytes (default: 8)
+    /// Requested memory limit per execution in MiB (default: 8). Applies to
+    /// the V8 isolate heap or to the entire Bun container, with a runtime minimum.
     #[arg(
         long,
         env = "MCP_V8_HEAP_MEMORY_MAX",
@@ -178,7 +192,7 @@ pub struct Cli {
     )]
     pub execution_timeout: u64,
 
-    /// Maximum concurrent V8 executions (default: CPU core count)
+    /// Maximum concurrent executions (default: CPU core count)
     #[arg(long, env = "MCP_V8_MAX_CONCURRENT_EXECUTIONS", default_value_t = default_max_concurrent(), help_heading = "Core")]
     pub max_concurrent_executions: usize,
 

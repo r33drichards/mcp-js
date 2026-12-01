@@ -1,16 +1,17 @@
-//! Execution registry — tracks in-flight and completed V8 executions.
+//! Execution registry — tracks in-flight and completed guest executions.
 //!
 //! Each execution is assigned a UUID, tracked in an in-memory `DashMap`, and
 //! has its console pages indexed by a per-execution runtime tree (`"ex:{id}"`).
 //! Server registries store those payloads in the S3/filesystem blob backend.
 //! Supports querying console output by line offset or byte offset, and
-//! cancellation via V8's `IsolateHandle::terminate_execution()`.
+//! cancellation of isolates and Bun workers.
 
 use dashmap::DashMap;
 use deno_core::v8;
 use mcp_metadata_store::{MetadataStore, RuntimeStore, RuntimeTree};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 use super::artifacts::ArtifactMeta;
 
@@ -45,7 +46,8 @@ pub struct ExecutionRecord {
     pub id: ExecutionId,
     pub status: ExecutionStatus,
     pub isolate_handle: Option<v8::IsolateHandle>,
-    /// True only after the background task has joined its V8 execution.
+    cancellation: Option<CancellationToken>,
+    /// True only after the background task has joined the guest execution.
     pub stopped: bool,
     pub result: Option<String>,
     pub heap: Option<String>,
@@ -226,6 +228,14 @@ impl ExecutionRegistry {
 
     /// Register a new execution. Returns its backend tree for console output.
     pub fn register(&self, id: &str) -> Result<RuntimeTree, String> {
+        self.register_with_cancellation(id, None)
+    }
+
+    pub(super) fn register_with_cancellation(
+        &self,
+        id: &str,
+        cancellation: Option<CancellationToken>,
+    ) -> Result<RuntimeTree, String> {
         let tree_name = format!("ex:{}", id);
         let tree = self
             .tree(&tree_name)
@@ -235,6 +245,7 @@ impl ExecutionRegistry {
             id: id.to_string(),
             status: ExecutionStatus::Running,
             isolate_handle: None,
+            cancellation,
             stopped: false,
             result: None,
             heap: None,
@@ -291,6 +302,7 @@ impl ExecutionRegistry {
         if let Some(mut record) = self.executions.get_mut(id) {
             record.stopped = true;
             record.isolate_handle = None;
+            record.cancellation = None;
         }
     }
 
@@ -315,6 +327,7 @@ impl ExecutionRegistry {
             record.result = Some(output);
             record.heap = heap;
             record.isolate_handle = None;
+            record.cancellation = None;
             record.completed_at = Some(chrono::Utc::now().to_rfc3339());
         }
     }
@@ -335,6 +348,7 @@ impl ExecutionRegistry {
             record.status = ExecutionStatus::Failed;
             record.error = Some(error);
             record.isolate_handle = None;
+            record.cancellation = None;
             record.completed_at = Some(chrono::Utc::now().to_rfc3339());
         }
     }
@@ -348,11 +362,12 @@ impl ExecutionRegistry {
             record.status = ExecutionStatus::TimedOut;
             record.error = Some("Execution timed out".to_string());
             record.isolate_handle = None;
+            record.cancellation = None;
             record.completed_at = Some(chrono::Utc::now().to_rfc3339());
         }
     }
 
-    /// Cancel a running execution. Terminates V8 isolate.
+    /// Cancel a running execution and signal its worker to stop.
     pub fn cancel(&self, id: &str) -> Result<(), String> {
         let mut record = self
             .executions
@@ -363,6 +378,9 @@ impl ExecutionRegistry {
             ExecutionStatus::Running => {
                 if let Some(ref handle) = record.isolate_handle {
                     handle.terminate_execution();
+                }
+                if let Some(cancellation) = record.cancellation.take() {
+                    cancellation.cancel();
                 }
                 record.status = ExecutionStatus::Cancelled;
                 record.error = Some("Cancelled by user".to_string());

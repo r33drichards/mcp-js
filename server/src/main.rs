@@ -15,7 +15,7 @@ use serde::{
 use server::bootstrap::{
     CapabilityBootstrapConfig, FeatureBootstrapConfig, PolicyBootstrapConfig, RunJsFileAccess,
 };
-use server::cli::{Cli, FetchHeaderKey, StoreKind};
+use server::cli::{Cli, FetchHeaderKey, RuntimeKind, StoreKind};
 use server::engine::fetch::OAuthClientCredentialsConfig;
 use server::engine::mcp_client::{McpServerConfig, McpServerTransport, StubConfig};
 use server::engine::wasm_stub::WasmStubConfig;
@@ -27,6 +27,16 @@ use std::fmt;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use utoipa::OpenApi as _;
+
+const BUN_INSTRUCTIONS: &str = "JavaScript and TypeScript execution service using Bun \
+    (JavaScriptCore). Each run uses a fresh container without network access or host mounts. \
+    Use run_js to execute code and console.log() to return output.";
+
+const BUN_RUN_JS_DESCRIPTION: &str = "Execute JavaScript or TypeScript using Bun \
+    (JavaScriptCore). Pass `code` or use `file` when server-side file reads are enabled. \
+    Each run starts in a fresh container. Console output is captured as text. \
+    Use `execution_timeout_secs` to set the time limit and `heap_memory_max_mb` \
+    to request a container memory limit in MiB.";
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -53,6 +63,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.runtime == RuntimeKind::Bun {
+        validate_bun_options(&cli)?;
+    }
+
     // The OS sandbox must be installed before Tokio or V8 spawn threads.
     if cli.sandbox_manifest.is_some() {
         sandbox::apply(&cli)?;
@@ -63,6 +77,73 @@ fn main() -> Result<()> {
         .build()
         .expect("build tokio runtime")
         .block_on(async_main(cli))
+}
+
+fn validate_bun_options(cli: &Cli) -> Result<()> {
+    let incompatible: Vec<&str> = [
+        ("--heap-store", cli.heap_enabled()),
+        ("--fs-store", cli.fs_enabled()),
+        ("--fs-passthrough", cli.fs_passthrough),
+        ("--wasm-module", !cli.wasm_modules.is_empty()),
+        ("--wasm-config", cli.wasm_config.is_some()),
+        (
+            "--wasm-stub-description",
+            !cli.wasm_stub_descriptions.is_empty(),
+        ),
+        ("--mcp-server", !cli.mcp_servers.is_empty()),
+        ("--mcp-config", cli.mcp_config.is_some()),
+        ("--fetch-header", !cli.fetch_headers.is_empty()),
+        ("--fetch-header-config", cli.fetch_header_config.is_some()),
+        ("--allow-external-modules", cli.allow_external_modules),
+        ("--harden-freeze-ops", cli.harden_freeze_ops),
+        (
+            "--harden-neutralize-proxy-details",
+            cli.harden_neutralize_proxy_details,
+        ),
+        (
+            "--harden-neutralize-introspection",
+            cli.harden_neutralize_introspection,
+        ),
+        ("--harden-remove-bootstrap", cli.harden_remove_bootstrap),
+        ("--harden-remove-shared-memory", cli.harden_remove_shared_memory),
+        ("--sandbox-manifest", cli.sandbox_manifest.is_some()),
+        ("--metadata-only", cli.metadata_only),
+        (
+            "MCP_V8_HTTP_FUNCTIONS_DIR",
+            std::env::var_os("MCP_V8_HTTP_FUNCTIONS_DIR").is_some(),
+        ),
+        (
+            "MCP_SCHEDULED_WORKER_CONFIG",
+            server::scheduled_worker::configured(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(option, set)| set.then_some(option))
+    .collect();
+    if !incompatible.is_empty() {
+        anyhow::bail!(
+            "--runtime bun cannot be combined with {}",
+            incompatible.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn load_policy_config(json_or_path: Option<&str>) -> Result<PolicyBootstrapConfig> {
+    let Some(json_or_path) = json_or_path else {
+        return Ok(PolicyBootstrapConfig::default());
+    };
+    let json = if json_or_path.trim_start().starts_with('{') {
+        json_or_path.to_string()
+    } else {
+        std::fs::read_to_string(json_or_path).map_err(|e| {
+            anyhow::anyhow!("Failed to read policies config '{}': {}", json_or_path, e)
+        })?
+    };
+    let config = serde_json::from_str(&json)
+        .map_err(|e| anyhow::anyhow!("Invalid policies JSON: {}", e))?;
+    tracing::info!("Loaded policies configuration from --policies-json");
+    Ok(config)
 }
 
 #[derive(Debug)]
@@ -81,24 +162,31 @@ fn startup_log_summary(cli: &Cli) -> StartupLogSummary {
 }
 
 async fn async_main(cli: Cli) -> Result<()> {
+    let uses_bun = cli.runtime == RuntimeKind::Bun;
     let startup = startup_log_summary(&cli);
     tracing::info!(
+        runtime = ?cli.runtime,
         has_config_file = startup.has_config_file,
         has_mcp_config = startup.has_mcp_config,
         mcp_server_count = startup.mcp_server_count,
         "Starting MCP server"
     );
 
-    let heap_memory_max_bytes = (cli.heap_memory_max as usize) * 1024 * 1024;
+    let heap_memory_max_bytes = usize::try_from(cli.heap_memory_max)
+        .ok()
+        .and_then(|mb| mb.checked_mul(1024 * 1024))
+        .ok_or_else(|| anyhow::anyhow!("--heap-memory-max is too large"))?;
     let execution_timeout_secs = cli.execution_timeout;
+    if !uses_bun {
+        tracing::info!(
+            "V8 heap memory limit: {} MB ({} bytes)",
+            cli.heap_memory_max,
+            heap_memory_max_bytes
+        );
+    }
+    tracing::info!("Execution timeout: {} seconds", execution_timeout_secs);
     tracing::info!(
-        "V8 heap memory limit: {} MB ({} bytes)",
-        cli.heap_memory_max,
-        heap_memory_max_bytes
-    );
-    tracing::info!("V8 execution timeout: {} seconds", execution_timeout_secs);
-    tracing::info!(
-        "Max concurrent V8 executions: {}",
+        "Max concurrent executions: {}",
         cli.max_concurrent_executions
     );
 
@@ -141,6 +229,20 @@ async fn async_main(cli: Cli) -> Result<()> {
                 conflicting.join(", ")
             );
         }
+    }
+
+    let policy_config = load_policy_config(cli.policies_json.as_deref())?;
+    if uses_bun
+        && (policy_config.fetch.is_some()
+            || policy_config.websocket.is_some()
+            || policy_config.http2.is_some()
+            || policy_config.modules.is_some()
+            || policy_config.filesystem.is_some()
+            || policy_config.fs_snapshot.is_some()
+            || policy_config.mcp_tools.is_some()
+            || policy_config.subprocess.is_some())
+    {
+        anyhow::bail!("--runtime bun supports only the run_js_file policy in --policies-json");
     }
 
     // Parse peer list (supports both "host:port" and "id@host:port" formats).
@@ -327,23 +429,13 @@ async fn async_main(cli: Cli) -> Result<()> {
     )
     .await?;
 
-    // ── Policy and capability configuration ──────────────────────────────
-    let policy_config: PolicyBootstrapConfig = if let Some(ref json_or_path) = cli.policies_json {
-        let json_str = if json_or_path.trim_start().starts_with('{') {
-            json_or_path.clone()
-        } else {
-            std::fs::read_to_string(json_or_path).map_err(|e| {
-                anyhow::anyhow!("Failed to read policies config '{}': {}", json_or_path, e)
-            })?
-        };
-        let config = serde_json::from_str(&json_str)
-            .map_err(|e| anyhow::anyhow!("Invalid policies JSON: {}", e))?;
-        tracing::info!("Loaded policies configuration from --policies-json");
-        config
+    let runtime_builder = if uses_bun {
+        runtime_builder.with_bun_runtime()
     } else {
-        PolicyBootstrapConfig::default()
+        runtime_builder
     };
 
+    // ── Policy and capability configuration ──────────────────────────────
     let fetch_header_rules = load_fetch_header_rules(&cli.fetch_headers, &cli.fetch_header_config)?;
     if !fetch_header_rules.is_empty() {
         tracing::info!(
@@ -356,7 +448,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         if policy_config.modules.is_some() {
             tracing::info!("Module policy chain: ENABLED");
         }
-    } else {
+    } else if !uses_bun {
         tracing::info!(
             "External module imports: DISABLED (use --allow-external-modules to enable)"
         );
@@ -455,8 +547,10 @@ async fn async_main(cli: Cli) -> Result<()> {
             prefix: cli.wasm_stub_prefix.clone(),
             enabled: cli.wasm_stubs,
         },
-        instructions_override,
-        run_js_description_override,
+        instructions_override: instructions_override
+            .or_else(|| uses_bun.then(|| BUN_INSTRUCTIONS.to_string())),
+        run_js_description_override: run_js_description_override
+            .or_else(|| uses_bun.then(|| BUN_RUN_JS_DESCRIPTION.to_string())),
         public_url: cli.public_url.clone(),
     };
     let runtime_builder = runtime_builder.with_feature_config(feature_config)?;
