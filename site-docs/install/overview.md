@@ -75,6 +75,39 @@ docker compose -f docker-compose.single-node-stateful.yml up --build
 # server reachable at http://localhost:8080/mcp
 ```
 
+## Bun runtime
+
+MCP `run_js` and REST `/api/exec` can execute JavaScript and TypeScript with
+Bun's JavaScriptCore engine. Set `--runtime bun` at startup, or set
+`MCP_V8_RUNTIME=bun` or `runtime = "bun"` in the configuration file. V8 remains
+the default.
+
+```bash
+docker pull oven/bun:1.4.4-alpine
+mcp-v8 --runtime bun --http-port 8080
+```
+
+From a second terminal, submit a TypeScript script.
+
+```bash
+curl -fsS http://localhost:8080/api/exec \
+  -H 'Content-Type: application/json' \
+  -d '{"code":"const answer: number = 42; console.log(Bun.version, answer);"}'
+```
+
+The server needs access to a Docker daemon that runs Linux containers and
+enforces memory, CPU, and process limits. It uses the local image and starts a
+fresh container for each execution. The guest runs as an unprivileged user with
+a read-only image filesystem, no network, and no host mounts. The memory limit
+applies to the entire container and has a 64 MiB minimum. Requests can set
+memory and timeout limits within the server's configured ceilings.
+Results use the existing execution status, console output, and cancellation
+endpoints. Bun captures up to 1 MiB each on stdout and stderr for a run.
+
+Bun mode runs stateless scripts. Use the V8 runtime for snapshots, policy-granted
+guest capabilities, preloaded WASM or MCP tools, and HTTP functions. A
+server-side `run_js` file read can still supply the source when enabled.
+
 ## Verify
 
 ```bash

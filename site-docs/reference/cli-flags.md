@@ -112,6 +112,14 @@ Load configuration from a single TOML or JSON file (format chosen by extension).
 
 Print the OpenAPI JSON specification to stdout and exit. Use this to regenerate openapi.json: `./server --print-openapi > openapi.json`
 
+### `--runtime`
+
+JavaScript and TypeScript execution runtime. `v8` uses the embedded V8 isolate. `bun` uses JavaScriptCore in a fresh Docker container per run and requires the Bun image to be pulled locally
+
+- Environment: `MCP_V8_RUNTIME`
+- Default: `v8`
+- Value: `RUNTIME`
+
 ### `--jwks-url`
 
 JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route and CORS preflight (OPTIONS) are exempt
@@ -175,7 +183,7 @@ Host/address the HTTP and SSE transports bind to. Defaults to all IPv4 interface
 
 ### `--heap-memory-max`
 
-Maximum V8 heap memory per isolate in megabytes (default: 8)
+Requested memory limit per execution in MiB (default: 8). Applies to the V8 isolate heap or to the entire Bun container, with a runtime minimum
 
 - Environment: `MCP_V8_HEAP_MEMORY_MAX`
 - Default: `8`
@@ -191,7 +199,7 @@ Maximum execution timeout in seconds (default: 30, max: 300)
 
 ### `--max-concurrent-executions`
 
-Maximum concurrent V8 executions (default: CPU core count)
+Maximum concurrent executions (default: CPU core count)
 
 - Environment: `MCP_V8_MAX_CONCURRENT_EXECUTIONS`
 - Value: `MAX_CONCURRENT_EXECUTIONS`

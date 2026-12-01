@@ -138,7 +138,7 @@
   heap_memory_max = lib.mkOption {
     type = lib.types.nullOr lib.types.ints.unsigned;
     default = null;
-    description = "Maximum V8 heap memory per isolate in megabytes (default: 8). Config-file key for the `--heap-memory-max` flag. Environment variable: `MCP_V8_HEAP_MEMORY_MAX`. Server default: `8`.";
+    description = "Requested memory limit per execution in MiB (default: 8). Applies to the V8 isolate heap or to the entire Bun container, with a runtime minimum. Config-file key for the `--heap-memory-max` flag. Environment variable: `MCP_V8_HEAP_MEMORY_MAX`. Server default: `8`.";
   };
   heap_store = lib.mkOption {
     type = lib.types.nullOr (lib.types.enum [ "none" "dir" "s3" ]);
@@ -178,7 +178,7 @@
   max_concurrent_executions = lib.mkOption {
     type = lib.types.nullOr lib.types.ints.unsigned;
     default = null;
-    description = "Maximum concurrent V8 executions (default: CPU core count). Config-file key for the `--max-concurrent-executions` flag. Environment variable: `MCP_V8_MAX_CONCURRENT_EXECUTIONS`.";
+    description = "Maximum concurrent executions (default: CPU core count). Config-file key for the `--max-concurrent-executions` flag. Environment variable: `MCP_V8_MAX_CONCURRENT_EXECUTIONS`.";
   };
   mcp_config = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
@@ -234,6 +234,11 @@
     type = lib.types.nullOr lib.types.str;
     default = null;
     description = "Override the description advertised for the `run_js` tool in `tools/list`. The value is used verbatim as inline text, unless it begins with `@`, in which case the remainder is treated as a path to a file whose contents are used (use `@@` for a literal leading `@`). Examples: --run-js-description \"Execute JS\" --run-js-description @./run_js.md. Config-file key for the `--run-js-description` flag. Environment variable: `MCP_V8_RUN_JS_DESCRIPTION`.";
+  };
+  runtime = lib.mkOption {
+    type = lib.types.nullOr (lib.types.enum [ "v8" "bun" ]);
+    default = null;
+    description = "JavaScript and TypeScript execution runtime. `v8` uses the embedded V8 isolate. `bun` uses JavaScriptCore in a fresh Docker container per run and requires the Bun image to be pulled locally. Config-file key for the `--runtime` flag. Environment variable: `MCP_V8_RUNTIME`. Server default: `v8`.";
   };
   s3_bucket = lib.mkOption {
     type = lib.types.nullOr lib.types.str;

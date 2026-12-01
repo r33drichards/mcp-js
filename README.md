@@ -10,7 +10,8 @@
 
 **mcp-v8** is a [Model Context Protocol](https://modelcontextprotocol.io) server,
 written in Rust, that lets an AI agent **run JavaScript and TypeScript in a
-sandboxed V8 isolate**. Instead of wiring up dozens of narrow tools, you give the
+sandboxed V8 isolate** by default. It can also run stateless scripts in Bun.
+Instead of wiring up dozens of narrow tools, you give the
 agent one tool — `run_js` — and it writes code: looping, branching, transforming
 data, and calling other tools, often with far fewer tokens than equivalent
 tool-call chains.
@@ -100,6 +101,22 @@ via an optional `file` parameter — off by default, enabled with
 
 See the [Quick Start tutorials](https://r33drichards.github.io/mcp-js/) and the
 [transports guide](https://r33drichards.github.io/mcp-js/concepts/transports/) for more.
+
+### Run with Bun
+
+Select Bun to execute JavaScript and TypeScript with JavaScriptCore. The server
+uses V8 by default. Bun requires Docker with Linux containers and the image
+available locally.
+
+```bash
+docker pull oven/bun:1.4.4-alpine
+mcp-v8 --runtime bun --http-port 8080
+```
+
+Bun supports stateless MCP `run_js` and REST `/api/exec`. Each run starts a
+fresh container with no network or host filesystem mounts. V8 supports
+heap and filesystem snapshots, policy-granted guest capabilities, and HTTP
+functions. [Bun setup and limits](./site-docs/install/overview.md#bun-runtime)
 
 ### Configure with a single file
 

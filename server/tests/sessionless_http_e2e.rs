@@ -25,32 +25,48 @@ const PROTOCOL_VERSION: &str = "2026-07-28";
 struct HttpServer {
     child: Option<tokio::process::Child>,
     base_url: String,
+    _data_dir: tempfile::TempDir,
 }
 
 impl HttpServer {
     async fn start() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with_args(&[]).await
+    }
+
+    async fn start_with_args(args: &[&str]) -> Result<Self, Box<dyn std::error::Error>> {
         let port = find_available_port();
-        let child = Command::new(env!("CARGO_BIN_EXE_server"))
-            .args(["--http-port", &port.to_string()])
+        let data_dir = tempfile::tempdir()?;
+        let stderr_path = data_dir.path().join("server.stderr");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_server"))
+            .args(["--http-port", &port.to_string(), "--bind-host", "127.0.0.1"])
+            .arg("--session-db-path")
+            .arg(data_dir.path().join("sessions"))
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&stderr_path)?)
+            .kill_on_drop(true)
             .spawn()?;
 
         let base_url = format!("http://127.0.0.1:{}", port);
         let client = Client::new();
         let health = format!("{}/api/executions", base_url);
         for _ in 0..150 {
+            if let Some(status) = child.try_wait()? {
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                return Err(format!("server exited before becoming ready ({status}): {stderr}").into());
+            }
             if client
                 .get(&health)
                 .timeout(Duration::from_millis(100))
                 .send()
                 .await
-                .is_ok()
+                .is_ok_and(|response| response.status().is_success())
             {
                 return Ok(Self {
                     child: Some(child),
                     base_url,
+                    _data_dir: data_dir,
                 });
             }
             sleep(Duration::from_millis(100)).await;
@@ -157,6 +173,91 @@ async fn sessionless_rpc(
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires Docker with oven/bun:1.4.4-alpine already pulled"]
+async fn bun_runtime_serves_mcp_and_rest_executions() {
+    let mut server = HttpServer::start_with_args(&["--runtime", "bun", "--heap-memory-max", "64"])
+        .await
+        .expect("Bun server start");
+    let c = client();
+
+    let reply = sessionless_rpc(
+        &c,
+        &server.mcp_url(),
+        "tools/call",
+        "run_js",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "run_js",
+                "arguments": { "code": "const answer: number = await Promise.resolve(42); console.log('mcp', Bun.version, answer);" },
+                "_meta": request_meta(false)
+            }
+        }),
+    )
+    .await;
+    assert!(reply["error"].is_null(), "{reply}");
+    let result: Value = serde_json::from_str(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing MCP tool result: {reply}")),
+    )
+    .unwrap();
+    assert_eq!(result["output"], "mcp 1.4.4 42", "{result}");
+    assert!(result["error"].is_null(), "{result}");
+
+    let response = c
+        .post(format!("{}/api/exec", server.base_url))
+        .json(&json!({
+            "code": "const answer: number = await Promise.resolve(42); console.log('rest', Bun.version, answer);"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED, "{body}");
+    let id = body["execution_id"].as_str().expect("REST execution ID");
+    let execution_url = format!("{}/api/executions/{id}", server.base_url);
+    let final_info = tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let info: Value = c
+                .get(&execution_url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if info["status"] != "running" {
+                break info;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("REST Bun execution must terminate");
+    assert_eq!(final_info["status"], "completed", "{final_info}");
+    assert!(final_info["heap"].is_null(), "{final_info}");
+
+    let page: Value = c
+        .get(format!("{execution_url}/output"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["data"], "rest 1.4.4 42", "{page}");
+    server.stop().await;
+}
 
 /// A single session-less POST (no initialize, no session id) negotiates
 /// per-request and returns the tool result synchronously.

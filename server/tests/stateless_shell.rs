@@ -1,5 +1,8 @@
-/// Tests for stateless shell mode — verifies that `StatelessMcpService::run_js`
-/// executes code and returns console output directly (no execution IDs exposed).
+//! Tests for stateless shell mode. The dispatcher executes code and returns
+//! console output directly without exposing execution IDs.
+//!
+//! With the Bun image available on a Docker host that enforces cgroup limits:
+//! `MCP_V8_RUNTIME=bun cargo test --locked -p server --test stateless_shell -- --include-ignored --test-threads=1`
 
 use std::sync::{Arc, Once};
 use server::engine::{initialize_v8, Engine};
@@ -8,23 +11,34 @@ use server::engine::run_js_file::RunJsFilePolicy;
 
 static INIT: Once = Once::new();
 
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
-
 fn rand_id() -> u64 {
     use std::time::SystemTime;
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() as u64
 }
 
 /// Create a stateless engine with an execution registry for async tests.
-fn create_test_engine() -> Engine {
+fn create_test_engine_base() -> Engine {
     let tmp = std::env::temp_dir().join(format!("mcp-stateless-shell-test-{}-{}", std::process::id(), rand_id()));
     let registry = ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
     Engine::new_stateless(8 * 1024 * 1024, 30, 4)
         .with_execution_registry(Arc::new(registry))
+}
+
+fn create_bun_test_engine() -> Engine {
+    create_test_engine_base().with_bun_runtime()
+}
+
+/// Select the runtime for the shared stateless shell tests in this binary.
+fn create_test_engine() -> Engine {
+    match std::env::var("MCP_V8_RUNTIME").as_deref() {
+        Ok("bun") => create_bun_test_engine(),
+        Ok("v8") | Err(std::env::VarError::NotPresent) => {
+            INIT.call_once(initialize_v8);
+            create_test_engine_base()
+        }
+        Ok(runtime) => panic!("Unsupported MCP_V8_RUNTIME: {runtime}"),
+        Err(error) => panic!("Could not read MCP_V8_RUNTIME: {error}"),
+    }
 }
 
 /// Like `create_test_engine`, but with `run_js` file-path reads allowed for
@@ -55,8 +69,81 @@ fn parse_response(resp: serde_json::Value) -> serde_json::Value {
 }
 
 #[tokio::test]
+#[ignore = "requires Docker with oven/bun:1.4.4-alpine already pulled"]
+async fn bun_runtime_runs_typescript_in_a_stateless_container() {
+    let engine = Engine::from_engine(create_bun_test_engine());
+    let host_dir = tempfile::tempdir().unwrap();
+    let host_file = host_dir.path().join("host.txt");
+    std::fs::write(&host_file, "host-side file").unwrap();
+    let host_path = serde_json::to_string(&host_file).unwrap();
+    let code = format!(
+        r#"
+            const answer: number = await Promise.resolve(42);
+            const hostFileVisible = await Bun.file({host_path}).exists();
+            const imageWritable = await Bun.write("/mcp-v8-test.txt", "x")
+                .then(() => true, () => false);
+            console.log(Bun.version, answer, hostFileVisible, imageWritable);
+            console.error("stderr captured");
+        "#
+    );
+    let result = run_js(&engine, Some(code), None, None, None).await;
+    assert!(result["error"].is_null(), "{result}");
+    let output = result["output"].as_str().unwrap();
+    assert!(output.contains("1.4.4 42 false false"), "{output}");
+    assert!(output.contains("stderr captured"), "{output}");
+}
+
+#[tokio::test]
+#[ignore = "requires Docker with oven/bun:1.4.4-alpine already pulled"]
+async fn bun_runtime_enforces_deadlines_and_cancellation() {
+    use std::time::Duration;
+
+    let engine = Engine::from_engine(create_bun_test_engine());
+    let timed_out = engine
+        .run_js("while (true) {}")
+        .execution_timeout_secs(2)
+        .execute()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let info = engine.get_execution(timed_out.clone()).unwrap();
+            if info.status != "running" {
+                assert_eq!(info.status, "timed_out", "{:?}", info.error);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Bun deadline must end the run");
+
+    let code = format!(
+        "console.log('ready ' + 'x'.repeat({})); await Bun.sleep(60_000);",
+        server::engine::console::BLOB_PAGE_SIZE
+    );
+    let cancelled = engine.run_js(code).execute().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let page = engine
+                .get_execution_output(cancelled.clone(), None, None, Some(0), Some(12))
+                .unwrap();
+            if page.data.starts_with("ready ") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Bun must stream output while the run is active");
+    assert_eq!(engine.get_execution(cancelled.clone()).unwrap().status, "running");
+    engine.cancel_execution(cancelled.clone()).unwrap();
+    assert_eq!(engine.get_execution(cancelled).unwrap().status, "cancelled");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_stateless_shell_console_log() {
-    ensure_v8();
     let engine = Engine::from_engine(create_test_engine());
     let resp = run_js(&engine,Some("console.log('hello world')".to_string()), None, None, None).await;
     let value = parse_response(resp);
@@ -68,7 +155,6 @@ async fn test_stateless_shell_console_log() {
 
 #[tokio::test]
 async fn test_stateless_shell_multiple_console_logs() {
-    ensure_v8();
     let engine = Engine::from_engine(create_test_engine());
     let code = r#"
         console.log("line 1");
@@ -87,7 +173,6 @@ async fn test_stateless_shell_multiple_console_logs() {
 
 #[tokio::test]
 async fn test_stateless_shell_error_handling() {
-    ensure_v8();
     let engine = Engine::from_engine(create_test_engine());
     let resp = run_js(&engine,Some("throw new Error('boom')".to_string()), None, None, None).await;
     let value = parse_response(resp);
@@ -99,7 +184,6 @@ async fn test_stateless_shell_error_handling() {
 
 #[tokio::test]
 async fn test_stateless_shell_no_execution_id_exposed() {
-    ensure_v8();
     let engine = Engine::from_engine(create_test_engine());
     let resp = run_js(&engine,Some("console.log('test')".to_string()), None, None, None).await;
     let value = parse_response(resp);
@@ -109,7 +193,6 @@ async fn test_stateless_shell_no_execution_id_exposed() {
 
 #[tokio::test]
 async fn test_stateless_shell_computation_with_output() {
-    ensure_v8();
     let engine = Engine::from_engine(create_test_engine());
     let code = r#"
         const sum = [1, 2, 3, 4, 5].reduce((a, b) => a + b, 0);
@@ -125,7 +208,6 @@ async fn test_stateless_shell_computation_with_output() {
 
 #[tokio::test]
 async fn test_stateless_shell_top_level_await() {
-    ensure_v8();
     let engine = Engine::from_engine(create_test_engine());
     let code = r#"
         const result = await Promise.resolve(42);
@@ -142,7 +224,6 @@ async fn test_stateless_shell_top_level_await() {
 
 #[tokio::test]
 async fn test_stateless_shell_top_level_await_async_chain() {
-    ensure_v8();
     let engine = Engine::from_engine(create_test_engine());
     let code = r#"
         const a = await Promise.resolve(10);
@@ -162,7 +243,6 @@ async fn test_stateless_shell_top_level_await_async_chain() {
 
 #[tokio::test]
 async fn test_run_js_file_allow_all_reads_and_runs() {
-    ensure_v8();
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("script.js");
     std::fs::write(&script, "console.log('from a file', 6 * 7);").unwrap();
@@ -180,7 +260,6 @@ async fn test_run_js_file_allow_all_reads_and_runs() {
 
 #[tokio::test]
 async fn test_run_js_file_disabled_by_default_errors() {
-    ensure_v8();
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("script.js");
     std::fs::write(&script, "console.log('nope');").unwrap();
@@ -197,7 +276,6 @@ async fn test_run_js_file_disabled_by_default_errors() {
 
 #[tokio::test]
 async fn test_run_js_file_and_code_conflict_errors() {
-    ensure_v8();
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("script.js");
     std::fs::write(&script, "console.log('file');").unwrap();
