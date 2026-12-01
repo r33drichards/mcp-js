@@ -5,7 +5,7 @@ import "./engine-dispose.js";
 export async function withArtifactScope<T>(
   heapMemoryMaxMb: bigint,
   executionTimeoutSecs: bigint,
-  run: (engine: Engine) => T | Promise<T>,
+  run: (engine: ReturnType<typeof Engine.createArtifactScope>) => T | Promise<T>,
 ): Promise<T> {
   const engine = Engine.createArtifactScope(heapMemoryMaxMb, executionTimeoutSecs);
   try {
