@@ -62,7 +62,7 @@ test("Node executes JavaScript through the native UniFFI engine", async () => {
 test("embedded artifact scopes round-trip PNG bytes and isolate answers", async () => {
   const { createToolRuntime, withArtifactScope } = await import("../generated/index");
   const png = Uint8Array.from(Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j4YQAAAAASUVORK5CYII=",
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
     "base64",
   ));
   const retained = await withArtifactScope(64n, 5n, async (engine) => {
