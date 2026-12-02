@@ -59,13 +59,20 @@ test("Node executes JavaScript through the native UniFFI engine", async () => {
   }
 });
 
-test("embedded artifact scopes round-trip PNG bytes and isolate answers", async () => {
-  const { createToolRuntime, withArtifactScope } = await import("../generated/index");
+test("builder-configured memory artifacts round-trip PNG bytes and isolate engines", async () => {
+  const {
+    ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, createToolRuntime,
+  } = await import("../generated/index");
+  const config = new EngineConfigBuilder()
+    .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+    .artifactStore(ArtifactStoreBackend.Memory)
+    .build();
   const png = Uint8Array.from(Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
     "base64",
   ));
-  const retained = await withArtifactScope(64n, 5n, async (engine) => {
+  const engine = Engine.create(config);
+  try {
     const runtime = createToolRuntime(engine, {
       server: "test",
       stubs: false,
@@ -87,6 +94,9 @@ test("embedded artifact scopes round-trip PNG bytes and isolate answers", async 
     `);
     assert.equal(result.status, "completed");
     assert.equal(result.output.trim(), "host-image");
+    const next = await runtime.runJs(`console.log(artifact.get("host-image").bytes.length);`);
+    assert.equal(next.status, "completed");
+    assert.equal(next.output.trim(), String(png.byteLength));
     for (const key of ["host-image", "guest-image"]) {
       const { metadata, bytes } = await engine.readArtifact(key);
       assert.equal(metadata.key, key);
@@ -94,26 +104,20 @@ test("embedded artifact scopes round-trip PNG bytes and isolate answers", async 
       assert.equal(metadata.sizeBytes, BigInt(png.byteLength));
       assert.deepEqual(new Uint8Array(bytes), png);
     }
-    await withArtifactScope(64n, 5n, async (other) => {
+    const other = Engine.create(config);
+    try {
       await assert.rejects(async () => other.readArtifact("host-image"), /not found/);
       await other.writeArtifact("host-image", "image/png", Uint8Array.of(1).buffer);
       assert.deepEqual(new Uint8Array((await engine.readArtifact("host-image")).bytes), png);
-    });
+    } finally {
+      other.dispose();
+    }
     await assert.rejects(
       async () => engine.writeArtifact("large", "application/octet-stream", new ArrayBuffer(16 * 1024 * 1024 + 1)),
       /exceeds/,
     );
-    return engine;
-  });
-  await assert.rejects(async () => retained.readArtifact("host-image"));
-
-  const failure = new Error("answer failed");
-  let readAfterFailure: (() => unknown) | undefined;
-  await assert.rejects(withArtifactScope(64n, 5n, async (engine) => {
-    await engine.writeArtifact("host-image", "image/png", png.buffer);
-    readAfterFailure = () => engine.readArtifact("host-image");
-    throw failure;
-  }), (error) => error === failure);
-  assert.ok(readAfterFailure);
-  await assert.rejects(async () => readAfterFailure());
+  } finally {
+    engine.dispose();
+  }
+  await assert.rejects(async () => engine.readArtifact("host-image"));
 });

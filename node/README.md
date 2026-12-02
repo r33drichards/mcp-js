@@ -198,18 +198,28 @@ const config = new EngineConfigBuilder()
 const engine = Engine.create(config);
 ```
 
-## Request-scoped artifacts
+## Binary artifacts
 
-Use one `withArtifactScope` per answer when host tools need to hand images or
-other binary data back to the caller. The guest receives a key, not base64; the
-host reads the original bytes with `readArtifact`. Guest code can also write to
-the same store with `artifact(key, mime, bytes)`.
+The embedded engine can store images or other binary data without passing them
+through JSON. Host tools can return just a key; the host reads the original bytes
+with `readArtifact`. Guest code can also write to the same store with
+`artifact(key, mime, bytes)`.
+
+Configure the backend on the normal engine builder. If `artifactStore` is unset,
+the engine uses its existing runtime blob backend.
 
 ```ts
-import { createToolRuntime, withArtifactScope } from "@wholelottahoopla/mcp-js-node";
+import {
+  ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, createToolRuntime,
+} from "@wholelottahoopla/mcp-js-node";
 
 async function imageForModel(png: ArrayBuffer) {
-  return withArtifactScope(64n, 30n, async (engine) => {
+  const config = new EngineConfigBuilder()
+    .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(30n).build())
+    .artifactStore(ArtifactStoreBackend.Memory)
+    .build();
+  const engine = Engine.create(config);
+  try {
     const runtime = createToolRuntime(engine, {
       server: "images",
       stubs: false,
@@ -234,18 +244,20 @@ async function imageForModel(png: ArrayBuffer) {
       type: "image_url",
       image_url: { url: `data:${metadata.mimeType};base64,${Buffer.from(bytes).toString("base64")}` },
     };
-  });
+  } finally {
+    engine.dispose();
+  }
 }
 ```
 
-Each scope has a separate engine and key space. Execution payloads, including
-artifact bytes, use the in-memory blob backend; registry metadata uses a
-temporary directory. The helper disposes the native engine even if the callback
-throws. Await all work that uses the engine inside the callback. Bytes you've
-already read remain yours. The existing 16 MiB limit is per artifact, not a
-total memory budget, so applications should also bound image count and concurrent
-answers. Existing constructors and JSON tool responses are unchanged; this API
-does not automatically attach artifacts to `run_js` results.
+The memory backend holds artifact bytes in memory and uses temporary artifact
+metadata. It does not change the backing store for console output, heap
+snapshots, or filesystem snapshots. Keys live as long as the engine. Reuse an
+engine across calls when you want to share keys; create separate engines when
+you need independent key spaces. No separate scope API is needed. Bytes already
+read remain yours after disposal. The 16 MiB limit is per artifact, not a total
+memory budget. This API does not automatically attach artifacts to `run_js`
+results.
 
 ## Configuring an engine
 

@@ -17,11 +17,10 @@ cd "$root"
 
 cp "$library" "$root/node/generated/libserver.so"
 
-cp "$root/node/src/artifact-scope.ts" "$root/node/src/engine-dispose.ts" "$root/node/src/tool-runtime.ts" "$root/node/generated/"
+cp "$root/node/src/engine-dispose.ts" "$root/node/src/tool-runtime.ts" "$root/node/generated/"
 cat >> "$root/node/generated/index.ts" <<'TS'
 
 import "./engine-dispose.js";
-export { withArtifactScope } from "./artifact-scope.js";
 export { createToolRuntime } from "./tool-runtime.js";
 export type { HostTool, ToolRuntimeConfig, ToolRuntimeResult } from "./tool-runtime.js";
 TS

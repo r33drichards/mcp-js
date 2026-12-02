@@ -81,6 +81,14 @@ pub struct WasmModuleFile {
     pub description: Option<String>,
 }
 
+/// Storage backend for keyed artifacts, independent of other runtime blobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ArtifactStoreBackend {
+    /// Store artifact bytes in memory for the lifetime of the engine.
+    /// Its metadata is temporary, even when the engine has a data directory.
+    Memory,
+}
+
 /// Everything `Engine::create` needs.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, UniffiBuilder)]
 #[uniffi_builder(RuntimeError)]
@@ -104,4 +112,6 @@ pub struct EngineConfig {
     pub fs_labels_db: Option<String>,
     /// WebAssembly modules to pre-load. Incompatible with `heap_store`.
     pub wasm_modules: Option<Vec<WasmModuleFile>>,
+    /// Artifact storage override. Unset inherits the runtime blob backend.
+    pub artifact_store: Option<ArtifactStoreBackend>,
 }

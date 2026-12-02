@@ -6,12 +6,14 @@
 //! Everything here is re-exported from `crate::engine`.
 
 use super::*;
-use super::ffi_config::{BlobStore, EngineConfig, ExecutionLimits, FilesystemAccess, StoreBackend};
+use super::ffi_config::{
+    ArtifactStoreBackend, BlobStore, EngineConfig, ExecutionLimits, FilesystemAccess, StoreBackend,
+};
 use super::fs_mount::SessionMount;
 use super::session_log::SessionLogEntry;
 use crate::bootstrap::{
     CapabilityBootstrapConfig, FeatureBootstrapConfig, PolicyBootstrapConfig, RuntimeBootstrap,
-    StorageBootstrapConfig, build_storage_engine_with_payloads,
+    StorageBootstrapConfig, build_storage_engine_with_artifact_blobs,
 };
 use crate::cli::StoreKind;
 use uniffi_builder_derive::UniffiBuilder;
@@ -289,6 +291,7 @@ impl Engine {
                 max_concurrent_executions: None,
             },
             data_dir: None,
+            artifact_store: None,
             filesystem: Some(FilesystemAccess {
                 policies_json: filesystem_policy_json,
                 passthrough: None,
@@ -440,59 +443,35 @@ impl Engine {
         heap_memory_max_mb: u64,
         execution_timeout_secs: u64,
     ) -> Result<Arc<Self>, RuntimeError> {
-        Self::create_stateless_with_payloads(heap_memory_max_mb, execution_timeout_secs, false)
-    }
-
-    /// A dedicated stateless engine with in-memory execution payloads. Use a
-    /// separate handle per request and close and destroy it at request end.
-    #[uniffi::constructor]
-    pub fn create_artifact_scope(
-        heap_memory_max_mb: u64,
-        execution_timeout_secs: u64,
-    ) -> Result<Arc<Self>, RuntimeError> {
-        Self::create_stateless_with_payloads(heap_memory_max_mb, execution_timeout_secs, true)
-    }
-
-    /// Construct an engine from a builder-assembled [`EngineConfig`]. Each axis
-    /// is independent: limits, hook-gated filesystem access, heap persistence,
-    /// and filesystem snapshots. Storage lives under `data_dir`, or under a
-    /// temporary directory removed with the engine. The engine owns a Tokio
-    /// runtime, so synchronous foreign callers need no executor of their own.
-    #[uniffi::constructor]
-    pub fn create(config: EngineConfig) -> Result<Arc<Self>, RuntimeError> {
-        Self::create_with_payloads(config, false)
-    }
-}
-
-impl Engine {
-    fn create_stateless_with_payloads(
-        heap_memory_max_mb: u64,
-        execution_timeout_secs: u64,
-        in_memory_payloads: bool,
-    ) -> Result<Arc<Self>, RuntimeError> {
-        let config = EngineConfig {
+        Self::create(EngineConfig {
             limits: ExecutionLimits {
                 heap_memory_max_mb,
                 execution_timeout_secs,
                 max_concurrent_executions: None,
             },
             data_dir: None,
+            artifact_store: None,
             filesystem: None,
             mcp_tools_policies_json: None,
             heap_store: None,
             fs_snapshot_store: None,
             fs_labels_db: None,
             wasm_modules: None,
-        };
-        Self::create_with_payloads(config, in_memory_payloads)
+        })
     }
 
-    fn create_with_payloads(
-        config: EngineConfig,
-        in_memory_payloads: bool,
-    ) -> Result<Arc<Self>, RuntimeError> {
-        let local_payloads: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>> =
-            in_memory_payloads.then(|| Arc::new(heap_storage::MemoryHeapStorage::new()) as _);
+    /// Construct an engine from a builder-assembled [`EngineConfig`].
+    /// Persistent storage lives under `data_dir`, or under a temporary directory
+    /// when unset. The engine owns a Tokio runtime for foreign callers.
+    #[uniffi::constructor]
+    pub fn create(config: EngineConfig) -> Result<Arc<Self>, RuntimeError> {
+        let artifact_blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>> =
+            match config.artifact_store {
+                None => None,
+                Some(ArtifactStoreBackend::Memory) => {
+                    Some(Arc::new(heap_storage::MemoryHeapStorage::new()))
+                }
+            };
         let limits = config.limits;
         if !(16..=4096).contains(&limits.heap_memory_max_mb)
             || !(1..=300).contains(&limits.execution_timeout_secs)
@@ -635,10 +614,10 @@ impl Engine {
             let bootstrap = std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
-                        runtime.block_on(build_storage_engine_with_payloads(
+                        runtime.block_on(build_storage_engine_with_artifact_blobs(
                             storage,
                             None,
-                            local_payloads,
+                            artifact_blobs,
                         ))
                     })
                     .join()
@@ -705,10 +684,7 @@ impl Engine {
             ._ephemeral_data_dir = ephemeral.map(Arc::new);
         Ok(engine)
     }
-}
 
-#[uniffi::export]
-impl Engine {
     /// Synchronous counterpart of shutdown for Python callers.
     pub fn close(&self) -> Result<RuntimeShutdownResult, RuntimeError> {
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -1981,6 +1957,45 @@ mod tests {
             .data
             .trim()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn in_memory_artifacts_do_not_use_persistent_engine_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = EngineConfigBuilder::new()
+            .limits(
+                ExecutionLimitsBuilder::new()
+                    .heap_memory_max_mb(64)
+                    .execution_timeout_secs(5)
+                    .build()
+                    .unwrap(),
+            )
+            .data_dir(dir.path().to_string_lossy().to_string())
+            .artifact_store(ArtifactStoreBackend::Memory)
+            .build()
+            .unwrap();
+
+        let engine = Engine::create(config.clone()).unwrap();
+        engine
+            .write_artifact("image".into(), "image/png".into(), vec![1, 2, 3])
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.read_artifact("image".into()).await.unwrap().bytes,
+            vec![1, 2, 3]
+        );
+        engine.shutdown().await;
+        drop(engine);
+
+        // Reopen the same persistent engine data without a memory override.
+        // Neither the artifact metadata nor its bytes may be visible there.
+        let reopened = Engine::create(EngineConfig {
+            artifact_store: None,
+            ..config
+        })
+        .unwrap();
+        assert!(reopened.list_artifacts().unwrap().is_empty());
+        reopened.shutdown().await;
     }
 
     #[test]

@@ -96,6 +96,7 @@ pub struct ExecutionRegistry {
     db: Option<sled::Db>,
     remote: Option<RuntimeStore>,
     payloads: Option<RuntimeStore>,
+    artifact_payloads: Option<RuntimeStore>,
     persistence_errors: Arc<DashMap<String, String>>,
 }
 
@@ -113,6 +114,7 @@ impl ExecutionRegistry {
             db: Some(db),
             remote: None,
             payloads: Some(payloads),
+            artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
         })
     }
@@ -128,6 +130,7 @@ impl ExecutionRegistry {
             db: Some(db),
             remote: None,
             payloads: None,
+            artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
         })
     }
@@ -146,6 +149,7 @@ impl ExecutionRegistry {
             db: None,
             remote: Some(RuntimeStore::new(store)?),
             payloads: None,
+            artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
         })
     }
@@ -156,6 +160,7 @@ impl ExecutionRegistry {
             db: None,
             remote: Some(remote),
             payloads: None,
+            artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
         }
     }
@@ -191,6 +196,23 @@ impl ExecutionRegistry {
                 blobs,
             ))
         })?);
+        Ok(self)
+    }
+
+    /// Override the blob backend for artifacts without moving console payloads.
+    pub(crate) fn with_local_artifact_blobs(
+        mut self,
+        blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
+    ) -> Result<Self, String> {
+        if let Some(blobs) = blobs {
+            let db = sled::Config::new()
+                .temporary(true)
+                .open()
+                .map_err(|e| format!("Failed to open temporary artifact metadata: {e}"))?;
+            self.artifact_payloads = Some(
+                RuntimeStore::new(Arc::new(mcp_metadata_store::SledStore(db)))?.with_blobs(blobs),
+            );
+        }
         Ok(self)
     }
 
@@ -256,8 +278,11 @@ impl ExecutionRegistry {
             .map_err(|e| format!("Failed to open artifact uploads tree: {}", e))
     }
 
-    /// Open the shared keyed artifact tree (`"artifacts"`) in the execution db.
+    /// Open the keyed artifact tree, using the artifact override if configured.
     pub fn artifacts_tree(&self) -> Result<RuntimeTree, String> {
+        if let Some(store) = &self.artifact_payloads {
+            return Ok(store.tree("artifacts"));
+        }
         self.tree("artifacts")
             .map_err(|e| format!("Failed to open artifacts tree: {}", e))
     }
