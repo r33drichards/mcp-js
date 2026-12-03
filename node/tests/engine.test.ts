@@ -93,9 +93,11 @@ test("builder-configured memory artifacts round-trip PNG bytes and isolate engin
       artifact("guest-image", "image/png", new Uint8Array(${JSON.stringify([...png])}));
     `);
     assert.equal(result.status, "completed");
+    assert.ok(typeof result.output === "string", "completed run must return stdout");
     assert.equal(result.output.trim(), "host-image");
     const next = await runtime.runJs(`console.log(artifact.get("host-image").bytes.length);`);
     assert.equal(next.status, "completed");
+    assert.ok(typeof next.output === "string", "completed run must return stdout");
     assert.equal(next.output.trim(), String(png.byteLength));
     for (const key of ["host-image", "guest-image"]) {
       const { metadata, bytes } = await engine.readArtifact(key);
