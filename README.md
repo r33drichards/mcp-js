@@ -40,6 +40,9 @@ explanations, and complete reference for the [CLI flags](https://r33drichards.gi
 [HTTP API](https://r33drichards.github.io/mcp-js/reference/http-api/), and
 [MCP tools](https://r33drichards.github.io/mcp-js/reference/mcp-tools/).
 
+To start with Docker, run a Linux command and recover a saved machine after
+replacing its container. [Run unkernel locally with Docker Compose](./site-docs/tutorials/unkernel-docker-compose.md)
+
 ## Community
 
 Join the [mcp-js Discord community](https://discord.gg/BqjerAUDzC) for questions,

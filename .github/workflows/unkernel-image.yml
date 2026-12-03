@@ -1,0 +1,125 @@
+name: Unkernel Docker image
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - examples/unkernel/**
+      - .github/workflows/unkernel-image.yml
+  push:
+    branches: [main]
+    paths:
+      - examples/unkernel/**
+      - .github/workflows/unkernel-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: wholelottahoopla/mcp-js
+  IMAGE_TAG: unkernel-0.23.2
+
+jobs:
+  smoke:
+    name: Build and run on Linux ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v5
+        with:
+          context: examples/unkernel
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=unkernel-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=unkernel-${{ matrix.arch }}
+
+      - name: Boot Linux and restore the saved guest
+        working-directory: examples/unkernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose up -d --wait --wait-timeout 120 --pull never
+          docker compose exec -T mcp run-js --example uname | grep -Fx 'Linux aarch64'
+          save=$(docker compose exec -T mcp run-js --example save)
+          fs_id=$(sed -n 's/^Filesystem ID: //p' <<< "$save")
+          boot_id=$(sed -n 's/^Saved boot //p' <<< "$save")
+          [[ $fs_id =~ ^[a-f0-9]{64}$ && -n $boot_id ]]
+          docker compose down
+          docker compose up -d --wait --wait-timeout 120 --pull never
+          restored=$(docker compose exec -T mcp run-js --example restore "$fs_id")
+          grep -Fx "Restored boot $boot_id" <<< "$restored"
+          grep -Fx 'hello from unkernel' <<< "$restored"
+
+      - name: Show service logs on failure
+        if: failure()
+        working-directory: examples/unkernel
+        run: docker compose logs
+      - name: Stop the smoke-test service
+        if: always()
+        working-directory: examples/unkernel
+        run: docker compose down --volumes
+
+      - name: Prepare a ready-to-load archive
+        if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+        run: |
+          mkdir -p preview
+          docker save "$IMAGE:$IMAGE_TAG" | gzip -1 > preview/unkernel-image.tar.gz
+          cp examples/unkernel/compose.yaml preview/compose.yaml
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+        with:
+          name: unkernel-linux-${{ matrix.arch }}
+          path: preview/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: smoke
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency: unkernel-publish
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: wholelottahoopla
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Check for an existing commit tag
+        id: published
+        shell: bash
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:unkernel-$GITHUB_SHA" > /dev/null 2>inspect.err; then
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+          elif grep -Eiq 'manifest unknown|not found' inspect.err; then
+            echo 'exists=false' >> "$GITHUB_OUTPUT"
+          else
+            cat inspect.err >&2
+            exit 1
+          fi
+      - name: Publish both architectures
+        if: steps.published.outputs.exists == 'false'
+        uses: docker/build-push-action@v5
+        with:
+          context: examples/unkernel
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:unkernel-${{ github.sha }}
+            ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+          cache-from: |
+            type=gha,scope=unkernel-amd64
+            type=gha,scope=unkernel-arm64
