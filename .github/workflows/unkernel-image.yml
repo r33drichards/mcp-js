@@ -5,12 +5,16 @@ on:
     branches: [main]
     paths:
       - examples/unkernel/**
+      - site-docs/tutorials/unkernel-docker-compose.md
+      - scripts/check_unkernel_guide.py
       - .github/workflows/unkernel-image.yml
   push:
     branches: [main]
     tags: ['unkernel-preview-*']
     paths:
       - examples/unkernel/**
+      - site-docs/tutorials/unkernel-docker-compose.md
+      - scripts/check_unkernel_guide.py
       - .github/workflows/unkernel-image.yml
   workflow_dispatch:
 
@@ -40,8 +44,10 @@ jobs:
         with:
           node-version: 24
       - uses: docker/setup-buildx-action@v3
+        id: builder
       - uses: docker/build-push-action@v5
         with:
+          builder: ${{ steps.builder.outputs.name }}
           context: examples/unkernel
           platforms: linux/${{ matrix.arch }}
           load: true
@@ -105,6 +111,12 @@ jobs:
         if: always()
         working-directory: examples/unkernel
         run: docker compose down --volumes
+
+      - name: Run the standalone Docker tutorial from an empty directory
+        if: matrix.arch == 'amd64'
+        env:
+          BUILDX_BUILDER: ${{ steps.builder.outputs.name }}
+        run: python3 scripts/check_unkernel_guide.py
 
       - name: Prepare a ready-to-load archive
         run: |
