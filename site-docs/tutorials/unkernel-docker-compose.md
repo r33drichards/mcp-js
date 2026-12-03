@@ -3,7 +3,8 @@
 Write JavaScript on your computer and run it inside the mcp-js `run_js`
 tool. In this walkthrough you'll run `uname` in a Linux guest, save the
 running guest to a file, replace the Docker container, and read a note
-from the restored guest. The only software you need is Docker, a terminal,
+from the restored guest. You can then build your own image and run the same
+JavaScript on it. The hosted-image walkthrough needs Docker, a terminal,
 and a text editor.
 
 **Where does the JavaScript run?** One Docker container runs mcp-js and
@@ -355,6 +356,97 @@ Expect a positive byte count followed by a filesystem ID. Both paths refer
 to files in the mcp-js session. To restore from the copy, change the path in
 your `restore.js` to `/work/second.snap` and run it again.
 [Module policy reference](../how-to/module-imports.md) · [Filesystem policy reference](../how-to/filesystem.md)
+
+## 9. Build your own Docker image and run it with Compose
+
+You can package your own JavaScript in an image. This example adds a pre-run
+script to the hosted image. It keeps the bundled Linux kernel, SDK, policies
+and terminal client. Start in the same `unkernel-demo` folder as before.
+
+### Create a Dockerfile
+
+Create a small build directory and write a JavaScript file. Each tool call
+will see the value your script puts on `globalThis`.
+
+```bash
+mkdir -p my-unkernel
+cat > my-unkernel/before-call.js <<'JS'
+globalThis.projectName = "my Linux guest";
+JS
+```
+
+Now create `my-unkernel/Dockerfile`. `FROM` selects the parent image, `COPY`
+adds your file, and `ENV` tells mcp-js to run it before each call.
+
+```dockerfile
+ARG BASE_IMAGE=ghcr.io/r33drichards/mcp-js-unkernel:main-200ca608
+FROM ${BASE_IMAGE}
+COPY --chmod=0444 before-call.js /opt/unkernel/before-call.js
+ENV MCP_V8_PRE_RUN_SCRIPT=@/opt/unkernel/before-call.js
+```
+
+Build it in your terminal. Use the hosted preview as the parent while trying
+PR #364. The tag `my-unkernel:local` is the name you'll use to start your
+new image.
+
+```bash
+docker build --build-arg BASE_IMAGE=ghcr.io/r33drichards/mcp-js-unkernel:pr-364 \
+  --tag my-unkernel:local ./my-unkernel
+```
+
+Once the default parent tag is published, the build command can be shortened
+to `docker build --tag my-unkernel:local ./my-unkernel`.
+
+### Run your new image
+
+Select the tag you just built. The explicit `-f compose.yaml` uses the base
+Compose file so the optional pre-run override from step 7 cannot replace the
+value baked into your image. `--pull never` selects the image on this
+computer. Compose will reuse your `checkpoints` volume.
+
+```bash
+export UNKERNEL_IMAGE=my-unkernel:local
+docker compose -f compose.yaml up -d --force-recreate --wait --pull never
+printf '%s\n' 'console.log(globalThis.projectName, typeof unkernel.createKernel)' | docker compose -f compose.yaml exec -T mcp run-js
+docker compose -f compose.yaml exec -T mcp run-js < uname.js
+```
+
+The first tool call should print `my Linux guest function`. The second
+should print `Linux aarch64`. Edit `my-unkernel/before-call.js`, repeat the
+build command, and recreate the service to try your changes.
+
+### Build the full standalone image from the project Dockerfile
+
+To change the bundled server, SDK, or policies, start from the project's
+[standalone Dockerfile](https://github.com/r33drichards/mcp-js/blob/ff1a4231efc95463f566759a432725dfc6b8eed7/examples/unkernel/Dockerfile).
+This path also needs Git, internet access to download build inputs, and time
+and disk space to compile the Rust server. The build runs inside Docker.
+
+From `unkernel-demo`, download the source. The checkout commands below
+select this tutorial's revision while PR #364 is open:
+
+```bash
+git clone --depth 1 https://github.com/r33drichards/mcp-js.git mcp-js-source
+git -C mcp-js-source fetch --depth 1 origin refs/pull/364/head
+git -C mcp-js-source checkout --detach FETCH_HEAD
+```
+
+After the tutorial merges into `main`, the clone alone is sufficient. Build
+the image for your computer, select its tag, and execute your own JavaScript
+against the newly built server:
+
+```bash
+docker build --tag my-unkernel:source ./mcp-js-source/examples/unkernel
+export UNKERNEL_IMAGE=my-unkernel:source
+docker compose -f compose.yaml up -d --force-recreate --wait --pull never
+docker compose -f compose.yaml exec -T mcp run-js < uname.js
+```
+
+You should see `Linux aarch64` again. If you saved a checkpoint in step 4,
+run `docker compose -f compose.yaml exec -T mcp run-js < restore.js` to
+reopen it. To switch back to the hosted preview, export
+`UNKERNEL_IMAGE=ghcr.io/r33drichards/mcp-js-unkernel:pr-364` and run
+`docker compose -f compose.yaml up -d --force-recreate --wait`.
 
 ## Stop and start again
 
