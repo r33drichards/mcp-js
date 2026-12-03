@@ -106,8 +106,7 @@ safe test grouping/sharding separately for the remaining execution time.
 The public [mcp-js Cachix cache](https://app.cachix.org/cache/mcp-js)
 is separate from the GitHub dev-shell and Cargo caches above. CI uses it as a
 read-only Nix substituter alongside the upstream Nix cache. Local users can
-opt in with `cachix use mcp-js`. The standalone build-framework comparison
-does not use this cache, so it can still measure cold builds.
+opt in with `cachix use mcp-js`.
 
 The **Publish Nix binary cache** workflow seeds Linux x86-64 packages from
 `main` only. It publishes the vendor bundle and Crane dependency layers
