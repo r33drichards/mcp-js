@@ -28,7 +28,7 @@ COPY --chmod=644 recipes/*.js ./recipes/
 USER mcpuser
 ENV MCP_V8_ALLOWED_HOSTS=localhost,127.0.0.1
 HEALTHCHECK --interval=10s --timeout=4s --start-period=5s --retries=3 \
-  CMD node -e "Promise.all(['http://127.0.0.1:8000/unkernel.mjs','http://127.0.0.1:8080/api/executions?limit=1'].map(url => fetch(url,{method:'HEAD'}))).then(rs => process.exit(rs.every(r => r.ok) ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "Promise.all(['http://127.0.0.1:8000/unkernel.mjs','http://127.0.0.1:8080/api/version'].map(url => fetch(url,{method:'HEAD'}))).then(rs => process.exit(rs.every(r => r.ok) ? 0 : 1)).catch(() => process.exit(1))"
 
 ENTRYPOINT ["node", "/opt/unkernel/serve-sdk.mjs"]
 CMD ["--http-port=8080", "--wasm-module=linux=/opt/unkernel/unkernel.wasm", "--heap-memory-max=192", "--heap-store=none", "--fs-store=dir", "--session-db-path=/data/sessions", "--allow-external-modules", "--policies-json=/etc/unkernel/policies.json"]
