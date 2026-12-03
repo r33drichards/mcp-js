@@ -22,8 +22,8 @@ python3 scripts/ci/compare-nix-builds.py --implementation crane \
 ```
 
 Run in the configured Nix environment with enough disk for V8-linked artifacts.
-The CI workflow retains the phase logs and comparison JSON. Avoid publishing
-speedup percentages without comparable cold/warm measurements.
+The script writes phase logs and comparison JSON to the results directory.
+Avoid publishing speedup percentages without comparable cold/warm measurements.
 
 ## Exercise scheduler and consensus contracts
 
