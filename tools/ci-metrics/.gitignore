@@ -1,0 +1,10 @@
+/vendor/
+/*.webc
+/app/ci.db
+/app/*.tmp
+/app/static/*.tmp
+/app/static/chart.umd.min.js
+/app/static/chart-license.md
+/app/static/mcp-js-ci-job-attempts.csv
+/app/static/snapshot.json
+/app/static/workflow-metrics.json

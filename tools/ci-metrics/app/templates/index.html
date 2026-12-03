@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+
+{% block title %}mcp-js CI history{% endblock %}
+{% block extra_head %}
+{{ super() }}
+<link rel="stylesheet" href="/dashboard-assets/dashboard.css">
+<script defer src="/dashboard-assets/chart.umd.min.js"></script>
+<script defer src="/dashboard-assets/dashboard.js"></script>
+{% endblock %}
+
+{% block content %}
+<main class="ci-dashboard">
+  <header class="ci-header">
+    <div>
+      <h1>mcp-js CI history</h1>
+      <p id="ci-range">GitHub Actions job history</p>
+    </div>
+    <a class="ci-primary" download href="/dashboard-assets/mcp-js-ci-job-attempts.csv">Download CSV</a>
+  </header>
+
+  <nav class="ci-nav" aria-label="Explore CI history">
+    <a href="/workflow-metrics">Workflow metrics</a>
+    <a href="/ci/job_attempts">Job attempts</a>
+    <a href="/ci/job_stats">Stats by job</a>
+    <a href="/ci">SQL and tables</a>
+    <a href="https://github.com/r33drichards/mcp-js/actions">GitHub Actions</a>
+  </nav>
+
+  <dl class="ci-metrics" aria-label="Reporting period totals">
+    <div><dt>Job attempts</dt><dd id="ci-total">—</dd></div>
+    <div><dt>Median job duration</dt><dd id="ci-median">—</dd></div>
+    <div><dt>95th-percentile job duration</dt><dd id="ci-p95">—</dd></div>
+  </dl>
+
+  <section aria-label="Daily GitHub Actions trends">
+    <div class="ci-filters">
+      <label for="ci-workflow">Workflow
+        <select id="ci-workflow" disabled><option value="">All workflows</option></select>
+      </label>
+      <label for="ci-job">Job
+        <select id="ci-job" disabled><option value="">All jobs</option></select>
+      </label>
+      <a id="ci-daily-link" href="/ci/daily_totals">View daily data</a>
+    </div>
+    <p class="ci-status" id="ci-status" aria-live="polite">Loading daily trends…</p>
+    <div class="ci-charts">
+      <figure>
+        <h2>Job attempts per day</h2>
+        <div class="ci-plot"><canvas id="ci-count-chart" role="img" aria-label="Bar chart of job attempts by Pacific date"></canvas></div>
+      </figure>
+      <figure>
+        <h2>Job duration per day</h2>
+        <div class="ci-plot"><canvas id="ci-duration-chart" role="img" aria-label="Line chart of median and 95th-percentile job durations in minutes"></canvas></div>
+      </figure>
+    </div>
+  </section>
+</main>
+{% endblock %}
