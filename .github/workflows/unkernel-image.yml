@@ -8,6 +8,7 @@ on:
       - .github/workflows/unkernel-image.yml
   push:
     branches: [main]
+    tags: ['unkernel-preview-*']
     paths:
       - examples/unkernel/**
       - .github/workflows/unkernel-image.yml
@@ -19,6 +20,8 @@ permissions:
 env:
   IMAGE: wholelottahoopla/mcp-js
   IMAGE_TAG: unkernel-0.23.2
+  GHCR_IMAGE: ghcr.io/r33drichards/mcp-js-unkernel
+  GHCR_VERSION: 0.23.2
 
 jobs:
   smoke:
@@ -40,7 +43,7 @@ jobs:
           context: examples/unkernel
           platforms: linux/${{ matrix.arch }}
           load: true
-          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+          tags: ${{ env.GHCR_IMAGE }}:${{ env.GHCR_VERSION }}
           cache-from: type=gha,scope=unkernel-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=unkernel-${{ matrix.arch }}
 
@@ -71,13 +74,11 @@ jobs:
         run: docker compose down --volumes
 
       - name: Prepare a ready-to-load archive
-        if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
         run: |
           mkdir -p preview
-          docker save "$IMAGE:$IMAGE_TAG" | gzip -1 > preview/unkernel-image.tar.gz
+          docker save "$GHCR_IMAGE:$GHCR_VERSION" | gzip -1 > preview/unkernel-image.tar.gz
           cp examples/unkernel/compose.yaml examples/unkernel/commands/*.js preview/
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
         with:
           name: unkernel-linux-${{ matrix.arch }}
           path: preview/
@@ -123,3 +124,68 @@ jobs:
           cache-from: |
             type=gha,scope=unkernel-amd64
             type=gha,scope=unkernel-arm64
+
+  publish-ghcr:
+    name: Publish tested images to GHCR
+    needs: smoke
+    if: >-
+      github.repository == 'r33drichards/mcp-js' && github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/unkernel-preview-pr-')))
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency: unkernel-ghcr-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select publication tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_REF == refs/heads/main ]]; then
+            alias=$GHCR_VERSION
+          elif [[ $GITHUB_REF_NAME =~ ^unkernel-preview-(pr-[1-9][0-9]*(-[1-9][0-9]*)?)$ ]]; then
+            alias=${BASH_REMATCH[1]}
+          else
+            echo 'Expected unkernel-preview-pr-N or unkernel-preview-pr-N-M' >&2
+            exit 1
+          fi
+          echo "GHCR_ALIAS=$alias" >> "$GITHUB_ENV"
+          echo "GHCR_SHA_TAG=sha-$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: unkernel-linux-*
+          path: images
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the native smoke-test images and verify the index
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_image="$GHCR_IMAGE:$GHCR_VERSION"
+          refs=()
+          for arch in amd64 arm64; do
+            docker load -i "images/unkernel-linux-$arch/unkernel-image.tar.gz"
+            [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_image") == "linux/$arch" ]]
+            arch_ref="$GHCR_IMAGE:$GHCR_SHA_TAG-$arch"
+            docker tag "$local_image" "$arch_ref"
+            docker push --platform "linux/$arch" "$arch_ref"
+            digest=$(docker manifest inspect --verbose "$arch_ref" | jq -er '.Descriptor.digest | select(test("^sha256:[0-9a-f]{64}$"))')
+            refs+=("$GHCR_IMAGE@$digest")
+            docker image rm "$local_image"
+          done
+          docker buildx imagetools create --tag "$GHCR_IMAGE:$GHCR_SHA_TAG" --tag "$GHCR_IMAGE:$GHCR_ALIAS" "${refs[@]}"
+          for tag in "$GHCR_SHA_TAG" "$GHCR_ALIAS"; do
+            docker buildx imagetools inspect "$GHCR_IMAGE:$tag" --raw | jq -e \
+              --arg amd64 "${refs[0]#*@}" --arg arm64 "${refs[1]#*@}" '
+              [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+              [["linux", "amd64", $amd64], ["linux", "arm64", $arm64]]'
+          done

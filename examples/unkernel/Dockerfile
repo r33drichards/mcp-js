@@ -11,6 +11,9 @@ RUN ./node_modules/.bin/esbuild unkernel/web --bundle --platform=browser --forma
       --minify --outfile=unkernel.mjs
 
 FROM wholelottahoopla/mcp-js:0.23.2
+LABEL org.opencontainers.image.source="https://github.com/r33drichards/mcp-js" \
+      org.opencontainers.image.title="mcp-js with unkernel" \
+      org.opencontainers.image.description="Standalone mcp-js image for running a Linux guest from JavaScript with the unkernel SDK."
 USER root
 WORKDIR /opt/unkernel
 RUN install -d -m 0755 /etc/unkernel
