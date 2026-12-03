@@ -23,14 +23,14 @@ Compose v2, `curl` to send requests, and `jq` to read JSON responses.
   and apply the change. In an Ubuntu WSL terminal, run
   `sudo apt-get update && sudo apt-get install curl jq`.
 
-Keep the same Bash terminal open for all six steps. Docker installs
-unkernel, Node.js, and the Rust build tools inside the image build.
+Keep the same Bash terminal open for all six steps. Docker handles the
+JavaScript dependencies inside the build.
 
 ## 1. Make the Docker image
 
 Check your tools, then make an empty working folder. `docker version` should
-show both **Client** and **Server**. Building the image requires internet
-access and enough disk space to compile the Rust server.
+show both **Client** and **Server**. Docker needs internet access to pull
+the public images and install the unkernel SDK.
 
 ```bash
 docker version
@@ -42,42 +42,13 @@ mkdir -p linux-vm-demo
 cd linux-vm-demo
 ```
 
-Create a file named `Dockerfile` in that folder and paste the entire block
-below into it. Docker downloads the pinned mcp-js source, compiles the
-version that supports preload scripts, and bundles unkernel's JavaScript
-SDK and Wasm kernel. Everything used by a `COPY` instruction comes from
-an earlier build stage.
+Create a file named `Dockerfile` in that folder and paste in the full block
+below. The runtime base is `docker.io/wholelottahoopla/mcp-js:0.23.3-rc.3`.
+This release candidate includes the prebuilt server and supports both preload
+flags used in step 3. The Node stage bundles unkernel's JavaScript SDK, then
+Docker copies the bundle and the Wasm kernel into the mcp-js image.
 
 ```dockerfile
-# syntax=docker/dockerfile:1
-FROM scratch AS v8-amd64
-ADD --checksum=sha256:b6683e9afcb77fbd8cb2c3acf45d34d52029ab216b332522c95179c12f0fed3c https://github.com/denoland/rusty_v8/releases/download/v152.2.0/librusty_v8_release_x86_64-unknown-linux-gnu.a.gz /v8.a.gz
-FROM scratch AS v8-arm64
-ADD --checksum=sha256:c40196bbf182532e583f65b7daf0196fdbb3354e6fac59b31d0539c20f931f3d https://github.com/denoland/rusty_v8/releases/download/v152.2.0/librusty_v8_release_aarch64-unknown-linux-gnu.a.gz /v8.a.gz
-FROM v8-${TARGETARCH} AS v8-archive
-
-FROM rust:1.100.1-trixie AS server-build
-RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev lld cmake \
-    && rm -rf /var/lib/apt/lists/*
-WORKDIR /src
-ADD https://github.com/r33drichards/mcp-js.git#200ca608a6e3f096b746e119dcb4b2cbc380dd72 /src
-COPY --from=v8-archive /v8.a.gz /tmp/v8.a.gz
-RUN gzip -d /tmp/v8.a.gz
-# Keep all three CLI downloads provided by the base server.
-ADD --checksum=sha256:715ebb7dce1d2e61429ea57d93291bfe75cc4e474c14532da511484eafb67837 https://github.com/r33drichards/mcp-js/releases/download/v0.23.2/mcp-v8-cli-linux-x86_64 /cli/linux-x86_64
-ADD --checksum=sha256:bb80157c659630093c95cd9925747a809e8c2d85f2051db6ebe96f2c954ff166 https://github.com/r33drichards/mcp-js/releases/download/v0.23.2/mcp-v8-cli-linux-arm64 /cli/linux-arm64
-ADD --checksum=sha256:364c08d264445585d7f392047fe863fdd2e74320dc2010423dfc2d91558da414 https://github.com/r33drichards/mcp-js/releases/download/v0.23.2/mcp-v8-cli-macos-arm64 /cli/macos-arm64
-ENV RUSTY_V8_ARCHIVE=/tmp/v8.a \
-    MCP_V8_CLI_LINUX_X86_64=/cli/linux-x86_64 \
-    MCP_V8_CLI_LINUX_AARCH64=/cli/linux-arm64 \
-    MCP_V8_CLI_MACOS_AARCH64=/cli/macos-arm64 \
-    RUSTFLAGS="-C link-arg=-fuse-ld=lld" \
-    RELEASE_VERSION=0.1.0+git.200ca608
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
-    cargo build --locked --release --jobs=2 -p server \
-    && install -s target/release/server /usr/local/bin/mcp-v8
 FROM node:24-bookworm-slim AS sdk
 WORKDIR /build
 RUN npm install --no-save --no-package-lock --no-fund --no-audit \
@@ -88,23 +59,20 @@ RUN printf '%s\n' 'import * as unkernel from "unkernel/web";' \
          --format=iife --minify --outfile=init.js \
          '--define:import.meta.url="file:///opt/unkernel/init.js"'
 
-FROM wholelottahoopla/mcp-js:0.23.2
+FROM docker.io/wholelottahoopla/mcp-js:0.23.3-rc.3@sha256:d5c78bed9ccfc4e617fbe281dd8481e73eaa66be8bcf7d2002ae5d0e82f0bed2
 WORKDIR /opt/unkernel
-COPY --from=server-build /usr/local/bin/mcp-v8 /usr/local/bin/mcp-v8
 COPY --from=sdk /build/init.js /build/node_modules/unkernel/dist/unkernel.wasm ./
 COPY --from=sdk /build/node_modules/unkernel/LICENSE /build/node_modules/unkernel/LICENSE-MIT /build/node_modules/unkernel/THIRD-PARTY.md /usr/share/doc/unkernel/
 COPY --from=sdk /usr/local/bin/node /usr/local/bin/node
 COPY --from=sdk /usr/local/LICENSE /usr/share/doc/node/LICENSE
-USER mcpuser
 ENV PORT="" MCP_V8_ALLOWED_HOSTS=localhost,127.0.0.1
 HEALTHCHECK --interval=10s --timeout=4s --start-period=5s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:8080/api/version').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
-ENTRYPOINT ["mcp-v8"]
 ```
 
 Build the image from this folder. The dot selects the current directory.
-`--load` makes the result available to Compose. The first build compiles the
-server and can take a while.
+`--load` makes the result available to Compose. The pinned Docker Hub
+image supplies the server executable, its entrypoint, and the non-root user.
 
 ```bash
 docker buildx build --load --tag linux-vm:local .
