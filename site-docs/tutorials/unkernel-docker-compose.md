@@ -32,8 +32,9 @@ command should print a Compose version. Docker Desktop includes Compose.
 
 ## 2. Start the standalone image
 
-The image name is `wholelottahoopla/mcp-js:unkernel-0.23.2`. The
-`unkernel-` part of the tag selects the image with Linux already installed.
+The standalone image lives in GitHub Container Registry (GHCR) at
+`ghcr.io/r33drichards/mcp-js-unkernel`. The release tag `0.23.2` identifies
+the included mcp-js version. The image runs on Intel/AMD and ARM64 computers.
 To start the published image you need one small Compose file on your computer.
 Open a terminal in a writable location and create a project folder:
 
@@ -42,28 +43,24 @@ mkdir -p unkernel-demo
 cd unkernel-demo
 ```
 
-**Trying the pull request before the Docker Hub tag is published?** Open the
-**Unkernel Docker image** workflow run for the PR in GitHub Actions. Under **Artifacts**,
-download `unkernel-linux-amd64` for Intel/AMD computers or
-`unkernel-linux-arm64` for Apple silicon or ARM64 Linux. Sign in to GitHub
-to download the artifact. Unzip it into `unkernel-demo`. In the directory
-containing `compose.yaml`, run the following once to load the finished image:
+**Trying PR #364 before release?** Use the preview tag in this terminal:
 
 ```bash
-docker image load -i unkernel-image.tar.gz
+export UNKERNEL_IMAGE=ghcr.io/r33drichards/mcp-js-unkernel:pr-364
 ```
 
-Use the supplied `compose.yaml` and skip the file creation block below.
-The download also includes the three editable JavaScript files in this guide. [PR #364 checks](https://github.com/r33drichards/mcp-js/pull/364/checks)
+To keep using that tag when you reopen the terminal, put
+`UNKERNEL_IMAGE=ghcr.io/r33drichards/mcp-js-unkernel:pr-364`
+in a file named `.env` beside `compose.yaml`.
 
-For the Docker Hub version, paste this entire block to create `compose.yaml`:
+Create `compose.yaml` by pasting this block into your terminal:
 
 ```bash
 cat > compose.yaml <<'YAML'
 name: unkernel-local
 services:
   mcp:
-    image: wholelottahoopla/mcp-js:unkernel-0.23.2
+    image: ${UNKERNEL_IMAGE:-ghcr.io/r33drichards/mcp-js-unkernel:0.23.2}
     ports:
       - "127.0.0.1:${UNKERNEL_PORT:-8787}:8080"
     volumes:
@@ -84,6 +81,22 @@ docker compose ps
 Look for service `mcp`, status `healthy`, and host port `127.0.0.1:8787`.
 The named volume `checkpoints` gives Docker a place to keep saved guests.
 Run the remaining commands in this same directory.
+
+If GHCR reports `denied` while the package is private, you can use the
+same image from GitHub Actions. Sign in to GitHub, open the PR’s
+**Unkernel Docker image** run and download the artifact for your CPU
+(`unkernel-linux-amd64` or `unkernel-linux-arm64`). Unzip it, open a
+terminal in the directory containing its `compose.yaml`, and run:
+
+```bash
+unset UNKERNEL_IMAGE
+docker image load -i unkernel-image.tar.gz
+docker compose up -d --wait --pull never
+```
+
+Use the supplied Compose file and omit the preview override from any
+`.env` file when running the archive. It includes the three editable
+JavaScript files used below. [PR #364 checks](https://github.com/r33drichards/mcp-js/pull/364/checks)
 
 ## 3. Write JavaScript that runs a Linux command
 
@@ -245,7 +258,16 @@ The image already contains the policies used above. At startup mcp-js loads
 the packaged kernel with `--wasm-module=linux=/opt/unkernel/unkernel.wasm`,
 making it available to your code as `__wasm_linux`. The `--allow-external-modules` and
 `--policies-json=/etc/unkernel/policies.json` flags enable loading the
-packaged SDK under the configured rules. To see the exact configuration:
+packaged SDK under the configured rules.
+
+**Can I preload JavaScript too?** This image uses released mcp-js v0.23.2.
+Its `--wasm-module` flag preloads the kernel. Your JavaScript imports the
+SDK bundled in the container. PR #250 proposes `--init-script` once per
+heap lineage and `--pre-run-script` before every execution. With this
+image's `--heap-store=none` setting, each call starts a fresh isolate.
+[Operator-configured script proposal](https://github.com/r33drichards/mcp-js/pull/250)
+
+To see the exact configuration:
 
 ```bash
 docker compose exec -T mcp cat /etc/unkernel/policies.json
@@ -323,7 +345,7 @@ deletes the volume and its checkpoints.
 | Symptom | What to do |
 | --- | --- |
 | Docker cannot connect to the daemon | Start Docker Desktop or the Docker Engine service, then check that `docker version` prints a Server section. |
-| The image tag is unavailable while testing the PR | Load the prebuilt artifact for your CPU as described in step 2. Confirm the loaded tag with `docker image ls wholelottahoopla/mcp-js`. |
+| The image tag is unavailable while testing the PR | Load the prebuilt artifact for your CPU as described in step 2. Confirm the loaded tag with `docker image ls ghcr.io/r33drichards/mcp-js-unkernel`. |
 | Port 8787 is already in use | Run `export UNKERNEL_PORT=8788` and repeat `docker compose up -d --wait`. Your local endpoint now uses port 8788. |
 | The service does not become healthy | Run `docker compose logs mcp` in the folder containing `compose.yaml`. If you supplied your own policies, check their paths and read permissions. |
 | Restore reports a missing checkpoint | Run the save example first, keep the `checkpoints` volume, and use the same session or pass its filesystem ID. |

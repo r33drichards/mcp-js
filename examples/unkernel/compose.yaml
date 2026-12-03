@@ -2,7 +2,7 @@ name: unkernel-local
 
 services:
   mcp:
-    image: wholelottahoopla/mcp-js:unkernel-0.23.2
+    image: ${UNKERNEL_IMAGE:-ghcr.io/r33drichards/mcp-js-unkernel:0.23.2}
     ports:
       - "127.0.0.1:${UNKERNEL_PORT:-8787}:8080"
     volumes:
