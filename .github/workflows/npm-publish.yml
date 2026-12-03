@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/npm-publish.yml"
+      - "node/tests/engine.test.ts"
   workflow_dispatch:
     inputs:
       package:
