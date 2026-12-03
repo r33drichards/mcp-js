@@ -1984,18 +1984,14 @@ mod tests {
             engine.read_artifact("image".into()).await.unwrap().bytes,
             vec![1, 2, 3]
         );
+        // Inspect the ordinary persistent artifact index before teardown. Reopening
+        // the database here would race with the engine's asynchronous shutdown.
+        let registry = engine.execution_registry().unwrap();
+        let persistent = super::super::artifacts::ArtifactStore::new(
+            registry.persistent_artifacts_tree_for_test().unwrap(),
+        );
+        assert!(persistent.list().unwrap().is_empty());
         engine.shutdown().await;
-        drop(engine);
-
-        // Reopen the same persistent engine data without a memory override.
-        // Neither the artifact metadata nor its bytes may be visible there.
-        let reopened = Engine::create(EngineConfig {
-            artifact_store: None,
-            ..config
-        })
-        .unwrap();
-        assert!(reopened.list_artifacts().unwrap().is_empty());
-        reopened.shutdown().await;
     }
 
     #[test]

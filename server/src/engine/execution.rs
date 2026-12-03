@@ -278,6 +278,11 @@ impl ExecutionRegistry {
             .map_err(|e| format!("Failed to open artifact uploads tree: {}", e))
     }
 
+    #[cfg(test)]
+    pub(super) fn persistent_artifacts_tree_for_test(&self) -> Result<RuntimeTree, String> {
+        self.tree("artifacts")
+    }
+
     /// Open the keyed artifact tree, using the artifact override if configured.
     pub fn artifacts_tree(&self) -> Result<RuntimeTree, String> {
         if let Some(store) = &self.artifact_payloads {
