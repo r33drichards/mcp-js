@@ -1,5 +1,6 @@
-const { restoreGuest } = await import("http://127.0.0.1:8000/unkernel.mjs");
-const vm = await restoreGuest();
+const { createKernel, decodeSnapshot } = await import("http://127.0.0.1:8000/unkernel.mjs");
+const bytes = await fs.readFile("/work/guest.snap");
+const vm = await createKernel({ kernel: __wasm_linux, restore: decodeSnapshot(bytes) });
 
 try {
   const bootId = await vm.exec("cat", ["/proc/sys/kernel/random/boot_id"]);
@@ -9,5 +10,6 @@ try {
   console.log("Restored boot", bootId.stdout.trim());
   console.log(note.stdout.trimEnd());
 } finally {
-  await vm.stop();
+  vm.stop();
+  await vm.exited;
 }

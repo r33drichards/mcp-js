@@ -1,7 +1,4 @@
 *
 !Dockerfile
-!linux.mjs
 !compose/
 !compose/*
-!recipes/
-!recipes/*.js
