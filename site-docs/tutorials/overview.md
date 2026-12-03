@@ -18,6 +18,11 @@ start with [Install](../install/overview.md).
 - [Run SQLite in WebAssembly](sqlite-wasm.md) — build the bundled SQLite `.wasm`
   module, load it into the server, and query an in-memory database from
   JavaScript.
+- [Save and restore an unkernel guest](unkernel-snapshots.md) — boot Linux in
+  WebAssembly, save a guest snapshot, and resume it in a later tool call.
+- [Build a Linux VM tool with Docker Compose](unkernel-docker-compose.md) — build
+  an image, configure policies and a pre-run script, then use `curl` to run
+  JavaScript and recover a file from a Linux guest.
 - [Render charts with Chart.js](chartjs.md) — run Chart.js in the isolate with a
   pure-JS canvas, and rasterize the result to PNG with WebAssembly.
 - [Call Modal (serverless GPUs and sandboxes)](modal.md) — drive the stock Modal
