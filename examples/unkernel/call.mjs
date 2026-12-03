@@ -1,7 +1,6 @@
 import { text } from "node:stream/consumers";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { build } from "esbuild";
 
 const [fsId, ...extra] = process.argv.slice(2);
 if (extra.length || (fsId !== undefined && !/^[a-f0-9]{64}$/.test(fsId))) {
@@ -10,24 +9,17 @@ if (extra.length || (fsId !== undefined && !/^[a-f0-9]{64}$/.test(fsId))) {
 
 const source = await text(process.stdin);
 if (!source.trim()) throw new Error("Expected JavaScript on stdin");
-const bundle = await build({
-  stdin: { contents: source, resolveDir: process.cwd(), sourcefile: "script.js" },
-  bundle: true,
-  platform: "browser",
-  format: "esm",
-  define: { "import.meta.url": JSON.stringify("file:///unkernel/web.mjs") },
-  minify: true,
-  write: false,
-});
 const client = new Client({ name: "unkernel-tutorial", version: "1.0" });
 const transport = new StdioClientTransport({
   command: "mcp-v8",
   args: [
-    "--wasm-module", "linux=node_modules/unkernel/dist/unkernel.wasm",
+    "--wasm-module", "linux=/opt/unkernel/unkernel.wasm",
+    "--init-script", "@/opt/unkernel/init.js",
     "--heap-memory-max", "192",
     "--heap-store", "none",
     "--fs-store", "dir",
-    "--session-db-path", "./state",
+    "--session-db-path", "/data/stdio",
+    "--policies-json", "/etc/unkernel/policies.json",
     ...(fsId ? [] : ["--session-id", "unkernel-tutorial"]),
   ],
 });
@@ -37,7 +29,7 @@ try {
   const reply = await client.callTool({
     name: "run_js",
     arguments: {
-      code: bundle.outputFiles[0].text,
+      code: source,
       wait: true,
       ...(fsId ? { fs: fsId } : {}),
     },

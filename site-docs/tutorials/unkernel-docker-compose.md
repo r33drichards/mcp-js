@@ -33,8 +33,8 @@ command should print a Compose version. Docker Desktop includes Compose.
 ## 2. Start the standalone image
 
 The standalone image lives in GitHub Container Registry (GHCR) at
-`ghcr.io/r33drichards/mcp-js-unkernel`. The release tag `0.23.2` identifies
-the included mcp-js version. The image runs on Intel/AMD and ARM64 computers.
+`ghcr.io/r33drichards/mcp-js-unkernel`. The image includes the server from mcp-js
+commit `200ca608`, which supports operator-provided JavaScript preloads. The image runs on Intel/AMD and ARM64 computers.
 To start the published image you need one small Compose file on your computer.
 Open a terminal in a writable location and create a project folder:
 
@@ -43,7 +43,8 @@ mkdir -p unkernel-demo
 cd unkernel-demo
 ```
 
-**Trying PR #364 before release?** Use the preview tag in this terminal:
+**Trying PR #364?** Select its hosted preview in this terminal. The default
+`main-200ca608` tag is published when the image workflow runs on `main`.
 
 ```bash
 export UNKERNEL_IMAGE=ghcr.io/r33drichards/mcp-js-unkernel:pr-364
@@ -60,7 +61,7 @@ cat > compose.yaml <<'YAML'
 name: unkernel-local
 services:
   mcp:
-    image: ${UNKERNEL_IMAGE:-ghcr.io/r33drichards/mcp-js-unkernel:0.23.2}
+    image: ${UNKERNEL_IMAGE:-ghcr.io/r33drichards/mcp-js-unkernel:main-200ca608}
     ports:
       - "127.0.0.1:${UNKERNEL_PORT:-8787}:8080"
     volumes:
@@ -70,10 +71,11 @@ volumes:
 YAML
 ```
 
-Start the service from the directory containing `compose.yaml`. Docker pulls
-the image automatically if it is missing locally.
+From the directory containing `compose.yaml`, pull the current image and start
+it. Pulling also updates a previously cached preview.
 
 ```bash
+docker compose pull
 docker compose up -d --wait
 docker compose ps
 ```
@@ -82,8 +84,8 @@ Look for service `mcp`, status `healthy`, and host port `127.0.0.1:8787`.
 The named volume `checkpoints` gives Docker a place to keep saved guests.
 Run the remaining commands in this same directory.
 
-If GHCR reports `denied` while the package is private, you can use the
-same image from GitHub Actions. Sign in to GitHub, open the PR’s
+For an offline copy of the image and the three editable JavaScript files,
+you can also download a GitHub Actions archive. Sign in to GitHub, open the PR’s
 **Unkernel Docker image** run and download the artifact for your CPU
 (`unkernel-linux-amd64` or `unkernel-linux-arm64`). Unzip it, open a
 terminal in the directory containing its `compose.yaml`, and run:
@@ -104,7 +106,7 @@ Open a text editor in your project folder. Create `uname.js` with the
 following contents, or open the copy in the preview download:
 
 ```js
-const { createKernel } = await import("http://127.0.0.1:8000/unkernel.mjs");
+const { createKernel } = globalThis.unkernel;
 const vm = await createKernel({ kernel: __wasm_linux, memoryMiB: 64 });
 
 try {
@@ -117,8 +119,10 @@ try {
 }
 ```
 
-The URL imports the upstream `unkernel/web` SDK bundled in the image.
-mcp-js supplies `__wasm_linux`, the compiled kernel, to your JavaScript.
+Before mcp-js runs your file, its `--init-script` loads the packaged
+`unkernel/web` SDK onto `globalThis.unkernel`. The `--wasm-module` flag
+provides the compiled kernel as `__wasm_linux`. Both globals are available
+to code submitted through any MCP client.
 `createKernel` boots a guest with 64 MiB of memory. `vm.exec` takes a Linux
 program and its arguments and returns `stdout`, `stderr`, and `exitCode`.
 
@@ -145,7 +149,7 @@ const result = await vm.exec("sh", ["-c", "printf 'one\\ntwo\\n' | wc -l"]);
 Create or open `save.js` in the same folder:
 
 ```js
-const { createKernel, encodeSnapshot } = await import("http://127.0.0.1:8000/unkernel.mjs");
+const { createKernel, encodeSnapshot } = globalThis.unkernel;
 const vm = await createKernel({ kernel: __wasm_linux, memoryMiB: 64 });
 
 try {
@@ -194,7 +198,7 @@ corresponding disk contents at restore time. [Upstream snapshot API](https://git
 Create or open `restore.js` in the same folder:
 
 ```js
-const { createKernel, decodeSnapshot } = await import("http://127.0.0.1:8000/unkernel.mjs");
+const { createKernel, decodeSnapshot } = globalThis.unkernel;
 const bytes = await fs.readFile("/work/guest.snap");
 const vm = await createKernel({ kernel: __wasm_linux, restore: decodeSnapshot(bytes) });
 
@@ -241,7 +245,7 @@ look like this:
 
 ```json
 {
-  "code": "const { createKernel } = await import('http://127.0.0.1:8000/unkernel.mjs'); const vm = await createKernel({ kernel: __wasm_linux, memoryMiB: 64 }); try { console.log((await vm.exec('uname', ['-sm'])).stdout.trim()); } finally { vm.stop(); await vm.exited; }",
+  "code": "const vm = await unkernel.createKernel({ kernel: __wasm_linux, memoryMiB: 64 }); try { console.log((await vm.exec('uname', ['-sm'])).stdout.trim()); } finally { vm.stop(); await vm.exited; }",
   "wait": true
 }
 ```
@@ -249,43 +253,60 @@ look like this:
 To continue the terminal session, set the client initialization header
 `X-MCP-Session-Id: unkernel-compose`. To select a particular filesystem,
 pass its 64-character ID as the tool's `fs` argument. The client connects
-to port **8787 on your computer**. The SDK import in your JavaScript uses
-port **8000 inside the container**.
+to port **8787 on your computer**. mcp-js supplies the same preloaded SDK to
+each client.
 
-## 7. Inspect or change the access policies
+## 7. Configure JavaScript that runs before each call
 
-The image already contains the policies used above. At startup mcp-js loads
-the packaged kernel with `--wasm-module=linux=/opt/unkernel/unkernel.wasm`,
-making it available to your code as `__wasm_linux`. The `--allow-external-modules` and
-`--policies-json=/etc/unkernel/policies.json` flags enable loading the
-packaged SDK under the configured rules.
+The image starts mcp-js with `--init-script=@/opt/unkernel/init.js` and
+`--wasm-module=linux=/opt/unkernel/unkernel.wasm`. The init file contains
+the bundled SDK and exposes it as `globalThis.unkernel`. An init script runs
+once for a fresh JavaScript heap. This image uses `--heap-store=none`, so
+every tool call gets a fresh heap. The Linux snapshot you saved in step 4
+persists independently in the session filesystem.
 
-**Can I preload JavaScript too?** This image uses released mcp-js v0.23.2.
-Its `--wasm-module` flag preloads the kernel. Your JavaScript imports the
-SDK bundled in the container. PR #250 proposes `--init-script` once per
-heap lineage and `--pre-run-script` before every execution. With this
-image's `--heap-store=none` setting, each call starts a fresh isolate.
-[Operator-configured script proposal](https://github.com/r33drichards/mcp-js/pull/250)
+To run **your own JavaScript** just before every tool call, create
+`compose.override.yaml` beside `compose.yaml` with this content. Compose
+picks up the override automatically.
 
-To see the exact configuration:
+```yaml
+services:
+  mcp:
+    environment:
+      MCP_V8_PRE_RUN_SCRIPT: 'globalThis.sessionLabel = "local tutorial";'
+```
+
+Recreate the service and ask a new tool call to print the value:
+
+```bash
+docker compose up -d --force-recreate --wait
+printf '%s\n' 'console.log(globalThis.sessionLabel)' | docker compose exec -T mcp run-js
+```
+
+Expect `local tutorial` followed by a filesystem ID. The environment
+variable sets `--pre-run-script`. Its code runs after the SDK init script
+and before your submitted JavaScript. Both flags also accept `@/path/to/file.js`
+for a file mounted inside the container. To restore the packaged defaults,
+move the override file aside and recreate the service. [Pre-run script reference](../how-to/pre-run-scripts.md)
+
+## 8. Inspect or change the filesystem policy
+
+The image reads its policies from `/etc/unkernel/policies.json`. The SDK
+is already present and external module imports are disabled. Inspect the
+configuration and the filesystem rules:
 
 ```bash
 docker compose exec -T mcp cat /etc/unkernel/policies.json
-docker compose exec -T mcp cat /etc/unkernel/modules.rego
 docker compose exec -T mcp cat /etc/unkernel/filesystem.rego
 ```
 
-The **module policy** allows the exact import URL
-`http://127.0.0.1:8000/unkernel.mjs`. The **filesystem policy** allows
-`mkdir` on `/work` and `readFile` and `writeFile` on `/work/guest.snap`.
-These rules apply to the imports and `fs` calls in your JavaScript. Linux commands inside the guest
-use the guest's own filesystem.
-
-Try the following checks individually. Each is expected to exit with a
-policy denial. You can still read the saved checkpoint:
+JavaScript can call `fs.mkdir` on `/work` and `fs.writeFile` and
+`fs.readFile` on `/work/guest.snap`. Linux commands like `cat /tmp/note`
+operate inside the guest. Run these probes individually to see mcp-js
+reject an external module and an unlisted filesystem path:
 
 ```bash
-printf '%s\n' 'await import("http://127.0.0.1:8000/other.mjs")' | docker compose exec -T mcp run-js
+printf '%s\n' 'await import("https://example.com/other.mjs")' | docker compose exec -T mcp run-js
 printf '%s\n' 'await fs.readFile("/work/other.snap")' | docker compose exec -T mcp run-js
 ```
 
@@ -348,4 +369,5 @@ deletes the volume and its checkpoints.
 | The image tag is unavailable while testing the PR | Load the prebuilt artifact for your CPU as described in step 2. Confirm the loaded tag with `docker image ls ghcr.io/r33drichards/mcp-js-unkernel`. |
 | Port 8787 is already in use | Run `export UNKERNEL_PORT=8788` and repeat `docker compose up -d --wait`. Your local endpoint now uses port 8788. |
 | The service does not become healthy | Run `docker compose logs mcp` in the folder containing `compose.yaml`. If you supplied your own policies, check their paths and read permissions. |
+| `unkernel` is undefined | Set the image tag from step 2, run `docker compose pull`, then `docker compose up -d --force-recreate --wait`. |
 | Restore reports a missing checkpoint | Run the save example first, keep the `checkpoints` volume, and use the same session or pass its filesystem ID. |

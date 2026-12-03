@@ -5,33 +5,38 @@ and saves a checkpoint. The second reads the checkpoint and resumes the guest
 in a new server process. Both files use unkernel's public JavaScript API and
 the mcp-js `fs` global directly.
 
-This walkthrough is for a locally installed `mcp-v8` server. The standalone
-Docker image includes the server, unkernel and a terminal client.
+The client and server both run inside the standalone Docker image. They exchange
+MCP messages over standard input and output (stdio). You can run the example
+from a terminal using only Docker.
+
+## 1. Prepare the image
+
+Follow the first two steps of the Compose tutorial to get Docker, the image,
+and `compose.yaml`. Return to the directory containing that file. The commands
+below run a temporary container for each tool call. They share the
+`checkpoints` volume and store stdio sessions under `/data/stdio`.
 [Run unkernel locally with Docker Compose](unkernel-docker-compose.md)
 
-## 1. Prepare the stdio client
-
-Start in the root of the mcp-js checkout with Node.js 24, npm, and `mcp-v8`
-v0.23.2 on your PATH. Each command below uses the `examples/unkernel`
-directory. [Server binaries for v0.23.2](https://github.com/r33drichards/mcp-js/releases/tag/v0.23.2)
+The image includes a build of `mcp-v8` that supports operator init scripts.
+Check the binary inside the image:
 
 ```bash
-mcp-v8 --version
-cd examples/unkernel
-npm install --prefix . --no-save --no-package-lock \
-  unkernel@0.3.0-261202-b033dc7 esbuild@0.28.2 @modelcontextprotocol/sdk@1.32.2
+docker compose run --rm -T --no-deps --entrypoint mcp-v8 mcp --help | grep -F -- '--init-script'
 ```
 
-`call.mjs` reads your JavaScript from standard input, bundles its npm imports
-using esbuild, and sends it to the `run_js` tool. It starts a local server,
-waits for your call to finish, prints the result, and closes the server.
+The included stdio client, `/opt/unkernel/call.mjs`, starts that binary with
+`--init-script @/opt/unkernel/init.js` and
+`--wasm-module linux=/opt/unkernel/unkernel.wasm`. The init script makes
+the official unkernel SDK available as `globalThis.unkernel` before your code
+runs. The Wasm flag provides the compiled Linux kernel as `__wasm_linux`.
+The client sends your file unchanged as the `code` argument of `run_js`.
 
 ## 2. Write a guest file and save the machine
 
 Create `save.js` in your editor with this JavaScript.
 
 ```js
-import { createKernel, encodeSnapshot } from "unkernel/web";
+const { createKernel, encodeSnapshot } = globalThis.unkernel;
 
 const vm = await createKernel({ kernel: __wasm_linux, memoryMiB: 64, worker: false });
 try {
@@ -55,7 +60,7 @@ try {
 Send the script to `run_js` with the following command.
 
 ```bash
-node call.mjs < save.js
+docker compose run --rm -T --no-deps --entrypoint node mcp /opt/unkernel/call.mjs < save.js
 ```
 
 `__wasm_linux` is the kernel module preloaded by mcp-js. Inside the guest,
@@ -75,7 +80,7 @@ Filesystem ID: 9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28
 Create `restore.js` next to `save.js`.
 
 ```js
-import { createKernel, decodeSnapshot } from "unkernel/web";
+const { createKernel, decodeSnapshot } = globalThis.unkernel;
 
 const bytes = await fs.readFile("/work/guest.snap");
 const vm = await createKernel({
@@ -99,7 +104,7 @@ try {
 ```
 
 ```bash
-node call.mjs < restore.js
+docker compose run --rm -T --no-deps --entrypoint node mcp /opt/unkernel/call.mjs < restore.js
 ```
 
 A new server process opens the named session's latest filesystem. Check
@@ -115,22 +120,57 @@ To revisit an older save, replace the example ID below with its printed
 and leaves the named session at its latest save.
 
 ```bash
-node call.mjs 9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28 < restore.js
+docker compose run --rm -T --no-deps --entrypoint node mcp /opt/unkernel/call.mjs \
+  9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28 < restore.js
 ```
+
+## Use a stdio MCP client directly
+
+For an app that accepts `mcpServers` JSON, enter the following configuration.
+Replace the path ending in `compose.yaml` with the absolute path on your
+computer. The app starts the packaged server and can send either JavaScript
+file above to `run_js` as `code` with `wait: true`.
+
+```json
+{
+  "mcpServers": {
+    "unkernel": {
+      "command": "docker",
+      "args": [
+        "compose", "-f", "/absolute/path/to/unkernel-demo/compose.yaml",
+        "run", "--rm", "-T", "--no-deps", "--entrypoint", "mcp-v8", "mcp",
+        "--wasm-module=linux=/opt/unkernel/unkernel.wasm",
+        "--init-script=@/opt/unkernel/init.js",
+        "--heap-memory-max=192", "--heap-store=none", "--fs-store=dir",
+        "--session-db-path=/data/stdio", "--session-id=unkernel-tutorial",
+        "--policies-json=/etc/unkernel/policies.json"
+      ]
+    }
+  }
+}
+```
+
+To run extra JavaScript just before each submitted file, append
+`"--pre-run-script=console.log('starting guest script')"` as another entry in
+`args` and restart the app's MCP server. The message will appear in the tool
+output before your script logs anything. The order is init script, pre-run
+script, then your code. With heap persistence disabled, every call starts a
+fresh JavaScript isolate and runs the init script again.
+[Pre-run scripts](../how-to/pre-run-scripts.md)
+
+Use a single running server per stdio store. Close the app's MCP connection
+before invoking the one-shot terminal client again so it can reopen
+`/data/stdio`. Both use the same named session, `unkernel-tutorial`.
 
 ## Where the checkpoint lives
 
-| Setting in `call.mjs` | What it does |
-| --- | --- |
-| `--wasm-module linux=node_modules/unkernel/dist/unkernel.wasm` | Makes the compiled kernel available as `__wasm_linux` inside each call. |
-| `--heap-store none` | Lets V8 run preloaded Wasm. Each call starts with fresh JavaScript state. |
-| `--fs-store dir --session-db-path ./state` | Stores filesystem chunks and manifests under `./state/fs-blobs` and keeps session history under `./state`. |
-| `--session-id unkernel-tutorial` | Reopens the latest filesystem for this stdio session when you omit an explicit filesystem ID. |
-
-Keep the whole `examples/unkernel/state/` directory across restarts. To save
-later guest changes, call `vm.snapshot({ commit: … })` again before stopping
-the restored VM, then keep the new tool call's filesystem ID.
-[mcp-js filesystem snapshots](../how-to/fs-snapshots.md)
+`/work/guest.snap` belongs to the mcp-js session filesystem. The image's
+filesystem policy grants your JavaScript the operations required to create
+`/work` and read and write that snapshot. The stdio server stores the
+filesystem's chunks and manifests in the volume under `/data/stdio/fs-blobs`.
+Keep the volume to preserve your checkpoints across runs. To save later
+guest changes, use `vm.snapshot({ commit: … })` again and keep the new
+filesystem ID. [mcp-js filesystem snapshots](../how-to/fs-snapshots.md)
 
 This diskless guest keeps its in-memory files in the checkpoint. If you attach
 a distro image or writable disk, preserve its backing files separately in

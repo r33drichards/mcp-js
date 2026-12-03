@@ -1,4 +1,6 @@
 *
 !Dockerfile
+!call.mjs
+!init.mjs
 !compose/
 !compose/*

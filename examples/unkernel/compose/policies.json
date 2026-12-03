@@ -1,7 +1,4 @@
 {
-  "modules": {
-    "policies": [{ "url": "file:///etc/unkernel/modules.rego" }]
-  },
   "filesystem": {
     "policies": [{ "url": "file:///etc/unkernel/filesystem.rego" }]
   }

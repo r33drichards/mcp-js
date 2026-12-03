@@ -1,4 +1,4 @@
-const { createKernel, encodeSnapshot } = await import("http://127.0.0.1:8000/unkernel.mjs");
+const { createKernel, encodeSnapshot } = globalThis.unkernel;
 const vm = await createKernel({ kernel: __wasm_linux, memoryMiB: 64 });
 
 try {

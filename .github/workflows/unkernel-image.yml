@@ -19,9 +19,8 @@ permissions:
 
 env:
   IMAGE: wholelottahoopla/mcp-js
-  IMAGE_TAG: unkernel-0.23.2
   GHCR_IMAGE: ghcr.io/r33drichards/mcp-js-unkernel
-  GHCR_VERSION: 0.23.2
+  SERVER_BUILD: main-200ca608
 
 jobs:
   smoke:
@@ -34,33 +33,67 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v5
         with:
           context: examples/unkernel
           platforms: linux/${{ matrix.arch }}
           load: true
-          tags: ${{ env.GHCR_IMAGE }}:${{ env.GHCR_VERSION }}
+          tags: ${{ env.GHCR_IMAGE }}:${{ env.SERVER_BUILD }}
           cache-from: type=gha,scope=unkernel-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=unkernel-${{ matrix.arch }}
 
       - name: Boot Linux and restore the saved guest
         working-directory: examples/unkernel
         shell: bash
+        env:
+          UNKERNEL_PORT: '8080'
         run: |
           set -euo pipefail
           docker compose up -d --wait --wait-timeout 120 --pull never
-          docker compose exec -T mcp run-js < commands/uname.js | grep -Fx 'Linux aarch64'
-          save=$(docker compose exec -T mcp run-js < commands/save.js)
+          # Run the packaged SDK client on the host against the published MCP endpoint.
+          client_dir="$RUNNER_TEMP/unkernel-client"
+          mkdir -p "$client_dir"
+          container=$(docker compose ps -q mcp)
+          docker cp "$container:/opt/unkernel/client.mjs" "$client_dir/"
+          docker cp "$container:/opt/unkernel/node_modules" "$client_dir/"
+          client="$client_dir/client.mjs"
+          node "$client" < commands/uname.js | grep -Fx 'Linux aarch64'
+          node "$client" <<'JS'
+          try {
+            await fs.readFile('/work/other.snap');
+            throw new Error('Unexpected access to /work/other.snap');
+          } catch (error) {
+            if (!/denied by policy|not allowed/i.test(error.message)) throw error;
+          }
+          try {
+            await import('https://example.invalid/test.js');
+            throw new Error('Unexpected external module access');
+          } catch (error) {
+            if (!/disabled|denied|not allowed/i.test(error.message)) throw error;
+          }
+          JS
+          save=$(node "$client" < commands/save.js)
           fs_id=$(sed -n 's/^Filesystem ID: //p' <<< "$save")
           boot_id=$(sed -n 's/^Saved boot //p' <<< "$save")
           [[ $fs_id =~ ^[a-f0-9]{64}$ && -n $boot_id ]]
           docker compose down
-          docker compose up -d --wait --wait-timeout 120 --pull never
-          restored=$(docker compose exec -T mcp run-js "$fs_id" < commands/restore.js)
+          override="$RUNNER_TEMP/unkernel-pre-run.yaml"
+          cat > "$override" <<'YAML'
+          services:
+            mcp:
+              environment:
+                MCP_V8_PRE_RUN_SCRIPT: 'globalThis.sessionLabel = "local tutorial";'
+          YAML
+          docker compose -f compose.yaml -f "$override" up -d --wait --wait-timeout 120 --pull never
+          node "$client" <<< 'console.log(globalThis.sessionLabel)' | grep -Fx 'local tutorial'
+          restored=$(node "$client" "$fs_id" < commands/restore.js)
           grep -Fx "Restored boot $boot_id" <<< "$restored"
           grep -Fx 'hello from unkernel' <<< "$restored"
 
@@ -76,7 +109,7 @@ jobs:
       - name: Prepare a ready-to-load archive
         run: |
           mkdir -p preview
-          docker save "$GHCR_IMAGE:$GHCR_VERSION" | gzip -1 > preview/unkernel-image.tar.gz
+          docker save "$GHCR_IMAGE:$SERVER_BUILD" | gzip -1 > preview/unkernel-image.tar.gz
           cp examples/unkernel/compose.yaml examples/unkernel/commands/*.js preview/
       - uses: actions/upload-artifact@v4
         with:
@@ -86,15 +119,22 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: smoke
+    name: Mirror the tested index to Docker Hub
+    needs: publish-ghcr
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: read
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency: unkernel-publish
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/login-action@v3
         with:
           username: wholelottahoopla
@@ -113,17 +153,9 @@ jobs:
           fi
       - name: Publish both architectures
         if: steps.published.outputs.exists == 'false'
-        uses: docker/build-push-action@v5
-        with:
-          context: examples/unkernel
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:unkernel-${{ github.sha }}
-            ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
-          cache-from: |
-            type=gha,scope=unkernel-amd64
-            type=gha,scope=unkernel-arm64
+        run: |
+          skopeo copy --all --preserve-digests "docker://$GHCR_IMAGE:sha-$GITHUB_SHA" "docker://$IMAGE:unkernel-$GITHUB_SHA"
+          docker buildx imagetools create --tag "$IMAGE:unkernel-$SERVER_BUILD" "$IMAGE:unkernel-$GITHUB_SHA"
 
   publish-ghcr:
     name: Publish tested images to GHCR
@@ -147,8 +179,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ $GITHUB_REF == refs/heads/main ]]; then
-            alias=$GHCR_VERSION
-          elif [[ $GITHUB_REF_NAME =~ ^unkernel-preview-(pr-[1-9][0-9]*(-[1-9][0-9]*)?)$ ]]; then
+            alias=$SERVER_BUILD
+          elif [[ $GITHUB_REF_NAME =~ ^unkernel-preview-(pr-[1-9][0-9]*)(-[1-9][0-9]*)?$ ]]; then
             alias=${BASH_REMATCH[1]}
           else
             echo 'Expected unkernel-preview-pr-N or unkernel-preview-pr-N-M' >&2
@@ -170,7 +202,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          local_image="$GHCR_IMAGE:$GHCR_VERSION"
+          local_image="$GHCR_IMAGE:$SERVER_BUILD"
           refs=()
           for arch in amd64 arm64; do
             docker load -i "images/unkernel-linux-$arch/unkernel-image.tar.gz"
