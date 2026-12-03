@@ -140,8 +140,13 @@ docker compose exec -T mcp run-js --example restore
 Expect `Restored boot` with the **same boot ID**, followed by
 `hello from unkernel` and the filesystem ID. The client reopens its latest
 checkpoint by sending the session name `unkernel-compose`. If you save a
-second guest, you can still restore the first: append its 64-character
-filesystem ID to `run-js --example restore`.
+second guest, you can still restore the first. Paste its 64-character
+filesystem ID in place of the example value below. This leaves the named
+session pointing to the newer checkpoint.
+
+```bash
+docker compose exec -T mcp run-js --example restore 9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28
+```
 
 ### Where the snapshot goes
 
@@ -219,10 +224,17 @@ mkdir -p policies
 docker compose cp mcp:/etc/unkernel/. ./policies/
 ```
 
-Edit the Rego files on your computer, keeping the rules above for the
-built-in examples. Under `services.mcp.volumes` in `compose.yaml`, add the
-second volume entry shown here. Then recreate the container to reload the
-rules:
+Open `policies/filesystem.rego` in a text editor. To allow a second
+checkpoint file, replace `input.path == "/work/guest.snap"` in the
+`readFile`/`writeFile` rule with this line and save the file:
+
+```rego
+    input.path in {"/work/guest.snap", "/work/second.snap"}
+```
+
+In `compose.yaml`, add the second volume entry shown below under
+`services.mcp.volumes`. Then recreate the container to load the edited
+policy:
 
 ```yaml
     volumes:
@@ -234,11 +246,20 @@ rules:
 docker compose up -d --force-recreate --wait
 ```
 
-For instance, to permit a second checkpoint file, change the path condition
-in the `readFile`/`writeFile` rule to
-`input.path in {"/work/guest.snap", "/work/second.snap"}`. Use that path in
-your checkpoint code and recreate the container. The packaged examples
-continue to use `/work/guest.snap`.
+Copy the checkpoint you saved in step 4 to the newly allowed path and read
+it back:
+
+```bash
+docker compose exec -T mcp run-js <<'JS'
+const bytes = await fs.readFile("/work/guest.snap");
+await fs.writeFile("/work/second.snap", bytes);
+console.log("Checkpoint bytes copied:", (await fs.readFile("/work/second.snap")).length);
+JS
+```
+
+Expect a positive byte count followed by a filesystem ID. Both paths refer
+to files in the mcp-js session. The built-in `restore` example continues to
+use `/work/guest.snap`.
 [Module policy reference](../how-to/module-imports.md) · [Filesystem policy reference](../how-to/filesystem.md)
 
 ## Stop and start again
