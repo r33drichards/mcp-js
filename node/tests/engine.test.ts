@@ -61,7 +61,7 @@ test("Node executes JavaScript through the native UniFFI engine", async () => {
 
 test("builder-configured memory artifacts round-trip PNG bytes and isolate engines", async () => {
   const {
-    ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, createToolRuntime,
+    ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, RuntimeError, createToolRuntime,
   } = await import("../generated/index");
   const config = new EngineConfigBuilder()
     .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
@@ -108,7 +108,10 @@ test("builder-configured memory artifacts round-trip PNG bytes and isolate engin
     }
     const other = Engine.create(config);
     try {
-      await assert.rejects(async () => other.readArtifact("host-image"), /not found/);
+      await assert.rejects(
+        () => other.readArtifact("host-image"),
+        (error: unknown) => RuntimeError.Operation.instanceOf(error) && /not found/.test(error.inner.message),
+      );
       await other.writeArtifact("host-image", "image/png", Uint8Array.of(1).buffer);
       assert.deepEqual(new Uint8Array((await engine.readArtifact("host-image")).bytes), png);
     } finally {
@@ -116,7 +119,7 @@ test("builder-configured memory artifacts round-trip PNG bytes and isolate engin
     }
     await assert.rejects(
       async () => engine.writeArtifact("large", "application/octet-stream", new ArrayBuffer(16 * 1024 * 1024 + 1)),
-      /exceeds/,
+      (error: unknown) => RuntimeError.Operation.instanceOf(error) && /payload exceeds/.test(error.inner.message),
     );
   } finally {
     engine.dispose();
