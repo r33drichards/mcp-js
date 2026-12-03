@@ -37,6 +37,7 @@ nav:
       - Schedule your first run: tutorials/first-schedule.md
       - Create your first HTTP function: tutorials/first-http-function.md
       - Run SQLite in WebAssembly: tutorials/sqlite-wasm.md
+      - Save and restore an unkernel guest: tutorials/unkernel-snapshots.md
       - Render charts with Chart.js: tutorials/chartjs.md
       - Call Modal (serverless GPUs/sandboxes): tutorials/modal.md
       - Run a stateful JavaScript interpreter on Modal: tutorials/modal-code-interpreter.md
