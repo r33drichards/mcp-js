@@ -229,7 +229,9 @@ the final destination and opens outbound sockets from its container. Its
 defaults allow public destinations on TCP and UDP ports and block private
 and loopback addresses. Guest HTTPS uses the guest's own TLS trust store.
 Wisp gives guest names synthetic IPv4 addresses and resolves them at
-connection time. Live sockets close when the VM stops.
+connection time. Live sockets close when the VM stops. Wisp also cannot
+signal a TCP write-side half-close to the destination. A protocol that waits
+for end-of-input before replying may time out.
 
 ## 4. Start the server
 
@@ -252,7 +254,9 @@ cat > uname.js <<'JS'
 const vm = await unkernel.createKernel(vmOptions);
 try {
   const result = await vm.exec("uname", ["-sm"]);
-  if (result.exitCode !== 0) throw new Error(result.stderr);
+  if (result.exitCode !== 0) {
+    throw new Error(result.stderr || result.stdout || `Guest exited ${result.exitCode}`);
+  }
   console.log(result.stdout.trim());
 } finally {
   vm.stop();
