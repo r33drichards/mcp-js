@@ -29,6 +29,10 @@ Sign in with `gh auth login` for Actions and Checks read access to the repositor
 
 Use `--through YYYY-MM-DD` to select an inclusive end date. Each workflow run counts once, with its latest attempt's conclusion. The frontier compares total runs and median duration across workflows with timing data. The chart and table show how many runs contributed a duration.
 
+## Weekly refresh
+
+The **Refresh CI metrics** GitHub Actions workflow starts every Monday at 9:17 a.m. New York time and can also be run from the Actions tab. It collects the same 30-day window, rebuilds the snapshot, deploys the configured app using the `WASMER_TOKEN` Actions secret, and verifies the live data. The collector waits for the API quota to reset if the Actions token reaches its limit.
+
 ## Preview and deploy
 
 Start the bundled app locally and open `http://localhost:8766`.

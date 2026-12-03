@@ -30,8 +30,37 @@ def instant(value):
     return datetime.fromisoformat(value) if value else None
 
 
-def api(path, **params):
+def wait_for_request_slot():
     global NEXT_REQUEST
+    while True:
+        with REQUEST_LOCK:
+            now = time.monotonic()
+            delay = NEXT_REQUEST - now
+            if delay <= 0:
+                NEXT_REQUEST = now + 0.10
+                return
+        time.sleep(min(delay, 60))
+
+
+def rate_limit_delay(headers):
+    retry_after = headers.get("Retry-After", "")
+    delay = int(retry_after) if retry_after.isdigit() else 0
+    reset = headers.get("X-RateLimit-Reset", "")
+    if headers.get("X-RateLimit-Remaining") == "0" and reset.isdigit():
+        delay = max(delay, int(reset) - time.time() + 1, 1)
+    return delay
+
+
+def postpone_requests(seconds):
+    global NEXT_REQUEST
+    with REQUEST_LOCK:
+        resume = time.monotonic() + seconds
+        if resume > NEXT_REQUEST + 1:
+            print(f"Pausing GitHub API requests for {seconds:.0f} seconds due to rate limits.", flush=True)
+        NEXT_REQUEST = max(NEXT_REQUEST, resume)
+
+
+def api(path, **params):
     query = f"?{urlencode(params)}" if params else ""
     req = Request(API + path + query, headers={
         "Accept": "application/vnd.github+json",
@@ -41,18 +70,24 @@ def api(path, **params):
     if token:
         req.add_unredirected_header("Authorization", f"Bearer {token}")
     for retry in range(5):
-        with REQUEST_LOCK:
-            delay = max(0, NEXT_REQUEST - time.monotonic())
-            NEXT_REQUEST = time.monotonic() + delay + 0.10
-        time.sleep(delay)
+        wait_for_request_slot()
         try:
             with urlopen(req, timeout=25) as response:
+                delay = rate_limit_delay(response.headers)
+                if delay:
+                    postpone_requests(delay)
                 return json.load(response)
         except HTTPError as err:
-            retry_after = err.headers.get("Retry-After")
-            if err.code not in (429, 500, 502, 503, 504) and not retry_after:
+            delay = rate_limit_delay(err.headers)
+            if delay:
+                postpone_requests(delay)
+                continue
+            if err.code == 429 or (err.code == 403 and b"secondary rate limit" in err.read().lower()):
+                postpone_requests(60 * 2 ** retry)
+                continue
+            if err.code not in (500, 502, 503, 504):
                 raise
-            pause = int(retry_after) if retry_after else 2 ** retry
+            pause = 2 ** retry
         except (OSError, URLError, ValueError):
             if retry == 4:
                 raise
