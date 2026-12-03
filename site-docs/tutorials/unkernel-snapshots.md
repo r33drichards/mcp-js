@@ -3,6 +3,8 @@
 Boot a Linux shell in one `run_js` call, write a message to its `/tmp`, and read
 that message in another call after restarting `mcp-v8`. The two calls print
 Linux's boot ID so you can verify that the second call resumed the same boot.
+For a local MCP endpoint you can use from your own client, see
+[Run unkernel locally with Docker Compose](unkernel-docker-compose.md).
 
 Two filesystems participate. Inside Linux, BusyBox writes `/tmp/message`.
 Outside Linux, the JavaScript wrapper writes an unkernel checkpoint to
@@ -46,18 +48,20 @@ Saved boot 12d05ace-9975-4ed2-9caf-973afd0937b7
 Filesystem ID: 9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28
 ```
 
-In `guest.mjs`, the wrapper uses `createKernel({ kernel: __wasm_linux,
-memoryMiB: 64, worker: false })` and runs a guest command that writes
-`/tmp/message`. These are the lines that put the machine checkpoint on the
+`guest.mjs` calls `bootGuest()` from `linux.mjs`, then runs a guest command
+that writes `/tmp/message`. In `linux.mjs`, `bootGuest()` gives the kernel
+64 MiB of guest memory and `saveGuest(vm)` writes the checkpoint to the
 mcp-js filesystem:
 
 ```js
-await fs.mkdir("/work", { recursive: true });
-await vm.snapshot({
-  commit: async (snapshot) => {
-    await fs.writeFile("/work/guest.snap", encodeSnapshot(snapshot));
-  },
-});
+const checkpointPath = "/work/guest.snap";
+
+export async function saveGuest(vm) {
+  await fs.mkdir("/work", { recursive: true });
+  await vm.snapshot({
+    commit: (snapshot) => fs.writeFile(checkpointPath, encodeSnapshot(snapshot)),
+  });
+}
 ```
 
 `encodeSnapshot` produces binary bytes. Pass them directly to `fs.writeFile`.
@@ -75,16 +79,16 @@ node call.mjs restore
 
 This starts a new server process. The client uses the same session name and
 local store, so mcp-js mounts that session's latest filesystem. The new
-JavaScript isolate reads the file as bytes and hands it back to unkernel:
+JavaScript isolate calls `restoreGuest()` from `linux.mjs`. It reads the file
+as bytes and passes the saved guest to unkernel:
 
 ```js
-const bytes = await fs.readFile("/work/guest.snap");
-const vm = await createKernel({
-  kernel: __wasm_linux,
-  memoryMiB: 64,
-  worker: false,
-  restore: decodeSnapshot(bytes),
-});
+const options = { kernel: __wasm_linux, memoryMiB: 64, worker: false };
+
+export async function restoreGuest() {
+  const bytes = await fs.readFile(checkpointPath);
+  return createKernel({ ...options, restore: decodeSnapshot(bytes) });
+}
 ```
 
 The restored guest runs `cat /proc/sys/kernel/random/boot_id` and

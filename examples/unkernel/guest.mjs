@@ -1,7 +1,4 @@
-import { createKernel, decodeSnapshot, encodeSnapshot } from "unkernel/web";
-
-const boot = { kernel: __wasm_linux, memoryMiB: 64, worker: false };
-const checkpoint = "/work/guest.snap";
+import { bootGuest, restoreGuest, saveGuest } from "./linux.mjs";
 
 async function exec(vm, program, args) {
   const result = await vm.exec(program, args);
@@ -12,16 +9,11 @@ async function exec(vm, program, args) {
 }
 
 export async function save() {
-  const vm = await createKernel(boot);
+  const vm = await bootGuest();
   try {
     await exec(vm, "sh", ["-c", "echo 'hello from the first call' > /tmp/message"]);
     const bootId = await exec(vm, "cat", ["/proc/sys/kernel/random/boot_id"]);
-    await fs.mkdir("/work", { recursive: true });
-    await vm.snapshot({
-      commit: async (snapshot) => {
-        await fs.writeFile(checkpoint, encodeSnapshot(snapshot));
-      },
-    });
+    await saveGuest(vm);
     console.log(`Saved boot ${bootId}`);
   } finally {
     vm.stop();
@@ -30,8 +22,7 @@ export async function save() {
 }
 
 export async function restore() {
-  const bytes = await fs.readFile(checkpoint);
-  const vm = await createKernel({ ...boot, restore: decodeSnapshot(bytes) });
+  const vm = await restoreGuest();
   try {
     const bootId = await exec(vm, "cat", ["/proc/sys/kernel/random/boot_id"]);
     console.log(`Restored boot ${bootId}`);

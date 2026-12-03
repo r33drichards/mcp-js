@@ -1,0 +1,48 @@
+name: unkernel-local
+
+services:
+  sdk:
+    image: node:24-bookworm-slim
+    working_dir: /assets
+    command: ["sh", "/setup/start-sdk.sh"]
+    volumes:
+      - assets:/assets
+      - ./linux.mjs:/src/linux.mjs:ro
+      - ./compose:/setup:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8000/unkernel.mjs', {method: 'HEAD'}).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+      start_period: 90s
+
+  mcp:
+    image: wholelottahoopla/mcp-js:0.23.2
+    depends_on:
+      sdk:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${UNKERNEL_PORT:-8787}:8080"
+    command:
+      - --http-port=8080
+      - --allowed-hosts=localhost,127.0.0.1,mcp
+      - --wasm-module=linux=/assets/node_modules/unkernel/dist/unkernel.wasm
+      - --heap-memory-max=192
+      - --heap-store=none
+      - --fs-store=dir
+      - --session-db-path=/data/sessions
+      - --allow-external-modules
+      - --policies-json=/etc/unkernel/policies.json
+    volumes:
+      - assets:/assets:ro
+      - ./compose:/etc/unkernel:ro
+      - checkpoints:/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  assets:
+  checkpoints:
