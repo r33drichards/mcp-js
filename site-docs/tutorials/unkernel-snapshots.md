@@ -6,19 +6,22 @@ in a new server process. Both files use unkernel's public JavaScript API and
 the mcp-js `fs` global directly.
 
 The client and server both run inside the standalone Docker image. They exchange
-MCP messages over standard input and output (stdio). You can run the example
-from a terminal using only Docker.
+MCP messages over standard input and output (stdio).
 
 ## 1. Prepare the image
 
-Follow the first two steps of the Compose tutorial to get Docker, the image,
-and `compose.yaml`. Return to the directory containing that file. The commands
-below run a temporary container for each tool call. They share the
-`checkpoints` volume and store stdio sessions under `/data/stdio`.
-[Run unkernel locally with Docker Compose](unkernel-docker-compose.md)
+Complete steps 1–4 of the Compose tutorial to build `linux-vm:local`,
+create the configuration and `compose.yaml`, and start the server. Stay in
+the `linux-vm-demo` directory for the commands below.
+[Build a Linux VM tool with mcp-js and Docker Compose](unkernel-docker-compose.md)
+
+Each stdio call starts a temporary container from the `mcp` service using
+its own server arguments. It shares the `checkpoints` volume mounted at
+`/data`. The HTTP server keeps its sessions under `/data/sessions`. This
+walkthrough creates its own session and checkpoint under `/data/stdio`.
 
 The image includes a build of `mcp-v8` that supports operator init scripts.
-Check the binary inside the image:
+Check the binary inside the image.
 
 ```bash
 docker compose run --rm -T --no-deps --entrypoint mcp-v8 mcp --help | grep -F -- '--init-script'
@@ -29,11 +32,12 @@ The included stdio client, `/opt/unkernel/call.mjs`, starts that binary with
 `--wasm-module linux=/opt/unkernel/unkernel.wasm`. The init script makes
 the official unkernel SDK available as `globalThis.unkernel` before your code
 runs. The Wasm flag provides the compiled Linux kernel as `__wasm_linux`.
-The client sends your file unchanged as the `code` argument of `run_js`.
+The stdio server loads the packaged `/etc/unkernel/policies.json`. The
+client sends your file unchanged as the `code` argument of `run_js`.
 
 ## 2. Write a guest file and save the machine
 
-Create `save.js` in your editor with this JavaScript.
+Create `stdio-save.js` in your editor with this JavaScript.
 
 ```js
 const { createKernel, encodeSnapshot } = globalThis.unkernel;
@@ -60,7 +64,7 @@ try {
 Send the script to `run_js` with the following command.
 
 ```bash
-docker compose run --rm -T --no-deps --entrypoint node mcp /opt/unkernel/call.mjs < save.js
+docker compose run --rm -T --no-deps --entrypoint node mcp /opt/unkernel/call.mjs < stdio-save.js
 ```
 
 `__wasm_linux` is the kernel module preloaded by mcp-js. Inside the guest,
@@ -77,7 +81,7 @@ Filesystem ID: 9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28
 
 ## 3. Read the checkpoint and resume the guest
 
-Create `restore.js` next to `save.js`.
+Create `stdio-restore.js` next to `stdio-save.js`.
 
 ```js
 const { createKernel, decodeSnapshot } = globalThis.unkernel;
@@ -104,7 +108,7 @@ try {
 ```
 
 ```bash
-docker compose run --rm -T --no-deps --entrypoint node mcp /opt/unkernel/call.mjs < restore.js
+docker compose run --rm -T --no-deps --entrypoint node mcp /opt/unkernel/call.mjs < stdio-restore.js
 ```
 
 A new server process opens the named session's latest filesystem. Check
@@ -121,7 +125,7 @@ and leaves the named session at its latest save.
 
 ```bash
 docker compose run --rm -T --no-deps --entrypoint node mcp /opt/unkernel/call.mjs \
-  9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28 < restore.js
+  9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28 < stdio-restore.js
 ```
 
 ## Use a stdio MCP client directly
@@ -137,7 +141,7 @@ file above to `run_js` as `code` with `wait: true`.
     "unkernel": {
       "command": "docker",
       "args": [
-        "compose", "-f", "/absolute/path/to/unkernel-demo/compose.yaml",
+        "compose", "-f", "/absolute/path/to/linux-vm-demo/compose.yaml",
         "run", "--rm", "-T", "--no-deps", "--entrypoint", "mcp-v8", "mcp",
         "--wasm-module=linux=/opt/unkernel/unkernel.wasm",
         "--init-script=@/opt/unkernel/init.js",

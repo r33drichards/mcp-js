@@ -40,9 +40,9 @@ explanations, and complete reference for the [CLI flags](https://r33drichards.gi
 [HTTP API](https://r33drichards.github.io/mcp-js/reference/http-api/), and
 [MCP tools](https://r33drichards.github.io/mcp-js/reference/mcp-tools/).
 
-To run Linux from JavaScript, start the standalone Docker image and call
-unkernel from `run_js`. The walkthrough shows how to save the guest to a file
-and recover it after replacing the container. [Run unkernel locally with Docker Compose](./site-docs/tutorials/unkernel-docker-compose.md)
+Build a local Docker image, configure the policies and a pre-run script, and
+send JavaScript with `curl` to run Linux. The walkthrough saves a guest and
+reads its file after replacing the container. [Build a Linux VM tool with Docker Compose](./site-docs/tutorials/unkernel-docker-compose.md)
 
 ## Community
 
