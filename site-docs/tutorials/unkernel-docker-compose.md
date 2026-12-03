@@ -1,15 +1,17 @@
 # Run unkernel locally with Docker Compose
 
-Start one Docker container on your computer, run a Linux command inside it,
-save a file in that Linux guest, then recover the file after replacing the
-container. The image includes the server, the Linux kernel, the JavaScript
-helpers, a terminal client, and the policies used in this walkthrough.
+Write JavaScript on your computer and run it inside the mcp-js `run_js`
+tool. In this walkthrough you'll run `uname` in a Linux guest, save the
+running guest to a file, replace the Docker container, and read a note
+from the restored guest. The only software you need is Docker, a terminal,
+and a text editor.
 
-**What is running?** unkernel runs a Linux kernel compiled to WebAssembly
-(Wasm). Its bundled BusyBox system provides commands such as `uname`, `sh`,
-and `cat`. mcp-js supplies a tool called `run_js` that executes JavaScript.
-The included client calls that tool over the Model Context Protocol (MCP).
-You can do the entire walkthrough in a terminal before connecting an AI app.
+**Where does the JavaScript run?** One Docker container runs mcp-js and
+includes the unkernel WebAssembly (Wasm) kernel, its JavaScript SDK, and a
+small Linux system with BusyBox commands. Your JavaScript calls unkernel
+directly. The included terminal client sends your source to the tool over
+the Model Context Protocol (MCP). You can also paste the same code into
+`run_js` in your own MCP client.
 
 ## 1. Get Docker running
 
@@ -32,7 +34,7 @@ command should print a Compose version. Docker Desktop includes Compose.
 
 The image name is `wholelottahoopla/mcp-js:unkernel-0.23.2`. The
 `unkernel-` part of the tag selects the image with Linux already installed.
-With the published image you need only one small file on your computer.
+To start the published image you need one small Compose file on your computer.
 Open a terminal in a writable location and create a project folder:
 
 ```bash
@@ -44,10 +46,15 @@ cd unkernel-demo
 **Unkernel Docker image** workflow run for the PR in GitHub Actions. Under **Artifacts**,
 download `unkernel-linux-amd64` for Intel/AMD computers or
 `unkernel-linux-arm64` for Apple silicon or ARM64 Linux. Sign in to GitHub
-to download the artifact. Unzip it into `unkernel-demo` so `compose.yaml` and
-`unkernel-image.tar.gz` sit together. Run `docker image load -i unkernel-image.tar.gz`
-once. This loads the finished image, including unkernel, and the supplied
-Compose file is ready to use. [PR #364 checks](https://github.com/r33drichards/mcp-js/pull/364/checks)
+to download the artifact. Unzip it into `unkernel-demo`. In the directory
+containing `compose.yaml`, run the following once to load the finished image:
+
+```bash
+docker image load -i unkernel-image.tar.gz
+```
+
+Use the supplied `compose.yaml` and skip the file creation block below.
+The download also includes the three editable JavaScript files in this guide. [PR #364 checks](https://github.com/r33drichards/mcp-js/pull/364/checks)
 
 For the Docker Hub version, paste this entire block to create `compose.yaml`:
 
@@ -78,121 +85,165 @@ Look for service `mcp`, status `healthy`, and host port `127.0.0.1:8787`.
 The named volume `checkpoints` gives Docker a place to keep saved guests.
 Run the remaining commands in this same directory.
 
-## 3. Run your first Linux command
+## 3. Write JavaScript that runs a Linux command
 
-```bash
-docker compose exec -T mcp run-js --example uname
-```
+Open a text editor in your project folder. Create `uname.js` with the
+following contents, or open the copy in the preview download:
 
-Look for `Linux aarch64` followed by a `Filesystem ID:` line. This works on an
-Intel or AMD host too: `uname -sm` reports the **guest** architecture. Here
-`docker compose exec` starts the included client inside the container,
-`run-js` sends the request to mcp-js, and the example runs `uname` in Linux.
+```js
+const { createKernel } = await import("http://127.0.0.1:8000/unkernel.mjs");
+const vm = await createKernel({ kernel: __wasm_linux, memoryMiB: 64 });
 
-To run your own commands, paste the whole block below, including the final
-`JS` line. This boots a fresh machine and runs a shell pipeline:
-
-```bash
-docker compose exec -T mcp run-js <<'JS'
-const { bootGuest } = await import("http://127.0.0.1:8000/unkernel.mjs");
-const vm = await bootGuest();
 try {
-  const result = await vm.exec("sh", ["-c", "printf 'one\\ntwo\\n' | wc -l"]);
-  if (result.exitCode !== 0) throw new Error(result.stderr);
+  const result = await vm.exec("uname", ["-sm"]);
+  if (result.exitCode !== 0) throw new Error(result.stderr || "uname failed");
   console.log(result.stdout.trim());
 } finally {
-  await vm.stop();
+  vm.stop();
+  await vm.exited;
 }
-JS
 ```
 
-The output should be `2`. Change the program and argument array in
-`vm.exec(program, args)` to try another command, such as
-`vm.exec("ls", ["/"])`. Each `bootGuest()` starts a fresh Linux system.
+The URL imports the upstream `unkernel/web` SDK bundled in the image.
+mcp-js supplies `__wasm_linux`, the compiled kernel, to your JavaScript.
+`createKernel` boots a guest with 64 MiB of memory. `vm.exec` takes a Linux
+program and its arguments and returns `stdout`, `stderr`, and `exitCode`.
 
-## 4. Save a guest and prove it survived
-
-First, boot a guest, write `hello from unkernel` to its `/tmp/note`, and save
-the running machine. One tool call performs all three operations:
+Save the file and run it from the same terminal as before:
 
 ```bash
-docker compose exec -T mcp run-js --example save
+docker compose exec -T mcp run-js < uname.js
 ```
 
-The output has two identifiers. Your values will differ:
+The shell reads your local file and the included client sends its contents
+as the `code` argument to `run_js` with `wait: true`. You should see
+`Linux aarch64` and a `Filesystem ID:` line. `uname` reports the guest
+architecture even on an Intel or AMD computer.
+
+To experiment, change the `vm.exec` line in `uname.js` and rerun the same
+terminal command. For example, this pipeline prints `2`:
+
+```js
+const result = await vm.exec("sh", ["-c", "printf 'one\\ntwo\\n' | wc -l"]);
+```
+
+## 4. Write the snapshot to the mcp-js filesystem
+
+Create or open `save.js` in the same folder:
+
+```js
+const { createKernel, encodeSnapshot } = await import("http://127.0.0.1:8000/unkernel.mjs");
+const vm = await createKernel({ kernel: __wasm_linux, memoryMiB: 64 });
+
+try {
+  const result = await vm.exec("sh", [
+    "-c",
+    "echo 'hello from unkernel' > /tmp/note && cat /proc/sys/kernel/random/boot_id",
+  ]);
+  if (result.exitCode !== 0) throw new Error(result.stderr || "Saving the guest note failed");
+  await fs.mkdir("/work", { recursive: true });
+  await vm.snapshot({
+    commit: (snapshot) => fs.writeFile("/work/guest.snap", encodeSnapshot(snapshot)),
+  });
+  console.log("Saved boot", result.stdout.trim());
+} finally {
+  vm.stop();
+  await vm.exited;
+}
+```
+
+The shell inside the guest writes `/tmp/note` and prints the Linux boot ID.
+The JavaScript outside the guest writes a different file, `/work/guest.snap`,
+in the **mcp-js session filesystem**. `vm.snapshot` pauses the guest.
+Its `commit` callback encodes the snapshot as bytes and gives them directly
+to `fs.writeFile`. The guest stops when that write succeeds.
+
+```bash
+docker compose exec -T mcp run-js < save.js
+```
+
+You'll see two IDs. Keep both for the next step:
 
 ```text
 Saved boot 12d05ace-9975-4ed2-9caf-973afd0937b7
 Filesystem ID: 9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28
 ```
 
-The **boot ID** identifies the Linux boot. The **filesystem ID** selects a
-version of the mcp-js filesystem containing the saved machine. Keep the
-filesystem ID if you want to return to this particular checkpoint later.
+The **boot ID** identifies this running Linux guest. The **filesystem ID**
+identifies the version of the mcp-js filesystem containing `/work/guest.snap`.
+Docker keeps the filesystem data and session history under `/data/sessions`
+in the `checkpoints` volume. This diskless BusyBox guest keeps its files
+inside the snapshot. A guest with a separate writable disk also needs the
+corresponding disk contents at restore time. [Upstream snapshot API](https://github.com/pithings/unkernel/blob/v0.3.0-261202-b033dc7/README.md#save-and-restore-a-machine)
 
-Now replace the container, keeping its volume, and restore the guest:
+## 5. Read the bytes and restore the guest
+
+Create or open `restore.js` in the same folder:
+
+```js
+const { createKernel, decodeSnapshot } = await import("http://127.0.0.1:8000/unkernel.mjs");
+const bytes = await fs.readFile("/work/guest.snap");
+const vm = await createKernel({ kernel: __wasm_linux, restore: decodeSnapshot(bytes) });
+
+try {
+  const bootId = await vm.exec("cat", ["/proc/sys/kernel/random/boot_id"]);
+  if (bootId.exitCode !== 0) throw new Error(bootId.stderr || "Reading the boot ID failed");
+  const note = await vm.exec("cat", ["/tmp/note"]);
+  if (note.exitCode !== 0) throw new Error(note.stderr || "Reading the guest note failed");
+  console.log("Restored boot", bootId.stdout.trim());
+  console.log(note.stdout.trimEnd());
+} finally {
+  vm.stop();
+  await vm.exited;
+}
+```
+
+Replace the container and run the file:
 
 ```bash
 docker compose up -d --force-recreate --wait
-docker compose exec -T mcp run-js --example restore
+docker compose exec -T mcp run-js < restore.js
 ```
 
-Expect `Restored boot` with the **same boot ID**, followed by
-`hello from unkernel` and the filesystem ID. The client reopens its latest
-checkpoint by sending the session name `unkernel-compose`. If you save a
-second guest, you can still restore the first. Paste its 64-character
-filesystem ID in place of the example value below. This leaves the named
-session pointing to the newer checkpoint.
+Expect `Restored boot` with the **same boot ID** you saved, then
+`hello from unkernel`. The new container reads the checkpoint from the volume.
+The terminal client sends the session name `unkernel-compose`, which reopens
+the latest filesystem for that session.
+
+To try an earlier checkpoint, replace the example ID below with the
+64-character filesystem ID from that save. This opens the selected version
+in a separate session and preserves your current session's latest version.
 
 ```bash
-docker compose exec -T mcp run-js --example restore 9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28
+docker compose exec -T mcp run-js 9a447562e1b48c9e984bae269cb9710c1db80c4c39ab1a6b43292fd5a6865e28 < restore.js
 ```
 
-### Where the snapshot goes
+## 6. Paste JavaScript into your own MCP client
 
-Inside the guest, `/tmp/note` is an ordinary Linux file. The JavaScript helper
-`saveGuest(vm)` pauses the VM, encodes its state into bytes, and writes them
-as `/work/guest.snap` in the **mcp-js session filesystem**:
-
-```js
-await fs.mkdir("/work", { recursive: true });
-await vm.snapshot({
-  commit: (snapshot) => fs.writeFile("/work/guest.snap", encodeSnapshot(snapshot)),
-});
-```
-
-The server stores that virtual filesystem's chunks and metadata under
-`/data/sessions` in the named volume. `restoreGuest()` reads the bytes,
-decodes them, and resumes the same kernel. For your own workflow, use
-`bootGuest()` or `restoreGuest()`, run commands with `vm.exec`, then
-`await saveGuest(vm)` after the commands succeed. A successful save stops
-the guest. Keep the filesystem ID from the completed tool call. [Snapshot API and disk compatibility](https://github.com/pithings/unkernel/blob/v0.3.0-261202-b033dc7/README.md#save-and-restore-a-machine)
-
-## 5. Connect your own MCP client
-
-In a client running on this computer, add a **Streamable HTTP** MCP server
-with URL `http://127.0.0.1:8787/mcp`. To continue the terminal client's
-session, set the initialization header `X-MCP-Session-Id: unkernel-compose`.
-Choose the **run_js** tool and try these arguments:
+If you already use an MCP client, add a **Streamable HTTP** server with URL
+`http://127.0.0.1:8787/mcp`. Choose the **run_js** tool, paste the contents
+of any script above into its **code** field, and set **wait** to `true` to
+see the completed result. The equivalent tool arguments for a first call
+look like this:
 
 ```json
 {
-  "code": "const { bootGuest } = await import('http://127.0.0.1:8000/unkernel.mjs'); const vm = await bootGuest(); try { console.log((await vm.exec('uname', ['-sm'])).stdout.trim()); } finally { await vm.stop(); }",
+  "code": "const { createKernel } = await import('http://127.0.0.1:8000/unkernel.mjs'); const vm = await createKernel({ kernel: __wasm_linux, memoryMiB: 64 }); try { console.log((await vm.exec('uname', ['-sm'])).stdout.trim()); } finally { vm.stop(); await vm.exited; }",
   "wait": true
 }
 ```
 
-`wait: true` returns the completed result and its console output. To open a
-particular saved filesystem, add `"fs"` with the saved 64-character ID.
-The client connects to **8787 on your computer**. The import in the JavaScript
-uses **8000 inside the container**, where the bundled SDK is served on loopback.
+To continue the terminal session, set the client initialization header
+`X-MCP-Session-Id: unkernel-compose`. To select a particular filesystem,
+pass its 64-character ID as the tool's `fs` argument. The client connects
+to port **8787 on your computer**. The SDK import in your JavaScript uses
+port **8000 inside the container**.
 
-## 6. Inspect or change the access policies
+## 7. Inspect or change the access policies
 
 The image already contains the policies used above. At startup mcp-js loads
 the packaged kernel with `--wasm-module=linux=/opt/unkernel/unkernel.wasm`,
-making it available as `__wasm_linux`. The helper passes this module to
-unkernel's `createKernel`. The `--allow-external-modules` and
+making it available to your code as `__wasm_linux`. The `--allow-external-modules` and
 `--policies-json=/etc/unkernel/policies.json` flags enable loading the
 packaged SDK under the configured rules. To see the exact configuration:
 
@@ -205,11 +256,11 @@ docker compose exec -T mcp cat /etc/unkernel/filesystem.rego
 The **module policy** allows the exact import URL
 `http://127.0.0.1:8000/unkernel.mjs`. The **filesystem policy** allows
 `mkdir` on `/work` and `readFile` and `writeFile` on `/work/guest.snap`.
-These rules control the JavaScript wrapper. Linux commands inside the guest
+These rules apply to the imports and `fs` calls in your JavaScript. Linux commands inside the guest
 use the guest's own filesystem.
 
 Try the following checks individually. Each is expected to exit with a
-policy denial; the saved checkpoint remains available:
+policy denial. You can still read the saved checkpoint:
 
 ```bash
 printf '%s\n' 'await import("http://127.0.0.1:8000/other.mjs")' | docker compose exec -T mcp run-js
@@ -258,8 +309,8 @@ JS
 ```
 
 Expect a positive byte count followed by a filesystem ID. Both paths refer
-to files in the mcp-js session. The built-in `restore` example continues to
-use `/work/guest.snap`.
+to files in the mcp-js session. To restore from the copy, change the path in
+your `restore.js` to `/work/second.snap` and run it again.
 [Module policy reference](../how-to/module-imports.md) · [Filesystem policy reference](../how-to/filesystem.md)
 
 ## Stop and start again

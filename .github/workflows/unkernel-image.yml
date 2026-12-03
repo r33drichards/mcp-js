@@ -50,14 +50,14 @@ jobs:
         run: |
           set -euo pipefail
           docker compose up -d --wait --wait-timeout 120 --pull never
-          docker compose exec -T mcp run-js --example uname | grep -Fx 'Linux aarch64'
-          save=$(docker compose exec -T mcp run-js --example save)
+          docker compose exec -T mcp run-js < commands/uname.js | grep -Fx 'Linux aarch64'
+          save=$(docker compose exec -T mcp run-js < commands/save.js)
           fs_id=$(sed -n 's/^Filesystem ID: //p' <<< "$save")
           boot_id=$(sed -n 's/^Saved boot //p' <<< "$save")
           [[ $fs_id =~ ^[a-f0-9]{64}$ && -n $boot_id ]]
           docker compose down
           docker compose up -d --wait --wait-timeout 120 --pull never
-          restored=$(docker compose exec -T mcp run-js --example restore "$fs_id")
+          restored=$(docker compose exec -T mcp run-js "$fs_id" < commands/restore.js)
           grep -Fx "Restored boot $boot_id" <<< "$restored"
           grep -Fx 'hello from unkernel' <<< "$restored"
 
@@ -75,7 +75,7 @@ jobs:
         run: |
           mkdir -p preview
           docker save "$IMAGE:$IMAGE_TAG" | gzip -1 > preview/unkernel-image.tar.gz
-          cp examples/unkernel/compose.yaml preview/compose.yaml
+          cp examples/unkernel/compose.yaml examples/unkernel/commands/*.js preview/
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
         with:

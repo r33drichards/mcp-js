@@ -7,14 +7,13 @@ RUN --mount=type=secret,id=npm_ca \
       unkernel@0.3.0-261202-b033dc7 esbuild@0.28.2 && \
     npm install --prefix /client --no-save --no-package-lock --no-fund --no-audit \
       --omit=dev @modelcontextprotocol/sdk@1.32.2
-COPY linux.mjs .
-RUN ./node_modules/.bin/esbuild linux.mjs --bundle --platform=browser --format=esm \
+RUN ./node_modules/.bin/esbuild unkernel/web --bundle --platform=browser --format=esm \
       --minify --outfile=unkernel.mjs
 
 FROM wholelottahoopla/mcp-js:0.23.2
 USER root
 WORKDIR /opt/unkernel
-RUN install -d -m 0755 /etc/unkernel /opt/unkernel/recipes
+RUN install -d -m 0755 /etc/unkernel
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 COPY --from=build /usr/local/LICENSE /usr/share/doc/node/LICENSE
 COPY --from=build /client/node_modules ./node_modules
@@ -23,7 +22,6 @@ COPY --from=build /build/node_modules/unkernel/LICENSE /build/node_modules/unker
 COPY --chmod=644 compose/client.mjs compose/serve-sdk.mjs ./
 COPY --chmod=755 compose/run-js /usr/local/bin/run-js
 COPY --chmod=644 compose/policies.json compose/modules.rego compose/filesystem.rego /etc/unkernel/
-COPY --chmod=644 recipes/*.js ./recipes/
 
 USER mcpuser
 ENV MCP_V8_ALLOWED_HOSTS=localhost,127.0.0.1
