@@ -155,6 +155,11 @@
     default = null;
     description = "HTTP port using Streamable HTTP transport (MCP 2025-03-26+, load-balanceable). Falls back to the `PORT` environment variable when neither this nor `--sse-port` is set anywhere, so platforms that inject `PORT` (Railway, Render, Heroku, Fly, Cloud Run) serve Streamable HTTP unmodified. Config-file key for the `--http-port` flag. Environment variable: `MCP_V8_HTTP_PORT`.";
   };
+  init_script = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    description = "JavaScript/TypeScript that initializes the JS environment. Runs before an execution whenever the isolate lacks the init marker (`globalThis.__mcpV8InitDone`): on fresh isolates, and on restored heaps that never ran it (including heaps created before this flag was set). On success the marker is set and, in stateful mode, baked into the resulting heap, so each heap lineage runs the script once. In stateless mode every isolate is fresh, so the script runs before every execution. Runs as an ES module (imports and top-level `await` are allowed; expose values to subsequent code via `globalThis.x = ...`). The value is used verbatim as inline code, unless it begins with `@`, in which case the remainder is treated as a path to a file whose contents are used (use `@@` for a literal leading `@`). Examples: --init-script \"globalThis.helper = () => 42\" --init-script @./init.js. Config-file key for the `--init-script` flag. Environment variable: `MCP_V8_INIT_SCRIPT`.";
+  };
   instructions = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
     default = null;
@@ -224,6 +229,11 @@
     type = lib.types.nullOr lib.types.str;
     default = null;
     description = "JSON policy and hook configuration (inline JSON or path to a JSON file). Enables per-operation gating (fetch, modules, filesystem, …) via local Rego files and/or remote OPA servers, plus composable pre/post hooks that can deny or mutate operation inputs and outputs. Policies run as the final pre hook, so they always evaluate the effective (post-mutation) input. Example: --policies-json '{\"fetch\":{\"policies\":[{\"url\":\"file:///path/to/fetch.rego\"}]}}' Schema per operation: { \"mode\": \"all\"|\"any\", \"policies\": [{\"url\": \"...\", \"policy_path\": \"...\", \"rule\": \"...\"}], \"pre\": [{\"url\": \"...\", ...}], \"post\": [{\"url\": \"...\", ...}] }. Hook sources: file://*.rego (Rego rule; \"rule\" names it), file://*.js (JavaScript in its own V8 isolate — \"rule\" names the function, default pre/post; \"timeout_ms\" bounds a call, default 5000; hooks may be async; \"capabilities\": [\"fs\",\"fetch\"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST). A hook evaluates to a bool, or to {\"allow\": bool, \"reason\": \"...\", \"input\"|\"output\": {...}} to deny or rewrite; an undefined result abstains. Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools. Every operation also accepts \"stack\": an ordered layered form replacing pre/post — hook sources plus the built-ins \"@inject\" (fetch only), \"@policy\", and \"@execute\" (required, last); JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed). The last stack entry may instead be {\"execute\": {\"url\": \"file://*.js\", ...}} — a virtual executor replacing \"@execute\": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends). Config-file key for the `--policies-json` flag. Environment variable: `MCP_V8_POLICIES_JSON`.";
+  };
+  pre_run_script = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    description = "JavaScript/TypeScript that runs before every execution, right before the submitted code — including on snapshot-restored isolates. Runs after the init script when both are configured. Same value syntax and ES-module semantics as --init-script. Examples: --pre-run-script \"console.log('run')\" --pre-run-script @./pre.js. Config-file key for the `--pre-run-script` flag. Environment variable: `MCP_V8_PRE_RUN_SCRIPT`.";
   };
   public_url = lib.mkOption {
     type = lib.types.nullOr lib.types.str;

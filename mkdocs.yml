@@ -71,6 +71,7 @@ nav:
       - Clustering & replication (Raft): how-to/clustering.md
       - Customize prompt & tool descriptions: how-to/customize-mcp-surface.md
       - Generate native UniFFI bindings: how-to/generate-uniffi-bindings.md
+      - Pre-run scripts: how-to/pre-run-scripts.md
 
   - Concepts:
       - Overview: concepts/overview.md
