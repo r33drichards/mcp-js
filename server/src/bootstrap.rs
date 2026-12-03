@@ -494,6 +494,14 @@ pub async fn build_storage_engine(
     config: StorageBootstrapConfig,
     cluster_node: Option<Arc<ClusterNode>>,
 ) -> Result<RuntimeBootstrap> {
+    build_storage_engine_with_artifact_blobs(config, cluster_node, None).await
+}
+
+pub(crate) async fn build_storage_engine_with_artifact_blobs(
+    config: StorageBootstrapConfig,
+    cluster_node: Option<Arc<ClusterNode>>,
+    artifact_blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
+) -> Result<RuntimeBootstrap> {
     if config.sqlite_path.is_some() && (config.dynamodb_table.is_some() || cluster_node.is_some()) {
         bail!("SQLite metadata cannot be combined with DynamoDB metadata or Raft cluster mode");
     }
@@ -527,7 +535,7 @@ pub async fn build_storage_engine(
     let engine = attach_heap_tags(engine, &config, cluster_node.as_ref()).await?;
     let engine = attach_filesystem(engine, &config, cluster_node.as_ref()).await?;
     Ok(RuntimeBootstrap {
-        engine: attach_execution_registry(engine, &config).await?,
+        engine: attach_execution_registry(engine, &config, artifact_blobs).await?,
         cluster_node,
     })
 }
@@ -697,7 +705,11 @@ async fn runtime_blobs(
     Arc::new(config.build().await)
 }
 
-async fn attach_execution_registry(engine: Engine, config: &StorageBootstrapConfig) -> Result<Engine> {
+async fn attach_execution_registry(
+    engine: Engine,
+    config: &StorageBootstrapConfig,
+    artifact_blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
+) -> Result<Engine> {
     let payload_directory = std::path::Path::new(&config.session_db_path).join("runtime-blobs");
     let cache_dir = config.cache_dir.clone();
     if config.sqlite_path.is_some() {
@@ -734,9 +746,11 @@ async fn attach_execution_registry(engine: Engine, config: &StorageBootstrapConf
         Ok(Some(runtime_blobs(bucket, payload_directory, cache_dir).await))
     })) {
         Ok(registry) => {
+            let registry = registry.with_local_artifact_blobs(artifact_blobs).map_err(|e| anyhow!(e))?;
             tracing::info!("Execution registry opened at {}", path);
             Ok(engine.with_execution_registry(Arc::new(registry)))
         }
+        Err(error) if artifact_blobs.is_some() => Err(anyhow!(error)),
         Err(error) => {
             tracing::warn!(
                 "Failed to open execution registry at {}: {}. Async execution disabled.",
