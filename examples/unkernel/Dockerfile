@@ -35,9 +35,12 @@ RUN --mount=type=secret,id=npm_ca \
     npm install --no-save --no-package-lock --no-fund --no-audit \
       unkernel@0.3.0-261202-b033dc7 esbuild@0.28.2 && \
     npm install --prefix /client --no-save --no-package-lock --no-fund --no-audit \
-      --omit=dev @modelcontextprotocol/sdk@1.32.2
+      --omit=dev @modelcontextprotocol/sdk@1.32.2 && \
+    npm install --prefix /wisp --no-save --no-package-lock --no-fund --no-audit \
+      --omit=dev @mercuryworkshop/wisp-js@0.5.4
+ADD --checksum=sha256:2826402c876e22d1ac0fa07d9324eb66273234aaaf8e81b8b8521db517e3c395 https://github.com/pithings/unkernel/releases/download/v0.3.0-261202-b033dc7/alpine.erofs /build/alpine.erofs
 COPY init.mjs .
-RUN ./node_modules/.bin/esbuild init.mjs --bundle --platform=browser --format=iife \
+RUN ./node_modules/.bin/esbuild init.mjs --bundle --platform=browser --format=iife --loader:.erofs=binary \
       '--define:import.meta.url="file:///opt/unkernel/init.js"' --minify --outfile=init.js
 
 FROM wholelottahoopla/mcp-js:0.23.2
@@ -52,11 +55,12 @@ COPY --from=server-build /usr/local/bin/mcp-v8 /usr/local/bin/mcp-v8
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 COPY --from=build /usr/local/LICENSE /usr/share/doc/node/LICENSE
 COPY --from=build /client/node_modules ./node_modules
+COPY --from=build /wisp/node_modules /opt/wisp/node_modules
 COPY --from=build /build/init.js /build/node_modules/unkernel/dist/unkernel.wasm ./
 COPY --from=build /build/node_modules/unkernel/LICENSE /build/node_modules/unkernel/LICENSE-MIT /build/node_modules/unkernel/THIRD-PARTY.md /usr/share/doc/unkernel/
 COPY --chmod=644 compose/client.mjs call.mjs ./
 COPY --chmod=755 compose/run-js /usr/local/bin/run-js
-COPY --chmod=644 compose/policies.json compose/filesystem.rego /etc/unkernel/
+COPY --chmod=644 compose/policies.json compose/filesystem.rego compose/websocket.rego /etc/unkernel/
 
 USER mcpuser
 ENV PORT="" MCP_V8_ALLOWED_HOSTS=localhost,127.0.0.1

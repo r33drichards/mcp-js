@@ -7,7 +7,8 @@ tool call. The client talks to `mcp-v8` over standard input and output (stdio).
 ## 1. Connect your MCP client
 
 Complete steps 1–4 of the Compose tutorial to build `linux-vm:local` and
-create `linux-vm-demo/compose.yaml` and its `config` directory.
+create `linux-vm-demo/compose.yaml` and its `config` directory. Keep the
+Compose `wisp` service running for outbound TCP and UDP from stdio guests.
 [Build a Linux VM tool with mcp-js and Docker Compose](unkernel-docker-compose.md)
 
 For a desktop app that accepts `mcpServers` JSON, add this entry to its MCP
@@ -28,7 +29,7 @@ that the `unkernel` server offers a tool named `run_js`.
         "--init-script=@/opt/unkernel/init.js",
         "--pre-run-script=@/etc/linux-vm/before-call.js",
         "--policies-json=/etc/linux-vm/policies.json",
-        "--heap-memory-max=192", "--heap-store=none", "--fs-store=dir",
+        "--execution-timeout=120", "--heap-memory-max=192", "--heap-store=none", "--fs-store=dir",
         "--session-db-path=/data/stdio", "--session-id=unkernel-stdio"
       ]
     }

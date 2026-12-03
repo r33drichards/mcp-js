@@ -43,8 +43,11 @@ def main():
     if "Linux aarch64" not in result.stdout.splitlines():
         raise SystemExit("The guide did not print the Linux guest architecture")
     boot = re.search(r"^Saved boot ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$", result.stdout, re.MULTILINE)
-    if not boot or result.stdout.rstrip().splitlines()[-2:] != [boot[1], "hello from the saved VM"]:
+    restored = result.stdout.rstrip().splitlines()[-3:]
+    if not boot or restored[:2] != [boot[1], "hello from the saved VM"]:
         raise SystemExit("The restored guest must print the saved boot ID and the contents of /tmp/note")
+    if len(restored) != 3 or not re.match(r"^tree v[0-9]+\.", restored[2]):
+        raise SystemExit("The restored guest must run the package it installed from the Alpine mirror")
 
 
 if __name__ == "__main__":

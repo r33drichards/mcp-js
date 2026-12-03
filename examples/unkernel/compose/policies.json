@@ -1,5 +1,8 @@
 {
   "filesystem": {
     "policies": [{ "url": "file:///etc/unkernel/filesystem.rego" }]
+  },
+  "websocket": {
+    "policies": [{ "url": "file:///etc/unkernel/websocket.rego" }]
   }
 }

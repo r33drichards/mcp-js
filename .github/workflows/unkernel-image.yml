@@ -7,6 +7,7 @@ on:
       - examples/unkernel/**
       - site-docs/tutorials/unkernel-docker-compose.md
       - scripts/check_unkernel_guide.py
+      - scripts/check_unkernel_network.mjs
       - .github/workflows/unkernel-image.yml
   push:
     branches: [main]
@@ -15,6 +16,7 @@ on:
       - examples/unkernel/**
       - site-docs/tutorials/unkernel-docker-compose.md
       - scripts/check_unkernel_guide.py
+      - scripts/check_unkernel_network.mjs
       - .github/workflows/unkernel-image.yml
   workflow_dispatch:
 
@@ -111,6 +113,26 @@ jobs:
         if: always()
         working-directory: examples/unkernel
         run: docker compose down --volumes
+
+      - name: Test outbound TCP and UDP from Alpine
+        working-directory: examples/unkernel
+        run: |
+          set -euo pipefail
+          override="$RUNNER_TEMP/unkernel-network.yaml"
+          cat > "$override" <<'YAML'
+          services:
+            mcp:
+              ports: !reset []
+            wisp:
+              command: ["--host", "0.0.0.0", "--port", "5001", "--options", '{"wisp_version":1,"allow_private_ips":true,"port_whitelist":[41239]}']
+          networks:
+            default:
+              internal: true
+          YAML
+          compose=(docker compose -p unkernel-network-smoke -f compose.yaml -f "$override")
+          trap '"${compose[@]}" down --volumes' EXIT
+          "${compose[@]}" up -d --wait --wait-timeout 120 --pull never
+          "${compose[@]}" exec -T mcp node --input-type=module < ../../scripts/check_unkernel_network.mjs
 
       - name: Run the standalone Docker tutorial from an empty directory
         if: matrix.arch == 'amd64'
