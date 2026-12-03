@@ -20,6 +20,9 @@ start with [Install](../install/overview.md).
   JavaScript.
 - [Save and restore an unkernel guest](unkernel-snapshots.md) — boot Linux in
   WebAssembly, save a guest snapshot, and resume it in a later tool call.
+- [Run unkernel locally with Docker Compose](unkernel-docker-compose.md) — run
+  commands in a Linux guest through a local MCP endpoint and restore its
+  checkpoint after restarting the containers.
 - [Render charts with Chart.js](chartjs.md) — run Chart.js in the isolate with a
   pure-JS canvas, and rasterize the result to PNG with WebAssembly.
 - [Call Modal (serverless GPUs and sandboxes)](modal.md) — drive the stock Modal
