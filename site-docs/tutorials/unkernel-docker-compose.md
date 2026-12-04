@@ -332,25 +332,6 @@ Wisp lets programs inside the guest open outbound IPv4 TCP and UDP
 connections. You'll add a relay beside the existing mcp-js service, allow
 one WebSocket from mcp-js to that relay, then use `apk add` over HTTPS.
 
-### Build the relay image
-
-Create the relay's Dockerfile and build it from the same `linux-vm-demo`
-directory. Only the relay image needs the Wisp package.
-
-```bash
-cat > Dockerfile.wisp <<'DOCKERFILE'
-FROM node:24-bookworm-slim
-WORKDIR /opt/wisp
-RUN npm install --no-save --no-package-lock --omit=dev --no-fund --no-audit \
-      @mercuryworkshop/wisp-js@0.5.4
-USER node
-ENTRYPOINT ["/opt/wisp/node_modules/.bin/wisp-js-server"]
-CMD ["--host", "0.0.0.0", "--port", "5001", "--options", "{\"wisp_version\":1}"]
-DOCKERFILE
-
-docker buildx build --load -f Dockerfile.wisp -t linux-vm-wisp:local .
-```
-
 ### Give the guest a network connection
 
 Make a separate configuration directory for the extension. It starts with
@@ -384,9 +365,11 @@ chmod a+rx config-network
 chmod a+r config-network/*.js config-network/*.json config-network/*.rego
 ```
 
-Create an override file. Compose mounts the network configuration at the
-same path mcp-js already reads and starts the relay on the Compose network.
-Only mcp-js publishes a host port.
+Create a Compose override for networking. Compose pulls the published
+`mcp-js-unkernel` image for the relay. That image already contains Wisp,
+so the `entrypoint` can start `wisp-js-server` directly. The `mcp` service
+uses the image from step 1 with the new configuration. Only `mcp` publishes
+a host port.
 
 ```bash
 cat > compose.network.yaml <<'YAML'
@@ -398,8 +381,9 @@ services:
       wisp:
         condition: service_healthy
   wisp:
-    image: linux-vm-wisp:local
-    pull_policy: never
+    image: ghcr.io/r33drichards/mcp-js-unkernel@sha256:6b346c8b16c0f9d26fa61a4347bb9f4ef88a5e89dd95251da9a235eb248e85bc
+    entrypoint: ["/opt/wisp/node_modules/.bin/wisp-js-server"]
+    command: ["--host", "0.0.0.0", "--port", "5001", "--options", '{"wisp_version":1}']
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5001/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 5s
