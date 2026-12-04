@@ -1,7 +1,7 @@
 name: Node musl SDK package
 
 on:
-  pull_request:
+  push:
     branches: [main]
     paths:
       - "node/**"

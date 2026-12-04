@@ -8,13 +8,6 @@ on:
       - docker-compose.yml
       - policies/**
       - tests/docker-compose-integration.sh
-  pull_request:
-    branches: [main]
-    paths:
-      - Dockerfile.source
-      - docker-compose.yml
-      - policies/**
-      - tests/docker-compose-integration.sh
   schedule:
     - cron: "0 6 * * *" # daily at 06:00 UTC
   workflow_dispatch:

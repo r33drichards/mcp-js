@@ -1,13 +1,6 @@
 name: Unkernel Docker image
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - examples/unkernel/**
-      - site-docs/tutorials/unkernel-docker-compose.md
-      - scripts/check_unkernel_guide.py
-      - .github/workflows/unkernel-image.yml
   push:
     branches: [main]
     tags: ['unkernel-preview-*']
@@ -133,7 +126,7 @@ jobs:
   publish:
     name: Mirror the tested index to Docker Hub
     needs: publish-ghcr
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
       packages: read
@@ -173,7 +166,7 @@ jobs:
     name: Publish tested images to GHCR
     needs: smoke
     if: >-
-      github.repository == 'r33drichards/mcp-js' && github.event_name != 'pull_request' &&
+      github.repository == 'r33drichards/mcp-js' &&
       (github.ref == 'refs/heads/main' ||
        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/unkernel-preview-pr-')))
     permissions:

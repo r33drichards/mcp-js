@@ -1,17 +1,10 @@
 name: Dynamic HTTP functions
 on:
-  pull_request:
-    paths: ['server/src/**', 'server/tests/jwks_auth_e2e.rs', 'server/tests/http_function_management_e2e.rs', '.github/actions/**', '.github/workflows/http-functions.yml']
   push:
     branches: [main]
     paths: ['server/src/**', 'server/tests/jwks_auth_e2e.rs', 'server/tests/http_function_management_e2e.rs', '.github/actions/**', '.github/workflows/http-functions.yml']
 permissions:
   contents: read
-# New commits supersede older PR runs; independent branch pushes stay independent.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   functions:
     runs-on: ubuntu-latest

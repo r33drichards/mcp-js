@@ -10,14 +10,6 @@ on:
   push:
     branches:
       - main
-  pull_request:
-    branches:
-      - main
-    paths-ignore:
-      - 'site-docs/**'
-      - '**.md'
-      - 'mkdocs.yml'
-      - '.lychee.toml'
   workflow_run:
     workflows: ["Release Rust Server"]
     types: [completed]

@@ -3,17 +3,6 @@ name: Load Test
 on:
   push:
     branches: [main]
-  # On pull requests, load testing is opt-in: apply the `load-test` label to
-  # run it. The `labeled` type triggers a run the moment the label is added;
-  # every push to main still benchmarks unconditionally.
-  pull_request:
-    branches: [main]
-    types: [ opened, synchronize, reopened, labeled ]
-    paths-ignore:
-      - 'site-docs/**'
-      - '**.md'
-      - 'mkdocs.yml'
-      - '.lychee.toml'
   workflow_dispatch:
     inputs:
       duration:
@@ -30,7 +19,6 @@ concurrency:
 jobs:
   load-test:
     name: Benchmark (${{ matrix.topology }}-${{ matrix.mode }})
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'load-test')
     runs-on: [self-hosted, railway]
     timeout-minutes: 120
 
@@ -331,9 +319,9 @@ jobs:
     name: Generate Comparison Report
     runs-on: [self-hosted, railway]
     needs: load-test
-    if: always() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'load-test'))
+    if: always()
     permissions:
-      pull-requests: write
+      contents: read
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -360,44 +348,3 @@ jobs:
             results/benchmark-report.md
             results/benchmark-summary.json
           if-no-files-found: ignore
-
-      - name: Post report as PR comment
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require('fs');
-            const reportPath = 'results/benchmark-report.md';
-            if (!fs.existsSync(reportPath)) {
-              console.log('No report file found, skipping comment');
-              return;
-            }
-            const report = fs.readFileSync(reportPath, 'utf8');
-            const marker = '<!-- load-test-report -->';
-            const body = marker + '\n' + report;
-
-            // Find existing comment to update (avoid duplicates on re-runs)
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            });
-            const existing = comments.find(c => c.body.includes(marker));
-
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body: body,
-              });
-              console.log(`Updated existing comment ${existing.id}`);
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.issue.number,
-                body: body,
-              });
-              console.log('Created new comment');
-            }

@@ -1,8 +1,8 @@
 name: Docs Check
 
 on:
-  pull_request:
-    branches: [ main, impl/dynamic-http-functions, docs/scheduler-http-diataxis ]
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:

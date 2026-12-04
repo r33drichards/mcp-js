@@ -1,17 +1,10 @@
 name: Apalis replicated runner
 on:
-  pull_request:
-    paths: ['scheduler-runner/**', 'scheduler-core/**', 'server/src/cluster*', 'server/src/scheduled*', 'server/src/api.rs', 'server/src/main.rs', 'server/src/engine/**', 'server/Cargo.*', 'Cargo.*', '.github/actions/**', '.github/workflows/scheduler-runner.yml']
   push:
     branches: [main]
     paths: ['scheduler-runner/**', 'scheduler-core/**', 'server/src/cluster*', 'server/src/scheduled*', 'server/src/api.rs', 'server/src/main.rs', 'server/src/engine/**', 'server/Cargo.*', 'Cargo.*', '.github/actions/**', '.github/workflows/scheduler-runner.yml']
 permissions:
   contents: read
-# New commits supersede older PR runs; independent branch pushes stay independent.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   runner:
     runs-on: ubuntu-latest

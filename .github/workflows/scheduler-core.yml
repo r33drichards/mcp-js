@@ -1,23 +1,13 @@
 name: Scheduler core comparison
 on:
-  pull_request:
-    paths:
-      - 'scheduler-core/**'
-      - '.github/actions/**'
-      - '.github/workflows/scheduler-core.yml'
   push:
-    branches: ['impl/scheduler-*']
+    branches: [main]
     paths:
       - 'scheduler-core/**'
       - '.github/actions/**'
       - '.github/workflows/scheduler-core.yml'
 permissions:
   contents: read
-# New commits supersede older PR runs; independent branch pushes stay independent.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   core:
     runs-on: ubuntu-latest
