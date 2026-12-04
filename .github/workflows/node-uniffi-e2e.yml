@@ -13,18 +13,6 @@ on:
       - "flake.nix"
       - "flake.lock"
       - ".github/workflows/node-uniffi-e2e.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "node/**"
-      - "LICENSE"
-      - "server/**"
-      - "mcp-v8-uniffi-python/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "flake.nix"
-      - "flake.lock"
-      - ".github/workflows/node-uniffi-e2e.yml"
   workflow_dispatch:
     inputs:
       version:

@@ -8,13 +8,6 @@ on:
       - "flake.nix"
       - "flake.lock"
       - ".github/workflows/npm-client-package-e2e.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "clients/typescript/**"
-      - "flake.nix"
-      - "flake.lock"
-      - ".github/workflows/npm-client-package-e2e.yml"
   workflow_dispatch:
 
 permissions:

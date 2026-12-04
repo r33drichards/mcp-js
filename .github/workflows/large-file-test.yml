@@ -14,15 +14,6 @@ on:
         default: "1073741824" # 1 GiB
   schedule:
     - cron: "0 5 * * 1" # weekly, Mondays 05:00 UTC
-  pull_request:
-    branches: [main]
-    paths:
-      - "server/src/engine/fs_store.rs"
-      - "server/src/engine/fs_mount.rs"
-      - "server/src/engine/fs_chunker.rs"
-      - "server/src/engine/fs.rs"
-      - "server/tests/fs_large_file.rs"
-      - ".github/workflows/large-file-test.yml"
 
 concurrency:
   group: large-file-${{ github.ref }}

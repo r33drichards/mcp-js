@@ -1,13 +1,5 @@
 name: Sled filesystem proof
 on:
-  pull_request:
-    paths:
-      - 'experiments/sled-fs/**'
-      - 'server/src/cluster.rs'
-      - 'server/src/engine/**'
-      - 'server/cluster-tests/**'
-      - 'server/engine-cluster-tests/**'
-      - '.github/workflows/sled-fs-proof.yml'
   push:
     branches: [main]
     paths:

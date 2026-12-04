@@ -1,8 +1,7 @@
 name: Filesystem grep benchmark
 
 on:
-  pull_request:
-    types: [labeled]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -11,12 +10,11 @@ env:
   S3_LATENCY: ${{ vars.FS_GREP_S3_LATENCY || '20/60' }}
 
 concurrency:
-  group: fs-grep-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  group: fs-grep-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    if: github.event.label.name == 'fs-benchmark' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.corpus.outputs.revision }}
@@ -25,7 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - id: corpus
         name: Pin Wikipedia revision and plan slices
@@ -44,7 +41,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: fs-grep-release
-      - name: Build PR server
+      - name: Build benchmark server
         run: cargo build --locked --release -p server
       - uses: actions/upload-artifact@v4
         with:
@@ -65,7 +62,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -105,12 +101,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  comment:
-    if: always() && github.event.label.name == 'fs-benchmark' && github.event.pull_request.head.repo.full_name == github.repository && !cancelled()
+  report:
+    if: always() && !cancelled()
     needs: [build, benchmark]
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
     steps:
       - uses: actions/download-artifact@v4
         if: needs.benchmark.result == 'success'
@@ -128,9 +122,8 @@ jobs:
           script: |
             const { readFileSync } = require('node:fs');
             const assert = require('node:assert/strict');
-            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const commit = context.payload.pull_request.head.sha.slice(0, 12);
-            const lines = [`### Filesystem grep benchmark for \`${commit}\``, '', `[Workflow run](${run})`, ''];
+            const commit = context.sha.slice(0, 12);
+            const lines = [`### Filesystem grep benchmark for \`${commit}\``, ''];
             if (process.env.BENCHMARK_RESULT !== 'success') {
               lines.push('The full benchmark did not complete. See the workflow run for details.');
             } else {
@@ -178,22 +171,4 @@ jobs:
               lines.push('', latency === 'off' ? 'S3 used Moto with no added delay.' : `S3 used Moto with a log-normal added delay per request (median/p95 ${latency} ms).`);
               lines.push('', 'End-to-end includes snapshot loading and staging. JavaScript scan measures the recursive search itself. Wikipedia timings sum the slices that ran on separate runners.');
             }
-            await github.rest.issues.createComment({
-              ...context.repo,
-              issue_number: context.payload.pull_request.number,
-              body: lines.join('\n'),
-            });
-      - name: Remove benchmark label
-        if: ${{ !cancelled() }}
-        uses: actions/github-script@v7
-        with:
-          script: |
-            try {
-              await github.rest.issues.removeLabel({
-                ...context.repo,
-                issue_number: context.payload.pull_request.number,
-                name: 'fs-benchmark',
-              });
-            } catch (error) {
-              if (error.status !== 404) throw error;
-            }
+            await core.summary.addRaw(lines.join('\n'), true).write();

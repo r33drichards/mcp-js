@@ -1,8 +1,7 @@
 name: Scheduler model and deterministic replay
 on:
-  pull_request:
-    paths: ['specs/runner/**', 'scheduler-runner/**', 'scheduler-core/**', 'server/src/cluster*', 'server/src/scheduled*', 'server/cluster-tests/**', '.github/workflows/scheduler-model.yml']
   push:
+    branches: [main]
     paths: ['specs/runner/**', 'scheduler-runner/**', 'scheduler-core/**', 'server/src/cluster*', 'server/src/scheduled*', 'server/cluster-tests/**', '.github/workflows/scheduler-model.yml']
   workflow_dispatch:
     inputs:

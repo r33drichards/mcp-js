@@ -3,14 +3,6 @@ name: Test
 on:
   push:
     branches: [ main ]
-  pull_request:
-    # Also gate pngjs's stacked PR before the Node compatibility branch lands.
-    branches: [ main, claude/branch-status-xnlqaq ]
-
-# New commits supersede older PR runs; independent branch pushes stay independent.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:

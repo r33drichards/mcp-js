@@ -3,13 +3,6 @@ name: NixOS Integration Test
 on:
   push:
     branches: [ main ]
-  pull_request:
-    branches: [ main ]
-    paths-ignore:
-      - 'site-docs/**'
-      - '**.md'
-      - 'mkdocs.yml'
-      - '.lychee.toml'
 
 jobs:
   nixos-test:

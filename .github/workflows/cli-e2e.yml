@@ -3,8 +3,6 @@ name: CLI E2E Tests
 on:
   push:
     branches: [ main ]
-  pull_request:
-    branches: [ main ]
 
 jobs:
   cli-e2e:

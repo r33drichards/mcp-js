@@ -3,13 +3,6 @@ name: Chart.js Example E2E Test
 on:
   push:
     branches: [ main ]
-  pull_request:
-    branches: [ main ]
-    paths-ignore:
-      - 'site-docs/**'
-      - '**.md'
-      - 'mkdocs.yml'
-      - '.lychee.toml'
 
 jobs:
   chartjs-e2e:

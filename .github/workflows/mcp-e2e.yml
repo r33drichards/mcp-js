@@ -3,8 +3,6 @@ name: MCP Programmatic Tool Calling E2E
 on:
   push:
     branches: [ main ]
-  pull_request:
-    branches: [ main ]
 
 jobs:
   mcp-tool-calling-e2e:
