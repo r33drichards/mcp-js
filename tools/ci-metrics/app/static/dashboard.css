@@ -57,6 +57,7 @@
 .ci-charts h2 { margin: 0 0 0.6rem; font-size: 1.12rem; }
 .ci-plot { position: relative; min-width: 0; height: 255px; }
 .ci-plot.ci-ranking { height: 460px; }
+.ci-featured-chart { margin-bottom: 1.25rem; }
 .ci-full-chart { grid-column: 1 / -1; }
 .ci-chart-note { color: var(--muted); font-size: 0.9rem; margin: 0 0 0.75rem; }
 .ci-plot.ci-comparison { height: clamp(270px, 44vw, 400px); }

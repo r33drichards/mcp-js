@@ -1,6 +1,6 @@
 # GitHub Actions CI metrics
 
-This Datasette app tracks job attempts, workflow outcomes, runtime, and the run-count versus median-duration Pareto frontier for `mcp-js`. [Job dashboard](https://mcp-js-ci.wasmer.app/) · [Workflow dashboard](https://mcp-js-ci.wasmer.app/workflow-metrics)
+This Datasette app tracks job attempts, workflow outcomes, runtime, and the run-count versus median-duration Pareto frontier for `mcp-js`. [Pareto dashboard](https://mcp-js-ci.wasmer.app/) · [Job dashboard](https://mcp-js-ci.wasmer.app/job-metrics)
 
 ## Prepare the app
 

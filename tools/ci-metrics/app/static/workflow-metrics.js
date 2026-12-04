@@ -133,6 +133,7 @@
     document.getElementById("workflow-median").textContent = durationLabel(summary.median_duration_seconds);
     document.getElementById("workflow-p95").textContent = durationLabel(summary.p95_duration_seconds);
 
+    drawComparison(comparison);
     const dayLabels = daily.map(row => dateLabel(row.date_pt));
     const dateAxis = { grid: { display: false }, ticks: { maxRotation: 0, maxTicksLimit: 7 } };
     draw("workflow-daily", "bar", {
@@ -154,7 +155,6 @@
       scales: { x: dateAxis, y: { min: 0, max: 1, ticks: { callback: value => percent.format(value) } } },
       callbacks: { label: item => "Success rate: " + percent.format(item.parsed.y) },
     });
-    drawComparison(comparison);
     draw("workflow-most-run", "bar", {
       labels: most_run.map(row => row.workflow), datasets: outcomeSeries(most_run),
     }, {
