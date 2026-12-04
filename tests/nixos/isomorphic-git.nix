@@ -1,7 +1,7 @@
 { pkgs, mcp-js, ... }:
 
 # End-to-end proof that the sandbox `fs` object is a working Node-style
-# filesystem: a real `isomorphic-git` (vendored, offline) drives
+# filesystem: a real `isomorphic-git` drives
 # git.init → writeFile → git.add → git.commit → git.push against an mcp-v8
 # server, and we verify the commit lands in a bare repo on a separate
 # git-over-HTTP server.
@@ -12,11 +12,20 @@
 #   * git.push talks to a local git-http-backend (gated by the fetch policy).
 
 let
-  # ── Vendored, self-contained isomorphic-git bundle (git + http/web) ──────
-  bundleDir = pkgs.runCommand "iso-git-bundle" { } ''
-    mkdir -p "$out"
-    cp ${./vendor/isomorphic-git-bundle.mjs} "$out/isomorphic-git-bundle.mjs"
-  '';
+  # Build the pinned git + http/web fixture before the offline VM starts.
+  bundleDir = pkgs.buildNpmPackage {
+    pname = "isomorphic-git-fixture";
+    version = "1.0.0";
+    src = ./vendor;
+    npmDeps = pkgs.importNpmLock { npmRoot = ./vendor; };
+    npmConfigHook = pkgs.importNpmLock.npmConfigHook;
+    postBuild = ''
+      echo 'd2c237ffaaffbfca5c004e2e987cf72a3e2673cc5a826374fbdfe0b591881160  isomorphic-git-bundle.mjs' | sha256sum --check
+    '';
+    installPhase = ''
+      install -Dm444 isomorphic-git-bundle.mjs "$out/isomorphic-git-bundle.mjs"
+    '';
+  };
 
   # ── Policies ─────────────────────────────────────────────────────────────
   # fs: the agent works under /tmp/work/. modules: allow the localhost URL

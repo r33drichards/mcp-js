@@ -2,7 +2,11 @@
 //! `fetch()` / `fs.*`, and the configured hook chain (pre hooks → policy →
 //! post hooks) denies or rewrites the operation.
 
-use std::sync::{Arc, Once};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
 
 use axum::{
     http::{HeaderMap, StatusCode},
@@ -15,15 +19,7 @@ use server::engine::fetch::FetchConfig;
 use server::engine::fs::FsConfig;
 use server::engine::hooks::{build_hook_chain, HookCaps, HookChain, HookSource, StackEntry};
 use server::engine::opa::{OperationPolicies, PolicySource};
-use server::engine::{initialize_v8, Engine};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
+use server::engine::Engine;
 
 // ── Test server ─────────────────────────────────────────────────────────────
 

@@ -13,18 +13,16 @@
 //! The scan also reports coverage of the WinterTC Minimum Common Web
 //! Platform API (Ecma TC55) — the roadmap checklist for web-API compat.
 
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 use server::engine::fs::FsConfig;
 use server::engine::opa::{EvalMode, PolicyChain};
-use server::engine::{fetch::FetchConfig, initialize_v8, ExecutionConfig};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(initialize_v8);
-}
+use server::engine::{fetch::FetchConfig, ExecutionConfig};
 
 const SCAN_JS: &str = include_str!("../../tools/compat/surface_scan.js");
 const SENTINEL: &str = "__SURFACE__";

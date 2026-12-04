@@ -76,19 +76,13 @@ pub fn built_in_tool_catalog(heap: bool, fs: bool) -> ToolCatalog {
 /// discovery stubs (a Streamable-HTTP convenience); SSE clients drive modules
 /// from `run_js` directly.
 pub fn mode_tool_list(engine: &Engine) -> Vec<Tool> {
-    let mut tools = if engine.session_capable() {
-        let mut tools = McpService::tool_router().list_all();
-        filter_tools_by_capability(&mut tools, engine.heap_enabled(), engine.fs_enabled());
-        tools
-    } else {
-        StatelessMcpService::tool_router().list_all()
-    };
+    let mut tools = built_in_tools(engine.heap_enabled(), engine.fs_enabled());
     apply_run_js_description_override(&mut tools, engine.run_js_description_override());
     tools
 }
 
 /// Build the list of static documentation resources exposed via MCP.
-fn doc_resources(_heap: bool, _fs: bool) -> Vec<Resource> {
+fn doc_resources() -> Vec<Resource> {
     vec![
         Resource::new("docs://readme", "README")
             .with_description("Full mcp-v8 README with usage, CLI flags, and examples (Markdown)")
@@ -146,18 +140,43 @@ async fn invoke_runtime_tool(
     name: &str,
     arguments_json: String,
     session_id: Option<String>,
-    mcp_headers: Option<&McpRequestHeaders>,
-) -> crate::mcp_dispatch::ToolResponse {
-    runtime
+    mcp_headers: Option<McpRequestHeaders>,
+) -> Result<CallToolResult, McpError> {
+    let response = runtime
         .invoke_tool_response(ToolCallRequest {
             name: name.to_string(),
             arguments_json,
             session_id,
-            mcp_headers: mcp_headers.cloned(),
+            mcp_headers,
             host_tools: None,
         })
         .await
-        .unwrap_or_else(|error| json!({ "error": error.to_string() }).into())
+        .unwrap_or_else(|error| json!({ "error": error.to_string() }).into());
+    tool_result(response)
+}
+
+/// Handle tools provided by configured HTTP functions, MCP servers or WASM modules.
+async fn call_dynamic_tool(
+    runtime: &Engine,
+    request: &CallToolRequestParams,
+) -> Result<Option<CallToolResult>, McpError> {
+    let name = request.name.as_ref();
+    if crate::http_functions::is_management_tool(name) {
+        let args = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
+        let value = crate::http_functions::call_tool(runtime, name, args).await;
+        let failed = value.get("error").is_some();
+        let content = vec![ContentBlock::json(value)?];
+        return Ok(Some(if failed {
+            CallToolResult::error(content)
+        } else {
+            CallToolResult::success(content)
+        }));
+    }
+
+    let args = request.arguments.as_ref();
+    Ok(runtime
+        .upstream_mcp_stub_call_response(name, args)
+        .or_else(|| runtime.wasm_stub_call_response(name, args)))
 }
 
 /// Map a rendered artifact payload to the matching rmcp content block:
@@ -215,21 +234,11 @@ fn spawn_run_js_task(
         .with_poll_interval_ms(RUN_JS_TASK_POLL_INTERVAL_MS);
     tasks.spawn(options, move |ctx| {
         Box::pin(async move {
-            let invoke = async {
-                runtime
-                    .invoke_tool_response(ToolCallRequest {
-                        name: "run_js".to_string(),
-                        arguments_json,
-                        session_id,
-                        mcp_headers,
-                        host_tools: None,
-                    })
-                    .await
-                    .unwrap_or_else(|error| json!({ "error": error.to_string() }).into())
-            };
+            let invoke =
+                invoke_runtime_tool(&runtime, "run_js", arguments_json, session_id, mcp_headers);
             tokio::select! {
                 _ = ctx.cancelled() => Err(TaskExit::Cancelled),
-                response = invoke => tool_result(response).map_err(TaskExit::Error),
+                response = invoke => response.map_err(TaskExit::Error),
             }
         })
     })
@@ -496,15 +505,14 @@ impl McpService {
         args: &T,
     ) -> Result<CallToolResult, McpError> {
         let arguments_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
-        let result = invoke_runtime_tool(
+        invoke_runtime_tool(
             &self.runtime,
             name,
             arguments_json,
             self.session_id.get().cloned(),
-            self.mcp_headers.get(),
+            self.mcp_headers.get().cloned(),
         )
-        .await;
-        tool_result(result)
+        .await
     }
 }
 
@@ -770,10 +778,7 @@ impl ServerHandler for McpService {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult::with_all_items(doc_resources(
-            self.runtime.heap_enabled(),
-            self.runtime.fs_enabled(),
-        )))
+        Ok(ListResourcesResult::with_all_items(doc_resources()))
     }
 
     async fn read_resource(
@@ -826,31 +831,7 @@ impl ServerHandler for McpService {
             )
             .await;
         }
-        if crate::http_functions::is_management_tool(&request.name) {
-            let args = request.arguments.clone()
-                .map(serde_json::Value::Object)
-                .unwrap_or_else(|| serde_json::json!({}));
-            let value = crate::http_functions::call_tool(&self.runtime, &request.name, args).await;
-            let failed = value.get("error").is_some();
-            let content = vec![ContentBlock::json(value)?];
-            let result = if failed {
-                CallToolResult::error(content)
-            } else {
-                CallToolResult::success(content)
-            };
-            return Ok(result.into());
-        }
-        if let Some(result) = self
-            .runtime
-            .upstream_mcp_stub_call_response(&request.name, request.arguments.as_ref())
-        {
-            return Ok(result.into());
-        }
-        // WASM module stubs return run_js usage instructions instead of dispatching.
-        if let Some(result) = self
-            .runtime
-            .wasm_stub_call_response(&request.name, request.arguments.as_ref())
-        {
+        if let Some(result) = call_dynamic_tool(&self.runtime, &request).await? {
             return Ok(result.into());
         }
         // SEP-2663: run_js (the long-running tool) executes as a task when
@@ -965,15 +946,14 @@ impl StatelessMcpService {
         Parameters(args): Parameters<StatelessRunJsArgs>,
     ) -> Result<CallToolResult, McpError> {
         let arguments_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
-        let result = invoke_runtime_tool(
+        invoke_runtime_tool(
             &self.runtime,
             "run_js",
             arguments_json,
             None,
-            self.mcp_headers.get(),
+            self.mcp_headers.get().cloned(),
         )
-        .await;
-        tool_result(result)
+        .await
     }
 
     #[tool(
@@ -983,15 +963,14 @@ impl StatelessMcpService {
         &self,
         Parameters(args): Parameters<ArtifactKeyArg>,
     ) -> Result<CallToolResult, McpError> {
-        let result = invoke_runtime_tool(
+        invoke_runtime_tool(
             &self.runtime,
             "get_artifact",
             serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string()),
             None,
-            self.mcp_headers.get(),
+            self.mcp_headers.get().cloned(),
         )
-        .await;
-        tool_result(result)
+        .await
     }
 
     #[tool(
@@ -1001,30 +980,28 @@ impl StatelessMcpService {
         &self,
         Parameters(args): Parameters<ArtifactUploadUrlArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let result = invoke_runtime_tool(
+        invoke_runtime_tool(
             &self.runtime,
             "get_artifact_upload_url",
             serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string()),
             None,
-            self.mcp_headers.get(),
+            self.mcp_headers.get().cloned(),
         )
-        .await;
-        tool_result(result)
+        .await
     }
 
     #[tool(
         description = "List metadata (key, mime_type, size_bytes, created_at, execution_id) for all artifacts stored via the artifact(key, mime, bytes) global. Use get_artifact to fetch a payload."
     )]
     pub async fn list_artifacts(&self) -> Result<CallToolResult, McpError> {
-        let result = invoke_runtime_tool(
+        invoke_runtime_tool(
             &self.runtime,
             "list_artifacts",
             "{}".to_string(),
             None,
-            self.mcp_headers.get(),
+            self.mcp_headers.get().cloned(),
         )
-        .await;
-        tool_result(result)
+        .await
     }
 }
 
@@ -1055,9 +1032,7 @@ impl ServerHandler for StatelessMcpService {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult::with_all_items(doc_resources(
-            false, false,
-        )))
+        Ok(ListResourcesResult::with_all_items(doc_resources()))
     }
 
     async fn read_resource(
@@ -1099,30 +1074,7 @@ impl ServerHandler for StatelessMcpService {
         if self.mcp_headers.get().is_none() {
             capture_mcp_headers(&context, None, &self.mcp_headers, self.verifier.as_ref()).await;
         }
-        if crate::http_functions::is_management_tool(&request.name) {
-            let args = request.arguments.clone()
-                .map(serde_json::Value::Object)
-                .unwrap_or_else(|| serde_json::json!({}));
-            let value = crate::http_functions::call_tool(&self.runtime, &request.name, args).await;
-            let failed = value.get("error").is_some();
-            let content = vec![ContentBlock::json(value)?];
-            let result = if failed {
-                CallToolResult::error(content)
-            } else {
-                CallToolResult::success(content)
-            };
-            return Ok(result.into());
-        }
-        if let Some(result) = self
-            .runtime
-            .upstream_mcp_stub_call_response(&request.name, request.arguments.as_ref())
-        {
-            return Ok(result.into());
-        }
-        if let Some(result) = self
-            .runtime
-            .wasm_stub_call_response(&request.name, request.arguments.as_ref())
-        {
+        if let Some(result) = call_dynamic_tool(&self.runtime, &request).await? {
             return Ok(result.into());
         }
         // SEP-2663: run_js executes as a task when the client declared the

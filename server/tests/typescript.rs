@@ -4,17 +4,13 @@
 /// Uses Engine::run_js (the production async path) to test the full pipeline:
 /// SWC type stripping → V8 execution.
 
-use std::sync::{Arc, Once};
-use server::engine::{initialize_v8, strip_typescript_types, Engine};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
+use server::engine::{strip_typescript_types, Engine};
 use server::engine::execution::ExecutionRegistry;
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
 
 /// Create a stateless engine with an execution registry for async tests.
 fn create_test_engine() -> Engine {

@@ -744,8 +744,5 @@ pub fn inject_http2(runtime: &mut JsRuntime) -> Result<(), String> {
 pub fn inject_http2_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
-    runtime
-        .execute_script("<http2-setup>", HTTP2_BINDING_JS.to_string())
-        .map_err(|e| format!("Failed to install http2 binding: {e}"))?;
-    Ok(())
+    inject_http2(runtime)
 }
