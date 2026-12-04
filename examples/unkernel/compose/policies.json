@@ -1,5 +1,0 @@
-{
-  "filesystem": {
-    "policies": [{ "url": "file:///etc/unkernel/filesystem.rego" }]
-  }
-}
