@@ -9,21 +9,40 @@ import tempfile
 
 
 GUIDE = Path(__file__).resolve().parents[1] / "site-docs/tutorials/unkernel-docker-compose.md"
+EXTENSION_START = "Starting the optional networking check"
+BOOT_ID = r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})"
 
 
 def guide_commands(markdown):
-    blocks = re.findall(r"^```([^\n]*)\n(.*?)^```[ \t]*$", markdown, re.MULTILINE | re.DOTALL)
-    if sum(language == "dockerfile" for language, _ in blocks) != 1:
-        raise ValueError("Expected one Dockerfile in the standalone guide")
+    sections = re.split(r"^## Optional\b[^\n]*$", markdown, flags=re.MULTILINE)
+    if len(sections) != 2:
+        raise ValueError("Expected the six base steps followed by the optional networking section")
 
     commands = [
-        'trap \'if [[ -f compose.yaml ]]; then docker compose down --volumes --remove-orphans >&2; fi\' EXIT',
+        """cleanup() {
+          if [[ -f compose.yaml ]]; then
+            local configs=(-f compose.yaml)
+            if [[ -f compose.network.yaml ]]; then configs+=(-f compose.network.yaml); fi
+            docker compose "${configs[@]}" down --volumes --remove-orphans >&2
+          fi
+        }
+        trap cleanup EXIT""",
     ]
-    for language, body in blocks:
-        if language == "bash":
-            commands.append(body)
-        elif language == "dockerfile":
-            commands.append(f"printf %s {shlex.quote(body)} > Dockerfile")
+    for index, section in enumerate(sections):
+        blocks = re.findall(r"^```([^\n]*)\n(.*?)^```[ \t]*$", section, re.MULTILINE | re.DOTALL)
+        if index == 0 and sum(language == "dockerfile" for language, _ in blocks) != 1:
+            raise ValueError("Expected one Dockerfile in the base tutorial")
+        if index == 1:
+            commands.extend([
+                '[[ $(docker compose ps --status running --services) == mcp ]] || '
+                '{ echo "The base tutorial must run with only the mcp service" >&2; exit 1; }',
+                f"echo {shlex.quote(EXTENSION_START)}",
+            ])
+        for language, body in blocks:
+            if language == "bash":
+                commands.append(body)
+            elif language == "dockerfile":
+                commands.append(f"printf %s {shlex.quote(body)} > Dockerfile")
     return "\n".join(commands)
 
 
@@ -40,14 +59,21 @@ def main():
     print(result.stdout, end="")
     result.check_returncode()
 
-    if "Linux aarch64" not in result.stdout.splitlines():
-        raise SystemExit("The guide did not print the Linux guest architecture")
-    boot = re.search(r"^Saved boot ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$", result.stdout, re.MULTILINE)
-    restored = result.stdout.rstrip().splitlines()[-3:]
-    if not boot or restored[:2] != [boot[1], "hello from the saved VM"]:
-        raise SystemExit("The restored guest must print the saved boot ID and the contents of /tmp/note")
-    if len(restored) != 3 or not re.match(r"^tree v[0-9]+\.", restored[2]):
-        raise SystemExit("The restored guest must run the package it installed from the Alpine mirror")
+    base, _, extension = result.stdout.partition(EXTENSION_START + "\n")
+    if "Linux aarch64" not in base.splitlines():
+        raise SystemExit("The base tutorial did not print the Linux guest architecture")
+    boot = re.search(rf"^Saved boot {BOOT_ID}$", base, re.MULTILINE)
+    if not boot or base.rstrip().splitlines()[-2:] != [boot[1], "hello from the saved VM"]:
+        raise SystemExit("The relay-free guest must restore its saved boot ID and /tmp/note")
+    network_boot = re.search(rf"^Saved networked boot {BOOT_ID}$", extension, re.MULTILINE)
+    restored = extension.rstrip().splitlines()[-2:]
+    if (
+        not network_boot
+        or len(restored) != 2
+        or restored[0] != network_boot[1]
+        or not re.match(r"^tree v[0-9]+\.", restored[1])
+    ):
+        raise SystemExit("The optional guest must restore its own boot ID and run the installed package")
 
 
 if __name__ == "__main__":
