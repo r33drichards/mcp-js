@@ -13,6 +13,7 @@ def serve():
     datasette = Datasette(
         immutables=[str(ROOT / "ci.db")],
         metadata=json.loads((ROOT / "metadata.json").read_text()),
+        plugins_dir=str(ROOT / "plugins"),
         template_dir=str(ROOT / "templates"),
         static_mounts=[("dashboard-assets", str(ROOT / "static"))],
         settings={

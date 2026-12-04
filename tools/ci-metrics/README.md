@@ -27,7 +27,9 @@ Sign in with `gh auth login` for Actions and Checks read access to the repositor
 )
 ```
 
-Use `--through YYYY-MM-DD` to select an inclusive end date. Each workflow run counts once, with its latest attempt's conclusion. The frontier compares total runs and median duration across workflows with timing data. The chart and table show how many runs contributed a duration.
+Use `--through YYYY-MM-DD` to select an inclusive snapshot end date. On the Pareto dashboard, select a start and end date to filter the workflow charts and rankings within the snapshot. Both dates are inclusive in Pacific time. The seven-day success rate keeps its lookback at the start of the selected range.
+
+Each workflow run counts once, with its latest attempt's conclusion. The frontier compares total runs and median duration across workflows with timing data. The chart and table show how many runs contributed a duration.
 
 ## Weekly refresh
 

@@ -2,7 +2,12 @@
   const number = new Intl.NumberFormat("en-US");
   const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
   const shortDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const rangeDate = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
   const status = document.getElementById("workflow-status");
+  const dateForm = document.getElementById("workflow-dates");
+  const dateFields = dateForm.querySelector("fieldset");
+  const startDate = document.getElementById("workflow-start");
+  const endDate = document.getElementById("workflow-end");
   const outcomes = [
     ["success_runs", "Success", "#23795f"],
     ["failure_runs", "Failure", "#b8484b"],
@@ -12,8 +17,8 @@
     ["other_runs", "Other", "#39779b"],
   ];
 
-  function dateLabel(day) {
-    return shortDate.format(new Date(day + "T00:00:00Z"));
+  function calendarDate(day) {
+    return new Date(day + "T00:00:00Z");
   }
 
   function durationLabel(seconds) {
@@ -31,6 +36,7 @@
   function draw(id, type, data, details) {
     const { scales, canvasLegend = false, callbacks, indexAxis = "x" } = details;
     const interaction = details.interaction ?? { mode: "index", axis: indexAxis, intersect: false };
+    Chart.getChart(id)?.destroy();
     return new Chart(document.getElementById(id), {
       type,
       data,
@@ -61,10 +67,17 @@
     };
   }
 
-  function drawComparison(rows) {
+  function tableUrl(table, filters) {
+    return "/ci/" + table + "?" + new URLSearchParams(filters);
+  }
+
+  function drawComparison(rows, dateFilters) {
+    const table = document.getElementById("workflow-frontier-rows");
+    table.replaceChildren();
+    document.getElementById("workflow-pareto-data").hidden = !rows.length;
+    document.getElementById("workflow-pareto-empty").hidden = Boolean(rows.length);
     if (!rows.length) {
-      document.getElementById("workflow-pareto-data").hidden = true;
-      document.getElementById("workflow-pareto-empty").hidden = false;
+      Chart.getChart("workflow-comparison")?.destroy();
       return;
     }
 
@@ -105,13 +118,12 @@
       },
     });
 
-    const table = document.getElementById("workflow-frontier-rows");
     for (const row of frontier.slice().reverse()) {
       const entry = table.insertRow();
       const name = document.createElement("th");
       name.scope = "row";
       const link = document.createElement("a");
-      link.href = "/ci/workflow_runs?workflow_id__exact=" + row.workflow_id;
+      link.href = tableUrl("workflow_runs", { ...dateFilters, workflow_id__exact: row.workflow_id });
       link.textContent = row.workflow;
       name.append(link);
       entry.append(name);
@@ -121,20 +133,20 @@
     }
   }
 
-  async function render() {
-    const response = await fetch("/dashboard-assets/workflow-metrics.json");
-    if (!response.ok) throw new Error("Workflow metrics request returned " + response.status);
-    const { start, end, summary, daily, most_run, slowest, comparison } = await response.json();
+  function render({ start, end, summary, daily, most_run, slowest, comparison }) {
+    const dateFilters = { date_pt__gte: start, date_pt__lte: end };
+    document.getElementById("workflow-runs-link").href = tableUrl("workflow_runs", dateFilters);
+    document.getElementById("workflow-daily-link").href = tableUrl("workflow_daily_stats", dateFilters);
     document.getElementById("workflow-range").textContent =
-      dateLabel(start) + " – " + dateLabel(end) + ", " + end.slice(0, 4) + " · Pacific time";
+      rangeDate.formatRange(calendarDate(start), calendarDate(end)) + " · Pacific time";
     document.getElementById("workflow-total").textContent = number.format(summary.total_runs);
     document.getElementById("workflow-success").textContent =
       summary.success_rate === null ? "—" : percent.format(summary.success_rate);
     document.getElementById("workflow-median").textContent = durationLabel(summary.median_duration_seconds);
     document.getElementById("workflow-p95").textContent = durationLabel(summary.p95_duration_seconds);
 
-    drawComparison(comparison);
-    const dayLabels = daily.map(row => dateLabel(row.date_pt));
+    drawComparison(comparison, dateFilters);
+    const dayLabels = daily.map(row => shortDate.format(calendarDate(row.date_pt)));
     const dateAxis = { grid: { display: false }, ticks: { maxRotation: 0, maxTicksLimit: 7 } };
     draw("workflow-daily", "bar", {
       labels: dayLabels, datasets: outcomeSeries(daily),
@@ -182,10 +194,81 @@
         footer: items => "Timed runs: " + number.format(slowest[items[0].dataIndex].timed_runs),
       },
     });
-    status.textContent = "";
+    status.textContent = summary.total_runs ? "" : "No workflow runs in this date range.";
   }
 
-  render().catch(() => {
+  async function getMetrics(url) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error("Workflow metrics request returned " + response.status);
+    return response.json();
+  }
+
+  function validateDates() {
+    const reversed = startDate.value && endDate.value && startDate.value > endDate.value;
+    endDate.setCustomValidity(reversed ? "End date must be on or after the start date." : "");
+  }
+
+  function setDates({ start, end }) {
+    startDate.value = start;
+    endDate.value = end;
+    validateDates();
+  }
+
+  async function initialize() {
+    const snapshot = await getMetrics("/dashboard-assets/workflow-metrics.json");
+    for (const field of [startDate, endDate]) {
+      field.min = snapshot.start;
+      field.max = snapshot.end;
+    }
+    setDates(snapshot);
+    render(snapshot);
+    dateFields.disabled = false;
+
+    async function applyDates() {
+      const start = startDate.value;
+      const end = endDate.value;
+      const fullRange = start === snapshot.start && end === snapshot.end;
+      dateFields.disabled = true;
+      status.textContent = "Updating workflow charts…";
+      try {
+        const data = fullRange ? snapshot : await getMetrics("/workflow-metrics-data.json?" + new URLSearchParams({ start, end }));
+        render(data);
+        const url = new URL(location.href);
+        for (const [name, value] of Object.entries({ start, end })) {
+          if (fullRange) url.searchParams.delete(name);
+          else url.searchParams.set(name, value);
+        }
+        history.replaceState(null, "", url);
+      } catch {
+        status.textContent = "Couldn’t load the selected dates. Try again.";
+      } finally {
+        dateFields.disabled = false;
+      }
+    }
+
+    dateForm.addEventListener("input", validateDates);
+    dateForm.addEventListener("submit", event => {
+      event.preventDefault();
+      applyDates();
+    });
+    document.getElementById("workflow-reset").addEventListener("click", () => {
+      setDates(snapshot);
+      applyDates();
+    });
+
+    const query = new URLSearchParams(location.search);
+    if (query.has("start") || query.has("end")) {
+      setDates({ start: query.get("start") ?? snapshot.start, end: query.get("end") ?? snapshot.end });
+      if (dateForm.checkValidity()) {
+        await applyDates();
+      } else {
+        setDates(snapshot);
+        status.textContent = "Choose dates within the current snapshot. Showing the full date range.";
+      }
+    }
+  }
+
+  initialize().catch(() => {
     status.textContent = "Charts are unavailable. Open the workflow tables above to explore the data.";
   });
 })();
