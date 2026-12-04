@@ -9,6 +9,7 @@ import tempfile
 
 
 GUIDE = Path(__file__).resolve().parents[1] / "site-docs/tutorials/unkernel-docker-compose.md"
+NETWORK_CHECK = Path(__file__).with_name("check_unkernel_network.sh").resolve()
 EXTENSION_START = "Starting the optional networking check"
 BOOT_ID = r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})"
 
@@ -23,6 +24,7 @@ def guide_commands(markdown):
           if [[ -f compose.yaml ]]; then
             local configs=(-f compose.yaml)
             if [[ -f compose.network.yaml ]]; then configs+=(-f compose.network.yaml); fi
+            if [[ -f compose.check.yaml ]]; then configs+=(-f compose.check.yaml); fi
             docker compose "${configs[@]}" down --volumes --remove-orphans >&2
           fi
         }
@@ -33,16 +35,17 @@ def guide_commands(markdown):
         if index == 0 and sum(language == "dockerfile" for language, _ in blocks) != 1:
             raise ValueError("Expected one Dockerfile in the base tutorial")
         if index == 1:
-            commands.extend([
+            commands.append(
                 '[[ $(docker compose ps --status running --services) == mcp ]] || '
-                '{ echo "The base tutorial must run with only the mcp service" >&2; exit 1; }',
-                f"echo {shlex.quote(EXTENSION_START)}",
-            ])
+                '{ echo "The base tutorial must run with only the mcp service" >&2; exit 1; }'
+            )
+            commands.append(f"echo {shlex.quote(EXTENSION_START)}")
         for language, body in blocks:
             if language == "bash":
                 commands.append(body)
             elif language == "dockerfile":
                 commands.append(f"printf %s {shlex.quote(body)} > Dockerfile")
+    commands.append(f"source {shlex.quote(str(NETWORK_CHECK))} >&2")
     return "\n".join(commands)
 
 

@@ -365,11 +365,9 @@ chmod a+rx config-network
 chmod a+r config-network/*.js config-network/*.json config-network/*.rego
 ```
 
-Create a Compose override for networking. Compose pulls the published
-`mcp-js-unkernel` image for the relay. That image already contains Wisp,
-so the `entrypoint` can start `wisp-js-server` directly. The `mcp` service
-uses the image from step 1 with the new configuration. Only `mcp` publishes
-a host port.
+Create a Compose override for networking. Compose pulls the upstream
+`wisp-wt-relay` image for AMD64 or ARM64. The guest uses its Wisp WebSocket
+listener at `ws://wisp:5001/`. Only `mcp` publishes a host port.
 
 ```bash
 cat > compose.network.yaml <<'YAML'
@@ -381,11 +379,10 @@ services:
       wisp:
         condition: service_healthy
   wisp:
-    image: ghcr.io/r33drichards/mcp-js-unkernel@sha256:6b346c8b16c0f9d26fa61a4347bb9f4ef88a5e89dd95251da9a235eb248e85bc
-    entrypoint: ["/opt/wisp/node_modules/.bin/wisp-js-server"]
-    command: ["--host", "0.0.0.0", "--port", "5001", "--options", '{"wisp_version":1}']
+    image: ghcr.io/octember/wisp-wt-relay:v0.1.1@sha256:8864bf6e54ae5bda629d7d76b09964b53ca516ee8c91d7c09bbac2a036554357
+    command: ["--self-signed", "--allow-any-origin", "--ws-bind", "0.0.0.0:5001"]
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5001/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "/bin/bash", "-ec", ": >/dev/tcp/127.0.0.1/5001"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -394,10 +391,14 @@ YAML
 docker compose -f compose.yaml -f compose.network.yaml up -d --wait
 ```
 
-The WebSocket rule selects the relay. Wisp resolves the destination and opens
-sockets from its container. Its defaults allow TCP and UDP to public addresses
-and block private and loopback destinations. The guest verifies HTTPS with its
-own CA certificates. If a connection fails, inspect the relay with
+The relay accepts WebSockets without a browser Origin header because mcp-js
+connects from a container. The WebSocket policy allows only this relay.
+The relay resolves guest hostnames, opens outbound TCP and UDP sockets, and
+blocks private and loopback destinations by default.
+
+`--self-signed` creates a certificate for the relay’s separate WebTransport
+listener, which stays on container loopback. Alpine verifies package downloads
+over HTTPS with its own CA certificates. To see relay logs, run
 `docker compose -f compose.yaml -f compose.network.yaml logs wisp`.
 
 ### Install an Alpine package with apk add
