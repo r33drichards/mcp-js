@@ -1,0 +1,7 @@
+kind: wasmer.io/App.v0
+name: mcp-js-ci
+owner: r33drichards
+package: .
+env:
+  DATASETTE_FORCE_HTTPS: "1"
+app_id: da_nm3IetwUEzmo

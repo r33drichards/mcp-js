@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+
+{% block title %}mcp-js workflow metrics{% endblock %}
+{% block extra_head %}
+{{ super() }}
+<link rel="stylesheet" href="/dashboard-assets/dashboard.css">
+<script defer src="/dashboard-assets/chart.umd.min.js"></script>
+<script defer src="/dashboard-assets/workflow-metrics.js"></script>
+{% endblock %}
+
+{% block content %}
+<main class="ci-dashboard">
+  <header class="ci-header">
+    <div>
+      <h1>mcp-js workflow metrics</h1>
+      <p id="workflow-range">GitHub Actions workflow history</p>
+    </div>
+    <a class="ci-primary" href="/ci/workflow_runs">Explore workflow runs</a>
+  </header>
+
+  <nav class="ci-nav" aria-label="Explore CI history">
+    <a href="/">Job metrics</a>
+    <a href="/ci/workflow_daily_stats">Daily workflow stats</a>
+    <a href="/ci/workflow_stats">Stats by workflow</a>
+  </nav>
+
+  <dl class="ci-metrics" aria-label="Workflow summary">
+    <div><dt>Total workflow runs</dt><dd id="workflow-total">—</dd></div>
+    <div><dt>Success rate</dt><dd id="workflow-success">—</dd></div>
+    <div><dt>Median duration</dt><dd id="workflow-median">—</dd></div>
+    <div><dt>95th-percentile duration</dt><dd id="workflow-p95">—</dd></div>
+  </dl>
+  <p class="ci-workflow-note">Each workflow run counts once by creation date and uses its latest attempt’s conclusion. Success rates use completed runs. Duration spans the first recorded job start to the last recorded job finish on the latest completed attempt.</p>
+  <p class="ci-status" id="workflow-status" role="status">Loading workflow charts…</p>
+
+  <section class="ci-charts" aria-label="Workflow charts">
+    <figure>
+      <h2>Daily workflow runs by conclusion</h2>
+      <div class="ci-plot"><canvas id="workflow-daily" role="img" aria-label="Daily workflow runs stacked by conclusion"></canvas></div>
+    </figure>
+    <figure>
+      <h2>7-day rolling success rate</h2>
+      <div class="ci-plot"><canvas id="workflow-rolling" role="img" aria-label="Share of completed workflow runs that succeeded over the preceding seven calendar days"></canvas></div>
+    </figure>
+    <figure class="ci-full-chart" id="workflow-pareto">
+      <h2>Run count vs. median duration</h2>
+      <p class="ci-chart-note">Workflows toward the upper right run more often and take longer. Diamonds mark the Pareto frontier.</p>
+      <p class="ci-chart-note" id="workflow-pareto-empty" hidden>Workflow durations are unavailable for this reporting window.</p>
+      <div id="workflow-pareto-data">
+        <div class="ci-plot ci-comparison"><canvas id="workflow-comparison" role="img" aria-label="Scatter plot of workflow run counts and median durations with the Pareto frontier highlighted"></canvas></div>
+        <table class="ci-frontier-table">
+          <caption>Pareto frontier</caption>
+          <thead><tr><th scope="col">Workflow</th><th scope="col">Runs</th><th scope="col">Timed runs</th><th scope="col">Median</th></tr></thead>
+          <tbody id="workflow-frontier-rows"></tbody>
+        </table>
+      </div>
+    </figure>
+    <figure>
+      <h2>Runs by workflow and conclusion</h2>
+      <div class="ci-plot ci-ranking"><canvas id="workflow-most-run" role="img" aria-label="15 most-run workflows, with counts stacked by conclusion"></canvas></div>
+    </figure>
+    <figure>
+      <h2>Slowest workflows by median duration</h2>
+      <div class="ci-plot ci-ranking"><canvas id="workflow-slowest" role="img" aria-label="15 workflows with the longest median durations"></canvas></div>
+    </figure>
+  </section>
+</main>
+{% endblock %}

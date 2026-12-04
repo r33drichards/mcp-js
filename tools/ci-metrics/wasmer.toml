@@ -1,0 +1,18 @@
+[package]
+description = "Interactive Datasette for mcp-js GitHub Actions job history"
+
+[dependencies]
+"python/python" = "=3.13.15"
+
+[fs]
+"/app" = "./app"
+"/packages" = "./vendor"
+
+[[command]]
+name = "serve"
+module = "python/python:python"
+runner = "wasi"
+
+[command.annotations.wasi]
+main-args = ["/app/main.py"]
+env = ["PYTHONPATH=/packages", "PYTHONDONTWRITEBYTECODE=1"]
