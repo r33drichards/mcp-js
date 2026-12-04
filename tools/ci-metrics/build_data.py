@@ -7,6 +7,8 @@ from pathlib import Path
 from statistics import median
 import sys
 
+from app.metrics import percentile
+
 
 ROOT = Path(__file__).resolve().parent / "app"
 ATTEMPT_COLUMNS = (
@@ -19,14 +21,6 @@ METRIC_DEFINITIONS = (
     "median_duration_seconds REAL, p95_duration_seconds REAL, "
     "total_duration_seconds INTEGER NOT NULL"
 )
-
-
-def percentile(sorted_values, percent):
-    if not sorted_values:
-        return None
-    idx, fraction = divmod((len(sorted_values) - 1) * percent, 100)
-    following = min(idx + 1, len(sorted_values) - 1)
-    return (sorted_values[idx] * (100 - fraction) + sorted_values[following] * fraction) / 100
 
 
 def metrics(attempts):

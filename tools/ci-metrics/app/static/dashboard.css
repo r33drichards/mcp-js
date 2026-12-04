@@ -15,6 +15,7 @@
 .ci-header { justify-content: space-between; }
 .ci-header h1 { margin: 0; font-size: clamp(1.9rem, 4vw, 2.65rem); font-weight: 760; }
 .ci-header p, .ci-status { margin: 0.4rem 0; color: var(--muted); }
+#workflow-range { color: inherit; }
 .ci-dashboard a { color: var(--accent); text-underline-offset: 0.24em; }
 .ci-dashboard .ci-primary {
   padding: 0.65rem 1rem;
@@ -42,14 +43,25 @@
 .ci-metrics dd { margin: 0.25rem 0 0; font-size: 1.4rem; font-weight: 720; font-variant-numeric: tabular-nums; }
 .ci-filters { align-items: flex-end; }
 .ci-filters label { display: grid; gap: 0.24rem; min-width: 0; max-width: 100%; }
-.ci-filters select {
-  width: min(18rem, 100%);
+.ci-filters select { width: min(18rem, 100%); }
+.ci-filters select,
+.ci-date-filter input,
+.ci-date-filter .ci-reset {
   color: var(--ink);
   background: #fff;
   padding: 0.35rem;
   border: 1px solid #8292a9;
   border-radius: 0.25rem;
 }
+.ci-date-filter { margin-bottom: 1rem; }
+.ci-date-filter fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+.ci-date-filter input,
+.ci-date-filter button.ci-primary,
+.ci-date-filter button.ci-reset { box-sizing: border-box; min-height: 2.5rem; font: inherit; }
+.ci-date-filter button { cursor: pointer; }
+.ci-date-filter button.ci-primary { padding: 0.35rem 0.8rem; border: 1px solid transparent; font-weight: 650; }
+.ci-date-filter button.ci-reset { padding: 0.35rem 0.8rem; }
+.ci-date-filter fieldset:disabled { opacity: 0.65; }
 .ci-filters a { padding-bottom: 0.3rem; }
 .ci-status { min-height: 1.35rem; font-size: 0.88rem; }
 .ci-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }

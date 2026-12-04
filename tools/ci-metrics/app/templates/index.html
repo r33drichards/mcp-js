@@ -15,15 +15,27 @@
       <h1>mcp-js workflow metrics</h1>
       <p id="workflow-range">GitHub Actions workflow history</p>
     </div>
-    <a class="ci-primary" href="/ci/workflow_runs">Explore workflow runs</a>
+    <a class="ci-primary" id="workflow-runs-link" href="/ci/workflow_runs">Explore workflow runs</a>
   </header>
 
   <nav class="ci-nav" aria-label="Explore CI history">
     <a href="/job-metrics">Job metrics</a>
-    <a href="/ci/workflow_daily_stats">Daily workflow stats</a>
+    <a id="workflow-daily-link" href="/ci/workflow_daily_stats">Daily workflow stats</a>
     <a href="/ci/workflow_stats">Stats by workflow</a>
     <a download href="/dashboard-assets/mcp-js-ci-job-attempts.csv">Download job CSV</a>
   </nav>
+  <form class="ci-date-filter" id="workflow-dates" aria-label="Filter workflow dates">
+    <fieldset class="ci-filters" disabled>
+      <label for="workflow-start">Start date
+        <input id="workflow-start" name="start" type="date" required>
+      </label>
+      <label for="workflow-end">End date
+        <input id="workflow-end" name="end" type="date" required>
+      </label>
+      <button class="ci-primary" type="submit">Apply</button>
+      <button class="ci-reset" type="button" id="workflow-reset">Reset</button>
+    </fieldset>
+  </form>
   <p class="ci-status" id="workflow-status" role="status">Loading workflow charts…</p>
 
   <section class="ci-charts ci-featured-chart" aria-label="Workflow Pareto frontier">
