@@ -3,10 +3,14 @@ name: CLI E2E Tests
 on:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
 
 jobs:
   cli-e2e:
     name: CLI E2E
+    # Main branch protection expects this check name on pull requests.
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
