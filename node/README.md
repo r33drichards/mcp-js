@@ -180,7 +180,11 @@ definitions use the server's stub format and default `runjs__` prefix. Set
 `stubs: false` to hide them, or set `stubPrefix` to change the prefix.
 `runtime.stubInstructions(name, args)` returns the server-style redirect for a
 direct call to a known stub. The wrapper runs on engines without heap snapshots or upstream MCP.
-Host requests and JSON responses are limited to 256 KiB each.
+Serialized host-tool arguments and responses are limited to 256 KiB each by
+default. Set `maxPayloadBytes` on `createToolRuntime` (for example,
+`maxPayloadBytes: 8 * 1024 * 1024`) to override that limit in UTF-8 bytes.
+Keep the limit as low as the application's data allows. The override does not
+change the 32-call budget, artifact limits, or engine memory limits.
 
 To use the same MCP authorization and hooks as the standalone server, set
 `EngineConfigBuilder.mcpToolsPoliciesJson(JSON.stringify(config))`. Pass the

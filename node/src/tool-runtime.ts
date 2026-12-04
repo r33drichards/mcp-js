@@ -11,6 +11,8 @@ export interface ToolRuntimeConfig {
   readonly tools: Readonly<Record<string, HostTool>>;
   readonly stubs?: boolean;
   readonly stubPrefix?: string;
+  /** Max UTF-8 bytes per serialized host-tool request or response. Default: 256 KiB. */
+  readonly maxPayloadBytes?: number;
 }
 
 export interface ToolRuntimeResult {
@@ -33,7 +35,11 @@ function formatToolError(error: unknown): string {
 
 /** Bind a host's tool authority once and allocate a separate channel for each execution. */
 export function createToolRuntime(engine: EngineLike, config: ToolRuntimeConfig) {
-  const { server } = config;
+  const { server, maxPayloadBytes } = config;
+  if (maxPayloadBytes !== undefined &&
+      (!Number.isInteger(maxPayloadBytes) || maxPayloadBytes < 1 || maxPayloadBytes > 0xffffffff)) {
+    throw new RangeError("maxPayloadBytes must be an integer from 1 to 4294967295");
+  }
   const handlers = new Map<string, HostTool["run"]>();
   const definitions = Object.entries(config.tools).map(([name, { description, inputSchema, run }]) => {
     handlers.set(name, run);
@@ -59,7 +65,9 @@ export function createToolRuntime(engine: EngineLike, config: ToolRuntimeConfig)
     },
     async runJs(code: string, signal?: AbortSignal): Promise<ToolRuntimeResult> {
       signal?.throwIfAborted();
-      const channel = HostToolRun.create(server, definitions) as HostToolRun;
+      const channel = (maxPayloadBytes === undefined
+        ? HostToolRun.create(server, definitions)
+        : HostToolRun.createWithMaxPayloadBytes(server, definitions, maxPayloadBytes)) as HostToolRun;
       const controller = new AbortController();
       const abort = () => {
         controller.abort();

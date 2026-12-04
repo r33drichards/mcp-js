@@ -70,6 +70,38 @@ try {
   const unknown = await first.runJs('await mcp.callTool("host", "missing", {})');
   assert.equal(unknown.status, 'failed');
   assert.match(unknown.error, /Unknown host tool/);
+
+  // The packaged SDK exposes the native override without changing other runtimes.
+  const payloadTools = { echo: { ...definition, run: ({ message }) => message ?? 'x'.repeat(270_000) } };
+  const defaultPayload = createToolRuntime(engine, { server: 'host', tools: payloadTools });
+  const largePayload = createToolRuntime(engine, {
+    server: 'host',
+    tools: payloadTools,
+    maxPayloadBytes: 300_000,
+  });
+  assert.throws(
+    () => createToolRuntime(engine, { server: 'host', tools: payloadTools, maxPayloadBytes: 0 }),
+    /maxPayloadBytes must be an integer/,
+  );
+  const largeArguments = `
+    const result = await mcp.callTool("host", "echo", { message: "x".repeat(270000) });
+    console.log(JSON.parse(result.content[0].text).length);
+  `;
+  const largeResult = `
+    const result = await mcp.callTool("host", "echo", {});
+    console.log(JSON.parse(result.content[0].text).length);
+  `;
+  for (const [code, defaultError] of [
+    [largeArguments, /Host tool arguments exceed the size limit/],
+    [largeResult, /Host tool result exceeds the size limit/],
+  ]) {
+    const refused = await defaultPayload.runJs(code);
+    assert.equal(refused.status, 'failed', JSON.stringify(refused));
+    assert.match(refused.error, defaultError);
+    const allowed = await largePayload.runJs(code);
+    assert.equal(allowed.status, 'completed', JSON.stringify(allowed));
+    assert.equal(allowed.output.trim(), '270000');
+  }
   const hanging = createToolRuntime(engine, {
     server: 'host',
     tools: { echo: { ...definition, run: () => new Promise(() => {}) } },
