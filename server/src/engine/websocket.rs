@@ -430,8 +430,5 @@ pub fn inject_websocket(runtime: &mut JsRuntime) -> Result<(), String> {
 pub fn inject_websocket_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
-    runtime
-        .execute_script("<websocket-setup>", WEBSOCKET_JS.to_string())
-        .map_err(|e| format!("Failed to install WebSocket: {e}"))?;
-    Ok(())
+    inject_websocket(runtime)
 }

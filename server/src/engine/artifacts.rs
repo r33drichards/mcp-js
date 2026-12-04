@@ -866,10 +866,7 @@ pub fn inject_artifact(runtime: &mut JsRuntime) -> Result<(), String> {
 pub fn inject_artifact_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
-    runtime
-        .execute_script("<artifact-setup>", ARTIFACT_JS_WRAPPER.to_string())
-        .map(|_| ())
-        .map_err(|e| format!("Failed to install artifact wrapper: {}", e))
+    inject_artifact(runtime)
 }
 
 /// `artifact(key, mime, bytes)` — store an artifact for the MCP client.

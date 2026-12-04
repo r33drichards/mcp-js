@@ -4,8 +4,12 @@
 /// Verifies that policies correctly allow/deny based on input and that the
 /// evaluation mode (all/any) works end-to-end.
 
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
 use std::collections::HashMap;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 use axum::{
     Router,
@@ -14,20 +18,12 @@ use axum::{
     routing::any,
 };
 use serde_json::Value;
-use server::engine::{initialize_v8, Engine};
+use server::engine::Engine;
 use server::engine::fetch::FetchConfig;
 use server::engine::execution::ExecutionRegistry;
 use server::engine::opa::{
     EvalMode, OperationPolicies, PolicySource, build_policy_chain,
 };
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
 
 // ── Mock echo server ─────────────────────────────────────────────────────
 

@@ -1,0 +1,13 @@
+{
+  "name": "isomorphic-git-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "esbuild entry.mjs --bundle --format=esm --platform=browser --target=es2022 --inject:bufinject.js --outfile=isomorphic-git-bundle.mjs"
+  },
+  "dependencies": {
+    "buffer": "6.0.3",
+    "esbuild": "0.28.1",
+    "isomorphic-git": "1.27.1"
+  }
+}

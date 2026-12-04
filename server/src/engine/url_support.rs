@@ -135,8 +135,5 @@ pub fn inject_url(runtime: &mut JsRuntime) -> Result<(), String> {
 pub fn inject_url_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
-    runtime
-        .execute_script("<web-compat-url>", include_str!("web_compat/url.js").to_string())
-        .map_err(|e| format!("Failed to install URL: {}", e))?;
-    Ok(())
+    inject_url(runtime)
 }

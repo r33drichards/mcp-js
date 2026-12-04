@@ -33,46 +33,8 @@ function __req(id) {
     __internalCache.set(id, mod.exports);
     return mod.exports;
 }
+
 const __internalModules = {
-    'internal/validators': function () {
-        const { ERR_INVALID_ARG_TYPE, ERR_OUT_OF_RANGE } = __req('internal/errors').codes;
-        function validateString(value, name) {
-            if (typeof value !== 'string') throw new ERR_INVALID_ARG_TYPE(name, 'string', value);
-        }
-        function validateObject(value, name) {
-            if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-                throw new ERR_INVALID_ARG_TYPE(name, 'object', value);
-            }
-        }
-        function validateFunction(value, name) {
-            if (typeof value !== 'function') throw new ERR_INVALID_ARG_TYPE(name, 'function', value);
-        }
-        function validateBoolean(value, name) {
-            if (typeof value !== 'boolean') throw new ERR_INVALID_ARG_TYPE(name, 'boolean', value);
-        }
-        function validateNumber(value, name, min, max) {
-            if (typeof value !== 'number') throw new ERR_INVALID_ARG_TYPE(name, 'number', value);
-            if ((min !== undefined && value < min) || (max !== undefined && value > max) ||
-                Number.isNaN(value)) {
-                throw new ERR_OUT_OF_RANGE(name, `${min !== undefined ? `>= ${min}` : ''}${max !== undefined ? ` && <= ${max}` : ''}`, value);
-            }
-        }
-        function validateInteger(value, name, min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER) {
-            if (typeof value !== 'number') throw new ERR_INVALID_ARG_TYPE(name, 'number', value);
-            if (!Number.isInteger(value)) throw new ERR_OUT_OF_RANGE(name, 'an integer', value);
-            if (value < min || value > max) throw new ERR_OUT_OF_RANGE(name, `>= ${min} && <= ${max}`, value);
-        }
-        function validateAbortSignal(signal, name) {
-            if (signal !== undefined &&
-                (signal === null || typeof signal !== 'object' || !('aborted' in signal))) {
-                throw new ERR_INVALID_ARG_TYPE(name, 'AbortSignal', signal);
-            }
-        }
-        return {
-            validateString, validateObject, validateFunction, validateBoolean,
-            validateNumber, validateInteger, validateAbortSignal,
-        };
-    },
     'internal/errors': function () {
         function determineSpecificType(value) {
             if (value === null) return 'null';
@@ -141,101 +103,10 @@ const __internalModules = {
             kEnhanceStackBeforeInspector: Symbol('kEnhanceStackBeforeInspector'),
         };
     },
-    'internal/util': function () {
-        return {
-            getLazy(init) {
-                let called = false, value;
-                return () => {
-                    if (!called) { called = true; value = init(); }
-                    return value;
-                };
-            },
-            emitExperimentalWarning() {},
-            isWindows: false,
-            isMacOS: false,
-            SymbolDispose: Symbol.dispose || Symbol.for('nodejs.dispose'),
-            kEmptyObject: Object.freeze({ __proto__: null }),
-            spliceOne(list, index) {
-                for (; index + 1 < list.length; index++) list[index] = list[index + 1];
-                list.pop();
-            },
-        };
-    },
-    'internal/util/inspect': function () {
-        return {
-            inspect: function inspect(value) {
-                // A throwing [util.inspect.custom] propagates (callers like
-                // events.js catch it and fall back to String coercion).
-                if (value !== null && typeof value === 'object') {
-                    const custom = value[Symbol.for('nodejs.util.inspect.custom')];
-                    if (typeof custom === 'function') {
-                        const res = custom.call(value, 2, {});
-                        return typeof res === 'string' ? res : inspect(res);
-                    }
-                }
-                try {
-                    if (typeof value === 'string') {
-                        return "'" + value.replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
-                    }
-                    if (value === null || typeof value !== 'object') return String(value);
-                    if (value instanceof Error) return value.stack || String(value);
-                    if (Array.isArray(value)) {
-                        return '[ ' + value.map(inspect).join(', ') + ' ]';
-                    }
-                    const props = Object.keys(value).map((k) => k + ': ' + inspect(value[k]));
-                    return props.length ? '{ ' + props.join(', ') + ' }' : '{}';
-                } catch { return String(value); }
-            },
-            identicalSequenceRange() { return { len: 0, offset: 0 }; },
-        };
-    },
-    'internal/events/abort_listener': function () {
-        const { SymbolDispose } = __req('internal/util');
-        return {
-            addAbortListener(signal, listener) {
-                if (signal.aborted) {
-                    queueMicrotask(() => listener());
-                } else {
-                    signal.addEventListener('abort', listener, { once: true });
-                }
-                return {
-                    [SymbolDispose]() {
-                        try { signal.removeEventListener('abort', listener); } catch {}
-                    },
-                };
-            },
-        };
-    },
-    'internal/event_target': function () {
-        return {
-            isEventTarget(value) {
-                return value != null && typeof value.addEventListener === 'function' &&
-                    typeof value.dispatchEvent === 'function' &&
-                    typeof value.emit !== 'function';
-            },
-            kEvents: Symbol('kEvents'),
-            kResistStopPropagation: Symbol('kResistStopPropagation'),
-        };
-    },
-    'internal/events/symbols': function () {
-        return { kFirstEventParam: Symbol('kFirstEventParam') };
-    },
-    'async_hooks': function () {
-        return {
-            AsyncResource: class AsyncResource {
-                constructor() {}
-                runInAsyncScope(fn, thisArg, ...args) { return fn.apply(thisArg, args); }
-                emitDestroy() { return this; }
-            },
-        };
-    },
-    'internal/deps/minimatch/index': function () {
-        throw new Error('path.matchesGlob is not supported in this runtime');
-    },
+    'buffer': function () { return { Buffer: __nodeBuffer }; },
 };
 
 __internalModules['internal/querystring'] = function (module, require) {
-'use strict';
 'use strict';
 
 const {
@@ -358,9 +229,6 @@ module.exports = {
 
 return module.exports;
 };
-__internalModules['buffer'] = function () { return { Buffer: __nodeBuffer }; };
-
-
 
 const __module = { exports: {} };
 (function (module, exports, require) {

@@ -4,17 +4,13 @@
 /// tokio::select! timeout). OOM tests call execute_stateless/execute_stateful
 /// directly since they don't need timeout management.
 
-use std::sync::{Arc, Once};
-use server::engine::{Engine, ExecutionConfig, initialize_v8};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
+use server::engine::{Engine, ExecutionConfig};
 use server::engine::execution::ExecutionRegistry;
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
 
 fn rand_id() -> u64 {
     use std::time::SystemTime;

@@ -8,107 +8,16 @@
 //! for clients that declare the extension (`tools/call` returns a
 //! `CreateTaskResult`), and `tasks/get` / `tasks/cancel`.
 
+#[path = "support/mcp_http.rs"]
+mod mcp_http;
+use mcp_http::{ACCEPT, HttpServer, client, parse_rpc};
+
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::process::Stdio;
-use tokio::process::Command;
 use tokio::time::{Duration, sleep};
 
 /// Extension id clients and servers declare for SEP-2663 tasks.
 const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
-
-// ── Server harness ─────────────────────────────────────────────────────────
-
-struct HttpServer {
-    child: Option<tokio::process::Child>,
-    base_url: String,
-}
-
-impl HttpServer {
-    async fn start() -> Result<Self, Box<dyn std::error::Error>> {
-        let port = find_available_port();
-        let child = Command::new(env!("CARGO_BIN_EXE_server"))
-            .args(["--http-port", &port.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-
-        let base_url = format!("http://127.0.0.1:{}", port);
-        let client = Client::new();
-        let health = format!("{}/api/executions", base_url);
-        for _ in 0..150 {
-            if client
-                .get(&health)
-                .timeout(Duration::from_millis(100))
-                .send()
-                .await
-                .is_ok()
-            {
-                return Ok(Self {
-                    child: Some(child),
-                    base_url,
-                });
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-        Err("server did not become ready within 15s".into())
-    }
-
-    fn mcp_url(&self) -> String {
-        format!("{}/mcp", self.base_url)
-    }
-
-    async fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-    }
-}
-
-impl Drop for HttpServer {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.start_kill();
-        }
-    }
-}
-
-fn find_available_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-// ── MCP client helpers ─────────────────────────────────────────────────────
-
-const ACCEPT: &str = "application/json, text/event-stream";
-
-fn client() -> Client {
-    Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("client")
-}
-
-/// Extract the JSON-RPC object from a Streamable HTTP POST response body, which
-/// may be SSE-framed (`data:` lines) or a single JSON object.
-fn parse_rpc(body: &str) -> Value {
-    if body.contains("data:") {
-        let mut data = String::new();
-        for line in body.lines() {
-            if let Some(rest) = line.strip_prefix("data:") {
-                data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-            }
-        }
-        serde_json::from_str(&data).unwrap_or(Value::Null)
-    } else {
-        serde_json::from_str(body).unwrap_or(Value::Null)
-    }
-}
 
 /// Client capabilities declaring the SEP-2663 tasks extension.
 fn tasks_capabilities() -> Value {

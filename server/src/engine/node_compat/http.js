@@ -926,6 +926,63 @@ function validateRequestHead(lines) {
     return null;
 }
 
+// Consume one chunked message. Leave bytes after its trailers in the parser's
+// buffer so the server can immediately parse the next pipelined request.
+function consumeChunkedBody(parser, messageField) {
+    const isRequest = messageField === 'req';
+    for (;;) {
+        if (parser.chunkRemaining === null) {
+            const lineEnd = parser.buf.indexOf('\r\n');
+            // Bound request chunk extensions even before the size line is complete.
+            if (isRequest && (lineEnd < 0 ? parser.buf.length : lineEnd) > MAX_CHUNK_EXT_SIZE) {
+                parser._send413();
+                return false;
+            }
+            if (lineEnd === -1) return false;
+            const sizeLine = parser.buf.subarray(0, lineEnd).toString('latin1');
+            parser.buf = parser.buf.subarray(lineEnd + 2);
+            if (!/^[0-9a-fA-F]+(;.*)?$/.test(sizeLine)) {
+                parser.socket.destroy(new Error('Parse Error: Invalid character in chunk size'));
+                return false;
+            }
+            parser.chunkRemaining = parseInt(sizeLine, 16);
+        }
+        if (parser.chunkRemaining === -1) {
+            // A data chunk is complete. Its CRLF may straddle two reads.
+            if (parser.buf.length < 2) return false;
+            parser.buf = parser.buf.subarray(2);
+            parser.chunkRemaining = null;
+            continue;
+        }
+        if (parser.chunkRemaining === 0) {
+            const lineEnd = parser.buf.indexOf('\r\n');
+            if (lineEnd === -1) return false;
+            const line = parser.buf.subarray(0, lineEnd).toString('latin1');
+            parser.buf = parser.buf.subarray(lineEnd + 2);
+            if (!line) return true;
+            const sep = line.indexOf(':');
+            const message = parser[messageField];
+            if (sep !== -1 && message) {
+                const name = line.slice(0, sep).trim();
+                const value = line.slice(sep + 1).trim();
+                message.rawTrailers.push(name, value);
+                const key = name.toLowerCase();
+                message.trailers[key] = Object.hasOwn(message.trailers, key)
+                    ? message.trailers[key] + ', ' + value : value;
+            }
+            continue;
+        }
+        if (parser.buf.length === 0) return false;
+        const take = Math.min(parser.chunkRemaining, parser.buf.length);
+        if (!isRequest || !parser.req._dumped) {
+            parser[messageField].push(parser.buf.subarray(0, take));
+        }
+        parser.buf = parser.buf.subarray(take);
+        parser.chunkRemaining -= take;
+        if (parser.chunkRemaining === 0) parser.chunkRemaining = -1;
+    }
+}
+
 // ── request parsing (server side) ───────────────────────────────────────
 
 const EMPTY = Buffer.alloc(0);
@@ -1187,70 +1244,9 @@ class ConnectionParser {
     }
 
     processChunked() {
-        for (;;) {
-            if (this.chunkRemaining === null) {
-                const lineEnd = this.buf.indexOf('\r\n');
-                if (lineEnd === -1) {
-                    // A chunk-size line (size + extensions) is capped at 16KiB;
-                    // an over-long line that hasn't even terminated yet is a
-                    // 413, matching Node's node_http_parser limit.
-                    if (this.buf.length > MAX_CHUNK_EXT_SIZE) {
-                        this._send413();
-                        return false;
-                    }
-                    return false;
-                }
-                if (lineEnd > MAX_CHUNK_EXT_SIZE) {
-                    this._send413();
-                    return false;
-                }
-                const sizeLine = this.buf.subarray(0, lineEnd).toString('latin1');
-                this.buf = this.buf.subarray(lineEnd + 2);
-                if (!/^[0-9a-fA-F]+(;.*)?$/.test(sizeLine)) {
-                    this.socket.destroy(new Error('Parse Error: Invalid character in chunk size'));
-                    return false;
-                }
-                const size = parseInt(sizeLine, 16);
-                if (size === 0) { this.chunkRemaining = 0; }
-                else this.chunkRemaining = size;
-            }
-            if (this.chunkRemaining === -1) {
-                // Waiting for the CRLF that closes a data chunk.
-                if (this.buf.length < 2) return false;
-                this.buf = this.buf.subarray(2);
-                this.chunkRemaining = null;
-                continue;
-            }
-            if (this.chunkRemaining === 0) {
-                // Trailer section: header lines until a blank line.
-                for (;;) {
-                    const lineEnd = this.buf.indexOf('\r\n');
-                    if (lineEnd === -1) return false;
-                    const line = this.buf.subarray(0, lineEnd).toString('latin1');
-                    this.buf = this.buf.subarray(lineEnd + 2);
-                    if (!line) { this.endBody(); return true; }
-                    const sep = line.indexOf(':');
-                    if (sep !== -1 && this.req) {
-                        const name = line.slice(0, sep).trim();
-                        const value = line.slice(sep + 1).trim();
-                        this.req.rawTrailers.push(name, value);
-                        const key = name.toLowerCase();
-                        this.req.trailers[key] = Object.hasOwn(this.req.trailers, key)
-                            ? this.req.trailers[key] + ', ' + value : value;
-                    }
-                }
-            }
-            if (this.buf.length === 0) return false;
-            const take = Math.min(this.chunkRemaining, this.buf.length);
-            if (!this.req._dumped) this.req.push(this.buf.subarray(0, take));
-            this.buf = this.buf.subarray(take);
-            this.chunkRemaining -= take;
-            if (this.chunkRemaining === 0) {
-                if (this.buf.length < 2) { this.chunkRemaining = -1; return false; }
-                this.buf = this.buf.subarray(2);
-                this.chunkRemaining = null;
-            }
-        }
+        if (!consumeChunkedBody(this, 'req')) return false;
+        this.endBody();
+        return true;
     }
 
     endBody() {
@@ -2092,55 +2088,7 @@ class ResponseParser {
     }
 
     processChunked() {
-        for (;;) {
-            if (this.chunkRemaining === null) {
-                const lineEnd = this.buf.indexOf('\r\n');
-                if (lineEnd === -1) return;
-                const sizeLine = this.buf.subarray(0, lineEnd).toString('latin1');
-                this.buf = this.buf.subarray(lineEnd + 2);
-                if (!/^[0-9a-fA-F]+(;.*)?$/.test(sizeLine)) {
-                    this.socket.destroy(new Error('Parse Error: Invalid character in chunk size'));
-                    return;
-                }
-                const size = parseInt(sizeLine, 16);
-                if (size === 0) { this.chunkRemaining = 0; }
-                else this.chunkRemaining = size;
-            }
-            if (this.chunkRemaining === -1) {
-                if (this.buf.length < 2) return;
-                this.buf = this.buf.subarray(2);
-                this.chunkRemaining = null;
-                continue;
-            }
-            if (this.chunkRemaining === 0) {
-                for (;;) {
-                    const lineEnd = this.buf.indexOf('\r\n');
-                    if (lineEnd === -1) return;
-                    const line = this.buf.subarray(0, lineEnd).toString('latin1');
-                    this.buf = this.buf.subarray(lineEnd + 2);
-                    if (!line) { this.finish(); return; }
-                    const sep = line.indexOf(':');
-                    if (sep !== -1 && this.res) {
-                        const name = line.slice(0, sep).trim();
-                        const value = line.slice(sep + 1).trim();
-                        this.res.rawTrailers.push(name, value);
-                        const key = name.toLowerCase();
-                        this.res.trailers[key] = Object.hasOwn(this.res.trailers, key)
-                            ? this.res.trailers[key] + ', ' + value : value;
-                    }
-                }
-            }
-            if (this.buf.length === 0) return;
-            const take = Math.min(this.chunkRemaining, this.buf.length);
-            this.res.push(this.buf.subarray(0, take));
-            this.buf = this.buf.subarray(take);
-            this.chunkRemaining -= take;
-            if (this.chunkRemaining === 0) {
-                if (this.buf.length < 2) { this.chunkRemaining = -1; return; }
-                this.buf = this.buf.subarray(2);
-                this.chunkRemaining = null;
-            }
-        }
+        if (consumeChunkedBody(this, 'res')) this.finish();
     }
 
     finish() {
