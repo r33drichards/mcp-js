@@ -168,6 +168,26 @@ impl ConsoleLogState {
         }
     }
 
+    pub(super) fn write_message(&self, msg: &str, level: i32) {
+        if self.separates_stderr() {
+            let formatted = format!("{}\n", msg);
+            if matches!(level, 2 | 3) {
+                self.write_stderr(formatted.as_bytes());
+            } else {
+                self.write(formatted.as_bytes());
+            }
+            return;
+        }
+
+        let formatted = match level {
+            2 => format!("[WARN] {}\n", msg),
+            3 => format!("[ERROR] {}\n", msg),
+            1 => format!("[INFO] {}\n", msg),
+            _ => format!("{}\n", msg),
+        };
+        self.write(formatted.as_bytes());
+    }
+
     pub fn separates_stderr(&self) -> bool {
         self.stderr_tree.is_some()
     }
@@ -296,25 +316,7 @@ impl HostConsoleWriter {
 /// level: 0=log, 1=info, 2=warn, 3=error
 #[op2(fast)]
 fn op_console_write(state: &mut OpState, #[string] msg: &str, #[smi] level: i32) {
-    let console_state = state.borrow::<ConsoleLogState>();
-
-    if console_state.separates_stderr() {
-        let formatted = format!("{}\n", msg);
-        if matches!(level, 2 | 3) {
-            console_state.write_stderr(formatted.as_bytes());
-        } else {
-            console_state.write(formatted.as_bytes());
-        }
-        return;
-    }
-
-    let formatted = match level {
-        2 => format!("[WARN] {}\n", msg),
-        3 => format!("[ERROR] {}\n", msg),
-        1 => format!("[INFO] {}\n", msg),
-        _ => format!("{}\n", msg),
-    };
-    console_state.write(formatted.as_bytes());
+    state.borrow::<ConsoleLogState>().write_message(msg, level);
 }
 
 #[op2]

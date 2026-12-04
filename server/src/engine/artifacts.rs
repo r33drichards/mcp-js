@@ -14,6 +14,7 @@
 //! mimeType, the spec's way to put images/audio in front of a model), UTF-8
 //! payloads → `TextContent`, and other binary → base64 text.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -135,6 +136,124 @@ impl Artifact {
 #[derive(Clone)]
 pub struct ArtifactStore {
     tree: mcp_metadata_store::RuntimeTree,
+    lru: Option<Arc<Mutex<ArtifactLru>>>,
+}
+
+const EVICTION_QUEUE_LIMIT: usize = 128;
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ArtifactEviction {
+    pub key: String,
+    pub size_bytes: u64,
+    pub reason: String,
+}
+
+impl ArtifactEviction {
+    fn execution_warning(&self) -> String {
+        format!(
+            "artifact evicted: key={:?} size_bytes={} reason={}",
+            self.key, self.size_bytes, self.reason
+        )
+    }
+
+    fn log(&self) {
+        tracing::info!(artifact_key = ?self.key, size_bytes = self.size_bytes,
+            reason = %self.reason, "artifact evicted");
+    }
+}
+
+#[derive(Clone, Debug, Default, uniffi::Record)]
+pub struct ArtifactEvictions {
+    pub events: Vec<ArtifactEviction>,
+    pub dropped_events: u64,
+}
+
+struct LruEntry {
+    rank: u64,
+    size: u64,
+    object: Option<String>,
+}
+
+struct ArtifactLru {
+    limit: u64,
+    used: u64,
+    rank: u64,
+    entries: HashMap<String, LruEntry>,
+    oldest: BTreeMap<u64, String>,
+    refs: HashMap<String, usize>,
+    // Only the private artifact-memory override is exclusively owned here.
+    // Shared/durable payloads retain their existing GC policy.
+    memory: Option<Arc<super::heap_storage::MemoryHeapStorage>>,
+    events: VecDeque<ArtifactEviction>,
+    dropped_events: u64,
+}
+
+impl ArtifactLru {
+    fn reserve_rank(&mut self) -> Result<u64, String> {
+        self.rank = self
+            .rank
+            .checked_add(1)
+            .ok_or("artifact LRU rank exhausted")?;
+        Ok(self.rank)
+    }
+
+    fn record(&mut self, key: &str, size: u64, rank: u64, object: Option<String>) {
+        if self.memory.is_some() {
+            if let Some(object) = &object {
+                *self.refs.entry(object.clone()).or_default() += 1;
+            }
+        }
+        self.remove(key);
+        self.used += size.max(1);
+        self.oldest.insert(rank, key.into());
+        self.entries
+            .insert(key.into(), LruEntry { rank, size, object });
+    }
+
+    fn remove(&mut self, key: &str) -> Option<LruEntry> {
+        let entry = self.entries.remove(key)?;
+        self.used -= entry.size.max(1);
+        self.oldest.remove(&entry.rank);
+        if let (Some(memory), Some(object)) = (&self.memory, &entry.object) {
+            if let Some(count) = self.refs.get_mut(object) {
+                *count -= 1;
+                if *count == 0 {
+                    self.refs.remove(object);
+                    memory.remove_exclusive_object(object);
+                }
+            }
+        }
+        Some(entry)
+    }
+
+    fn trim(
+        &mut self,
+        tree: &mcp_metadata_store::RuntimeTree,
+        mut on_eviction: impl FnMut(&ArtifactEviction),
+    ) -> Result<(), String> {
+        while self.used > self.limit {
+            let (_, key) = self
+                .oldest
+                .first_key_value()
+                .ok_or("artifact LRU index is empty")?;
+            let key = key.clone();
+            // Only publish an eviction after the backend removes its metadata.
+            tree.remove(key.as_bytes())?;
+            let entry = self.remove(&key).ok_or("artifact LRU key is missing")?;
+            let event = ArtifactEviction {
+                key,
+                size_bytes: entry.size,
+                reason: "capacity".into(),
+            };
+            on_eviction(&event);
+            if self.events.len() == EVICTION_QUEUE_LIMIT {
+                self.events.pop_front();
+                self.dropped_events = self.dropped_events.saturating_add(1);
+            }
+            self.events.push_back(event);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, serde::Deserialize)]
@@ -145,12 +264,68 @@ struct StoredHeader {
     execution_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     payload: Option<mcp_metadata_store::content::ObjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access_rank: Option<u64>,
 }
 
 impl ArtifactStore {
     pub fn new(tree: impl Into<mcp_metadata_store::RuntimeTree>) -> Self {
         let tree = tree.into();
-        Self { tree }
+        Self { tree, lru: None }
+    }
+
+    /// Wrap an artifact index with opt-in logical LRU retention. All users of
+    /// the index must share this handle; it is not a distributed budget.
+    pub(crate) fn with_lru(
+        mut self,
+        max_bytes: u64,
+        memory: Option<Arc<super::heap_storage::MemoryHeapStorage>>,
+    ) -> Result<Self, String> {
+        if max_bytes == 0 {
+            return Err("artifact LRU byte budget must be positive".into());
+        }
+        let mut items = Vec::new();
+        for item in self.tree.iter_with_objects() {
+            let (key, value, reference) = item?;
+            let key = String::from_utf8(key).map_err(|e| e.to_string())?;
+            let (meta, _, header) = decode_header(&key, &value)?;
+            let object = reference.or(header.payload);
+            let size = object.as_ref().map_or(meta.size_bytes, |r| r.size_bytes);
+            items.push((header.access_rank, header.created_at, key, size, object));
+        }
+        // Old records lack a rank and are ordered by creation time until read.
+        items.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        let mut state = ArtifactLru {
+            limit: max_bytes,
+            used: 0,
+            rank: 0,
+            entries: HashMap::new(),
+            oldest: BTreeMap::new(),
+            refs: HashMap::new(),
+            memory,
+            events: VecDeque::new(),
+            dropped_events: 0,
+        };
+        let latest = items.last().and_then(|item| item.0).unwrap_or(0);
+        for (_, _, key, size, object) in items {
+            let rank = state.reserve_rank()?;
+            state.record(&key, size, rank, object.map(|r| r.key()));
+        }
+        state.rank = state.rank.max(latest);
+        state.trim(&self.tree, ArtifactEviction::log)?;
+        self.lru = Some(Arc::new(Mutex::new(state)));
+        Ok(self)
+    }
+
+    pub(crate) fn take_evictions(&self) -> Result<ArtifactEvictions, String> {
+        let Some(state) = &self.lru else {
+            return Ok(ArtifactEvictions::default());
+        };
+        let mut state = state.lock().map_err(|_| "artifact LRU lock poisoned")?;
+        Ok(ArtifactEvictions {
+            events: state.events.drain(..).collect(),
+            dropped_events: std::mem::take(&mut state.dropped_events),
+        })
     }
 
     /// Validate and store an artifact, overwriting any previous value under
@@ -162,8 +337,37 @@ impl ArtifactStore {
         bytes: &[u8],
         execution_id: Option<&str>,
     ) -> Result<ArtifactMeta, String> {
+        self.put_with_evictions(key, mime_type, bytes, execution_id, ArtifactEviction::log)
+    }
+
+    fn put_with_evictions(
+        &self,
+        key: &str,
+        mime_type: &str,
+        bytes: &[u8],
+        execution_id: Option<&str>,
+        on_eviction: impl FnMut(&ArtifactEviction),
+    ) -> Result<ArtifactMeta, String> {
         validate(key, mime_type, bytes.len())?;
 
+        let mut lru = self
+            .lru
+            .as_ref()
+            .map(|lru| lru.lock())
+            .transpose()
+            .map_err(|_| "artifact LRU lock poisoned")?;
+        let size = bytes.len() as u64;
+        let access_rank = if let Some(lru) = lru.as_mut() {
+            if size.max(1) > lru.limit {
+                return Err(format!(
+                    "artifact: payload exceeds the LRU byte budget of {} bytes (got {size})",
+                    lru.limit
+                ));
+            }
+            Some(lru.reserve_rank()?)
+        } else {
+            None
+        };
         let _lease = self.tree.read_lease()?;
         let payload = if self.tree.has_objects() {
             Some(
@@ -173,26 +377,22 @@ impl ArtifactStore {
         } else {
             None
         }; // Explicit raw-tree callers retain legacy encodings.
-        let inline = payload.is_none();
         let header = StoredHeader {
             mime_type: mime_type.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             execution_id: execution_id.map(str::to_string),
             payload: None,
+            access_rank,
         };
-        let header_json = serde_json::to_vec(&header)
-            .map_err(|e| format!("artifact: failed to encode header: {}", e))?;
-
-        let mut value = Vec::with_capacity(4 + header_json.len() + bytes.len());
-        value.extend_from_slice(&(header_json.len() as u32).to_be_bytes());
-        value.extend_from_slice(&header_json);
-        if inline {
-            value.extend_from_slice(bytes);
-        }
-
+        let value = encode_header(&header, if payload.is_none() { bytes } else { &[] })?;
+        let object = payload.as_ref().map(|r| r.key());
         self.tree
             .insert_object_metadata(key.as_bytes(), value, payload)
-            .map_err(|e| format!("artifact: failed to store '{}': {}", key, e))?;
+            .map_err(|error| format!("artifact: failed to store '{key}': {error}"))?;
+        if let (Some(lru), Some(rank)) = (lru.as_mut(), access_rank) {
+            lru.record(key, size, rank, object);
+            lru.trim(&self.tree, on_eviction)?;
+        }
 
         Ok(ArtifactMeta {
             key: key.to_string(),
@@ -205,6 +405,12 @@ impl ArtifactStore {
 
     /// Fetch an artifact by key. `Ok(None)` when the key doesn't exist.
     pub fn get(&self, key: &str) -> Result<Option<Artifact>, String> {
+        let mut lru = self
+            .lru
+            .as_ref()
+            .map(|lru| lru.lock())
+            .transpose()
+            .map_err(|_| "artifact LRU lock poisoned")?;
         let _lease = self.tree.read_lease()?;
         let Some((value, reference)) = self
             .tree
@@ -213,27 +419,42 @@ impl ArtifactStore {
         else {
             return Ok(None);
         };
-        let (mut meta, payload_start) = decode_header(key, &value)?;
+        let (mut meta, payload_start, mut header) = decode_header(key, &value)?;
+        let reference = reference.or_else(|| header.payload.clone());
         if let Some(reference) = &reference {
             meta.size_bytes = reference.size_bytes;
         }
-        let header: StoredHeader =
-            serde_json::from_slice(&value[4..payload_start]).map_err(|e| e.to_string())?;
-        let bytes = match reference.or(header.payload) {
-            Some(reference) => self.tree.get_object(reference)?,
+        let bytes = match &reference {
+            Some(reference) => self.tree.get_object(reference.clone())?,
             None => value[payload_start..].to_vec(),
         };
+        if let Some(lru) = lru.as_mut() {
+            let rank = lru.reserve_rank()?;
+            header.access_rank = Some(rank);
+            header.payload = None;
+            let value = encode_header(&header, if reference.is_none() { &bytes } else { &[] })?;
+            let object = reference.as_ref().map(|r| r.key());
+            self.tree
+                .insert_object_metadata(key.as_bytes(), value, reference)?;
+            lru.record(key, meta.size_bytes, rank, object);
+        }
         Ok(Some(Artifact { meta, bytes }))
     }
 
     /// List metadata for all stored artifacts, sorted by key.
     pub fn list(&self) -> Result<Vec<ArtifactMeta>, String> {
+        let _guard = self
+            .lru
+            .as_ref()
+            .map(|lru| lru.lock())
+            .transpose()
+            .map_err(|_| "artifact LRU lock poisoned")?;
         let mut out = Vec::new();
         for item in self.tree.iter_with_objects() {
             let (k, value, reference) =
                 item.map_err(|e| format!("artifact: failed to iterate store: {}", e))?;
             let key = String::from_utf8_lossy(&k).to_string();
-            let (mut meta, _) = decode_header(&key, &value)?;
+            let (mut meta, _, _) = decode_header(&key, &value)?;
             if let Some(reference) = reference {
                 meta.size_bytes = reference.size_bytes;
             }
@@ -296,7 +517,17 @@ fn validate_mime(mime_type: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn decode_header(key: &str, value: &[u8]) -> Result<(ArtifactMeta, usize), String> {
+fn encode_header(header: &StoredHeader, inline: &[u8]) -> Result<Vec<u8>, String> {
+    let header_json = serde_json::to_vec(header)
+        .map_err(|e| format!("artifact: failed to encode header: {e}"))?;
+    let mut value = Vec::with_capacity(4 + header_json.len() + inline.len());
+    value.extend_from_slice(&(header_json.len() as u32).to_be_bytes());
+    value.extend_from_slice(&header_json);
+    value.extend_from_slice(inline);
+    Ok(value)
+}
+
+fn decode_header(key: &str, value: &[u8]) -> Result<(ArtifactMeta, usize, StoredHeader), String> {
     if value.len() < 4 {
         return Err(format!("artifact: corrupt entry for '{}'", key));
     }
@@ -310,16 +541,17 @@ fn decode_header(key: &str, value: &[u8]) -> Result<(ArtifactMeta, usize), Strin
     Ok((
         ArtifactMeta {
             key: key.to_string(),
-            mime_type: header.mime_type,
+            mime_type: header.mime_type.clone(),
             size_bytes: header
                 .payload
                 .as_ref()
                 .map(|r| r.size_bytes)
                 .unwrap_or((value.len() - payload_start) as u64),
-            created_at: header.created_at,
-            execution_id: header.execution_id,
+            created_at: header.created_at.clone(),
+            execution_id: header.execution_id.clone(),
         },
         payload_start,
+        header,
     ))
 }
 
@@ -508,6 +740,7 @@ pub struct ArtifactState {
     pub store: ArtifactStore,
     pub execution_id: Option<String>,
     pub emitted: Arc<Mutex<Vec<ArtifactMeta>>>,
+    pending_read: Option<Artifact>,
 }
 
 impl ArtifactState {
@@ -516,6 +749,7 @@ impl ArtifactState {
             store,
             execution_id,
             emitted: Arc::new(Mutex::new(Vec::new())),
+            pending_read: None,
         }
     }
 }
@@ -532,10 +766,29 @@ fn op_artifact_write(
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<(), JsErrorBox> {
     let artifact_state = state.borrow::<ArtifactState>();
-    let meta = artifact_state
-        .store
-        .put(key, mime, &data, artifact_state.execution_id.as_deref())
-        .map_err(JsErrorBox::generic)?;
+    let console = state.try_borrow::<super::console::ConsoleLogState>();
+    let mut warnings = Vec::new();
+    let result = artifact_state.store.put_with_evictions(
+        key,
+        mime,
+        &data,
+        artifact_state.execution_id.as_deref(),
+        |eviction| {
+            if console.is_some() {
+                warnings.push(eviction.execution_warning());
+            } else {
+                eviction.log();
+            }
+        },
+    );
+    // These events came from this write, not a drain of the engine-wide queue.
+    // Emit after the store lock is released, even if a later removal failed.
+    if let Some(console) = console {
+        for warning in warnings {
+            console.write_message(&warning, 2);
+        }
+    }
+    let meta = result.map_err(JsErrorBox::generic)?;
     let mut emitted = artifact_state.emitted.lock().unwrap();
     emitted.retain(|m| m.key != meta.key);
     emitted.push(meta);
@@ -547,12 +800,12 @@ fn op_artifact_write(
 #[op2]
 #[string]
 fn op_artifact_meta(state: &mut OpState, #[string] key: &str) -> Result<String, JsErrorBox> {
-    let artifact_state = state.borrow::<ArtifactState>();
+    let artifact_state = state.borrow_mut::<ArtifactState>();
+    artifact_state.pending_read = artifact_state.store.get(key).map_err(JsErrorBox::generic)?;
     let meta = artifact_state
-        .store
-        .get(key)
-        .map_err(JsErrorBox::generic)?
-        .map(|artifact| artifact.meta);
+        .pending_read
+        .as_ref()
+        .map(|artifact| &artifact.meta);
     serde_json::to_string(&meta).map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
@@ -560,13 +813,15 @@ fn op_artifact_meta(state: &mut OpState, #[string] key: &str) -> Result<String, 
 #[op2]
 #[buffer]
 fn op_artifact_read(state: &mut OpState, #[string] key: &str) -> Result<Vec<u8>, JsErrorBox> {
-    let artifact_state = state.borrow::<ArtifactState>();
+    let artifact_state = state.borrow_mut::<ArtifactState>();
+    // The metadata and payload ops belong to one JS read; another execution
+    // may evict or replace the key in between. Preserve the same snapshot.
     artifact_state
-        .store
-        .get(key)
-        .map_err(JsErrorBox::generic)?
+        .pending_read
+        .take()
+        .filter(|artifact| artifact.meta.key == key)
         .map(|artifact| artifact.bytes)
-        .ok_or_else(|| JsErrorBox::generic(format!("artifact '{}' not found", key)))
+        .ok_or_else(|| JsErrorBox::generic(format!("artifact '{key}' not found")))
 }
 
 /// Sync op: metadata for all stored artifacts as a JSON array string. Backs
@@ -668,6 +923,136 @@ const ARTIFACT_JS_WRAPPER: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lru_warning_uses_stderr_when_the_execution_separates_streams() {
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let stdout = db.open_tree("test-stdout").unwrap();
+        let stderr = db.open_tree("test-stderr").unwrap();
+        let console =
+            super::super::console::ConsoleLogState::new_with_stderr(stdout.clone(), stderr.clone());
+        let event = ArtifactEviction {
+            key: "old\nkey".into(),
+            size_bytes: 42,
+            reason: "capacity".into(),
+        };
+        console.write_message(&event.execution_warning(), 2);
+        console.flush().unwrap();
+        assert!(stdout.is_empty());
+        assert_eq!(
+            stderr.get(0_u64.to_be_bytes()).unwrap().unwrap().as_ref(),
+            b"artifact evicted: key=\"old\\nkey\" size_bytes=42 reason=capacity\n",
+        );
+    }
+
+    #[test]
+    fn lru_reads_refresh_recency_and_reports_a_bounded_event_stream() {
+        let store = temp_store().with_lru(2, None).unwrap();
+        for key in ["a", "b"] {
+            store.put(key, "text/plain", b"x", None).unwrap();
+        }
+        let clone = store.clone();
+        assert!(clone.get("a").unwrap().is_some());
+        store.put("c", "text/plain", b"x", None).unwrap();
+        assert!(store.get("b").unwrap().is_none());
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .iter()
+                .map(|m| m.key.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+        let mut events = clone.take_evictions().unwrap();
+        assert_eq!(events.dropped_events, 0);
+        assert_eq!(events.events.len(), 1);
+        let eviction = events.events.pop().unwrap();
+        assert_eq!(
+            (
+                eviction.key.as_str(),
+                eviction.size_bytes,
+                eviction.reason.as_str()
+            ),
+            ("b", 1, "capacity")
+        );
+        assert!(store.take_evictions().unwrap().events.is_empty());
+
+        for i in 0..EVICTION_QUEUE_LIMIT + 4 {
+            store
+                .put(&format!("k{i}"), "text/plain", b"xy", None)
+                .unwrap();
+        }
+        let events = store.take_evictions().unwrap();
+        assert_eq!(events.events.len(), EVICTION_QUEUE_LIMIT);
+        assert_eq!(events.dropped_events, 5);
+    }
+
+    #[test]
+    fn lru_preserves_file_backed_recency_across_reopens_and_rejects_oversize() {
+        use super::super::execution::ExecutionRegistry;
+        let tmp = tempfile::tempdir().unwrap();
+        let load = || {
+            // RuntimeStore's metadata thread releases its last sled handle
+            // asynchronously when the previous wrapper drops.
+            let mut retries = 100;
+            let registry = loop {
+                match ExecutionRegistry::new(tmp.path().to_str().unwrap()) {
+                    Ok(registry) => break registry,
+                    Err(error) if retries > 0 && error.contains("could not acquire lock") => {
+                        retries -= 1;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            ArtifactStore::new(registry.artifacts_tree().unwrap())
+                .with_lru(4, None)
+                .unwrap()
+        };
+        {
+            let store = load();
+            store.put("a", "text/plain", b"aa", None).unwrap();
+            store.put("b", "text/plain", b"bb", None).unwrap();
+            store.get("a").unwrap().unwrap();
+        }
+        {
+            let store = load();
+            assert!(store.put("b", "text/plain", b"large", None).is_err());
+            assert_eq!(store.list().unwrap().len(), 2);
+            assert!(store.take_evictions().unwrap().events.is_empty());
+            store.put("c", "text/plain", b"cc", None).unwrap();
+            assert_eq!(store.take_evictions().unwrap().events[0].key, "b");
+            assert_eq!(store.get("a").unwrap().unwrap().bytes, b"aa");
+            store.put("c", "text/plain", b"c", None).unwrap();
+            store.put("d", "text/plain", b"d", None).unwrap();
+            assert_eq!(store.list().unwrap().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn lru_reclaims_only_unreferenced_private_memory_objects() {
+        use super::super::heap_storage::{HeapStorage, MemoryHeapStorage};
+        use mcp_metadata_store::content::{ObjectKind, ObjectRef};
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let memory = Arc::new(MemoryHeapStorage::new());
+        let runtime =
+            mcp_metadata_store::RuntimeStore::new(Arc::new(mcp_metadata_store::SledStore(db)))
+                .unwrap()
+                .with_blobs(memory.clone());
+        let store = ArtifactStore::new(runtime.tree("artifacts"))
+            .with_lru(2, Some(memory.clone()))
+            .unwrap();
+        let object = ObjectRef::identify(ObjectKind::Artifact, b"x").key();
+        store.put("a", "text/plain", b"x", None).unwrap();
+        store.put("b", "text/plain", b"x", None).unwrap();
+        store.put("c", "text/plain", b"y", None).unwrap();
+        assert!(store.get("a").unwrap().is_none());
+        assert!(memory.contains(&object).await.unwrap());
+        store.put("b", "text/plain", b"z", None).unwrap();
+        assert!(!memory.contains(&object).await.unwrap());
+        assert_eq!(memory.list().await.unwrap().len(), 2);
+    }
 
     fn temp_store() -> ArtifactStore {
         let db = sled::Config::new().temporary(true).open().unwrap();

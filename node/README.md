@@ -263,6 +263,26 @@ read remain yours after disposal. The 16 MiB limit is per artifact, not a total
 memory budget. This API does not automatically attach artifacts to `run_js`
 results.
 
+To opt into LRU retention, set `artifactMaxTotalBytes(16n * 1024n * 1024n)`
+on the engine builder. This works with either the inherited artifact backend
+or `ArtifactStoreBackend.Memory`. Reads and successful writes refresh recency;
+listing does not. Evicted keys are no longer readable. An artifact larger than
+the whole budget is rejected before evicting anything; a zero-byte artifact
+counts as one byte. The existing per-artifact maximum is unchanged.
+
+Poll `engine.takeArtifactEvictions()` for `{ events, droppedEvents }`. Each
+event reports `key`, `sizeBytes`, and `reason: "capacity"`, without payloads.
+The poll drains the newest 128 events and reports how many older events were
+dropped. A guest write that evicts an artifact also adds a metadata-only warning
+to that `run_js` execution’s captured stderr (or its merged execution output
+with a `[WARN]` prefix). An embedded host write without a guest execution logs
+to the host instead. Reading stdout/stderr does not drain the event queue.
+The in-memory override reclaims private unreferenced bytes immediately.
+Persistent backends retain read/write recency across engine restarts and remove
+the evicted key, but leave shared content-addressed blobs to their existing
+reclamation policy. The budget is for a single owning embedded engine, not a
+quota coordinated across independent servers.
+
 ## Configuring an engine
 
 `Engine.create(config)` takes an `EngineConfig` assembled with builders. Every

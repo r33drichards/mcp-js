@@ -126,3 +126,39 @@ test("builder-configured memory artifacts round-trip PNG bytes and isolate engin
   }
   await assert.rejects(async () => engine.readArtifact("host-image"));
 });
+
+test("artifact retention is backend-independent and reports evictions", async () => {
+  const { ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, createToolRuntime } =
+    await import("../generated/index");
+  const limits = new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build();
+  for (const backend of [undefined, ArtifactStoreBackend.Memory]) {
+    const builder = new EngineConfigBuilder().limits(limits).artifactMaxTotalBytes(8n);
+    if (backend !== undefined) builder.artifactStore(backend);
+    const engine = Engine.create(builder.build());
+    try {
+      const runtime = createToolRuntime(engine, { server: "test", stubs: false, tools: {} });
+      await engine.writeArtifact("a", "text/plain", Uint8Array.of(1, 2).buffer);
+      await engine.writeArtifact("b", "text/plain", Uint8Array.from(Buffer.from("secret")).buffer);
+      const result = await runtime.runJs(`
+        console.log(artifact.get("a").bytes.length);
+        artifact("c", "text/plain", "cc");
+        console.log(artifact.get("b") === null);
+      `);
+      assert.equal(result.status, "completed", result.error);
+      const expectedOutput = '2\n[WARN] artifact evicted: key="b" size_bytes=6 reason=capacity\ntrue';
+      assert.equal(result.output?.trim(), expectedOutput);
+      assert.ok(result.execution_id);
+      const output = engine.getExecutionOutput(result.execution_id, undefined, undefined, undefined, undefined);
+      assert.equal(output.data.trim(), expectedOutput);
+      assert.doesNotMatch(output.data, /secret/);
+      await assert.rejects(engine.readArtifact("b"));
+      assert.deepEqual(engine.takeArtifactEvictions(), {
+        events: [{ key: "b", sizeBytes: 6n, reason: "capacity" }],
+        droppedEvents: 0n,
+      });
+      assert.deepEqual(engine.takeArtifactEvictions(), { events: [], droppedEvents: 0n });
+    } finally {
+      engine.dispose();
+    }
+  }
+});

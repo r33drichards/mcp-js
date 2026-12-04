@@ -292,6 +292,7 @@ impl Engine {
             },
             data_dir: None,
             artifact_store: None,
+            artifact_max_total_bytes: None,
             filesystem: Some(FilesystemAccess {
                 policies_json: filesystem_policy_json,
                 passthrough: None,
@@ -451,6 +452,7 @@ impl Engine {
             },
             data_dir: None,
             artifact_store: None,
+            artifact_max_total_bytes: None,
             filesystem: None,
             mcp_tools_policies_json: None,
             heap_store: None,
@@ -465,13 +467,19 @@ impl Engine {
     /// when unset. The engine owns a Tokio runtime for foreign callers.
     #[uniffi::constructor]
     pub fn create(config: EngineConfig) -> Result<Arc<Self>, RuntimeError> {
-        let artifact_blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>> =
-            match config.artifact_store {
-                None => None,
-                Some(ArtifactStoreBackend::Memory) => {
-                    Some(Arc::new(heap_storage::MemoryHeapStorage::new()))
-                }
-            };
+        let artifact_budget = config.artifact_max_total_bytes;
+        if artifact_budget == Some(0) {
+            return Err(RuntimeError::InvalidConfig {
+                message: "artifact_max_total_bytes must be positive".into(),
+            });
+        }
+        let memory = match config.artifact_store {
+            None => None,
+            Some(ArtifactStoreBackend::Memory) => Some(Arc::new(heap_storage::MemoryHeapStorage::new())),
+        };
+        let artifact_blobs = memory.as_ref().map(|storage| {
+            storage.clone() as Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>
+        });
         let limits = config.limits;
         if !(16..=4096).contains(&limits.heap_memory_max_mb)
             || !(1..=300).contains(&limits.execution_timeout_secs)
@@ -677,11 +685,17 @@ impl Engine {
                 ),
             });
         }
-        Arc::get_mut(&mut engine)
+        let engine_mut = Arc::get_mut(&mut engine)
             .ok_or_else(|| RuntimeError::Initialization {
                 message: "new embedded engine unexpectedly shared".into(),
-            })?
-            ._ephemeral_data_dir = ephemeral.map(Arc::new);
+            })?;
+        engine_mut._ephemeral_data_dir = ephemeral.map(Arc::new);
+        if let Some(budget) = artifact_budget {
+            let store = engine_mut.artifact_store()
+                .and_then(|store| store.with_lru(budget, memory))
+                .map_err(|message| RuntimeError::Initialization { message })?;
+            engine_mut.artifact_store_override = Some(store);
+        }
         Ok(engine)
     }
 
@@ -1281,6 +1295,15 @@ impl Engine {
                 .map_err(operation_message)
         })
         .await
+    }
+
+    /// Drain this engine's recent artifact-capacity evictions (metadata only).
+    /// The queue holds the newest 128 notifications; dropped_events reports any
+    /// older notices overwritten since the last drain.
+    pub fn take_artifact_evictions(&self) -> Result<super::artifacts::ArtifactEvictions, RuntimeError> {
+        self.artifact_store()
+            .and_then(|store| store.take_evictions())
+            .map_err(operation_message)
     }
 
     /// Invoke a typed tool request without blocking the foreign caller's host thread.
@@ -1992,6 +2015,40 @@ mod tests {
         );
         assert!(persistent.list().unwrap().is_empty());
         engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lru_uses_one_store_for_guest_and_embedded_host() {
+        let limits = ExecutionLimitsBuilder::new()
+            .heap_memory_max_mb(64)
+            .execution_timeout_secs(5)
+            .build()
+            .unwrap();
+        for backend in [None, Some(ArtifactStoreBackend::Memory)] {
+            let mut builder = EngineConfigBuilder::new().limits(limits.clone())
+                .artifact_max_total_bytes(4);
+            if let Some(backend) = backend {
+                builder = builder.artifact_store(backend);
+            }
+            let engine = Engine::create(builder.build().unwrap()).unwrap();
+            engine.write_artifact("a".into(), "text/plain".into(), vec![1, 2])
+                .await.unwrap();
+            engine.write_artifact("b".into(), "text/plain".into(), vec![3, 4])
+                .await.unwrap();
+            let info = run_to_completion(&engine, r#"
+                console.log(artifact.get("a").bytes.length);
+                artifact("c", "text/plain", "cc");
+                console.log(artifact.get("b") === null);
+            "#, None).await;
+            let output = output_of(&engine, &info.id);
+            assert_eq!(output, "2\n[WARN] artifact evicted: key=\"b\" size_bytes=2 reason=capacity\ntrue");
+            let events = engine.take_artifact_evictions().unwrap();
+            assert_eq!(events.dropped_events, 0);
+            assert_eq!(events.events.len(), 1);
+            let event = &events.events[0];
+            assert_eq!((event.key.as_str(), event.size_bytes, event.reason.as_str()), ("b", 2, "capacity"));
+            engine.shutdown().await;
+        }
     }
 
     #[test]
