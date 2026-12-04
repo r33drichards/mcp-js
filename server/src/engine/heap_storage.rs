@@ -23,6 +23,12 @@ impl MemoryHeapStorage {
     pub fn new() -> Self {
         Self::default()
     }
+
+    // Used only by the dedicated embedded artifact backend after the policy
+    // drops the last metadata reference to this object.
+    pub(super) fn remove_exclusive_object(&self, name: &str) {
+        self.map.lock().unwrap().remove(name);
+    }
 }
 
 #[async_trait]

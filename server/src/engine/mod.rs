@@ -2020,6 +2020,7 @@ pub struct Engine {
     fs_config: Option<Arc<fs::FsConfig>>,
     /// Execution registry for async execution tracking and console output.
     execution_registry: Option<Arc<ExecutionRegistry>>,
+    artifact_store_override: Option<ArtifactStore>,
     host_console_bridge: Option<Arc<HostConsoleBridge>>,
     /// Module loader configuration controlling external module access and OPA auditing.
     module_loader_config: Arc<module_loader::ModuleLoaderConfig>,
@@ -2253,6 +2254,7 @@ impl Engine {
             net_tcp_config: None,
             fs_config: None,
             execution_registry: None,
+            artifact_store_override: None,
             host_console_bridge: None,
             module_loader_config: Arc::new(module_loader::ModuleLoaderConfig {
                 allow_external: false,
@@ -2309,6 +2311,7 @@ impl Engine {
             net_tcp_config: None,
             fs_config: None,
             execution_registry: None,
+            artifact_store_override: None,
             host_console_bridge: None,
             module_loader_config: Arc::new(module_loader::ModuleLoaderConfig {
                 allow_external: false,
@@ -2922,11 +2925,8 @@ impl Engine {
         let artifact_state = if host_console_writer.is_some() {
             None
         } else {
-            match registry.artifacts_tree() {
-                Ok(tree) => Some(ArtifactState::new(
-                    ArtifactStore::new(tree),
-                    Some(id.clone()),
-                )),
+            match self.artifact_store() {
+                Ok(store) => Some(ArtifactState::new(store, Some(id.clone()))),
                 Err(e) => {
                     tracing::warn!("artifact store unavailable for execution {}: {}", id, e);
                     None
@@ -3245,6 +3245,9 @@ impl Engine {
     }
 
     fn artifact_store(&self) -> Result<ArtifactStore, String> {
+        if let Some(store) = &self.artifact_store_override {
+            return Ok(store.clone());
+        }
         let registry = self
             .execution_registry
             .as_ref()
