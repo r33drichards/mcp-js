@@ -925,7 +925,19 @@ mod tests {
         use super::super::execution::ExecutionRegistry;
         let tmp = tempfile::tempdir().unwrap();
         let load = || {
-            let registry = ExecutionRegistry::new(tmp.path().to_str().unwrap()).unwrap();
+            // RuntimeStore's metadata thread releases its last sled handle
+            // asynchronously when the previous wrapper drops.
+            let mut retries = 100;
+            let registry = loop {
+                match ExecutionRegistry::new(tmp.path().to_str().unwrap()) {
+                    Ok(registry) => break registry,
+                    Err(error) if retries > 0 && error.contains("could not acquire lock") => {
+                        retries -= 1;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
             ArtifactStore::new(registry.artifacts_tree().unwrap())
                 .with_lru(4, None)
                 .unwrap()

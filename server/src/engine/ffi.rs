@@ -2017,6 +2017,39 @@ mod tests {
         engine.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn lru_uses_one_store_for_guest_and_embedded_host() {
+        let limits = ExecutionLimitsBuilder::new()
+            .heap_memory_max_mb(64)
+            .execution_timeout_secs(5)
+            .build()
+            .unwrap();
+        for backend in [None, Some(ArtifactStoreBackend::Memory)] {
+            let mut builder = EngineConfigBuilder::new().limits(limits.clone())
+                .artifact_max_total_bytes(4);
+            if let Some(backend) = backend {
+                builder = builder.artifact_store(backend);
+            }
+            let engine = Engine::create(builder.build().unwrap()).unwrap();
+            engine.write_artifact("a".into(), "text/plain".into(), vec![1, 2])
+                .await.unwrap();
+            engine.write_artifact("b".into(), "text/plain".into(), vec![3, 4])
+                .await.unwrap();
+            let info = run_to_completion(&engine, r#"
+                console.log(artifact.get("a").bytes.length);
+                artifact("c", "text/plain", "cc");
+                console.log(artifact.get("b") === null);
+            "#, None).await;
+            assert_eq!(output_of(&engine, &info.id), "2\ntrue");
+            let events = engine.take_artifact_evictions().unwrap();
+            assert_eq!(events.dropped_events, 0);
+            assert_eq!(events.events.len(), 1);
+            let event = &events.events[0];
+            assert_eq!((event.key.as_str(), event.size_bytes, event.reason.as_str()), ("b", 2, "capacity"));
+            engine.shutdown().await;
+        }
+    }
+
     #[test]
     fn builders_report_the_first_missing_required_field() {
         match EngineConfigBuilder::new().build().unwrap_err() {
