@@ -2040,7 +2040,8 @@ mod tests {
                 artifact("c", "text/plain", "cc");
                 console.log(artifact.get("b") === null);
             "#, None).await;
-            assert_eq!(output_of(&engine, &info.id), "2\ntrue");
+            let output = output_of(&engine, &info.id);
+            assert_eq!(output, "2\n[WARN] artifact evicted: key=\"b\" size_bytes=2 reason=capacity\ntrue");
             let events = engine.take_artifact_evictions().unwrap();
             assert_eq!(events.dropped_events, 0);
             assert_eq!(events.events.len(), 1);

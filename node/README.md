@@ -269,7 +269,11 @@ counts as one byte. The existing per-artifact maximum is unchanged.
 Poll `engine.takeArtifactEvictions()` for `{ events, droppedEvents }`. Each
 event reports `key`, `sizeBytes`, and `reason: "capacity"`, without payloads.
 The poll drains the newest 128 events and reports how many older events were
-dropped. The in-memory override reclaims private unreferenced bytes immediately.
+dropped. A guest write that evicts an artifact also adds a metadata-only warning
+to that `run_js` execution’s captured stderr (or its merged execution output
+with a `[WARN]` prefix). An embedded host write without a guest execution logs
+to the host instead. Reading stdout/stderr does not drain the event queue.
+The in-memory override reclaims private unreferenced bytes immediately.
 Persistent backends retain read/write recency across engine restarts and remove
 the evicted key, but leave shared content-addressed blobs to their existing
 reclamation policy. The budget is for a single owning embedded engine, not a

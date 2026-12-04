@@ -148,6 +148,20 @@ pub struct ArtifactEviction {
     pub reason: String,
 }
 
+impl ArtifactEviction {
+    fn execution_warning(&self) -> String {
+        format!(
+            "artifact evicted: key={:?} size_bytes={} reason={}",
+            self.key, self.size_bytes, self.reason
+        )
+    }
+
+    fn log(&self) {
+        tracing::info!(artifact_key = ?self.key, size_bytes = self.size_bytes,
+            reason = %self.reason, "artifact evicted");
+    }
+}
+
 #[derive(Clone, Debug, Default, uniffi::Record)]
 pub struct ArtifactEvictions {
     pub events: Vec<ArtifactEviction>,
@@ -212,7 +226,11 @@ impl ArtifactLru {
         Some(entry)
     }
 
-    fn trim(&mut self, tree: &mcp_metadata_store::RuntimeTree) -> Result<(), String> {
+    fn trim(
+        &mut self,
+        tree: &mcp_metadata_store::RuntimeTree,
+        mut on_eviction: impl FnMut(&ArtifactEviction),
+    ) -> Result<(), String> {
         while self.used > self.limit {
             let (_, key) = self
                 .oldest
@@ -227,8 +245,7 @@ impl ArtifactLru {
                 size_bytes: entry.size,
                 reason: "capacity".into(),
             };
-            tracing::info!(artifact_key = %event.key, size_bytes = event.size_bytes,
-                reason = %event.reason, "artifact evicted");
+            on_eviction(&event);
             if self.events.len() == EVICTION_QUEUE_LIMIT {
                 self.events.pop_front();
                 self.dropped_events = self.dropped_events.saturating_add(1);
@@ -295,7 +312,7 @@ impl ArtifactStore {
             state.record(&key, size, rank, object.map(|r| r.key()));
         }
         state.rank = state.rank.max(latest);
-        state.trim(&self.tree)?;
+        state.trim(&self.tree, ArtifactEviction::log)?;
         self.lru = Some(Arc::new(Mutex::new(state)));
         Ok(self)
     }
@@ -319,6 +336,17 @@ impl ArtifactStore {
         mime_type: &str,
         bytes: &[u8],
         execution_id: Option<&str>,
+    ) -> Result<ArtifactMeta, String> {
+        self.put_with_evictions(key, mime_type, bytes, execution_id, ArtifactEviction::log)
+    }
+
+    fn put_with_evictions(
+        &self,
+        key: &str,
+        mime_type: &str,
+        bytes: &[u8],
+        execution_id: Option<&str>,
+        on_eviction: impl FnMut(&ArtifactEviction),
     ) -> Result<ArtifactMeta, String> {
         validate(key, mime_type, bytes.len())?;
 
@@ -363,7 +391,7 @@ impl ArtifactStore {
             .map_err(|error| format!("artifact: failed to store '{key}': {error}"))?;
         if let (Some(lru), Some(rank)) = (lru.as_mut(), access_rank) {
             lru.record(key, size, rank, object);
-            lru.trim(&self.tree)?;
+            lru.trim(&self.tree, on_eviction)?;
         }
 
         Ok(ArtifactMeta {
@@ -738,10 +766,29 @@ fn op_artifact_write(
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<(), JsErrorBox> {
     let artifact_state = state.borrow::<ArtifactState>();
-    let meta = artifact_state
-        .store
-        .put(key, mime, &data, artifact_state.execution_id.as_deref())
-        .map_err(JsErrorBox::generic)?;
+    let console = state.try_borrow::<super::console::ConsoleLogState>();
+    let mut warnings = Vec::new();
+    let result = artifact_state.store.put_with_evictions(
+        key,
+        mime,
+        &data,
+        artifact_state.execution_id.as_deref(),
+        |eviction| {
+            if console.is_some() {
+                warnings.push(eviction.execution_warning());
+            } else {
+                eviction.log();
+            }
+        },
+    );
+    // These events came from this write, not a drain of the engine-wide queue.
+    // Emit after the store lock is released, even if a later removal failed.
+    if let Some(console) = console {
+        for warning in warnings {
+            console.write_message(&warning, 2);
+        }
+    }
+    let meta = result.map_err(JsErrorBox::generic)?;
     let mut emitted = artifact_state.emitted.lock().unwrap();
     emitted.retain(|m| m.key != meta.key);
     emitted.push(meta);
@@ -876,6 +923,27 @@ const ARTIFACT_JS_WRAPPER: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lru_warning_uses_stderr_when_the_execution_separates_streams() {
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let stdout = db.open_tree("test-stdout").unwrap();
+        let stderr = db.open_tree("test-stderr").unwrap();
+        let console =
+            super::super::console::ConsoleLogState::new_with_stderr(stdout.clone(), stderr.clone());
+        let event = ArtifactEviction {
+            key: "old\nkey".into(),
+            size_bytes: 42,
+            reason: "capacity".into(),
+        };
+        console.write_message(&event.execution_warning(), 2);
+        console.flush().unwrap();
+        assert!(stdout.is_empty());
+        assert_eq!(
+            stderr.get(0_u64.to_be_bytes()).unwrap().unwrap().as_ref(),
+            b"artifact evicted: key=\"old\\nkey\" size_bytes=42 reason=capacity\n",
+        );
+    }
 
     #[test]
     fn lru_reads_refresh_recency_and_reports_a_bounded_event_stream() {
