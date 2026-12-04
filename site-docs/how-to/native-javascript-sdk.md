@@ -84,7 +84,9 @@ try {
 ```
 
 The wrapper allocates a separate request channel per run, with at most 32 host
-calls and 256 KiB request/response JSON limits. Validate inputs and enforce
+calls. The per-message limit on serialized host-tool arguments and responses
+defaults to 256 KiB; set `maxPayloadBytes` on `createToolRuntime` to override it
+in UTF-8 bytes without changing the call budget. Validate inputs and enforce
 application permissions in the handler. A handler receives an `AbortSignal`;
 `runtime.runJs(code, signal)` supports cancellation. An abort does not undo an
 external effect already performed by a handler.

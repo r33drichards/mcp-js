@@ -12,7 +12,7 @@ use super::mcp_client::{self, ToolInfo};
 use super::{RuntimeError, ToolDefinition};
 
 const MAX_CALLS: u32 = 32;
-const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_PAYLOAD_BYTES: u32 = 256 * 1024;
 
 #[derive(Debug, uniffi::Record)]
 pub struct HostToolCall {
@@ -28,6 +28,7 @@ pub struct HostToolRun {
     server: String,
     names: HashSet<String>,
     catalog: String,
+    max_payload_bytes: usize,
     calls: AtomicU32,
     started: AtomicBool,
     requests: mpsc::Sender<HostToolCall>,
@@ -41,7 +42,23 @@ pub struct HostToolRun {
 impl HostToolRun {
     #[uniffi::constructor]
     pub fn create(server: String, tools: Vec<ToolDefinition>) -> Result<Arc<Self>, RuntimeError> {
-        Self::new(server, tools).map_err(|message| RuntimeError::InvalidConfig { message })
+        Self::create_with_max_payload_bytes(server, tools, DEFAULT_MAX_PAYLOAD_BYTES)
+    }
+
+    /// Set the per-message UTF-8 limit for arguments and responses on this run.
+    #[uniffi::constructor]
+    pub fn create_with_max_payload_bytes(
+        server: String,
+        tools: Vec<ToolDefinition>,
+        max_payload_bytes: u32,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        if max_payload_bytes == 0 {
+            return Err(RuntimeError::InvalidConfig {
+                message: "Host tool max payload bytes must be positive".into(),
+            });
+        }
+        Self::new(server, tools, max_payload_bytes as usize)
+            .map_err(|message| RuntimeError::InvalidConfig { message })
     }
 
     pub async fn next_call(&self) -> Option<HostToolCall> {
@@ -57,7 +74,7 @@ impl HostToolRun {
         let Some(sender) = self.pending.lock().unwrap().remove(&id) else {
             return false;
         };
-        let response = if payload.len() > MAX_PAYLOAD_BYTES {
+        let response = if payload.len() > self.max_payload_bytes {
             ("Host tool result exceeds the size limit".into(), true)
         } else {
             (payload, is_error)
@@ -72,7 +89,11 @@ impl HostToolRun {
 }
 
 impl HostToolRun {
-    pub(super) fn new(server: String, tools: Vec<ToolDefinition>) -> Result<Arc<Self>, String> {
+    fn new(
+        server: String,
+        tools: Vec<ToolDefinition>,
+        max_payload_bytes: usize,
+    ) -> Result<Arc<Self>, String> {
         let tools = parse_catalog(&server, tools)?;
         let names = tools.iter().map(|tool| tool.name.to_string()).collect();
         let catalog: Vec<_> = tools
@@ -85,6 +106,7 @@ impl HostToolRun {
             server,
             names,
             catalog,
+            max_payload_bytes,
             calls: AtomicU32::new(0),
             started: AtomicBool::new(false),
             requests,
@@ -135,7 +157,7 @@ impl HostToolRun {
             return Err("Unknown host tool".into());
         }
         let arguments_json = Value::Object(arguments).to_string();
-        if arguments_json.len() > MAX_PAYLOAD_BYTES {
+        if arguments_json.len() > self.max_payload_bytes {
             return Err("Host tool arguments exceed the size limit".into());
         }
         let id = self
@@ -229,5 +251,57 @@ struct PendingCall<'a>(&'a HostToolRun, u32);
 impl Drop for PendingCall<'_> {
     fn drop(&mut self) {
         self.0.pending.lock().unwrap().remove(&self.1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn echo() -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            name: "echo".into(),
+            description: None,
+            input_schema_json: r#"{"type":"object"}"#.into(),
+        }]
+    }
+
+    #[test]
+    fn default_and_explicit_limits_are_per_channel() {
+        let default = HostToolRun::create("host".into(), echo()).unwrap();
+        let custom = HostToolRun::create_with_max_payload_bytes("host".into(), echo(), 11).unwrap();
+        assert_eq!(default.max_payload_bytes, 256 * 1024);
+        assert_eq!(custom.max_payload_bytes, 11);
+        assert!(matches!(
+            HostToolRun::create_with_max_payload_bytes("host".into(), echo(), 0),
+            Err(RuntimeError::InvalidConfig { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn configurable_payload_limit_counts_utf8_and_includes_boundary() {
+        // {"x":"é"} is 10 UTF-8 bytes, while {"x":"éé"} is 12.
+        let channel =
+            HostToolRun::create_with_max_payload_bytes("host".into(), echo(), 10).unwrap();
+        let too_large = serde_json::from_str(r#"{"x":"éé"}"#).unwrap();
+        assert_eq!(
+            channel.call("host", "echo", too_large).await.unwrap_err(),
+            "Host tool arguments exceed the size limit"
+        );
+
+        for (payload, expected_body, expected_error) in [
+            ("ééééé", "ééééé", false),
+            ("éééééx", "Host tool result exceeds the size limit", true),
+        ] {
+            let boundary = serde_json::from_str(r#"{"x":"é"}"#).unwrap();
+            let (reply, ()) = tokio::join!(channel.call("host", "echo", boundary), async {
+                let request = channel.next_call().await.unwrap();
+                assert_eq!(request.arguments_json.len(), 10);
+                assert!(channel.respond(request.id, payload.into(), false));
+            });
+            let reply = reply.unwrap();
+            assert_eq!(reply["content"][0]["text"], expected_body);
+            assert_eq!(reply["isError"], expected_error);
+        }
     }
 }
