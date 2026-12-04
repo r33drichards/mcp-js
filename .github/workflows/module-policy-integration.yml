@@ -1,7 +1,8 @@
 name: Module Policy Integration Test
 
 on:
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - Dockerfile.source
       - docker-compose.module-policy.yml

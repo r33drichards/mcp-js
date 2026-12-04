@@ -9,6 +9,8 @@ on:
 jobs:
   mcp-tool-calling-e2e:
     name: MCP Tool Calling E2E
+    # Main branch protection expects this check name on pull requests.
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 

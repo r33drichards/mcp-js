@@ -1,0 +1,74 @@
+name: Refresh CI metrics
+
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+      timezone: America/New_York
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+
+concurrency:
+  group: ci-metrics-wasmer
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+        working-directory: tools/ci-metrics
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare dashboard dependencies
+        run: |
+          python3 -m pip install --target vendor -r requirements.txt
+          python3 prepare_chart_assets.py
+
+      - name: Install Wasmer
+        run: |
+          archive="$RUNNER_TEMP/wasmer-linux-amd64.tar.gz"
+          install_dir="$RUNNER_TEMP/ci-metrics-wasmer"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/wasmerio/wasmer/releases/download/v7.5.0/wasmer-linux-amd64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' '23f99818deaad93859f8bb8292af81f0c39f25aea19eaccfb72fc7c9e8a3fae9' "$archive" |
+            sha256sum --check
+          mkdir -p "$install_dir"
+          tar -xzf "$archive" -C "$install_dir"
+          printf '%s\n' "$install_dir/bin" >> "$GITHUB_PATH"
+
+      - name: Collect and build the 30-day snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          snapshot_dir=$(mktemp -d "$RUNNER_TEMP/ci-metrics.XXXXXX")
+          python3 collect_ci.py --days 30 --output-dir "$snapshot_dir"
+          python3 build_data.py "$snapshot_dir/ci-data.json"
+          python3 build_workflow_metrics.py "$snapshot_dir/ci-data.json" "$snapshot_dir/runs"
+
+      - name: Deploy to Wasmer
+        env:
+          WASMER_TOKEN: ${{ secrets.WASMER_TOKEN }}
+          WASMER_DIR: ${{ runner.temp }}/ci-metrics-wasmer-config
+        run: wasmer deploy --non-interactive --publish-package
+
+      - name: Verify the live snapshot
+        run: |
+          for name in snapshot.json workflow-metrics.json; do
+            live_snapshot="$RUNNER_TEMP/ci-metrics-live-$name"
+            curl --fail --silent --show-error --retry 4 --retry-all-errors --max-time 20 \
+              "https://mcp-js-ci.wasmer.app/dashboard-assets/$name?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+              --output "$live_snapshot"
+            cmp "app/static/$name" "$live_snapshot"
+          done

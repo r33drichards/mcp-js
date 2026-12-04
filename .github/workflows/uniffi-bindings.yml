@@ -17,22 +17,6 @@ on:
       - "scripts/test-python-uniffi.py"
       - "scripts/test_python_uniffi_runner.py"
       - ".github/workflows/uniffi-bindings.yml"
-  pull_request:
-    branches: [ main ]
-    paths:
-      - "mcp-v8-uniffi/**"
-      - "mcp-v8-uniffi-python/**"
-      - "python/**"
-      - "scripts/prepare-python-package.py"
-      - "server/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "scripts/*uniffi-bindings.sh"
-      - "scripts/python-uniffi-library-smoke.py"
-      - "scripts/test-python-uniffi-library.sh"
-      - "scripts/test-python-uniffi.py"
-      - "scripts/test_python_uniffi_runner.py"
-      - ".github/workflows/uniffi-bindings.yml"
   workflow_dispatch:
 
 permissions:

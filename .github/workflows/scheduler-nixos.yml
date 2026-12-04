@@ -1,17 +1,8 @@
 name: Scheduler NixOS integration
 
 on:
-  pull_request:
-    paths:
-      - 'scheduler-*/**'
-      - 'server/**'
-      - 'nix/**'
-      - 'tests/nixos/scheduler*'
-      - 'tests/nixos/scheduler/**'
-      - 'flake.*'
-      - '.github/workflows/scheduler-nixos.yml'
   push:
-    branches: [main, impl/scheduler-apalis]
+    branches: [main]
     paths:
       - 'scheduler-*/**'
       - 'server/**'
@@ -26,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: scheduler-nixos-${{ github.event.pull_request.number || github.ref }}
+  group: scheduler-nixos-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

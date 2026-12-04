@@ -1,0 +1,54 @@
+{
+  "title": "mcp-js CI history",
+  "description": "GitHub Actions workflows, job attempts, runtimes, and outcomes for mcp-js.",
+  "source": "mcp-js on GitHub Actions",
+  "source_url": "https://github.com/r33drichards/mcp-js/actions",
+  "databases": {
+    "ci": {
+      "title": "mcp-js CI history",
+      "description": "GitHub Actions workflow runs and job attempts. Date buckets use Pacific time.",
+      "tables": {
+        "job_attempts": {
+          "title": "Job attempts",
+          "description": "One row per started job attempt, with the result, branch, timestamps, and a link to the GitHub Actions job.",
+          "facets": ["workflow", "conclusion", "event"],
+          "sort_desc": "started_at_utc"
+        },
+        "daily_totals": {
+          "title": "Daily totals",
+          "description": "Daily job volume and duration percentiles across all workflows."
+        },
+        "job_stats": {
+          "title": "Stats by job",
+          "description": "Attempt counts and duration percentiles for each job across the reporting window.",
+          "sort_desc": "job_attempts"
+        },
+        "daily_job_stats": {
+          "title": "Daily stats by job",
+          "description": "Daily counts and duration percentiles for each workflow and job.",
+          "facets": ["workflow", "job"]
+        },
+        "daily_workflow_stats": {
+          "title": "Daily job stats by workflow",
+          "description": "Daily job attempt counts and job duration percentiles for each workflow.",
+          "facets": ["workflow"]
+        },
+        "workflow_runs": {
+          "title": "Workflow runs",
+          "description": "One row per workflow run ID with its latest attempt's conclusion. Duration spans the first recorded job start to the last recorded job finish on the latest completed attempt.",
+          "facets": ["workflow", "conclusion", "event"],
+          "sort_desc": "created_at_utc"
+        },
+        "workflow_daily_stats": {
+          "title": "Daily workflow run stats",
+          "description": "Workflow counts by creation date, plus runtime percentiles and a seven-day rolling success rate based on completed runs."
+        },
+        "workflow_stats": {
+          "title": "Stats by workflow",
+          "description": "Run counts, conclusions, success rates, and runtime percentiles by workflow.",
+          "sort_desc": "total_runs"
+        }
+      }
+    }
+  }
+}

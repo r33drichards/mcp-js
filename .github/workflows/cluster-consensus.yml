@@ -1,15 +1,5 @@
 name: Cluster consensus regressions
 on:
-  pull_request:
-    paths:
-      - 'server/src/cluster*'
-      - 'server/src/raft_metadata.rs'
-      - 'server/metadata-store/**'
-      - 'server/tests/cluster*'
-      - 'server/cluster-tests/**'
-      - '.github/actions/**'
-      - 'server/engine-cluster-tests/**'
-      - '.github/workflows/cluster-consensus.yml'
   push:
     branches: [main]
     paths:
@@ -21,11 +11,6 @@ on:
       - '.github/actions/**'
       - 'server/engine-cluster-tests/**'
       - '.github/workflows/cluster-consensus.yml'
-# New commits supersede older PR runs; independent branch pushes stay independent.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   consensus:
     runs-on: ubuntu-latest

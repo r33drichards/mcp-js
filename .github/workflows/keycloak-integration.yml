@@ -13,18 +13,6 @@ on:
       - server/src/mcp.rs
       - server/src/main.rs
       - policies/**
-  pull_request:
-    branches: [main]
-    paths:
-      - Dockerfile.source
-      - docker-compose.secure-sessions.yml
-      - keycloak/**
-      - scripts/test-keycloak-sessions.ts
-      - scripts/oauth-client-credentials-provider.ts
-      - server/src/session.rs
-      - server/src/mcp.rs
-      - server/src/main.rs
-      - policies/**
 
   workflow_dispatch:
 

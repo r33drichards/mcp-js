@@ -1,22 +1,17 @@
 name: DynamoDB metadata integration
 on:
-  pull_request:
-    paths:
-      - 'server/metadata-store/**'
-      - 'server/src/engine/fs_labels.rs'
-      - 'server/src/engine/session_log.rs'
-      - 'server/src/engine/heap_tags.rs'
-      - 'server/src/bootstrap.rs'
-      - 'server/src/cli.rs'
-      - 'server/tests/metadata_backends.rs'
-      - 'Cargo.toml'
-      - 'server/Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/dynamodb-metadata.yml'
   push:
     branches: [main]
     paths:
       - "server/metadata-store/**"
+      - "server/src/engine/fs_labels.rs"
+      - "server/src/engine/session_log.rs"
+      - "server/src/engine/heap_tags.rs"
+      - "server/src/bootstrap.rs"
+      - "server/src/cli.rs"
+      - "server/tests/metadata_backends.rs"
+      - "Cargo.toml"
+      - "server/Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/dynamodb-metadata.yml"
   workflow_dispatch:
