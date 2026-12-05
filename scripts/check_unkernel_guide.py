@@ -24,6 +24,7 @@ def guide_commands(markdown):
           if [[ -f compose.yaml ]]; then
             local configs=(-f compose.yaml)
             if [[ -f compose.network.yaml ]]; then configs+=(-f compose.network.yaml); fi
+            if [[ -f compose.proxy.yaml ]]; then configs+=(-f compose.proxy.yaml); fi
             if [[ -f compose.check.yaml ]]; then configs+=(-f compose.check.yaml); fi
             docker compose "${configs[@]}" down --volumes --remove-orphans >&2
           fi

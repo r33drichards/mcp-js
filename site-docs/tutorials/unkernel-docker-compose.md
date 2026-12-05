@@ -53,7 +53,11 @@ Alpine disk so the guest can boot from files already in the image.
 # syntax=docker/dockerfile:1
 FROM node:24-bookworm-slim AS sdk
 WORKDIR /build
-RUN npm install --no-save --no-package-lock --no-fund --no-audit \
+RUN --mount=type=secret,id=proxy_ca \
+    if [ -s /run/secrets/proxy_ca ]; then \
+      export NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; \
+    fi; \
+    npm install --no-save --no-package-lock --no-fund --no-audit \
       unkernel@0.3.0-261202-b033dc7 esbuild@0.28.2
 ADD --checksum=sha256:2826402c876e22d1ac0fa07d9324eb66273234aaaf8e81b8b8521db517e3c395 https://github.com/pithings/unkernel/releases/download/v0.3.0-261202-b033dc7/alpine.erofs /build/alpine.erofs
 COPY <<'JS' /build/init.mjs
@@ -85,8 +89,21 @@ Build the image from this folder. The dot selects the current directory.
 `--load` makes the result available to Compose. The pinned Docker Hub
 image supplies the server executable, its entrypoint, and the non-root user.
 
+If your Docker build uses a proxy that inspects HTTPS, set
+`PROXY_CA_FILE` to the absolute path of its trusted PEM CA file. BuildKit
+mounts the file during `npm install` so Node can verify the proxy's
+certificates.
+
+```sh
+export PROXY_CA_FILE=/absolute/path/to/proxy-ca.pem
+```
+
 ```bash
-docker buildx build --load --tag linux-vm:local .
+build_secrets=()
+if [[ -n ${PROXY_CA_FILE:-} ]]; then
+  build_secrets=(--secret "id=proxy_ca,src=$PROXY_CA_FILE")
+fi
+docker buildx build --load --tag linux-vm:local "${build_secrets[@]}" .
 docker image ls linux-vm:local
 ```
 
@@ -388,7 +405,7 @@ services:
       retries: 10
 YAML
 
-docker compose -f compose.yaml -f compose.network.yaml up -d --wait
+network_compose=(docker compose -f compose.yaml -f compose.network.yaml)
 ```
 
 The relay accepts WebSockets without a browser Origin header because mcp-js
@@ -397,22 +414,153 @@ The relay resolves guest hostnames, opens outbound TCP and UDP sockets, and
 blocks private and loopback destinations by default.
 
 `--self-signed` creates a certificate for the relay’s separate WebTransport
-listener, which stays on container loopback. Alpine verifies package downloads
-over HTTPS with its own CA certificates. To see relay logs, run
-`docker compose -f compose.yaml -f compose.network.yaml logs wisp`.
+listener, which stays on container loopback. For direct package downloads,
+the relay container needs outbound TCP port 443 to `dl-cdn.alpinelinux.org`.
+The optional public DNS check also needs outbound UDP port 53.
+
+### Use an HTTP CONNECT proxy if your network requires one
+
+If the relay has direct internet access, continue to
+[Install an Alpine package with apk add](#install-an-alpine-package-with-apk-add).
+On a proxy-only network, set `WISP_HTTP_PROXY` to the `http://` URL of your
+HTTP CONNECT proxy. Use an address reachable from a Docker container.
+
+```sh
+export WISP_HTTP_PROXY=http://proxy.example:3128
+```
+
+The additional Compose file puts the relay on an internal network and limits
+guest connections to `alpine-proxy`. That service tunnels only
+`dl-cdn.alpinelinux.org:443` through your HTTP proxy. Alpine verifies TLS and
+trusts the CA from `PROXY_CA_FILE` when you supply one.
+
+```bash
+if [[ -n ${WISP_HTTP_PROXY:-} ]]; then
+  cat > config-network/alpine-proxy.mjs <<'JS'
+import { createServer, request } from "node:http";
+
+const mirror = "dl-cdn.alpinelinux.org:443";
+const proxyUrl = process.env.WISP_HTTP_PROXY;
+if (!URL.canParse(proxyUrl) || new URL(proxyUrl).protocol !== "http:") {
+  throw new Error("Set WISP_HTTP_PROXY to an http:// CONNECT proxy URL");
+}
+const proxy = new URL(proxyUrl);
+const headers = { Host: mirror };
+if (proxy.username || proxy.password) {
+  const credentials = [proxy.username, proxy.password].map(decodeURIComponent).join(":");
+  headers["Proxy-Authorization"] = "Basic " + Buffer.from(credentials).toString("base64");
+  proxy.username = "";
+  proxy.password = "";
+}
+
+const server = createServer((_, response) => response.writeHead(405).end());
+server.on("connect", (incoming, client, pending) => {
+  client.on("error", () => client.destroy());
+  if (incoming.url !== mirror) {
+    client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+    return;
+  }
+
+  const connect = request(proxy, {
+    method: "CONNECT", path: mirror, headers, agent: false, timeout: 15000
+  });
+  connect.on("timeout", () => connect.destroy(new Error("CONNECT timed out")));
+  connect.on("error", error => {
+    console.error("Alpine proxy connection failed", error.code || error.message);
+    client.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+  });
+  connect.on("connect", (response, upstream, initial) => {
+    if (response.statusCode !== 200) {
+      console.error("Alpine proxy CONNECT returned", response.statusCode);
+      upstream.destroy();
+      client.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    client.on("close", () => upstream.destroy());
+    upstream.on("error", () => client.destroy());
+    client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (pending.length) upstream.write(pending);
+    if (initial.length) client.write(initial);
+    client.pipe(upstream).pipe(client);
+  });
+  connect.end();
+});
+server.listen(3128, "0.0.0.0");
+JS
+  chmod a+r config-network/alpine-proxy.mjs
+
+  cat > compose.proxy.yaml <<'YAML'
+services:
+  mcp:
+    networks: [default, proxy]
+  wisp:
+    networks: [proxy]
+    depends_on:
+      alpine-proxy:
+        condition: service_healthy
+    command:
+      - --self-signed
+      - --allow-any-origin
+      - --ws-bind=0.0.0.0:5001
+      - --allow-loopback
+      - --allow-host=alpine-proxy
+  alpine-proxy:
+    image: node:24-bookworm-slim
+    command: [node, /opt/alpine-proxy.mjs]
+    environment:
+      WISP_HTTP_PROXY: "${WISP_HTTP_PROXY:?Set WISP_HTTP_PROXY to your HTTP CONNECT proxy}"
+    volumes:
+      - ./config-network/alpine-proxy.mjs:/opt/alpine-proxy.mjs:ro
+    networks: [default, proxy]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3128').then(r => process.exit(r.status === 405 ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+networks:
+  proxy:
+    internal: true
+YAML
+  network_compose+=(-f compose.proxy.yaml)
+
+  printf '%s\n' 'globalThis.apkProxy = "http://alpine-proxy:3128";' >> config-network/before-call.js
+  if [[ -n ${PROXY_CA_FILE:-} ]]; then
+    jq -nr --rawfile ca "$PROXY_CA_FILE" '"globalThis.apkProxyCA = \($ca | @json);"' \
+      >> config-network/before-call.js
+  fi
+fi
+```
 
 ### Install an Alpine package with apk add
 
+Start the relay and mcp-js using the Compose files you selected. If startup
+fails, inspect the logs with `"${network_compose[@]}" logs`.
+
+```bash
+"${network_compose[@]}" up -d --wait
+```
+
 Boot a fresh guest with networking enabled. Run `apk add --no-cache tree`
 as guest root so Alpine downloads the package and its dependencies from its
-configured HTTPS mirror. Then take a snapshot in a new session and keep its
-filesystem ID. The offline snapshot from step 6 keeps its original ID.
+configured HTTPS mirror. In proxy mode the request passes `https_proxy` to
+`apk`. Then take a snapshot in a new session and keep its filesystem ID.
 
 ```bash
 cat > install.js <<'JS'
 const vm = await unkernel.createKernel(vmOptions);
 try {
-  const install = await vm.exec("apk", ["add", "--no-cache", "tree"], { user: "root" });
+  const options = { user: "root" };
+  if (globalThis.apkProxy) {
+    options.env = { https_proxy: globalThis.apkProxy };
+  }
+  if (globalThis.apkProxyCA) {
+    const trust = await vm.exec("sh", ["-c",
+      "printf '\\n%s\\n' \"$1\" >> /etc/ssl/certs/ca-certificates.crt",
+      "sh", globalThis.apkProxyCA
+    ], { user: "root" });
+    if (trust.exitCode !== 0) throw new Error(trust.stderr);
+  }
+  const install = await vm.exec("apk", ["add", "--no-cache", "tree"], options);
   if (install.exitCode !== 0) throw new Error(install.stderr || install.stdout);
   console.log(install.stdout.trim());
 
@@ -440,7 +588,7 @@ survives a restart, replace the containers and restore the networked snapshot
 with the same disk and network settings. Run the installed executable again.
 
 ```bash
-docker compose -f compose.yaml -f compose.network.yaml up -d --force-recreate --wait
+"${network_compose[@]}" up -d --force-recreate --wait
 
 cat > restore-package.js <<'JS'
 const bytes = await fs.readFile(checkpointFile);
@@ -470,9 +618,10 @@ wait_for_run "$package_run" >/dev/null &&
 The output should show the same networked boot ID followed by `tree v2.3.2`
 or the version currently in Alpine's repository.
 
-To try UDP, replace the `vm.exec` line in `uname.js` with the following
-line and repeat step 5's request and polling commands. This sends a DNS
-query to a public resolver on UDP port 53.
+With a direct connection from the relay, you can try UDP too. Replace the
+`vm.exec` line in `uname.js` with the following line and repeat step 5's
+request and polling commands. This sends a DNS query to a public resolver on
+UDP port 53.
 
 ```js
 const result = await vm.exec("busybox", ["nslookup", "-type=A", "example.org", "1.1.1.1"]);
@@ -484,7 +633,7 @@ a TCP write-side half-close, so protocols that wait for end-of-input before
 replying may time out. Internet ICMP ping and inbound connections are outside
 this setup.
 
-When finished, run `docker compose -f compose.yaml -f compose.network.yaml down`.
+When finished, run `"${network_compose[@]}" down`.
 This keeps the checkpoint volume. To return to the offline setup, run
 `docker compose up -d --wait` with the base file alone. Adding `-v` to the
 `down` command deletes the saved checkpoints.
