@@ -9,6 +9,7 @@ import tempfile
 
 
 GUIDE = Path(__file__).resolve().parents[1] / "site-docs/tutorials/unkernel-docker-compose.md"
+GUI_CHECK = Path(__file__).with_name("check_unkernel_gui.py").resolve()
 NETWORK_CHECK = Path(__file__).with_name("check_unkernel_network.sh").resolve()
 EXTENSION_START = "Starting the optional networking check"
 BOOT_ID = r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})"
@@ -17,7 +18,7 @@ BOOT_ID = r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})"
 def guide_commands(markdown):
     sections = re.split(r"^## Optional\b[^\n]*$", markdown, flags=re.MULTILINE)
     if len(sections) != 2:
-        raise ValueError("Expected the six base steps followed by the optional networking section")
+        raise ValueError("Expected the base steps followed by the optional networking section")
 
     commands = [
         """cleanup() {
@@ -40,6 +41,7 @@ def guide_commands(markdown):
                 '[[ $(docker compose ps --status running --services) == mcp ]] || '
                 '{ echo "The base tutorial must run with only the mcp service" >&2; exit 1; }'
             )
+            commands.append(f'python3 {shlex.quote(str(GUI_CHECK))} "$api" "$gui_id" guest-screen.png >&2')
             commands.append(f"echo {shlex.quote(EXTENSION_START)}")
         for language, body in blocks:
             if language == "bash":
@@ -67,7 +69,7 @@ def main():
     if "Linux aarch64" not in base.splitlines():
         raise SystemExit("The base tutorial did not print the Linux guest architecture")
     boot = re.search(rf"^Saved boot {BOOT_ID}$", base, re.MULTILINE)
-    if not boot or base.rstrip().splitlines()[-2:] != [boot[1], "hello from the saved VM"]:
+    if not boot or f"\n{boot[1]}\nhello from the saved VM\n" not in base:
         raise SystemExit("The relay-free guest must restore its saved boot ID and /tmp/note")
     network_boot = re.search(rf"^Saved networked boot {BOOT_ID}$", extension, re.MULTILINE)
     restored = extension.rstrip().splitlines()[-2:]
