@@ -2,9 +2,10 @@
 
 Start in an empty folder. mcp-js runs the JavaScript you send over HTTP.
 unkernel lets that JavaScript boot a Linux guest from a WebAssembly (Wasm)
-kernel. In six steps you'll run a command inside Alpine, save a file in a VM
-snapshot, and recover it after replacing the container. An optional extension
-then adds outbound networking and installs a package from Alpine’s mirror.
+kernel. You'll run a command inside Alpine, recover a saved file after
+replacing the container, and send a screenshot of the guest to a model. An
+optional extension then adds outbound networking and installs a package from
+Alpine’s mirror.
 
 Use a Linux or macOS machine with an Intel/AMD 64-bit or ARM64 processor, or
 a WSL 2 Linux terminal on Windows. You'll need Docker with Buildx and
@@ -47,7 +48,7 @@ Create a file named `Dockerfile` in that folder and paste in the full block
 below. The runtime base is `docker.io/wholelottahoopla/mcp-js:0.23.3-rc.3`.
 This release candidate includes the prebuilt server and supports both preload
 flags used in step 3. The Node stage bundles the SDK with a checksum-verified
-Alpine disk so the guest can boot from files already in the image.
+Alpine disk and a PNG encoder so the guest and screenshot step can run offline.
 
 ```dockerfile
 # syntax=docker/dockerfile:1
@@ -58,10 +59,11 @@ RUN --mount=type=secret,id=proxy_ca \
       export NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; \
     fi; \
     npm install --no-save --no-package-lock --no-fund --no-audit \
-      unkernel@0.3.0-261202-b033dc7 esbuild@0.28.2
+      unkernel@0.3.0-261202-b033dc7 esbuild@0.28.2 pngjs@7.0.0
 ADD --checksum=sha256:2826402c876e22d1ac0fa07d9324eb66273234aaaf8e81b8b8521db517e3c395 https://github.com/pithings/unkernel/releases/download/v0.3.0-261202-b033dc7/alpine.erofs /build/alpine.erofs
 COPY <<'JS' /build/init.mjs
 import * as unkernel from "unkernel/web";
+import { PNG } from "pngjs/browser.js";
 import image from "./alpine.erofs";
 globalThis.unkernel = unkernel;
 globalThis.alpineDisk = new unkernel.BaseDisk({
@@ -69,6 +71,11 @@ globalThis.alpineDisk = new unkernel.BaseDisk({
   identity: "sha256:2826402c876e22d1ac0fa07d9324eb66273234aaaf8e81b8b8521db517e3c395",
   read: (offset, length) => image.subarray(offset, offset + length)
 });
+globalThis.encodePng = ({ width, height, data }) => {
+  const png = new PNG({ width, height });
+  png.data.set(data);
+  return PNG.sync.write(png);
+};
 JS
 RUN ./node_modules/.bin/esbuild init.mjs --bundle --platform=browser \
       --format=iife --minify --loader:.erofs=binary --outfile=init.js \
@@ -78,6 +85,7 @@ FROM docker.io/wholelottahoopla/mcp-js:0.23.3-rc.3@sha256:d5c78bed9ccfc4e617fbe2
 WORKDIR /opt/unkernel
 COPY --from=sdk /build/init.js /build/node_modules/unkernel/dist/unkernel.wasm ./
 COPY --from=sdk /build/node_modules/unkernel/LICENSE /build/node_modules/unkernel/LICENSE-MIT /build/node_modules/unkernel/THIRD-PARTY.md /usr/share/doc/unkernel/
+COPY --from=sdk /build/node_modules/pngjs/LICENSE /usr/share/doc/pngjs/LICENSE
 COPY --from=sdk /usr/local/bin/node /usr/local/bin/node
 COPY --from=sdk /usr/local/LICENSE /usr/share/doc/node/LICENSE
 ENV PORT="" MCP_V8_ALLOWED_HOSTS=localhost,127.0.0.1
@@ -338,6 +346,62 @@ line is the file you wrote before replacing the container.
 12d05ace-9975-4ed2-9caf-973afd0937b7
 hello from the saved VM
 ```
+
+## 7. Boot a graphical guest and send a screenshot to a model
+
+Boot a fresh guest with a 640×480 display. The display makes `/dev/fb0`
+available inside Alpine. Launch Glimmer, unkernel's bundled graphical demo,
+and wait for it to draw. The SDK reads the framebuffer as RGBA pixels.
+Encode those pixels as a PNG and store it with mcp-js's
+`artifact(key, mime, bytes)` function.
+
+```bash
+cat > screenshot.js <<'JS'
+async function waitForFrame(vm) {
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const frame = vm.frame();
+    if (frame?.data.some((value, index) => index % 4 !== 3 && value !== 0)) {
+      return frame;
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  throw new Error("Glimmer did not draw a frame");
+}
+
+const vm = await unkernel.createKernel({
+  ...vmOptions,
+  display: { width: 640, height: 480 }
+});
+try {
+  const gui = await vm.spawn("glimmer", ["--no-sound"], { pty: false });
+  try {
+    const frame = await waitForFrame(vm);
+    artifact("guest-screen", "image/png", encodePng(frame));
+  } finally {
+    await gui.close();
+  }
+} finally {
+  vm.stop();
+  await vm.exited;
+}
+JS
+
+gui_id=$(curl -fsS -H 'Content-Type: application/javascript' \
+  --data-binary @screenshot.js "$api/exec" | jq -er .execution_id)
+wait_for_run "$gui_id" | jq -e '.artifacts[] | select(.key == "guest-screen")'
+curl -fsS "$api/artifacts/guest-screen" -o guest-screen.png
+```
+
+Open `guest-screen.png` to see the Glimmer title screen. To send it to a
+model, connect a local MCP client that supports image results to the
+Streamable HTTP endpoint `http://127.0.0.1:8787/mcp`. Ask the model to call
+`list_artifacts` to find the screenshot, then call `get_artifact` with
+`{"key":"guest-screen"}` and describe the guest's screen.
+
+`get_artifact` returns an MCP image content block with MIME type
+`image/png`. The client passes that block to the model as an image.
+See [Returning images & artifacts](../how-to/artifacts.md).
 
 You can stop here with `docker compose down`. The `checkpoints` volume keeps
 the saved filesystem. To try the extension, stay in the same directory and

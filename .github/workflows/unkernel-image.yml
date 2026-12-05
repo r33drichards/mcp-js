@@ -6,6 +6,7 @@ on:
     paths:
       - site-docs/tutorials/unkernel-docker-compose.md
       - scripts/check_unkernel_guide.py
+      - scripts/check_unkernel_gui.py
       - scripts/check_unkernel_network.sh
       - .github/workflows/unkernel-image.yml
   workflow_dispatch:
