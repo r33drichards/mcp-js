@@ -7,15 +7,13 @@
 //! wraps every async Rust call in a ~25-day `setTimeout`), which previously
 //! left the execution pending until the sleep fired.
 
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
 use server::engine::execution::ExecutionRegistry;
-use server::engine::{Engine, initialize_v8};
-use std::sync::{Arc, Once};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(initialize_v8);
-}
+use server::engine::Engine;
+use std::sync::Arc;
 
 fn rand_id() -> u64 {
     use std::time::SystemTime;

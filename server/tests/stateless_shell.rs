@@ -1,18 +1,14 @@
 /// Tests for stateless shell mode — verifies that `StatelessMcpService::run_js`
 /// executes code and returns console output directly (no execution IDs exposed).
 
-use std::sync::{Arc, Once};
-use server::engine::{initialize_v8, Engine};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
+use server::engine::Engine;
 use server::engine::execution::ExecutionRegistry;
 use server::engine::run_js_file::RunJsFilePolicy;
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
 
 fn rand_id() -> u64 {
     use std::time::SystemTime;

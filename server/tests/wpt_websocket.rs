@@ -16,9 +16,13 @@
 /// so they are evaluated via indirect eval in global scope rather than being
 /// concatenated into the (strict) ES module the engine executes.
 
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 use axum::{
     Router,
@@ -30,15 +34,7 @@ use axum::{
 use server::engine::execution::ExecutionRegistry;
 use server::engine::opa::{EvalMode, PolicyChain};
 use server::engine::websocket::WebSocketConfig;
-use server::engine::{Engine, initialize_v8};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
+use server::engine::Engine;
 
 async fn start_echo_server() -> String {
     async fn ws_handler(headers: HeaderMap, ws: WebSocketUpgrade) -> Response {

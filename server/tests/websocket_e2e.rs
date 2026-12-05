@@ -5,7 +5,11 @@
 /// behavior (thrown errors fail the execution) and the server-side handshake
 /// records (header injection, secret non-leakage).
 
-use std::sync::{Arc, Once};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
 
 use axum::{
     Router,
@@ -21,15 +25,7 @@ use server::engine::execution::ExecutionRegistry;
 use server::engine::fetch::HeaderRule;
 use server::engine::opa::{EvalMode, LocalPolicyEvaluator, PolicyChain, PolicyEvaluatorKind};
 use server::engine::websocket::WebSocketConfig;
-use server::engine::{Engine, initialize_v8};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
+use server::engine::Engine;
 
 #[derive(Clone, Debug, Default)]
 struct HandshakeRecord {

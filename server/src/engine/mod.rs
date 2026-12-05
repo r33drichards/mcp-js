@@ -1283,76 +1283,38 @@ impl<'a> ExecutionConfig<'a> {
         self.pre_run_script = script;
         self
     }
-}
 
-/// Stateless execution — creates a fresh JsRuntime (no snapshot).
-/// Publishes an IsolateHandle for external cancellation.
-/// Returns (result, oom_flag).
-pub fn execute_stateless(
-    code: &str,
-    config: ExecutionConfig<'_>,
-) -> (Result<String, String>, bool) {
-    let ExecutionConfig {
-        heap_memory_max_bytes,
-        isolate_handle,
-        wasm_modules,
-        wasm_default_max_bytes,
-        fetch_config,
-        websocket_config,
-        http2_config,
-        net_tcp_config,
-        fs_config,
-        fs_mount,
-        mcp_headers,
-        subprocess_config,
-        console_tree,
-        host_console_writer,
-        console_error_tree,
-        process_exit_state,
-        module_loader_config,
-        bootstrap_script,
-        main_module_specifier,
-        compile_module,
-        mcp_config,
-        hardening,
-        artifact_state,
-        init_script,
-        pre_run_script,
-    } = config;
-    let operator_scripts = OperatorScripts {
-        init_script,
-        pre_run_script,
-    };
-    let oom_flag = Arc::new(AtomicBool::new(false));
-
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let params = create_params_with_heap_limit(heap_memory_max_bytes);
+    fn runtime_options(&self, startup_snapshot: Option<&'static [u8]>) -> DenoRuntimeOptions {
+        let params = create_params_with_heap_limit(self.heap_memory_max_bytes);
         let mut extensions = Vec::new();
-        if console_tree.is_some() || host_console_writer.is_some() || process_exit_state.is_some() {
+        if self.console_tree.is_some()
+            || self.host_console_writer.is_some()
+            || self.process_exit_state.is_some()
+        {
             extensions.push(console::create_extension());
         }
-        if fetch_config.is_some() {
+        if self.fetch_config.is_some() {
             extensions.push(fetch::create_extension());
         }
-        if subprocess_config.is_some() {
+        if self.subprocess_config.is_some() {
             extensions.push(subprocess::create_extension());
         }
-        if websocket_config.is_some() {
+        if self.websocket_config.is_some() {
             extensions.push(websocket::create_extension());
         }
-        if http2_config.is_some() {
+        if self.http2_config.is_some() {
             extensions.push(http2::create_extension());
         }
-        if net_tcp_config.is_some() {
+        if self.net_tcp_config.is_some() {
             extensions.push(net_tcp::create_extension());
         }
-        if fs_config.is_some() {
+        if self.fs_config.is_some() {
             extensions.push(fs::create_extension());
         }
-        if mcp_config.is_some() {
+        if self.mcp_config.is_some() {
             extensions.push(mcp_client::create_extension());
         }
-        if artifact_state.is_some() {
+        if self.artifact_state.is_some() {
             extensions.push(artifacts::create_extension());
         }
         extensions.push(timers::create_extension());
@@ -1363,207 +1325,166 @@ pub fn execute_stateless(
         extensions.push(urlpattern_support::create_extension());
 
         // Always create a module loader — all code runs as ES modules.
-        let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
+        let module_loader: Rc<dyn deno_core::ModuleLoader> = match self.module_loader_config {
             Some(config) => Rc::new(module_loader::NetworkModuleLoader::with_config(
                 config.clone(),
             )),
             None => Rc::new(module_loader::NetworkModuleLoader::new()),
         };
 
-        let mut runtime = JsRuntime::new(DenoRuntimeOptions {
+        DenoRuntimeOptions {
             create_params: Some(params),
+            startup_snapshot,
             extensions,
             module_loader: Some(module_loader),
             validate_import_attributes_cb: Some(Box::new(validate_node_import_attributes)),
             ..Default::default()
-        });
+        }
+    }
+
+    fn install_op_state(&mut self, state: &mut deno_core::OpState) {
+        if let Some(writer) = self.host_console_writer.take() {
+            state.put(ConsoleLogState::new_with_host(writer));
+        } else if let Some(tree) = self.console_tree.take() {
+            let console_state = match self.console_error_tree.take() {
+                Some(stderr_tree) => ConsoleLogState::new_with_stderr(tree, stderr_tree),
+                None => ConsoleLogState::new(tree),
+            };
+            state.put(console_state);
+        }
+        if let Some(exit_state) = self.process_exit_state {
+            state.put(exit_state.clone());
+        }
+        if let Some(fetch) = self.fetch_config {
+            state.put(fetch.clone());
+        }
+        if let Some(websocket) = self.websocket_config {
+            state.put(websocket.clone());
+        }
+        if let Some(http2) = self.http2_config {
+            state.put(http2.clone());
+        }
+        if let Some(net_tcp) = self.net_tcp_config.clone() {
+            state.put(net_tcp);
+        }
+        if let Some(fs) = self.fs_config {
+            state.put(fs.clone().with_mcp_headers(self.mcp_headers.clone()));
+            // The overlay mount uses the same policy gate as host filesystem ops.
+            if let Some(mount) = self.fs_mount.clone() {
+                state.put(mount);
+            }
+        }
+        if let Some(subprocess) = self.subprocess_config {
+            state.put(subprocess.clone());
+        }
+        if let Some(mcp) = self.mcp_config {
+            state.put(mcp.clone());
+        }
+        if let Some(artifact_state) = &self.artifact_state {
+            state.put(artifact_state.clone());
+        }
+    }
+
+    fn install_globals(&self, runtime: &mut JsRuntime) -> Result<(), String> {
+        console::inject_console(runtime)?;
+        console::neutralize_dangerous_ops(runtime)?;
+        console::inject_base64(runtime)?;
+        console::inject_web_apis(runtime)?;
+        if self.fetch_config.is_some() {
+            fetch::inject_fetch(runtime)?;
+        }
+        if self.subprocess_config.is_some() {
+            subprocess::inject_subprocess(runtime)?;
+        }
+        if self.fs_config.is_some() {
+            fs::inject_fs(runtime)?;
+        }
+        if self.mcp_config.is_some() {
+            mcp_client::inject_mcp(runtime)?;
+        }
+        if self.artifact_state.is_some() {
+            artifacts::inject_artifact(runtime)?;
+        }
+
+        // The web-platform layer depends on timers and its extras use encoding.
+        timers::inject_timers(runtime)?;
+        web_compat::inject_web_compat(runtime)?;
+        url_support::inject_url(runtime)?;
+        encoding::inject_encoding(runtime)?;
+        crypto::inject_crypto(runtime)?;
+        web_compat::inject_web_compat_extras(runtime)?;
+        // WebSocket needs EventTarget, MessageEvent, DOMException and Blob.
+        if self.websocket_config.is_some() {
+            websocket::inject_websocket(runtime)?;
+        }
+        if self.http2_config.is_some() {
+            http2::inject_http2(runtime)?;
+        }
+        Ok(())
+    }
+}
+
+/// Stateless execution — creates a fresh JsRuntime (no snapshot).
+/// Publishes an IsolateHandle for external cancellation.
+/// Returns (result, oom_flag).
+pub fn execute_stateless(
+    code: &str,
+    mut config: ExecutionConfig<'_>,
+) -> (Result<String, String>, bool) {
+    let operator_scripts = OperatorScripts {
+        init_script: config.init_script,
+        pre_run_script: config.pre_run_script,
+    };
+    let oom_flag = Arc::new(AtomicBool::new(false));
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut runtime = JsRuntime::new(config.runtime_options(None));
 
         // Current-thread runtime that drives this isolate's async ops (see
         // `execute_module` / `isolate_runtime`).
         let rt = isolate_runtime()?;
 
-        // Put console log state in OpState.
-        if let Some(writer) = host_console_writer {
-            runtime.op_state().borrow_mut().put(ConsoleLogState::new_with_host(writer));
-        } else if let Some(tree) = console_tree {
-            let console_state = match console_error_tree {
-                Some(stderr_tree) => ConsoleLogState::new_with_stderr(tree, stderr_tree),
-                None => ConsoleLogState::new(tree),
-            };
-            runtime.op_state().borrow_mut().put(console_state);
-        }
-        if let Some(state) = process_exit_state {
-            runtime.op_state().borrow_mut().put(state.clone());
-        }
-
-        // Put fetch config in OpState if OPA is configured.
-        if let Some(fc) = fetch_config {
-            runtime.op_state().borrow_mut().put(fc.clone());
-        }
-
-        // Put websocket config in OpState if websocket policies are configured.
-        if let Some(wsc) = websocket_config {
-            runtime.op_state().borrow_mut().put(wsc.clone());
-        }
-
-        // Put http2 config in OpState if http2 policies are configured.
-        if let Some(h2c) = http2_config {
-            runtime.op_state().borrow_mut().put(h2c.clone());
-        }
-
-        // Put net config in OpState if loopback TCP is enabled.
-        if let Some(ntc) = net_tcp_config.clone() {
-            runtime.op_state().borrow_mut().put(ntc);
-        }
-
-        // Put fs config in OpState if filesystem policies are configured.
-        if let Some(fsc) = fs_config {
-            let fsc = fsc.clone().with_mcp_headers(mcp_headers.clone());
-            runtime.op_state().borrow_mut().put(fsc);
-
-            // Attach the session's overlay mount, if any, so fs ops operate on
-            // the virtual filesystem (behind the same policy gate).
-            if let Some(mount) = fs_mount.clone() {
-                runtime.op_state().borrow_mut().put(mount);
-            }
-        }
-
-        // Put subprocess config in OpState if subprocess policies are configured.
-        if let Some(sc) = subprocess_config {
-            runtime.op_state().borrow_mut().put(sc.clone());
-        }
-
-        // Put MCP config in OpState if MCP servers are configured.
-        if let Some(mc) = mcp_config {
-            runtime.op_state().borrow_mut().put(mc.clone());
-        }
-
-        // Put artifact state in OpState if an artifact store is attached.
-        if let Some(ast) = &artifact_state {
-            runtime.op_state().borrow_mut().put(ast.clone());
-        }
+        config.install_op_state(&mut runtime.op_state().borrow_mut());
 
         // Publish handle immediately so caller can terminate us.
-        *isolate_handle.lock().unwrap() = Some(runtime.v8_isolate().thread_safe_handle());
+        *config.isolate_handle.lock().unwrap() = Some(runtime.v8_isolate().thread_safe_handle());
 
         let cb_data_ptr = install_heap_limit_callback(runtime.v8_isolate(), oom_flag.clone());
         let _heap_guard = HeapLimitGuard { ptr: cb_data_ptr };
 
         // Inject WASM modules as globals via V8 native API.
-        let eval_result =
-            match inject_wasm_modules(&mut runtime, wasm_modules, wasm_default_max_bytes) {
-                Err(e) => Err(e),
-                Ok(()) => {
-                    // Inject console JS wrapper.
-                    if let Err(e) = console::inject_console(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Neutralize dangerous built-in ops (op_panic, print).
-                    if let Err(e) = console::neutralize_dangerous_ops(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Inject atob/btoa (always available).
-                    if let Err(e) = console::inject_base64(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Inject Blob/File/FormData (always available).
-                    if let Err(e) = console::inject_web_apis(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Inject fetch() JS wrapper if OPA is configured.
-                    if fetch_config.is_some() {
-                        if let Err(e) = fetch::inject_fetch(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Inject subprocess JS wrapper if subprocess policies are configured.
-                    if subprocess_config.is_some() {
-                        if let Err(e) = subprocess::inject_subprocess(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Inject fs JS wrapper if filesystem policies are configured.
-                    if fs_config.is_some() {
-                        if let Err(e) = fs::inject_fs(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Inject mcp JS wrapper if MCP servers are configured.
-                    if mcp_config.is_some() {
-                        if let Err(e) = mcp_client::inject_mcp(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Inject artifact() JS wrapper if an artifact store is attached.
-                    if artifact_state.is_some() {
-                        if let Err(e) = artifacts::inject_artifact(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Inject setTimeout/clearTimeout (always available).
-                    if let Err(e) = timers::inject_timers(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Inject the web-platform compat layer (events, abort,
-                    // structuredClone, performance, ...). Needs timers.
-                    if let Err(e) = web_compat::inject_web_compat(&mut runtime) {
-                        return Err(e);
-                    }
-                    if let Err(e) = url_support::inject_url(&mut runtime) {
-                        return Err(e);
-                    }
-                    if let Err(e) = encoding::inject_encoding(&mut runtime) {
-                        return Err(e);
-                    }
-                    if let Err(e) = crypto::inject_crypto(&mut runtime) {
-                        return Err(e);
-                    }
-                    if let Err(e) = web_compat::inject_web_compat_extras(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Inject the WebSocket class if websocket policies are
-                    // configured. Needs the web-compat layer (EventTarget,
-                    // MessageEvent, DOMException, Blob).
-                    if websocket_config.is_some() {
-                        if let Err(e) = websocket::inject_websocket(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Bind the http2 ops for the node:http2 shim if http2
-                    // policies are configured.
-                    if http2_config.is_some() {
-                        if let Err(e) = http2::inject_http2(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Bind the loopback TCP ops for the node:net shim if
-                    // enabled.
-                    if net_tcp_config.is_some() {
-                        if let Err(e) = net_tcp::inject_net_tcp(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Harden sandbox: freeze ops, neutralize introspection, remove __bootstrap.
-                    // Must run after all inject_* calls and before user code.
-                    if let Err(e) = console::harden_runtime(&mut runtime, hardening) {
-                        return Err(e);
-                    }
-                    execute_module(
-                        &rt,
-                        &mut runtime,
-                        code,
-                        bootstrap_script,
-                        &operator_scripts,
-                        main_module_specifier,
-                        compile_module,
-                    )
+        let eval_result = match inject_wasm_modules(
+            &mut runtime,
+            config.wasm_modules,
+            config.wasm_default_max_bytes,
+        ) {
+            Err(e) => Err(e),
+            Ok(()) => {
+                config.install_globals(&mut runtime)?;
+                // Bind the loopback TCP ops for the node:net shim if
+                // enabled.
+                if config.net_tcp_config.is_some() {
+                    net_tcp::inject_net_tcp(&mut runtime)?;
                 }
-            };
+                // Harden sandbox: freeze ops, neutralize introspection, remove __bootstrap.
+                // Must run after all inject_* calls and before user code.
+                console::harden_runtime(&mut runtime, config.hardening)?;
+                execute_module(
+                    &rt,
+                    &mut runtime,
+                    code,
+                    config.bootstrap_script,
+                    &operator_scripts,
+                    config.main_module_specifier,
+                    config.compile_module,
+                )
+            }
+        };
 
         // Flush any remaining console output before runtime is dropped.
         console::flush_console(&mut runtime)?;
 
-        *isolate_handle.lock().unwrap() = None;
+        *config.isolate_handle.lock().unwrap() = None;
 
         eval_result
     }));
@@ -1573,7 +1494,7 @@ pub fn execute_stateless(
         Ok(Ok(output)) => (Ok(output), oom),
         Ok(Err(e)) => (Err(classify_termination_error(&oom_flag, false, e)), oom),
         Err(_panic) => {
-            *isolate_handle.lock().unwrap() = None;
+            *config.isolate_handle.lock().unwrap() = None;
             (
                 Err(classify_termination_error(
                     &oom_flag,
@@ -1592,41 +1513,13 @@ pub fn execute_stateless(
 pub fn execute_stateful(
     code: &str,
     raw_snapshot: Option<Vec<u8>>,
-    config: ExecutionConfig<'_>,
+    mut config: ExecutionConfig<'_>,
 ) -> (Result<(String, Vec<u8>, String), String>, bool) {
-    let ExecutionConfig {
-        heap_memory_max_bytes,
-        isolate_handle,
-        wasm_modules,
-        wasm_default_max_bytes,
-        fetch_config,
-        websocket_config,
-        http2_config,
-        net_tcp_config,
-        fs_config,
-        fs_mount,
-        mcp_headers,
-        subprocess_config,
-        console_tree,
-        host_console_writer,
-        console_error_tree,
-        process_exit_state,
-        module_loader_config,
-        bootstrap_script,
-        main_module_specifier,
-        compile_module,
-        mcp_config,
-        hardening,
-        artifact_state,
-        init_script,
-        pre_run_script,
-    } = config;
     let operator_scripts = OperatorScripts {
-        init_script,
-        pre_run_script,
+        init_script: config.init_script,
+        pre_run_script: config.pre_run_script,
     };
     let oom_flag = Arc::new(AtomicBool::new(false));
-    let _ = compile_module;
 
     let result = catch_unwind(AssertUnwindSafe(|| {
         // Box::leak to get &'static [u8] required by RuntimeOptions::startup_snapshot.
@@ -1660,127 +1553,16 @@ pub fn execute_stateful(
         }
 
         let startup_snapshot = leaked_snapshot.as_ref().map(|(_, s)| *s);
-        let params = create_params_with_heap_limit(heap_memory_max_bytes);
-
-        let mut extensions = Vec::new();
-        if console_tree.is_some() || host_console_writer.is_some() || process_exit_state.is_some() {
-            extensions.push(console::create_extension());
-        }
-        if fetch_config.is_some() {
-            extensions.push(fetch::create_extension());
-        }
-        if subprocess_config.is_some() {
-            extensions.push(subprocess::create_extension());
-        }
-        if websocket_config.is_some() {
-            extensions.push(websocket::create_extension());
-        }
-        if http2_config.is_some() {
-            extensions.push(http2::create_extension());
-        }
-        if net_tcp_config.is_some() {
-            extensions.push(net_tcp::create_extension());
-        }
-        if fs_config.is_some() {
-            extensions.push(fs::create_extension());
-        }
-        if mcp_config.is_some() {
-            extensions.push(mcp_client::create_extension());
-        }
-        if artifact_state.is_some() {
-            extensions.push(artifacts::create_extension());
-        }
-        extensions.push(timers::create_extension());
-        extensions.push(url_support::create_extension());
-        extensions.push(encoding::create_extension());
-        extensions.push(crypto::create_extension());
-        extensions.push(compression::create_extension());
-        extensions.push(urlpattern_support::create_extension());
-
-        // Always create a module loader — all code runs as ES modules.
-        let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
-            Some(config) => Rc::new(module_loader::NetworkModuleLoader::with_config(
-                config.clone(),
-            )),
-            None => Rc::new(module_loader::NetworkModuleLoader::new()),
-        };
-
-        let mut runtime = JsRuntimeForSnapshot::new(DenoRuntimeOptions {
-            create_params: Some(params),
-            startup_snapshot,
-            extensions,
-            module_loader: Some(module_loader),
-            validate_import_attributes_cb: Some(Box::new(validate_node_import_attributes)),
-            ..Default::default()
-        });
+        let mut runtime = JsRuntimeForSnapshot::new(config.runtime_options(startup_snapshot));
 
         // Current-thread runtime that drives this isolate's async ops (see
         // `execute_module` / `isolate_runtime`).
         let rt = isolate_runtime()?;
 
-        // Put console log state in OpState.
-        if let Some(writer) = host_console_writer {
-            runtime.op_state().borrow_mut().put(ConsoleLogState::new_with_host(writer));
-        } else if let Some(tree) = console_tree {
-            let console_state = match console_error_tree {
-                Some(stderr_tree) => ConsoleLogState::new_with_stderr(tree, stderr_tree),
-                None => ConsoleLogState::new(tree),
-            };
-            runtime.op_state().borrow_mut().put(console_state);
-        }
-        if let Some(state) = process_exit_state {
-            runtime.op_state().borrow_mut().put(state.clone());
-        }
-
-        // Put fetch config in OpState if OPA is configured.
-        if let Some(fc) = fetch_config {
-            runtime.op_state().borrow_mut().put(fc.clone());
-        }
-
-        // Put websocket config in OpState if websocket policies are configured.
-        if let Some(wsc) = websocket_config {
-            runtime.op_state().borrow_mut().put(wsc.clone());
-        }
-
-        // Put http2 config in OpState if http2 policies are configured.
-        if let Some(h2c) = http2_config {
-            runtime.op_state().borrow_mut().put(h2c.clone());
-        }
-
-        // Put net config in OpState if loopback TCP is enabled.
-        if let Some(ntc) = net_tcp_config.clone() {
-            runtime.op_state().borrow_mut().put(ntc);
-        }
-
-        // Put fs config in OpState if filesystem policies are configured.
-        if let Some(fsc) = fs_config {
-            let fsc = fsc.clone().with_mcp_headers(mcp_headers.clone());
-            runtime.op_state().borrow_mut().put(fsc);
-
-            // Attach the session's overlay mount, if any, so fs ops operate on
-            // the virtual filesystem (behind the same policy gate).
-            if let Some(mount) = fs_mount.clone() {
-                runtime.op_state().borrow_mut().put(mount);
-            }
-        }
-
-        // Put subprocess config in OpState if subprocess policies are configured.
-        if let Some(sc) = subprocess_config {
-            runtime.op_state().borrow_mut().put(sc.clone());
-        }
-
-        // Put MCP config in OpState if MCP servers are configured.
-        if let Some(mc) = mcp_config {
-            runtime.op_state().borrow_mut().put(mc.clone());
-        }
-
-        // Put artifact state in OpState if an artifact store is attached.
-        if let Some(ast) = &artifact_state {
-            runtime.op_state().borrow_mut().put(ast.clone());
-        }
+        config.install_op_state(&mut runtime.op_state().borrow_mut());
 
         // Publish handle immediately so caller can terminate us.
-        *isolate_handle.lock().unwrap() = Some(runtime.v8_isolate().thread_safe_handle());
+        *config.isolate_handle.lock().unwrap() = Some(runtime.v8_isolate().thread_safe_handle());
 
         let cb_data_ptr = install_heap_limit_callback(runtime.v8_isolate(), oom_flag.clone());
         let _heap_guard = HeapLimitGuard { ptr: cb_data_ptr };
@@ -1796,112 +1578,32 @@ pub fn execute_stateful(
                 &rt,
                 &mut runtime,
                 code,
-                bootstrap_script,
+                config.bootstrap_script,
                 &operator_scripts,
-                main_module_specifier,
+                config.main_module_specifier,
                 None,
             )
         } else {
             // Inject WASM modules as globals via V8 native API.
             // Do NOT early-return here — snapshot() must be called below.
-            match inject_wasm_modules(&mut runtime, wasm_modules, wasm_default_max_bytes) {
+            match inject_wasm_modules(
+                &mut runtime,
+                config.wasm_modules,
+                config.wasm_default_max_bytes,
+            ) {
                 Err(e) => Err(e),
                 Ok(()) => {
-                    // Inject console JS wrapper.
-                    if let Err(e) = console::inject_console_snapshot(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Neutralize dangerous built-in ops (op_panic, print).
-                    if let Err(e) = console::neutralize_dangerous_ops(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Inject atob/btoa (always available).
-                    if let Err(e) = console::inject_base64_snapshot(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Inject Blob/File/FormData (always available).
-                    if let Err(e) = console::inject_web_apis_snapshot(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Inject fetch() JS wrapper if OPA is configured.
-                    if fetch_config.is_some() {
-                        if let Err(e) = fetch::inject_fetch(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Inject subprocess JS wrapper if subprocess policies are configured.
-                    if subprocess_config.is_some() {
-                        if let Err(e) = subprocess::inject_subprocess(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Inject fs JS wrapper if filesystem policies are configured.
-                    if fs_config.is_some() {
-                        if let Err(e) = fs::inject_fs(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Inject mcp JS wrapper if MCP servers are configured.
-                    if mcp_config.is_some() {
-                        if let Err(e) = mcp_client::inject_mcp(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Inject artifact() JS wrapper if an artifact store is
-                    // attached. Baked into the snapshot for restored runs.
-                    if artifact_state.is_some() {
-                        if let Err(e) = artifacts::inject_artifact_snapshot(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Inject setTimeout/clearTimeout (always available).
-                    if let Err(e) = timers::inject_timers(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Inject the web-platform compat layer (events, abort,
-                    // structuredClone, performance, ...). Needs timers.
-                    if let Err(e) = web_compat::inject_web_compat_snapshot(&mut runtime) {
-                        return Err(e);
-                    }
-                    if let Err(e) = url_support::inject_url_snapshot(&mut runtime) {
-                        return Err(e);
-                    }
-                    if let Err(e) = encoding::inject_encoding_snapshot(&mut runtime) {
-                        return Err(e);
-                    }
-                    if let Err(e) = crypto::inject_crypto_snapshot(&mut runtime) {
-                        return Err(e);
-                    }
-                    if let Err(e) = web_compat::inject_web_compat_extras_snapshot(&mut runtime) {
-                        return Err(e);
-                    }
-                    // Inject the WebSocket class if websocket policies are
-                    // configured. Needs the web-compat layer (EventTarget,
-                    // MessageEvent, DOMException, Blob).
-                    if websocket_config.is_some() {
-                        if let Err(e) = websocket::inject_websocket_snapshot(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
-                    // Bind the http2 ops for the node:http2 shim if http2
-                    // policies are configured.
-                    if http2_config.is_some() {
-                        if let Err(e) = http2::inject_http2_snapshot(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
+                    config.install_globals(&mut runtime)?;
                     // Harden sandbox: freeze ops, neutralize introspection, remove __bootstrap.
                     // Must run after all inject_* calls and before user code.
-                    if let Err(e) = console::harden_runtime(&mut runtime, hardening) {
-                        return Err(e);
-                    }
+                    console::harden_runtime(&mut runtime, config.hardening)?;
                     execute_module(
                         &rt,
                         &mut runtime,
                         code,
-                        bootstrap_script,
+                        config.bootstrap_script,
                         &operator_scripts,
-                        main_module_specifier,
+                        config.main_module_specifier,
                         None,
                     )
                 }
@@ -1911,7 +1613,7 @@ pub fn execute_stateful(
         // Flush any remaining console output before snapshot.
         console::flush_console_snapshot(&mut runtime)?;
 
-        *isolate_handle.lock().unwrap() = None;
+        *config.isolate_handle.lock().unwrap() = None;
 
         // Consume runtime to create snapshot (replaces snapshot_creator.create_blob).
         let snapshot_data = runtime.snapshot();
@@ -1937,7 +1639,7 @@ pub fn execute_stateful(
         Ok(Ok(triple)) => (Ok(triple), oom),
         Ok(Err(e)) => (Err(classify_termination_error(&oom_flag, false, e)), oom),
         Err(_panic) => {
-            *isolate_handle.lock().unwrap() = None;
+            *config.isolate_handle.lock().unwrap() = None;
             (
                 Err(classify_termination_error(
                     &oom_flag,

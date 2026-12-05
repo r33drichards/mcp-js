@@ -1,13 +1,17 @@
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
 use server::engine::execution::ExecutionRegistry;
 use server::engine::module_loader::ModuleLoaderConfig;
-use server::engine::{Engine, initialize_v8};
+use server::engine::Engine;
 /// Tests for ES module import support — verifies that `npm:`, `jsr:`, and
 /// URL imports are resolved via the network module loader and executed.
 ///
 /// Network-dependent tests are marked `#[ignore]` because they require
 /// unrestricted HTTP access to esm.sh. Run them with:
 ///   cargo test --test module_imports -- --ignored
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 // ── Module specifier resolution unit tests ──────────────────────────────
 
@@ -83,14 +87,6 @@ fn test_relative_specifier_resolves() {
         result.unwrap().as_str(),
         "https://esm.sh/cowsay@1.6.0/utils.js"
     );
-}
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
 }
 
 fn create_test_engine() -> Engine {

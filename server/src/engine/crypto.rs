@@ -114,11 +114,5 @@ pub fn inject_crypto(runtime: &mut JsRuntime) -> Result<(), String> {
 pub fn inject_crypto_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
-    runtime
-        .execute_script(
-            "<web-compat-crypto>",
-            include_str!("web_compat/crypto.js").to_string(),
-        )
-        .map_err(|e| format!("Failed to install crypto: {}", e))?;
-    Ok(())
+    inject_crypto(runtime)
 }

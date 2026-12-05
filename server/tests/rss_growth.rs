@@ -9,16 +9,11 @@
 ///   H2: V8 internal caches/pools — RSS grows with and without ASAN
 ///   H3: Code-level resource leak — RSS grows proportional to leak size
 
-use std::sync::Once;
-use server::engine::{ExecutionConfig, WasmModule, initialize_v8, execute_stateless, execute_stateful};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
 
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
+use server::engine::{ExecutionConfig, WasmModule, execute_stateless, execute_stateful};
 
 /// Get current RSS in KB using ps (works on macOS and Linux).
 fn get_rss_kb() -> usize {

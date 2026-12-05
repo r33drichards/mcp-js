@@ -7,18 +7,14 @@
 //! exists only on the node surface). JS validates itself and throws on any
 //! mismatch; tests assert the execution finished without error.
 
-use std::sync::{Arc, Once};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
 
 use server::engine::execution::ExecutionRegistry;
-use server::engine::{Engine, initialize_v8};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
+use server::engine::Engine;
 
 fn create_test_engine() -> Engine {
     let tmp = std::env::temp_dir().join(format!(

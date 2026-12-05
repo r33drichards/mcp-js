@@ -173,11 +173,5 @@ pub fn inject_encoding(runtime: &mut JsRuntime) -> Result<(), String> {
 pub fn inject_encoding_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
-    runtime
-        .execute_script(
-            "<web-compat-encoding>",
-            include_str!("web_compat/encoding.js").to_string(),
-        )
-        .map_err(|e| format!("Failed to install TextEncoder/TextDecoder: {}", e))?;
-    Ok(())
+    inject_encoding(runtime)
 }

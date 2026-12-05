@@ -540,10 +540,7 @@ pub fn inject_console(runtime: &mut JsRuntime) -> Result<(), String> {
 pub fn inject_console_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
-    runtime
-        .execute_script("<console-setup>", CONSOLE_JS_WRAPPER.to_string())
-        .map_err(|e| format!("Failed to install console wrapper: {}", e))?;
-    Ok(())
+    inject_console(runtime)
 }
 
 /// JavaScript wrapper that overrides `globalThis.console` to route output
@@ -888,10 +885,7 @@ pub fn inject_base64(runtime: &mut JsRuntime) -> Result<(), String> {
 }
 
 pub fn inject_base64_snapshot(runtime: &mut deno_core::JsRuntimeForSnapshot) -> Result<(), String> {
-    runtime
-        .execute_script("<base64-setup>", BASE64_JS.to_string())
-        .map_err(|e| format!("Failed to install atob/btoa: {}", e))?;
-    Ok(())
+    inject_base64(runtime)
 }
 
 const BASE64_JS: &str = r#"
@@ -978,10 +972,7 @@ pub fn inject_web_apis(runtime: &mut JsRuntime) -> Result<(), String> {
 pub fn inject_web_apis_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
-    runtime
-        .execute_script("<web-apis-setup>", WEB_APIS_JS.to_string())
-        .map_err(|e| format!("Failed to install Blob/File/FormData: {}", e))?;
-    Ok(())
+    inject_web_apis(runtime)
 }
 
 const WEB_APIS_JS: &str = r#"
@@ -1146,10 +1137,5 @@ pub fn flush_console(runtime: &mut JsRuntime) -> Result<(), String> {
 
 /// Flush helper for JsRuntimeForSnapshot (stateful mode).
 pub fn flush_console_snapshot(runtime: &mut deno_core::JsRuntimeForSnapshot) -> Result<(), String> {
-    let state = runtime.op_state();
-    let state = state.borrow();
-    if let Some(console_state) = state.try_borrow::<ConsoleLogState>() {
-        console_state.flush()?;
-    }
-    Ok(())
+    flush_console(runtime)
 }

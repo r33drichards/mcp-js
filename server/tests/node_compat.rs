@@ -13,6 +13,10 @@
 //! same drift model as the WPT harness: any change — regression OR
 //! improvement — fails until re-recorded with NODE_COMPAT_UPDATE=1.
 
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -125,12 +129,6 @@ type Expectations = BTreeMap<String, Expectation>;
 struct TestReport {
     skipped: Option<String>,
     failures: Vec<String>,
-}
-
-static INIT: std::sync::Once = std::sync::Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(server::engine::initialize_v8);
 }
 
 fn collect_tests(vendor: &Path) -> Vec<PathBuf> {

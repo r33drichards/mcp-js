@@ -4,22 +4,18 @@
 //! builtinModules sync. (timers, console, and crypto conformance runs in
 //! the vendored Node core suite, tests/node_compat.rs.)
 
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
 use std::{
     collections::HashSet,
-    sync::{Arc, Once},
+    sync::Arc,
 };
 
 use server::engine::execution::ExecutionRegistry;
 use server::engine::module_loader::ModuleLoaderConfig;
-use server::engine::{Engine, initialize_v8};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
+use server::engine::Engine;
 
 fn create_test_engine() -> Engine {
     let tmp = std::env::temp_dir().join(format!(
