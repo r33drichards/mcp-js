@@ -1,27 +1,21 @@
-name: Unkernel Docker image
+name: Unkernel Docker Compose tutorial
 
 on:
   push:
     branches: [main]
-    tags: ['unkernel-preview-*']
     paths:
-      - examples/unkernel/**
       - site-docs/tutorials/unkernel-docker-compose.md
       - scripts/check_unkernel_guide.py
+      - scripts/check_unkernel_network.sh
       - .github/workflows/unkernel-image.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
-env:
-  IMAGE: wholelottahoopla/mcp-js
-  GHCR_IMAGE: ghcr.io/r33drichards/mcp-js-unkernel
-  SERVER_BUILD: main-200ca608
-
 jobs:
-  smoke:
-    name: Build and run on Linux ${{ matrix.arch }}
+  guide:
+    name: Full tutorial on Linux ${{ matrix.arch }}
     strategy:
       matrix:
         include:
@@ -30,199 +24,11 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - uses: docker/setup-buildx-action@v3
-        id: builder
-      - uses: docker/build-push-action@v5
-        with:
-          builder: ${{ steps.builder.outputs.name }}
-          context: examples/unkernel
-          platforms: linux/${{ matrix.arch }}
-          load: true
-          tags: ${{ env.GHCR_IMAGE }}:${{ env.SERVER_BUILD }}
-          cache-from: type=gha,scope=unkernel-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=unkernel-${{ matrix.arch }}
-
-      - name: Boot Linux and restore the saved guest
-        working-directory: examples/unkernel
-        shell: bash
-        env:
-          UNKERNEL_PORT: '8080'
-        run: |
-          set -euo pipefail
-          docker compose up -d --wait --wait-timeout 120 --pull never
-          # Run the packaged SDK client on the host against the published MCP endpoint.
-          client_dir="$RUNNER_TEMP/unkernel-client"
-          mkdir -p "$client_dir"
-          container=$(docker compose ps -q mcp)
-          docker cp "$container:/opt/unkernel/client.mjs" "$client_dir/"
-          docker cp "$container:/opt/unkernel/node_modules" "$client_dir/"
-          client="$client_dir/client.mjs"
-          node "$client" < commands/uname.js | grep -Fx 'Linux aarch64'
-          node "$client" <<'JS'
-          try {
-            await fs.readFile('/work/other.snap');
-            throw new Error('Unexpected access to /work/other.snap');
-          } catch (error) {
-            if (!/denied by policy|not allowed/i.test(error.message)) throw error;
-          }
-          try {
-            await import('https://example.invalid/test.js');
-            throw new Error('Unexpected external module access');
-          } catch (error) {
-            if (!/disabled|denied|not allowed/i.test(error.message)) throw error;
-          }
-          JS
-          save=$(node "$client" < commands/save.js)
-          fs_id=$(sed -n 's/^Filesystem ID: //p' <<< "$save")
-          boot_id=$(sed -n 's/^Saved boot //p' <<< "$save")
-          [[ $fs_id =~ ^[a-f0-9]{64}$ && -n $boot_id ]]
-          docker compose down
-          override="$RUNNER_TEMP/unkernel-pre-run.yaml"
-          cat > "$override" <<'YAML'
-          services:
-            mcp:
-              environment:
-                MCP_V8_PRE_RUN_SCRIPT: 'globalThis.sessionLabel = "local tutorial";'
-          YAML
-          docker compose -f compose.yaml -f "$override" up -d --wait --wait-timeout 120 --pull never
-          node "$client" <<< 'console.log(globalThis.sessionLabel)' | grep -Fx 'local tutorial'
-          restored=$(node "$client" "$fs_id" < commands/restore.js)
-          grep -Fx "Restored boot $boot_id" <<< "$restored"
-          grep -Fx 'hello from unkernel' <<< "$restored"
-
-      - name: Show service logs on failure
-        if: failure()
-        working-directory: examples/unkernel
-        run: docker compose logs
-      - name: Stop the smoke-test service
-        if: always()
-        working-directory: examples/unkernel
-        run: docker compose down --volumes
-
-      - name: Run the standalone Docker tutorial from an empty directory
-        if: matrix.arch == 'amd64'
-        env:
-          BUILDX_BUILDER: ${{ steps.builder.outputs.name }}
-        run: python3 scripts/check_unkernel_guide.py
-
-      - name: Prepare a ready-to-load archive
-        run: |
-          mkdir -p preview
-          docker save "$GHCR_IMAGE:$SERVER_BUILD" | gzip -1 > preview/unkernel-image.tar.gz
-          cp examples/unkernel/compose.yaml examples/unkernel/commands/*.js preview/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: unkernel-linux-${{ matrix.arch }}
-          path: preview/
-          if-no-files-found: error
-          compression-level: 0
-
-  publish:
-    name: Mirror the tested index to Docker Hub
-    needs: publish-ghcr
-    if: github.ref == 'refs/heads/main'
-    permissions:
-      contents: read
-      packages: read
-    runs-on: ubuntu-latest
     timeout-minutes: 20
-    concurrency: unkernel-publish
-    steps:
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@v3
-        with:
-          username: wholelottahoopla
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Check for an existing commit tag
-        id: published
-        shell: bash
-        run: |
-          if docker buildx imagetools inspect "$IMAGE:unkernel-$GITHUB_SHA" > /dev/null 2>inspect.err; then
-            echo 'exists=true' >> "$GITHUB_OUTPUT"
-          elif grep -Eiq 'manifest unknown|not found' inspect.err; then
-            echo 'exists=false' >> "$GITHUB_OUTPUT"
-          else
-            cat inspect.err >&2
-            exit 1
-          fi
-      - name: Publish both architectures
-        if: steps.published.outputs.exists == 'false'
-        run: |
-          skopeo copy --all --preserve-digests "docker://$GHCR_IMAGE:sha-$GITHUB_SHA" "docker://$IMAGE:unkernel-$GITHUB_SHA"
-          docker buildx imagetools create --tag "$IMAGE:unkernel-$SERVER_BUILD" "$IMAGE:unkernel-$GITHUB_SHA"
-
-  publish-ghcr:
-    name: Publish tested images to GHCR
-    needs: smoke
-    if: >-
-      github.repository == 'r33drichards/mcp-js' &&
-      (github.ref == 'refs/heads/main' ||
-       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/unkernel-preview-pr-')))
-    permissions:
-      contents: read
-      packages: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    concurrency: unkernel-ghcr-${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Select publication tags
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ $GITHUB_REF == refs/heads/main ]]; then
-            alias=$SERVER_BUILD
-          elif [[ $GITHUB_REF_NAME =~ ^unkernel-preview-(pr-[1-9][0-9]*)(-[1-9][0-9]*)?$ ]]; then
-            alias=${BASH_REMATCH[1]}
-          else
-            echo 'Expected unkernel-preview-pr-N or unkernel-preview-pr-N-M' >&2
-            exit 1
-          fi
-          echo "GHCR_ALIAS=$alias" >> "$GITHUB_ENV"
-          echo "GHCR_SHA_TAG=sha-$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: unkernel-linux-*
-          path: images
       - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish the native smoke-test images and verify the index
-        shell: bash
-        run: |
-          set -euo pipefail
-          local_image="$GHCR_IMAGE:$SERVER_BUILD"
-          refs=()
-          for arch in amd64 arm64; do
-            docker load -i "images/unkernel-linux-$arch/unkernel-image.tar.gz"
-            [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_image") == "linux/$arch" ]]
-            arch_ref="$GHCR_IMAGE:$GHCR_SHA_TAG-$arch"
-            docker tag "$local_image" "$arch_ref"
-            docker push --platform "linux/$arch" "$arch_ref"
-            digest=$(docker manifest inspect --verbose "$arch_ref" | jq -er '.Descriptor.digest | select(test("^sha256:[0-9a-f]{64}$"))')
-            refs+=("$GHCR_IMAGE@$digest")
-            docker image rm "$local_image"
-          done
-          docker buildx imagetools create --tag "$GHCR_IMAGE:$GHCR_SHA_TAG" --tag "$GHCR_IMAGE:$GHCR_ALIAS" "${refs[@]}"
-          for tag in "$GHCR_SHA_TAG" "$GHCR_ALIAS"; do
-            docker buildx imagetools inspect "$GHCR_IMAGE:$tag" --raw | jq -e \
-              --arg amd64 "${refs[0]#*@}" --arg arm64 "${refs[1]#*@}" '
-              [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
-              [["linux", "amd64", $amd64], ["linux", "arm64", $arm64]]'
-          done
+      - name: Run the tutorial from an empty directory
+        run: python3 scripts/check_unkernel_guide.py

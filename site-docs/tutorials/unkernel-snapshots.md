@@ -1,13 +1,15 @@
 # Save and restore an unkernel guest over stdio
 
-Use a local MCP client to boot Linux, write a note inside the guest, and save
+Use a local MCP client to boot Alpine Linux, write a note inside the guest, and save
 the whole machine. Restart the MCP connection and recover the note in a second
 tool call. The client talks to `mcp-v8` over standard input and output (stdio).
 
 ## 1. Connect your MCP client
 
 Complete steps 1–4 of the Compose tutorial to build `linux-vm:local` and
-create `linux-vm-demo/compose.yaml` and its `config` directory.
+create `linux-vm-demo/compose.yaml` and its `config` directory. The base
+Compose file defines a single `mcp` service. These tool calls run offline
+using the Alpine disk included in the image.
 [Build a Linux VM tool with mcp-js and Docker Compose](unkernel-docker-compose.md)
 
 For a desktop app that accepts `mcpServers` JSON, add this entry to its MCP
@@ -28,7 +30,7 @@ that the `unkernel` server offers a tool named `run_js`.
         "--init-script=@/opt/unkernel/init.js",
         "--pre-run-script=@/etc/linux-vm/before-call.js",
         "--policies-json=/etc/linux-vm/policies.json",
-        "--heap-memory-max=192", "--heap-store=none", "--fs-store=dir",
+        "--execution-timeout=120", "--heap-memory-max=192", "--heap-store=none", "--fs-store=dir",
         "--session-db-path=/data/stdio", "--session-id=unkernel-stdio"
       ]
     }
@@ -107,3 +109,10 @@ This guest keeps its in-memory files in the checkpoint. If you attach a
 writable disk, keep its backing file in the state it had at snapshot time and
 use the same kernel and device configuration when restoring.
 [Upstream snapshot API](https://github.com/pithings/unkernel/blob/v0.3.0-261202-b033dc7/README.md#save-and-restore-a-machine)
+
+For outbound TCP and UDP, complete the optional networking section after
+step 6 of the Compose tutorial and keep its `wisp` service running. In the
+client's `args`, insert `"-f", "/absolute/path/to/linux-vm-demo/compose.network.yaml"`
+immediately after the base Compose path and before `"run"`, then reconnect.
+Compose now mounts `config-network` at `/etc/linux-vm`. Use the same network
+configuration for saving and restoring a networked guest.
