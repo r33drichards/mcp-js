@@ -51,6 +51,8 @@ examples, and project discussion.
 
 ## Quick start
 
+For a native desktop example that uses MCP-JS to work with local files, see [Workroom](examples/workroom/README.md).
+
 ### Install
 
 ```bash

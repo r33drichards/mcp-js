@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# Pass a user-supplied relative folder in the caller's working directory.
+if [ "$#" -gt 1 ]; then echo "Usage: workroom [FOLDER]" >&2; exit 2; fi
+if [ "$#" -eq 1 ]; then
+  folder=$(CDPATH= cd -- "$1" && pwd -P)
+  set -- "$folder"
+fi
+cd "$root"
+target=${CARGO_TARGET_DIR:-"$root/target"}
+if [ ! -x "$target/debug/workroom" ] || [ ! -x "$target/debug/cowork-engine" ]; then
+  echo "Run ./scripts/setup.sh to build Workroom first." >&2
+  exit 1
+fi
+export COWORK_TOOLS="$root/runtime/tools.mjs"
+exec "$target/debug/workroom" "$@"
