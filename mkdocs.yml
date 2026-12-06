@@ -10,6 +10,9 @@ theme:
     name: mkdocs
     hljs_languages:
         - dockerfile
+    custom_dir: docs-theme
+hooks:
+  - scripts/docs_markdown.py
 plugins:
   - search
   # The vendored mermaid library is loaded via extra_javascript (below), not
@@ -115,10 +118,12 @@ markdown_extensions:
   - toc:
       permalink: true
 extra_css:
+    - stylesheets/copy-markdown.css
     - stylesheets/footer-nav.css
     - stylesheets/video.css
 extra_javascript:
     - js/rego-highlight.js
+    - js/copy-markdown.js
     - js/footer-nav.js
     - js/lazy-video.js
     - js/mermaid.min.js

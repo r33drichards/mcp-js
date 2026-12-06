@@ -1,0 +1,68 @@
+.copy-markdown-toolbar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem 0.5rem;
+  justify-content: flex-end;
+}
+
+.copy-markdown-button {
+  --copy-fill: #242a31;
+  --copy-text: #ffffff;
+  --copy-edge: transparent;
+  --copy-hover: #171c22;
+  --copy-pressed: #0f1318;
+  --copy-focus: #173b70;
+
+  background: var(--copy-fill);
+  border: 2px solid var(--copy-edge);
+  border-radius: 10px;
+  color: var(--copy-text);
+  cursor: pointer;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.35;
+  max-inline-size: 100%;
+  min-block-size: 44px;
+  min-inline-size: 44px;
+  padding: 0.5rem 0.875rem;
+}
+
+.copy-markdown-button:not([hidden]) {
+  display: inline-flex;
+  gap: 0.5rem;
+  align-items: center;
+  justify-content: center;
+}
+
+.copy-markdown-button:hover {
+  background: var(--copy-hover);
+}
+
+.copy-markdown-button:active {
+  background: var(--copy-pressed);
+}
+
+.copy-markdown-button:focus-visible {
+  outline: 3px solid var(--copy-focus);
+  outline-offset: 3px;
+}
+
+[data-bs-theme="dark"] .copy-markdown-button {
+  --copy-fill: #e6edf5;
+  --copy-text: #19212a;
+  --copy-edge: transparent;
+  --copy-hover: #f4f7fb;
+  --copy-pressed: #ffffff;
+  --copy-focus: #a6c8ff;
+}
+
+@media (forced-colors: active) {
+  .copy-markdown-button {
+    border-color: ButtonText;
+  }
+
+  .copy-markdown-button:focus-visible {
+    outline-color: Highlight;
+  }
+}
