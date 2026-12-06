@@ -13,6 +13,7 @@ GUI_CHECK = Path(__file__).with_name("check_unkernel_gui.py").resolve()
 NETWORK_CHECK = Path(__file__).with_name("check_unkernel_network.sh").resolve()
 EXTENSION_START = "Starting the optional networking check"
 BOOT_ID = r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})"
+POLICY_PATHS = ("config/filesystem.rego", "config-network/websocket.rego")
 
 
 def guide_commands(markdown):
@@ -36,6 +37,8 @@ def guide_commands(markdown):
         blocks = re.findall(r"^```([^\n]*)\n(.*?)^```[ \t]*$", section, re.MULTILINE | re.DOTALL)
         if index == 0 and sum(language == "dockerfile" for language, _ in blocks) != 1:
             raise ValueError("Expected one Dockerfile in the base tutorial")
+        if sum(language == "rego" for language, _ in blocks) != 1:
+            raise ValueError(f"Expected one Rego policy for {POLICY_PATHS[index]}")
         if index == 1:
             commands.append(
                 '[[ $(docker compose ps --status running --services) == mcp ]] || '
@@ -48,6 +51,8 @@ def guide_commands(markdown):
                 commands.append(body)
             elif language == "dockerfile":
                 commands.append(f"printf %s {shlex.quote(body)} > Dockerfile")
+            elif language == "rego":
+                commands.append(f"printf %s {shlex.quote(body)} > {POLICY_PATHS[index]}")
     commands.append(f"source {shlex.quote(str(NETWORK_CHECK))} >&2")
     return "\n".join(commands)
 

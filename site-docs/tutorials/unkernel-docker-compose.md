@@ -134,12 +134,12 @@ cat > config/policies.json <<'JSON'
 JSON
 ```
 
-Create the rules. The JavaScript you send to mcp-js can create `/work` and
-read or write one binary checkpoint at `/work/guest.snap`. The guest has its
-own Linux filesystem, where it can write files such as `/tmp/note`.
+Save the following policy as `config/filesystem.rego`. The JavaScript you
+send to mcp-js can create `/work` and read or write one binary checkpoint at
+`/work/guest.snap`. The guest has its own Linux filesystem, where it can write
+files such as `/tmp/note`.
 
-```bash
-cat > config/filesystem.rego <<'REGO'
+```rego
 package mcp.filesystem
 
 default allow = false
@@ -153,7 +153,6 @@ allow if {
     input.operation in {"readFile", "writeFile"}
     input.path == "/work/guest.snap"
 }
-REGO
 ```
 
 Create the JavaScript that runs **before each request**. `__wasm_linux` is
@@ -422,8 +421,11 @@ authorizes mcp-js to connect to exactly `ws://wisp:5001/`.
 ```bash
 mkdir -p config-network
 cp config/filesystem.rego config/before-call.js config-network/
+```
 
-cat > config-network/websocket.rego <<'REGO'
+Save the following policy as `config-network/websocket.rego`.
+
+```rego
 package mcp.websocket
 
 default allow = false
@@ -431,8 +433,11 @@ default allow = false
 allow if {
     input.url == "ws://wisp:5001/"
 }
-REGO
+```
 
+Register the policy and configure the guest to use the relay.
+
+```bash
 jq '.websocket = {policies: [{url: "file:///etc/linux-vm/websocket.rego"}]}' \
   config/policies.json > config-network/policies.json
 

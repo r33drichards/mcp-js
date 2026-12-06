@@ -118,6 +118,7 @@ extra_css:
     - stylesheets/footer-nav.css
     - stylesheets/video.css
 extra_javascript:
+    - js/rego-highlight.js
     - js/footer-nav.js
     - js/lazy-video.js
     - js/mermaid.min.js
