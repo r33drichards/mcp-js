@@ -2,9 +2,10 @@
 
 {% block content %}
   {% if page_markdown is defined %}
-    <div class="mb-3 text-end">
-      <span class="me-2" id="copy-markdown-status" role="status"></span>
-      <button type="button" class="btn btn-outline-secondary btn-sm" id="copy-page-markdown" hidden>
+    <div class="mb-3 copy-markdown-toolbar">
+      <span id="copy-markdown-status" role="status"></span>
+      <button type="button" class="copy-markdown-button" id="copy-page-markdown" hidden>
+        <span class="fa-regular fa-copy" aria-hidden="true"></span>
         Copy Markdown
       </button>
       <script type="application/json" id="page-markdown">{{ page_markdown | tojson }}</script>
