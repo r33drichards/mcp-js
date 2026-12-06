@@ -9,6 +9,7 @@
 .copy-markdown-button {
   --copy-fill: #242a31;
   --copy-text: #ffffff;
+  --copy-format-text: #d3dce6;
   --copy-edge: transparent;
   --copy-hover: #171c22;
   --copy-pressed: #0f1318;
@@ -21,7 +22,7 @@
   cursor: pointer;
   font-size: 0.9375rem;
   font-weight: 600;
-  line-height: 1.35;
+  line-height: 1.15;
   max-inline-size: 100%;
   min-block-size: 44px;
   min-inline-size: 44px;
@@ -31,7 +32,15 @@
 .copy-markdown-button:not([hidden]) {
   display: inline-flex;
   align-items: center;
+  flex-direction: column;
+  gap: 0.1875rem;
   justify-content: center;
+}
+
+.copy-markdown-format {
+  color: var(--copy-format-text);
+  font-family: var(--bs-font-monospace);
+  font-size: 0.875rem;
 }
 
 .copy-markdown-button:hover {
@@ -50,6 +59,7 @@
 [data-bs-theme="dark"] .copy-markdown-button {
   --copy-fill: #e6edf5;
   --copy-text: #19212a;
+  --copy-format-text: #344456;
   --copy-edge: transparent;
   --copy-hover: #f4f7fb;
   --copy-pressed: #ffffff;
