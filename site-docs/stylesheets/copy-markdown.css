@@ -7,16 +7,16 @@
 }
 
 .copy-markdown-button {
-  --copy-fill: #242a31;
-  --copy-text: #ffffff;
-  --copy-edge: transparent;
-  --copy-hover: #171c22;
-  --copy-pressed: #0f1318;
+  --copy-fill: #ffffff;
+  --copy-text: #242a31;
+  --copy-edge: var(--copy-text);
+  --copy-hover: #e9edf1;
+  --copy-pressed: #d7dee6;
   --copy-focus: #173b70;
 
   background: var(--copy-fill);
   border: 2px solid var(--copy-edge);
-  border-radius: 4px;
+  border-radius: 0;
   color: var(--copy-text);
   cursor: pointer;
   font-size: 0.9375rem;
@@ -48,11 +48,11 @@
 }
 
 [data-bs-theme="dark"] .copy-markdown-button {
-  --copy-fill: #e6edf5;
-  --copy-text: #19212a;
-  --copy-edge: transparent;
-  --copy-hover: #f4f7fb;
-  --copy-pressed: #ffffff;
+  --copy-fill: #222931;
+  --copy-text: #e6edf5;
+  --copy-edge: var(--copy-text);
+  --copy-hover: #303945;
+  --copy-pressed: #3a4653;
   --copy-focus: #a6c8ff;
 }
 
