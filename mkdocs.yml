@@ -8,6 +8,9 @@ docs_dir: site-docs
 site_dir: site
 theme:
     name: mkdocs
+    custom_dir: docs-theme
+hooks:
+  - scripts/docs_markdown.py
 plugins:
   - search
   # The vendored mermaid library is loaded via extra_javascript (below), not
@@ -116,6 +119,7 @@ extra_css:
     - stylesheets/footer-nav.css
     - stylesheets/video.css
 extra_javascript:
+    - js/copy-markdown.js
     - js/footer-nav.js
     - js/lazy-video.js
     - js/mermaid.min.js

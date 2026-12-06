@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+
+{% block content %}
+  {% if page_markdown is defined %}
+    <div class="mb-3">
+      <button type="button" class="btn btn-outline-secondary btn-sm" id="copy-page-markdown" hidden>
+        Copy Markdown
+      </button>
+      <span class="ms-2" id="copy-markdown-status" role="status"></span>
+      <script type="application/json" id="page-markdown">{{ page_markdown | tojson }}</script>
+    </div>
+  {% endif %}
+  {{ super() }}
+{% endblock %}
