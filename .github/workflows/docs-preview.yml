@@ -1,7 +1,7 @@
 name: Docs Preview
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [labeled, synchronize]
 
@@ -13,7 +13,10 @@ concurrency:
 
 jobs:
   build:
-    if: github.event.label.name == 'doc preview' || (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'doc preview'))
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.label.name == 'doc preview' ||
+        (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'doc preview')))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
