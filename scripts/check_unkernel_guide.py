@@ -13,6 +13,11 @@ GUI_CHECK = Path(__file__).with_name("check_unkernel_gui.py").resolve()
 NETWORK_CHECK = Path(__file__).with_name("check_unkernel_network.sh").resolve()
 EXTENSION_START = "Starting the optional networking check"
 BOOT_ID = r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})"
+CODE_BLOCK = re.compile(
+    r"^(?:<!-- tutorial-file: ([\w./-]+)( append)?( proxy)? -->\n)?"
+    r"```([^\n]*)\n(.*?)^```[ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
 
 
 def guide_commands(markdown):
@@ -33,9 +38,7 @@ def guide_commands(markdown):
         trap cleanup EXIT""",
     ]
     for index, section in enumerate(sections):
-        blocks = re.findall(r"^```([^\n]*)\n(.*?)^```[ \t]*$", section, re.MULTILINE | re.DOTALL)
-        if index == 0 and sum(language == "dockerfile" for language, _ in blocks) != 1:
-            raise ValueError("Expected one Dockerfile in the base tutorial")
+        blocks = CODE_BLOCK.findall(section)
         if index == 1:
             commands.append(
                 '[[ $(docker compose ps --status running --services) == mcp ]] || '
@@ -43,11 +46,15 @@ def guide_commands(markdown):
             )
             commands.append(f'python3 {shlex.quote(str(GUI_CHECK))} "$api" "$gui_id" guest-screen.png >&2')
             commands.append(f"echo {shlex.quote(EXTENSION_START)}")
-        for language, body in blocks:
-            if language == "bash":
+        for path, append, proxy, language, body in blocks:
+            if path:
+                redirect = ">>" if append else ">"
+                write_file = f"printf %s {shlex.quote(body)} {redirect} {shlex.quote(path)}"
+                if proxy:
+                    write_file = 'if [[ -n ${WISP_HTTP_PROXY:-} ]]; then\n' + write_file + "\nfi"
+                commands.append(write_file)
+            elif language == "bash":
                 commands.append(body)
-            elif language == "dockerfile":
-                commands.append(f"printf %s {shlex.quote(body)} > Dockerfile")
     commands.append(f"source {shlex.quote(str(NETWORK_CHECK))} >&2")
     return "\n".join(commands)
 

@@ -8,6 +8,8 @@ docs_dir: site-docs
 site_dir: site
 theme:
     name: mkdocs
+    hljs_languages:
+        - dockerfile
     custom_dir: docs-theme
 hooks:
   - scripts/docs_markdown.py
@@ -120,6 +122,7 @@ extra_css:
     - stylesheets/footer-nav.css
     - stylesheets/video.css
 extra_javascript:
+    - js/rego-highlight.js
     - js/copy-markdown.js
     - js/footer-nav.js
     - js/lazy-video.js
