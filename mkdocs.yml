@@ -8,6 +8,8 @@ docs_dir: site-docs
 site_dir: site
 theme:
     name: mkdocs
+    hljs_languages:
+        - dockerfile
 plugins:
   - search
   # The vendored mermaid library is loaded via extra_javascript (below), not
