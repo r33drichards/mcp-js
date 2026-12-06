@@ -7,15 +7,22 @@ on:
 permissions: {}
 
 concurrency:
-  group: docs-preview-${{ (github.event.label.name == 'doc preview' || (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'doc preview'))) && github.event.pull_request.number || github.run_id }}
+  group: >-
+    docs-preview-${{ (github.event.label.name == 'doc preview' || github.event.label.name == 'doc-preview' ||
+      (github.event.action == 'synchronize' &&
+        (contains(github.event.pull_request.labels.*.name, 'doc preview') ||
+         contains(github.event.pull_request.labels.*.name, 'doc-preview')))) &&
+      github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   build:
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.label.name == 'doc preview' ||
-        (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'doc preview')))
+      (github.event.label.name == 'doc preview' || github.event.label.name == 'doc-preview' ||
+        (github.event.action == 'synchronize' &&
+          (contains(github.event.pull_request.labels.*.name, 'doc preview') ||
+           contains(github.event.pull_request.labels.*.name, 'doc-preview'))))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
