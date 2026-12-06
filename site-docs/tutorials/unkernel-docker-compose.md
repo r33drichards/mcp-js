@@ -434,6 +434,23 @@ Streamable HTTP endpoint `http://127.0.0.1:8787/mcp`. Ask the model to call
 `image/png`. The client passes that block to the model as an image.
 See [Returning images & artifacts](../how-to/artifacts.md).
 
+### Resume a GUI for another input turn
+
+For turn-by-turn control without a resident VM, combine the checkpoint in
+step 6 with the display in step 7. Start the GUI with `{ detachable: true }`
+instead of `{ pty: false }`, and leave it open when you commit the snapshot.
+Mount the returned filesystem ID in the next exec, restore using the same
+kernel, disks and devices, and reattach with `vm.attach(savedTty)` using the
+entry from the decoded snapshot's `ttys` array. Wait for the input devices
+to be open before sending key or mouse events through `vm.evdev`.
+Take a fresh frame after the input, and save a new checkpoint for the next turn.
+Use one request at a time per guest and use the newest filesystem ID.
+
+The [Compose integration check](https://github.com/r33drichards/mcp-js/blob/main/scripts/check_unkernel_restore_input.py)
+uses Glimmer's input-test mode to check the saved display and require keyboard
+press/release, mouse motion and a click from the same process after restoration.
+This pauses the guest between requests; it does not stream input in real time.
+
 You can stop here with `docker compose down`. The `checkpoints` volume keeps
 the saved filesystem. To try the extension, stay in the same directory and
 terminal so `$api` and `wait_for_run` are available.
