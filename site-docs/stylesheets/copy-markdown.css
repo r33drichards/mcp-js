@@ -1,3 +1,11 @@
+.copy-markdown-toolbar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem 0.5rem;
+  justify-content: flex-end;
+}
+
 .copy-markdown-button {
   --copy-fill: #fff2d5;
   --copy-text: #543714;
