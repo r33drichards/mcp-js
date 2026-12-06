@@ -1,0 +1,91 @@
+.copy-markdown-button {
+  --copy-fill: #382851;
+  --copy-text: #ffffff;
+  --copy-edge: #382851;
+  --copy-hover: #2d1e45;
+  --copy-pressed: #231536;
+  --copy-focus: #173b70;
+  --copy-format-fill: #f0e9fa;
+  --copy-format-text: #382851;
+  --copy-format-hover: #e7daf7;
+
+  background: var(--copy-fill);
+  border: 2px solid var(--copy-edge);
+  border-radius: 4px;
+  padding: 0;
+  color: var(--copy-text);
+  cursor: pointer;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.35;
+  max-inline-size: 100%;
+  min-block-size: 44px;
+  min-inline-size: 44px;
+}
+
+.copy-markdown-button:not([hidden]) {
+  display: inline-flex;
+  align-items: stretch;
+  justify-content: center;
+}
+
+.copy-markdown-button:hover {
+  background: var(--copy-hover);
+}
+
+.copy-markdown-button:active {
+  background: var(--copy-pressed);
+}
+
+.copy-markdown-button:focus-visible {
+  outline: 3px solid var(--copy-focus);
+  outline-offset: 3px;
+}
+
+.copy-markdown-button .copy-markdown-action,
+.copy-markdown-button .copy-markdown-format {
+  display: grid;
+  place-items: center;
+  padding: 0.5rem 0.7rem;
+}
+
+.copy-markdown-button .copy-markdown-format {
+  background: var(--copy-format-fill);
+  border-start-end-radius: 2px;
+  border-end-end-radius: 2px;
+  color: var(--copy-format-text);
+  font-family: var(--bs-font-monospace);
+  overflow-wrap: anywhere;
+}
+
+.copy-markdown-button:hover .copy-markdown-format {
+  background: var(--copy-format-hover);
+}
+
+[data-bs-theme="dark"] .copy-markdown-button {
+  --copy-fill: #e6d5fc;
+  --copy-text: #27173a;
+  --copy-edge: #ad98cf;
+  --copy-hover: #f0e4ff;
+  --copy-pressed: #fbf5ff;
+  --copy-focus: #a6c8ff;
+  --copy-format-fill: #35274a;
+  --copy-format-text: #f0e3fc;
+  --copy-format-hover: #46365f;
+}
+
+@media (forced-colors: active) {
+  .copy-markdown-button {
+    border-color: ButtonText;
+  }
+
+  .copy-markdown-button:focus-visible {
+    outline-color: Highlight;
+  }
+
+  .copy-markdown-button .copy-markdown-format {
+    background: ButtonFace;
+    border-inline-start: 1px solid ButtonText;
+    color: ButtonText;
+  }
+}
