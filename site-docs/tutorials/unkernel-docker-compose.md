@@ -50,6 +50,7 @@ This release candidate includes the prebuilt server and supports both preload
 flags used in step 3. The Node stage bundles the SDK with a checksum-verified
 Alpine disk and a PNG encoder so the guest and screenshot step can run offline.
 
+<!-- tutorial-file: Dockerfile -->
 ```dockerfile
 # syntax=docker/dockerfile:1
 FROM node:24-bookworm-slim AS sdk
@@ -61,22 +62,7 @@ RUN --mount=type=secret,id=proxy_ca \
     npm install --no-save --no-package-lock --no-fund --no-audit \
       unkernel@0.3.0-261202-b033dc7 esbuild@0.28.2 pngjs@7.0.0
 ADD --checksum=sha256:2826402c876e22d1ac0fa07d9324eb66273234aaaf8e81b8b8521db517e3c395 https://github.com/pithings/unkernel/releases/download/v0.3.0-261202-b033dc7/alpine.erofs /build/alpine.erofs
-COPY <<'JS' /build/init.mjs
-import * as unkernel from "unkernel/web";
-import { PNG } from "pngjs/browser.js";
-import image from "./alpine.erofs";
-globalThis.unkernel = unkernel;
-globalThis.alpineDisk = new unkernel.BaseDisk({
-  size: image.length,
-  identity: "sha256:2826402c876e22d1ac0fa07d9324eb66273234aaaf8e81b8b8521db517e3c395",
-  read: (offset, length) => image.subarray(offset, offset + length)
-});
-globalThis.encodePng = ({ width, height, data }) => {
-  const png = new PNG({ width, height });
-  png.data.set(data);
-  return PNG.sync.write(png);
-};
-JS
+COPY init.mjs /build/init.mjs
 RUN ./node_modules/.bin/esbuild init.mjs --bundle --platform=browser \
       --format=iife --minify --loader:.erofs=binary --outfile=init.js \
       '--define:import.meta.url="file:///opt/unkernel/init.js"'
@@ -91,6 +77,26 @@ COPY --from=sdk /usr/local/LICENSE /usr/share/doc/node/LICENSE
 ENV PORT="" MCP_V8_ALLOWED_HOSTS=localhost,127.0.0.1
 HEALTHCHECK --interval=10s --timeout=4s --start-period=5s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:8080/api/version').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+```
+
+Save the SDK initialization script next to the Dockerfile as `init.mjs`.
+
+<!-- tutorial-file: init.mjs -->
+```javascript
+import * as unkernel from "unkernel/web";
+import { PNG } from "pngjs/browser.js";
+import image from "./alpine.erofs";
+globalThis.unkernel = unkernel;
+globalThis.alpineDisk = new unkernel.BaseDisk({
+  size: image.length,
+  identity: "sha256:2826402c876e22d1ac0fa07d9324eb66273234aaaf8e81b8b8521db517e3c395",
+  read: (offset, length) => image.subarray(offset, offset + length)
+});
+globalThis.encodePng = ({ width, height, data }) => {
+  const png = new PNG({ width, height });
+  png.data.set(data);
+  return PNG.sync.write(png);
+};
 ```
 
 Build the image from this folder. The dot selects the current directory.
@@ -120,18 +126,22 @@ Compose service will use.
 
 ## 2. Make the policies and pre-run script
 
-Create `config/policies.json` to load the filesystem rules.
-The paths refer to files inside the container.
+Create the configuration directory. The policy paths in the configuration
+refer to files inside the container.
 
 ```bash
 mkdir -p config
-cat > config/policies.json <<'JSON'
+```
+
+Save this as `config/policies.json`.
+
+<!-- tutorial-file: config/policies.json -->
+```json
 {
   "filesystem": {
     "policies": [{ "url": "file:///etc/linux-vm/filesystem.rego" }]
   }
 }
-JSON
 ```
 
 Save the following policy as `config/filesystem.rego`. The JavaScript you
@@ -139,6 +149,7 @@ send to mcp-js can create `/work` and read or write one binary checkpoint at
 `/work/guest.snap`. The guest has its own Linux filesystem, where it can write
 files such as `/tmp/note`.
 
+<!-- tutorial-file: config/filesystem.rego -->
 ```rego
 package mcp.filesystem
 
@@ -159,27 +170,33 @@ Create the JavaScript that runs **before each request**. `__wasm_linux` is
 the kernel that mcp-js loads in step 3. `alpineDisk` supplies the guest OS.
 This guest runs offline.
 
-```bash
-cat > config/before-call.js <<'JS'
+Save this as `config/before-call.js`.
+
+<!-- tutorial-file: config/before-call.js -->
+```javascript
 globalThis.vmOptions = {
   kernel: __wasm_linux,
   memoryMiB: 96,
   distro: alpineDisk
 };
 globalThis.checkpointFile = "/work/guest.snap";
-JS
+```
+
+Make the configuration readable inside the container.
+
+```bash
 chmod a+rx config
 chmod a+r config/policies.json config/filesystem.rego config/before-call.js
 ```
 
 ## 3. Make the Compose file
 
-Create `compose.yaml` in `linux-vm-demo`. It uses the image you built,
+Save this as `compose.yaml` in `linux-vm-demo`. It uses the image you built,
 mounts your configuration read-only, and keeps mcp-js filesystem data in a
 Docker volume named `checkpoints`.
 
-```bash
-cat > compose.yaml <<'YAML'
+<!-- tutorial-file: compose.yaml -->
+```yaml
 name: linux-vm-demo
 services:
   mcp:
@@ -203,7 +220,6 @@ services:
       - --session-db-path=/data/sessions
 volumes:
   checkpoints:
-YAML
 ```
 
 The init script exposes the official SDK as `unkernel`. Next, mcp-js runs
@@ -227,8 +243,10 @@ this terminal so `$api` stays set.
 
 Write JavaScript that boots a guest and runs `uname -sm` inside it.
 
-```bash
-cat > uname.js <<'JS'
+Save this as `uname.js`.
+
+<!-- tutorial-file: uname.js -->
+```javascript
 const vm = await unkernel.createKernel(vmOptions);
 try {
   const result = await vm.exec("uname", ["-sm"]);
@@ -240,7 +258,6 @@ try {
   vm.stop();
   await vm.exited;
 }
-JS
 ```
 
 Send the file as the HTTP request body. The server returns an execution ID
@@ -277,8 +294,10 @@ Create a request that writes `/tmp/note` **inside Linux** and prints the boot
 ID. In the same request, `vm.snapshot` pauses the guest. Its commit callback
 writes the encoded snapshot to the **mcp-js filesystem**.
 
-```bash
-cat > save.js <<'JS'
+Save this as `save.js`.
+
+<!-- tutorial-file: save.js -->
+```javascript
 const vm = await unkernel.createKernel(vmOptions);
 try {
   const result = await vm.exec("sh", ["-c",
@@ -294,8 +313,11 @@ try {
   vm.stop();
   await vm.exited;
 }
-JS
+```
 
+Send the snapshot request and keep the returned filesystem ID.
+
+```bash
 save_id=$(curl -fsS -H 'Content-Type: application/javascript' \
   --data-binary @save.js "$api/exec?session=linux-vm-demo" | jq -er .execution_id)
 fs_id=$(wait_for_run "$save_id" | jq -er .fs)
@@ -315,8 +337,10 @@ Now send a **separate request**. It mounts the saved filesystem using
 `?fs=$fs_id`, reads and decodes the checkpoint, and passes it to
 `createKernel`. Its only guest command reads the boot ID and the note.
 
-```bash
-cat > restore.js <<'JS'
+Save this as `restore.js`.
+
+<!-- tutorial-file: restore.js -->
+```javascript
 const bytes = await fs.readFile(checkpointFile);
 const vm = await unkernel.createKernel({
   ...vmOptions,
@@ -330,8 +354,11 @@ try {
   vm.stop();
   await vm.exited;
 }
-JS
+```
 
+Send the restore request and read its output.
+
+```bash
 restore_id=$(curl -fsS -H 'Content-Type: application/javascript' \
   --data-binary @restore.js "$api/exec?fs=$fs_id" | jq -er .execution_id)
 wait_for_run "$restore_id" >/dev/null &&
@@ -354,8 +381,10 @@ and wait for it to draw. The SDK reads the framebuffer as RGBA pixels.
 Encode those pixels as a PNG and store it with mcp-js's
 `artifact(key, mime, bytes)` function.
 
-```bash
-cat > screenshot.js <<'JS'
+Save this as `screenshot.js`.
+
+<!-- tutorial-file: screenshot.js -->
+```javascript
 async function waitForFrame(vm) {
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
@@ -384,8 +413,11 @@ try {
   vm.stop();
   await vm.exited;
 }
-JS
+```
 
+Send the screenshot request and download the PNG.
+
+```bash
 gui_id=$(curl -fsS -H 'Content-Type: application/javascript' \
   --data-binary @screenshot.js "$api/exec" | jq -er .execution_id)
 wait_for_run "$gui_id" | jq -e '.artifacts[] | select(.key == "guest-screen")'
@@ -425,6 +457,7 @@ cp config/filesystem.rego config/before-call.js config-network/
 
 Save the following policy as `config-network/websocket.rego`.
 
+<!-- tutorial-file: config-network/websocket.rego -->
 ```rego
 package mcp.websocket
 
@@ -435,18 +468,27 @@ allow if {
 }
 ```
 
-Register the policy and configure the guest to use the relay.
+Register the policy.
 
 ```bash
 jq '.websocket = {policies: [{url: "file:///etc/linux-vm/websocket.rego"}]}' \
   config/policies.json > config-network/policies.json
+```
 
-cat >> config-network/before-call.js <<'JS'
+To configure the guest to use the relay, append these lines to
+`config-network/before-call.js` on a new line.
+
+<!-- tutorial-file: config-network/before-call.js append -->
+```javascript
 vmOptions.net = {
   kind: "net",
   backend: { kind: "wisp", servers: "ws://wisp:5001/" }
 };
-JS
+```
+
+Make the network configuration readable inside the container.
+
+```bash
 chmod a+rx config-network
 chmod a+r config-network/*.js config-network/*.json config-network/*.rego
 ```
@@ -455,8 +497,10 @@ Create a Compose override for networking. Compose pulls the upstream
 `wisp-wt-relay` image for AMD64 or ARM64. The guest uses its Wisp WebSocket
 listener at `ws://wisp:5001/`. Only `mcp` publishes a host port.
 
-```bash
-cat > compose.network.yaml <<'YAML'
+Save this as `compose.network.yaml`.
+
+<!-- tutorial-file: compose.network.yaml -->
+```yaml
 services:
   mcp:
     volumes:
@@ -472,8 +516,11 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-YAML
+```
 
+Select the base Compose file and the network override.
+
+```bash
 network_compose=(docker compose -f compose.yaml -f compose.network.yaml)
 ```
 
@@ -503,9 +550,10 @@ guest connections to `alpine-proxy`. That service tunnels only
 `dl-cdn.alpinelinux.org:443` through your HTTP proxy. Alpine verifies TLS and
 trusts the CA from `PROXY_CA_FILE` when you supply one.
 
-```bash
-if [[ -n ${WISP_HTTP_PROXY:-} ]]; then
-  cat > config-network/alpine-proxy.mjs <<'JS'
+Save this as `config-network/alpine-proxy.mjs`.
+
+<!-- tutorial-file: config-network/alpine-proxy.mjs proxy -->
+```javascript
 import { createServer, request } from "node:http";
 
 const mirror = "dl-cdn.alpinelinux.org:443";
@@ -555,10 +603,12 @@ server.on("connect", (incoming, client, pending) => {
   connect.end();
 });
 server.listen(3128, "0.0.0.0");
-JS
-  chmod a+r config-network/alpine-proxy.mjs
+```
 
-  cat > compose.proxy.yaml <<'YAML'
+Save this as `compose.proxy.yaml`.
+
+<!-- tutorial-file: compose.proxy.yaml proxy -->
+```yaml
 services:
   mcp:
     networks: [default, proxy]
@@ -589,7 +639,13 @@ services:
 networks:
   proxy:
     internal: true
-YAML
+```
+
+Run these commands to enable the proxy override.
+
+```bash
+if [[ -n ${WISP_HTTP_PROXY:-} ]]; then
+  chmod a+r config-network/alpine-proxy.mjs
   network_compose+=(-f compose.proxy.yaml)
 
   printf '%s\n' 'globalThis.apkProxy = "http://alpine-proxy:3128";' >> config-network/before-call.js
@@ -614,8 +670,10 @@ as guest root so Alpine downloads the package and its dependencies from its
 configured HTTPS mirror. In proxy mode the request passes `https_proxy` to
 `apk`. Then take a snapshot in a new session and keep its filesystem ID.
 
-```bash
-cat > install.js <<'JS'
+Save this as `install.js`.
+
+<!-- tutorial-file: install.js -->
+```javascript
 const vm = await unkernel.createKernel(vmOptions);
 try {
   const options = { user: "root" };
@@ -644,8 +702,11 @@ try {
   vm.stop();
   await vm.exited;
 }
-JS
+```
 
+Send the install request and keep its filesystem ID.
+
+```bash
 install_id=$(curl -fsS -H 'Content-Type: application/javascript' \
   --data-binary @install.js "$api/exec?session=linux-vm-packages" | jq -er .execution_id)
 package_fs=$(wait_for_run "$install_id" | jq -er .fs)
@@ -658,8 +719,12 @@ with the same disk and network settings. Run the installed executable again.
 
 ```bash
 "${network_compose[@]}" up -d --force-recreate --wait
+```
 
-cat > restore-package.js <<'JS'
+Save this as `restore-package.js`.
+
+<!-- tutorial-file: restore-package.js -->
+```javascript
 const bytes = await fs.readFile(checkpointFile);
 const vm = await unkernel.createKernel({
   ...vmOptions,
@@ -676,8 +741,11 @@ try {
   vm.stop();
   await vm.exited;
 }
-JS
+```
 
+Send the restore request and read its output.
+
+```bash
 package_run=$(curl -fsS -H 'Content-Type: application/javascript' \
   --data-binary @restore-package.js "$api/exec?fs=$package_fs" | jq -er .execution_id)
 wait_for_run "$package_run" >/dev/null &&
