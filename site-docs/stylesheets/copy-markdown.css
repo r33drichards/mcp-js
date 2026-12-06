@@ -16,7 +16,7 @@
 
   background: var(--copy-fill);
   border: 2px solid var(--copy-edge);
-  border-radius: 4px;
+  border-radius: 999px;
   color: var(--copy-text);
   cursor: pointer;
   font-size: 0.9375rem;
@@ -25,7 +25,7 @@
   max-inline-size: 100%;
   min-block-size: 44px;
   min-inline-size: 44px;
-  padding: 0.5rem 0.875rem;
+  padding: 0.5rem 1.125rem;
 }
 
 .copy-markdown-button:not([hidden]) {
