@@ -7,18 +7,21 @@
 }
 
 .copy-markdown-button {
-  --copy-fill: #242a31;
+  --copy-fill: #303840;
+  --copy-rim: #11171d;
   --copy-text: #ffffff;
   --copy-edge: transparent;
-  --copy-hover: #171c22;
-  --copy-pressed: #0f1318;
+  --copy-hover: #252d35;
+  --copy-pressed: #1b2229;
   --copy-focus: #173b70;
 
   background: var(--copy-fill);
   border: 2px solid var(--copy-edge);
+  border-block-end: 5px solid var(--copy-rim);
   border-radius: 4px;
   color: var(--copy-text);
   cursor: pointer;
+  font-family: var(--bs-font-monospace);
   font-size: 0.9375rem;
   font-weight: 600;
   line-height: 1.35;
@@ -49,6 +52,7 @@
 
 [data-bs-theme="dark"] .copy-markdown-button {
   --copy-fill: #e6edf5;
+  --copy-rim: #aab5c2;
   --copy-text: #19212a;
   --copy-edge: transparent;
   --copy-hover: #f4f7fb;
