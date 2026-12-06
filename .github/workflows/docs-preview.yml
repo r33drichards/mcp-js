@@ -1,0 +1,115 @@
+name: Docs Preview
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [labeled, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: docs-preview-${{ (github.event.label.name == 'doc preview' || (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'doc preview'))) && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.event.label.name == 'doc preview' || (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'doc preview'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      # Only this job runs PR code. The deploy job uses a fresh runner and
+      # receives the generated site as data, with no checkout of the PR.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          persist-credentials: false
+      - name: Verify the PR revision
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
+      - name: Build docs
+        run: |
+          nix build .#packages.x86_64-linux.docs --print-build-logs -L
+          cp -R result/. preview-site/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: docs-preview
+          path: preview-site/
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: docs-preview
+          path: preview/public
+      - name: Install Wasmer
+        run: |
+          archive="$RUNNER_TEMP/wasmer-linux-amd64.tar.gz"
+          install_dir="$RUNNER_TEMP/docs-preview-wasmer"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/wasmerio/wasmer/releases/download/v7.5.0/wasmer-linux-amd64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' '23f99818deaad93859f8bb8292af81f0c39f25aea19eaccfb72fc7c9e8a3fae9' "$archive" |
+            sha256sum --check
+          mkdir -p "$install_dir"
+          tar -xzf "$archive" -C "$install_dir"
+          printf '%s\n' "$install_dir/bin" >> "$GITHUB_PATH"
+      - name: Deploy to Wasmer
+        id: wasmer
+        working-directory: preview
+        env:
+          WASMER_TOKEN: ${{ secrets.WASMER_TOKEN }}
+          WASMER_DIR: ${{ runner.temp }}/docs-preview-wasmer-config
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          test -f public/index.html
+          cat > app.yaml <<EOF
+          kind: wasmer.io/App.v0
+          name: mcp-js-docs-pr-$PR_NUMBER
+          owner: r33drichards
+          package: .
+          EOF
+          cat > wasmer.toml <<'EOF'
+          [dependencies]
+          "wasmer/static-web-server" = "^1"
+
+          [fs]
+          "/public" = "public"
+
+          [[command]]
+          name = "serve"
+          module = "wasmer/static-web-server:webserver"
+          runner = "https://webc.org/runner/wasi"
+          EOF
+          wasmer deploy --non-interactive --publish-package --format json > "$RUNNER_TEMP/docs-preview.json"
+          url=$(jq -er '.url | select(test("^https://[a-z0-9.-]+[.]wasmer[.]app/?$"))' "$RUNNER_TEMP/docs-preview.json")
+          printf 'url=%s\n' "$url" >> "$GITHUB_OUTPUT"
+          printf '[Open the public docs preview](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+      - name: Post the preview link
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PREVIEW_URL: ${{ steps.wasmer.outputs.url }}
+          PREVIEW_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          marker='<!-- wasmer-docs-preview -->'
+          body=$(printf '%s\n[Open the public docs preview](%s) for `%s`.\n' \
+            "$marker" "$PREVIEW_URL" "$PREVIEW_SHA")
+          endpoint="repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments"
+          comment_id=$(gh api --paginate "$endpoint" --jq \
+            '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- wasmer-docs-preview -->"))) | .id' |
+            tail -n 1)
+          if [[ -n "$comment_id" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" -f body="$body" --silent
+          else
+            gh api --method POST "$endpoint" -f body="$body" --silent
+          fi
