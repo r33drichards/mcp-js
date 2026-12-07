@@ -10,6 +10,7 @@ import tempfile
 
 GUIDE = Path(__file__).resolve().parents[1] / "site-docs/tutorials/unkernel-docker-compose.md"
 GUI_CHECK = Path(__file__).with_name("check_unkernel_gui.py").resolve()
+RESTORE_INPUT_CHECK = Path(__file__).with_name("check_unkernel_restore_input.py").resolve()
 NETWORK_CHECK = Path(__file__).with_name("check_unkernel_network.sh").resolve()
 EXTENSION_START = "Starting the optional networking check"
 BOOT_ID = r"([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})"
@@ -45,6 +46,7 @@ def guide_commands(markdown):
                 '{ echo "The base tutorial must run with only the mcp service" >&2; exit 1; }'
             )
             commands.append(f'python3 {shlex.quote(str(GUI_CHECK))} "$api" "$gui_id" guest-screen.png >&2')
+            commands.append(f'python3 {shlex.quote(str(RESTORE_INPUT_CHECK))} "$api" >&2')
             commands.append(f"echo {shlex.quote(EXTENSION_START)}")
         for path, append, proxy, language, body in blocks:
             if path:

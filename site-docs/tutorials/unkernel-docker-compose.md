@@ -214,7 +214,7 @@ services:
       - --init-script=@/opt/unkernel/init.js
       - --pre-run-script=@/etc/linux-vm/before-call.js
       - --policies-json=/etc/linux-vm/policies.json
-      - --heap-memory-max=192
+      - --heap-memory-max=384
       - --heap-store=none
       - --fs-store=dir
       - --session-db-path=/data/sessions
@@ -225,7 +225,8 @@ volumes:
 The init script exposes the official SDK as `unkernel`. Next, mcp-js runs
 your `before-call.js`, then the JavaScript in your request. Each request
 gets a fresh JavaScript heap. The volume holds saved files across requests
-and container replacements.
+and container replacements. The 384 MiB JavaScript heap limit leaves room to
+load a checkpoint and encode its replacement in the same request.
 
 ## 4. Start the server
 
@@ -433,6 +434,157 @@ Streamable HTTP endpoint `http://127.0.0.1:8787/mcp`. Ask the model to call
 `get_artifact` returns an MCP image content block with MIME type
 `image/png`. The client passes that block to the model as an image.
 See [Returning images & artifacts](../how-to/artifacts.md).
+
+## 8. Restore the GUI and send keyboard and mouse input
+
+Start Glimmer in a fresh guest, save it, then send input from a second
+request. This time use a **detachable PTY** so you can reattach to the same
+Glimmer process and read what it reports. Glimmer's test mode draws a test
+pattern and prints the input events it receives.
+
+Save this as `save-gui.js`.
+
+<!-- tutorial-file: save-gui.js -->
+```javascript
+const vm = await unkernel.createKernel({
+  ...vmOptions,
+  display: { width: 640, height: 480 }
+});
+try {
+  const gui = await vm.spawn("glimmer", ["--test", "300", "--no-sound"], {
+    detachable: true
+  });
+  if (!gui.sessionId) throw new Error("Glimmer did not get a detachable PTY");
+
+  const deadline = Date.now() + 10000;
+  while (true) {
+    const frame = vm.frame();
+    const red = (2 * 640 + 2) * 4; // Red swatch in Glimmer's test pattern.
+    if (vm.evdev.keyboardOpen && vm.evdev.mouseOpen &&
+        frame?.data[red] === 255 && frame.data[red + 1] === 0 &&
+        frame.data[red + 2] === 0) break;
+    if (Date.now() >= deadline) throw new Error("Glimmer did not get ready");
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+
+  await fs.mkdir("/work", { recursive: true });
+  // Leave Glimmer open so the checkpoint includes its process and PTY.
+  await vm.snapshot({
+    commit: snapshot => fs.writeFile(checkpointFile, unkernel.encodeSnapshot(snapshot))
+  });
+  console.log("Saved Glimmer PID", gui.pid);
+} finally {
+  vm.stop();
+  await vm.exited;
+}
+```
+
+Send the request in a new session and keep the filesystem ID.
+
+```bash
+gui_save_id=$(curl -fsS -H 'Content-Type: application/javascript' \
+  --data-binary @save-gui.js "$api/exec?session=linux-vm-gui" | jq -er .execution_id)
+gui_fs_id=$(wait_for_run "$gui_save_id" | jq -er .fs)
+curl -fsS "$api/executions/$gui_save_id/output" | jq -r .data
+```
+
+Now restore with the same display settings. Reattach to the saved PTY with
+`replay: false` so you see only new output. Send an **A** key tap, move the
+mouse five units right and three up, then click the left button. These are
+Linux input codes sent to the guest, not to your computer's desktop.
+
+Save this as `gui-input.js`.
+
+<!-- tutorial-file: gui-input.js -->
+```javascript
+const snapshot = unkernel.decodeSnapshot(await fs.readFile(checkpointFile));
+const [savedTty] = snapshot.ttys;
+if (!savedTty) throw new Error("No Glimmer PTY in the checkpoint");
+
+const vm = await unkernel.createKernel({
+  ...vmOptions,
+  display: { width: 640, height: 480 },
+  restore: snapshot
+});
+try {
+  const gui = await vm.attach(savedTty, { replay: false });
+  if (gui.pid !== savedTty.pid) throw new Error("Glimmer PID changed");
+  console.log("Resumed Glimmer PID", gui.pid);
+
+  const input = vm.evdev;
+  const deadline = Date.now() + 10000;
+  while (!input.keyboardOpen || !input.mouseOpen) {
+    if (Date.now() >= deadline) throw new Error("Guest input devices did not open");
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+
+  if (!input.key(30, true) || !input.key(30, false) || // KEY_A
+      !input.move(5, -3) ||
+      !input.button(272, true) || !input.button(272, false)) { // BTN_LEFT
+    throw new Error("Guest rejected an input event");
+  }
+
+  // Read the new PTY output while the guest handles the events.
+  const reader = gui.output.getReader();
+  const decoder = new TextDecoder();
+  let output = "";
+  let readError;
+  void (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        output += decoder.decode(value, { stream: true });
+      }
+    } catch (error) {
+      readError = error;
+    } finally {
+      reader.releaseLock();
+    }
+  })();
+
+  const events = () => output.split("\n").slice(0, -1)
+    .filter(line => /^glimmer: event event\d+ EV_(KEY|REL) /.test(line));
+  const inputDeadline = Date.now() + 10000;
+  while (events().length < 6) {
+    if (readError) throw readError;
+    if (Date.now() >= inputDeadline) throw new Error("Glimmer did not report the input");
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  console.log(output.trim());
+
+  artifact("guest-after-input", "image/png", encodePng(vm.frame()));
+  await vm.snapshot({
+    commit: next => fs.writeFile(checkpointFile, unkernel.encodeSnapshot(next))
+  });
+} finally {
+  vm.stop();
+  await vm.exited;
+}
+```
+
+Send it as a separate request. Save the new filesystem ID and download the
+frame, just as you did in step 7. Keep the session name so the request can
+write the next checkpoint.
+
+```bash
+gui_input_id=$(curl -fsS -H 'Content-Type: application/javascript' \
+  --data-binary @gui-input.js "$api/exec?session=linux-vm-gui&fs=$gui_fs_id" | jq -er .execution_id)
+gui_fs_id=$(wait_for_run "$gui_input_id" | jq -er .fs)
+curl -fsS "$api/executions/$gui_input_id/output" | jq -r .data
+curl -fsS "$api/artifacts/guest-after-input" -o guest-after-input.png
+```
+
+The PID should match the one printed by `save-gui.js`. Look for
+`EV_KEY 30 1` and `EV_KEY 30 0` (A down and up), `EV_REL 0 5` and
+`EV_REL 1 -3` (mouse movement), and `EV_KEY 272 1` and `EV_KEY 272 0`
+(left button down and up). The PNG shows the guest's framebuffer; the event
+log is how you tell that Glimmer received the input.
+
+To send another input turn, edit the input calls and run the last Bash block
+again with the newest `$gui_fs_id`. If you change the number of events, update
+the expected count too. Send one request at a time per guest. The guest is
+paused between requests, so this is turn-by-turn control, not live streaming.
 
 You can stop here with `docker compose down`. The `checkpoints` volume keeps
 the saved filesystem. To try the extension, stay in the same directory and
