@@ -214,7 +214,7 @@ services:
       - --init-script=@/opt/unkernel/init.js
       - --pre-run-script=@/etc/linux-vm/before-call.js
       - --policies-json=/etc/linux-vm/policies.json
-      - --heap-memory-max=192
+      - --heap-memory-max=384
       - --heap-store=none
       - --fs-store=dir
       - --session-db-path=/data/sessions
@@ -225,7 +225,8 @@ volumes:
 The init script exposes the official SDK as `unkernel`. Next, mcp-js runs
 your `before-call.js`, then the JavaScript in your request. Each request
 gets a fresh JavaScript heap. The volume holds saved files across requests
-and container replacements.
+and container replacements. The 384 MiB JavaScript heap limit leaves room to
+load a checkpoint and encode its replacement in the same request.
 
 ## 4. Start the server
 
