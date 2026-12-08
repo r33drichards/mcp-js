@@ -10,6 +10,10 @@ on:
     # Modeled on the path scoping already used by the Scheduler and HTTP
     # functions NixOS workflows. Run manually via workflow_dispatch when in
     # doubt.
+    #
+    # WARNING: when adding a check to the matrix below, add its test file
+    # here too, or it will never run on push. The weekly schedule below is
+    # the backstop: it runs the full matrix regardless of paths.
     paths:
       - 'server/**'
       - 'tests/nixos/cluster.nix'
@@ -24,7 +28,15 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/nixos-integration-test.yml'
+      - '.github/actions/**'
   workflow_dispatch:
+  # Weekly full run regardless of paths, so a long stretch of unrelated
+  # pushes cannot leave these tests unverified.
+  schedule:
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
 
 # A newer push to main supersedes an in-flight run, as in the sibling
 # NixOS workflows.
@@ -35,7 +47,7 @@ concurrency:
 jobs:
   nixos-test:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
 
     strategy:
@@ -70,15 +82,43 @@ jobs:
             sandbox = false
       - uses: ./.github/actions/use-nix-cache
 
-      - name: Enable KVM
+      - name: Enable and verify KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+          mkdir -p artifacts
 
       - name: Run ${{ matrix.name }}
+        shell: bash
         run: |
-          nix build .#checks.x86_64-linux.${{ matrix.check }} \
-            --print-build-logs \
-            --no-link \
-            -L
+          set -euo pipefail
+          nix build '.#checks.x86_64-linux.${{ matrix.check }}' \
+            --print-build-logs --keep-failed --out-link result \
+            2>&1 | tee artifacts/build.log
+
+      - name: Collect VM diagnostics
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          if [ -e result ]; then
+            cp -RL result artifacts/vm-output
+          fi
+          for build_dir in /tmp/nix-*; do
+            [ -d "$build_dir" ] || continue
+            sudo find "$build_dir" -type f \
+              \( -name '*.log' -o -name '*.stderr' -o -name '*.jsonl' -o -name log \) \
+              -exec cp --parents '{}' "$GITHUB_WORKSPACE/artifacts/" \;
+          done
+          sudo chown -R "$(id -u):$(id -g)" artifacts
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.check }}-diagnostics
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
