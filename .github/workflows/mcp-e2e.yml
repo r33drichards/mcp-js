@@ -13,6 +13,7 @@ on:
       - 'nix/**'
       - 'flake.nix'
       - 'flake.lock'
+      - 'shell.nix'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/actions/use-nix-cache/**'
@@ -61,6 +62,7 @@ jobs:
       - name: Build mcp-js
         run: |
           SERVER_BIN=$(nix build .#default --print-build-logs --print-out-paths -L)/bin/server
+          test -x "$SERVER_BIN"
           echo "SERVER_BIN=$SERVER_BIN" >> "$GITHUB_ENV"
           echo "Server binary: $SERVER_BIN"
 
