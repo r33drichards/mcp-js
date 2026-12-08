@@ -25,10 +25,8 @@ on:
       - 'nix/**'
       - 'flake.nix'
       - 'flake.lock'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
       - '.github/workflows/nixos-integration-test.yml'
-      - '.github/actions/**'
+      - '.github/actions/use-nix-cache/**'
   workflow_dispatch:
   # Weekly full run regardless of paths, so a long stretch of unrelated
   # pushes cannot leave these tests unverified.
@@ -38,10 +36,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to main supersedes an in-flight run, as in the sibling
-# NixOS workflows.
+# A newer push to main supersedes an in-flight push run, as in the
+# sibling NixOS workflows. The group is scoped by event so a push can
+# never cancel the weekly scheduled run or a manual dispatch.
 concurrency:
-  group: nixos-integration-${{ github.ref }}
+  group: nixos-integration-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -101,6 +100,7 @@ jobs:
 
       - name: Collect VM diagnostics
         if: always()
+        continue-on-error: true
         shell: bash
         run: |
           mkdir -p artifacts
