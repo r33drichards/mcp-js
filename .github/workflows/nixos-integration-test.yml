@@ -3,6 +3,34 @@ name: NixOS Integration Test
 on:
   push:
     branches: [ main ]
+    # These five VM tests exercise the server package (src = server/), the
+    # NixOS module under nix/, and their own test definitions. Pushes that
+    # touch none of those (docs-only, other workflows, site changes) cannot
+    # change the outcome, so they no longer spend five VM jobs each.
+    # Modeled on the path scoping already used by the Scheduler and HTTP
+    # functions NixOS workflows. Run manually via workflow_dispatch when in
+    # doubt.
+    paths:
+      - 'server/**'
+      - 'tests/nixos/cluster.nix'
+      - 'tests/nixos/load-balancing.nix'
+      - 'tests/nixos/fetch-opa.nix'
+      - 'tests/nixos/fs-opa.nix'
+      - 'tests/nixos/isomorphic-git.nix'
+      - 'tests/nixos/vendor/**'
+      - 'nix/**'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/nixos-integration-test.yml'
+  workflow_dispatch:
+
+# A newer push to main supersedes an in-flight run, as in the sibling
+# NixOS workflows.
+concurrency:
+  group: nixos-integration-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   nixos-test:
