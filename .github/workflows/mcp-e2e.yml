@@ -3,15 +3,46 @@ name: MCP Programmatic Tool Calling E2E
 on:
   push:
     branches: [ main ]
+    # The job exercises the server package, its in-tree tests, and the
+    # workspace/dev-shell definitions. Pushes that touch none of those
+    # cannot change the outcome. The filter is deliberately NOT applied
+    # to pull_request: the run must still be created on PRs so the
+    # required check below reports (as skipped) for branch protection.
+    paths:
+      - 'server/**'
+      - 'nix/**'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/actions/use-nix-cache/**'
+      - '.github/workflows/mcp-e2e.yml'
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+  # Weekly full run regardless of paths, so a long stretch of unrelated
+  # pushes cannot leave these tests unverified.
+  schedule:
+    - cron: '23 6 * * 2'
+
+permissions:
+  contents: read
+
+# A newer run supersedes an in-flight run of the same kind; the group is
+# scoped by event so a push can never cancel the weekly scheduled run or
+# a manual dispatch.
+concurrency:
+  group: mcp-e2e-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   mcp-tool-calling-e2e:
     name: MCP Tool Calling E2E
     # Main branch protection expects this check name on pull requests.
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    # The job still skips on PRs (so the check reports as skipped), and
+    # runs on pushes, the weekly schedule, and manual dispatch.
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
@@ -28,15 +59,16 @@ jobs:
       - uses: DeterminateSystems/flake-checker-action@main
 
       - name: Build mcp-js
-        run: nix build .#default --print-build-logs -L
+        run: |
+          SERVER_BIN=$(nix build .#default --print-build-logs --print-out-paths -L)/bin/server
+          echo "SERVER_BIN=$SERVER_BIN" >> "$GITHUB_ENV"
+          echo "Server binary: $SERVER_BIN"
 
       - name: Run downstream browser OAuth E2E test
         run: nix develop -c cargo test -p server --test mcp_oauth_browser_e2e -- --nocapture
 
       - name: Run MCP programmatic tool calling E2E test
         run: |
-          SERVER_BIN=$(nix build .#default --print-out-paths)/bin/server
-          echo "Server binary: $SERVER_BIN"
 
           # Start the HTTP server with an MCP server connection.
           # The MCP server is another mcp-js instance running in stateless
@@ -219,7 +251,6 @@ jobs:
 
       - name: Run FastAPI and FastMCP E2E test
         run: |
-          SERVER_BIN=$(nix build .#default --print-out-paths)/bin/server
           uv run --no-project \
             --with fastapi==0.140.0 \
             --with fastmcp==2.14.7 \
