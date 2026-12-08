@@ -119,25 +119,30 @@ db.close();
 JSON.stringify(result.rows);
 ```
 
-## Persistence boundaries
+## Persistence limitations
 
-This example opens an in-memory guest SQLite database. Its data lives only for
-that execution. V8 heap snapshots cannot preserve it: `--heap-store dir|s3`
-is incompatible with `--wasm-module` and is rejected at startup.
+This example's database lives only for one execution. **V8 heap snapshots cannot
+persist this SQLite WASM runtime or its in-memory database.** Heap persistence
+uses a V8 `SnapshotCreator` isolate that disables WebAssembly. The server rejects
+`--wasm-module`/`--wasm-config` together with `--heap-store dir` or
+`--heap-store s3`. Keep `--heap-store none` (the default) when using WASM.
 
-Filesystem snapshots (`--fs-store dir|s3`) can be enabled independently, but
-saving guest database contents requires explicit serialization/file support;
-this wrapper does not automatically save them. For the server's own durable
-session and execution metadata, see [SQLite metadata](../how-to/metadata-backends.md).
-That backend is independent of this guest WASM database.
+Filesystem persistence (`--fs-store`) is separate from heap persistence and can
+be used with WASM, but it does not automatically save WASM linear memory or this
+example's database. The bundled SQLite build has no filesystem VFS and opens
+only `:memory:` databases. Durable database contents would require an explicit
+export/import workflow or a storage integration not provided by this example.
+
+See [Filesystem snapshots](../how-to/fs-snapshots.md) for the separate filesystem
+persistence mechanism.
 
 ## Things to keep in mind
 
 - The example uses an in-memory database.
 - SQLite calls here are synchronous.
 - WASM linear memory is separate from the V8 heap limit; large datasets may need
-  a higher per-module cap (`--wasm-module name=...:64m`) and/or a higher
-  `--heap-memory-max` for the execution.
+  a higher per-module initial-memory cap (`--wasm-module name=...:64m`). This
+  cap checks declared initial memory; it is not a runtime growth limit.
 
 For the full source, see `examples/sqlite-wasm/example.js` and
 `examples/sqlite-wasm/build.sh`.

@@ -79,16 +79,21 @@ The default cap is 16 MiB (256 pages). The SQLite example builds with
 cap — 256 pages declared against a 256-page budget, passing the `initial > max`
 check with zero pages to spare.
 
-## WASM and persistence
+## Heap snapshots and persistence
 
-Heap snapshots use V8's SnapshotCreator, which disables WebAssembly. Startup
-rejects `--wasm-module` or `--wasm-config` when `--heap-store` is not `none`.
-Use `--heap-store none` for WASM; modules are loaded into each fresh execution.
+WASM cannot be combined with V8 heap persistence. Heap snapshots require a V8
+`SnapshotCreator` isolate, which disables WebAssembly. The server rejects
+`--wasm-module`/`--wasm-config` with any `--heap-store` other than `none`;
+the embedded engine likewise rejects `wasm_modules` with `heap_store`.
 
-Filesystem snapshots are a separate axis: `--fs-store dir|s3` can be combined
-with WASM. This does not automatically persist a WASM module's linear memory
-or an in-memory guest database. The application must explicitly save and
-reload its data through supported file or serialization APIs.
+With heap persistence disabled, each execution receives freshly compiled
+modules from the module bytes loaded at server startup. Module instances and
+WASM linear memory do not survive between executions through a `heap` key.
+
+[Filesystem persistence](../how-to/fs-snapshots.md) is independent and can be
+used with WASM. It persists explicitly written files, not module instances or
+linear memory. A library needs an explicit storage integration to use it; the
+bundled in-memory SQLite example does not provide one.
 
 ## Discovery: WASM stub tools
 
