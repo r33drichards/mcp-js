@@ -14,6 +14,12 @@ on:
       - 'flake.nix'
       - 'flake.lock'
       - 'shell.nix'
+      # The OAuth step runs cargo at the workspace root, which parses every
+      # member manifest during workspace construction. The server does not
+      # depend on these crates, so only their manifests are inputs.
+      - 'mcp-v8-client/Cargo.toml'
+      - 'mcp-v8-uniffi/Cargo.toml'
+      - 'mcp-v8-uniffi-python/Cargo.toml'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/actions/use-nix-cache/**'
