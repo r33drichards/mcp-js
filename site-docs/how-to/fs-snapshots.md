@@ -363,13 +363,35 @@ Valid `prefer` values are `ours`, `theirs`, or omitted/`none` (report conflicts)
 
 ## Policy gating
 
-When an `fs_snapshot` policy chain is configured, label-moving operations are gated through it. The policy input is:
+When an `fs_snapshot` policy chain is configured, snapshot reads, discovery, merges, and label-moving operations are gated through it. Every input retains the common fields:
 
 ```json
-{ "op": "pull|push|reset|label", "label": "<name or null>", "ca_id": "<hex or null>" }
+{
+  "op": "list|pull|log|push|reset|label|merge",
+  "label": "<submitted label or null>",
+  "ca_id": "<resolved or target CA id, or null>",
+  "session_id": "<MCP session id, when available>",
+  "mcp_headers": { "<x-mcp-name>": "<value>" }
+}
 ```
 
-A denied operation returns an error before any pointer move happens. See [Policies](../concepts/policies.md) for how to configure a policy chain.
+Each merge source first receives a `pull` decision with that source in `ca_id`, followed by one aggregate `merge` decision over all validated operands. Every decision occurs before any tree or file content is read; the aggregate input is:
+
+```json
+{
+  "op": "merge",
+  "label": null,
+  "ca_id": null,
+  "merge": {
+    "ours": "<hex>",
+    "theirs": "<hex>",
+    "base": "<hex or null>",
+    "prefer": "none|ours|theirs"
+  }
+}
+```
+
+`list` evaluates each label and resolved `ca_id`, and `log` evaluates each entry with `reflog.from` and `reflog.to`; denied records are omitted. `pull` policies receive both a submitted label and its resolved `ca_id`, or only `ca_id` for a detached snapshot. Push and reset inputs also include `current_ca_id` plus their operation-specific `expected_ca_id`, `force`, or `allow_unlogged` fields. A denied merge, mount, or pointer move returns an error before snapshot content is read or state changes. See [Policies](../concepts/policies.md) for how to configure a policy chain.
 
 ## See also
 

@@ -313,9 +313,9 @@ pub struct PoliciesConfig {
     pub modules: Option<OperationPolicies>,
     /// Policy chain for filesystem operations.
     pub filesystem: Option<OperationPolicies>,
-    /// Policy chain for fs snapshot pointer moves (pull/push/reset/label). The
-    /// policy input is `{ "op": "pull"|"push"|"reset"|"label", "label": "...",
-    /// "ca_id": "..." }`.
+    /// Policy chain for fs snapshot reads, discovery, merges, and pointer
+    /// moves. Inputs retain `op`, `label`, and `ca_id`, with request context
+    /// and operation-specific resolved ids supplied when available.
     pub fs_snapshot: Option<OperationPolicies>,
     /// Policy chain for MCP tool calls (`mcp.callTool()`).
     pub mcp_tools: Option<OperationPolicies>,

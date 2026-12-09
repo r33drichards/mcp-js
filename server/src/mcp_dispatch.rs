@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::engine::Engine;
+use crate::engine::{Engine, FsSnapshotPolicyContext};
 use crate::engine::artifacts::{
     ArtifactContent, ArtifactMeta, DEFAULT_UPLOAD_TTL_SECS, MAX_ARTIFACT_BYTES,
 };
@@ -49,6 +49,7 @@ pub async fn call_tool(
     name: &str,
     args: &Value,
 ) -> ToolResponse {
+    let fs_context = FsSnapshotPolicyContext::new(session_id, mcp_headers);
     match name {
         "run_js" => run_js(runtime, session_id, mcp_headers, args).await.into(),
         "get_execution" => get_execution(runtime, args).into(),
@@ -66,13 +67,13 @@ pub async fn call_tool(
         "set_heap_tags" => set_heap_tags(runtime, args).await.into(),
         "delete_heap_tags" => delete_heap_tags(runtime, args).await.into(),
         "query_heaps_by_tags" => query_heaps_by_tags(runtime, args).await.into(),
-        "fs_ls" => fs_ls(runtime).await.into(),
-        "fs_pull" => fs_pull(runtime, args).await.into(),
-        "fs_label" => fs_label(runtime, args).await.into(),
-        "fs_log" => fs_log(runtime, args).await.into(),
-        "fs_push" => fs_push(runtime, args).await.into(),
-        "fs_reset" => fs_reset(runtime, args).await.into(),
-        "fs_merge" => fs_merge(runtime, args).await.into(),
+        "fs_ls" => fs_ls(runtime, fs_context).await.into(),
+        "fs_pull" => fs_pull(runtime, fs_context, args).await.into(),
+        "fs_label" => fs_label(runtime, fs_context, args).await.into(),
+        "fs_log" => fs_log(runtime, fs_context, args).await.into(),
+        "fs_push" => fs_push(runtime, fs_context, args).await.into(),
+        "fs_reset" => fs_reset(runtime, fs_context, args).await.into(),
+        "fs_merge" => fs_merge(runtime, fs_context, args).await.into(),
         other => json!({ "error": format!("unknown tool: {other}") }).into(),
     }
 }
@@ -500,28 +501,39 @@ async fn query_heaps_by_tags(runtime: &Engine, args: &Value) -> Value {
     }
 }
 
-async fn fs_ls(runtime: &Engine) -> Value {
-    match runtime.fs_list_labels().await {
+async fn fs_ls(runtime: &Engine, context: FsSnapshotPolicyContext<'_>) -> Value {
+    match runtime.fs_list_labels_with_context(context).await {
         Ok(labels) => json!({ "labels": labels }),
         Err(e) => json!({ "error": e.message() }),
     }
 }
 
-async fn fs_pull(runtime: &Engine, args: &Value) -> Value {
+async fn fs_pull(
+    runtime: &Engine,
+    context: FsSnapshotPolicyContext<'_>,
+    args: &Value,
+) -> Value {
     let label = string_arg(args, "label").unwrap_or_default();
-    match runtime.fs_resolve_label(label.clone()).await {
+    match runtime
+        .fs_resolve_label_with_context(label.clone(), context)
+        .await
+    {
         Ok(Some(ca_id)) => json!({ "label": label, "ca_id": ca_id }),
         Ok(None) => json!({ "error": format!("unknown label: {label}") }),
         Err(e) => json!({ "error": e.message() }),
     }
 }
 
-async fn fs_label(runtime: &Engine, args: &Value) -> Value {
+async fn fs_label(
+    runtime: &Engine,
+    context: FsSnapshotPolicyContext<'_>,
+    args: &Value,
+) -> Value {
     let name = string_arg(args, "name").unwrap_or_default();
     let ca_id = string_arg(args, "ca_id").unwrap_or_default();
     let message = string_arg(args, "message");
     match runtime
-        .fs_set_label(name.clone(), ca_id.clone(), message)
+        .fs_set_label_with_context(name.clone(), ca_id.clone(), message, context)
         .await
     {
         Ok(()) => json!({ "label": name, "ca_id": ca_id }),
@@ -529,16 +541,27 @@ async fn fs_label(runtime: &Engine, args: &Value) -> Value {
     }
 }
 
-async fn fs_log(runtime: &Engine, args: &Value) -> Value {
+async fn fs_log(
+    runtime: &Engine,
+    context: FsSnapshotPolicyContext<'_>,
+    args: &Value,
+) -> Value {
     let label = string_arg(args, "label").unwrap_or_default();
     let limit = args.get("limit").and_then(Value::as_u64);
-    match runtime.fs_label_log(label.clone(), limit).await {
+    match runtime
+        .fs_label_log_with_context(label.clone(), limit, context)
+        .await
+    {
         Ok(entries) => json!({ "label": label, "log": entries }),
         Err(e) => json!({ "error": e.message() }),
     }
 }
 
-async fn fs_push(runtime: &Engine, args: &Value) -> Value {
+async fn fs_push(
+    runtime: &Engine,
+    context: FsSnapshotPolicyContext<'_>,
+    args: &Value,
+) -> Value {
     let ca_id = string_arg(args, "ca_id").unwrap_or_default();
     let detach = args.get("detach").and_then(Value::as_bool).unwrap_or(false);
     if detach {
@@ -551,7 +574,7 @@ async fn fs_push(runtime: &Engine, args: &Value) -> Value {
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
     let message = string_arg(args, "message");
     match runtime
-        .fs_push(label, ca_id, expected, force, message)
+        .fs_push_with_context(label, ca_id, expected, force, message, context)
         .await
     {
         Ok(outcome) => {
@@ -561,7 +584,11 @@ async fn fs_push(runtime: &Engine, args: &Value) -> Value {
     }
 }
 
-async fn fs_reset(runtime: &Engine, args: &Value) -> Value {
+async fn fs_reset(
+    runtime: &Engine,
+    context: FsSnapshotPolicyContext<'_>,
+    args: &Value,
+) -> Value {
     let label = string_arg(args, "label").unwrap_or_default();
     let ca_id = string_arg(args, "ca_id").unwrap_or_default();
     let allow_unlogged = args
@@ -570,7 +597,13 @@ async fn fs_reset(runtime: &Engine, args: &Value) -> Value {
         .unwrap_or(false);
     let message = string_arg(args, "message");
     match runtime
-        .fs_reset(label.clone(), ca_id.clone(), allow_unlogged, message)
+        .fs_reset_with_context(
+            label.clone(),
+            ca_id.clone(),
+            allow_unlogged,
+            message,
+            context,
+        )
         .await
     {
         Ok(()) => json!({ "label": label, "ca_id": ca_id }),
@@ -578,7 +611,11 @@ async fn fs_reset(runtime: &Engine, args: &Value) -> Value {
     }
 }
 
-async fn fs_merge(runtime: &Engine, args: &Value) -> Value {
+async fn fs_merge(
+    runtime: &Engine,
+    context: FsSnapshotPolicyContext<'_>,
+    args: &Value,
+) -> Value {
     let ours = string_arg(args, "ours").unwrap_or_default();
     let theirs = string_arg(args, "theirs").unwrap_or_default();
     let base = string_arg(args, "base");
@@ -587,7 +624,10 @@ async fn fs_merge(runtime: &Engine, args: &Value) -> Value {
             Ok(p) => p,
             Err(e) => return json!({ "error": e }),
         };
-    match runtime.fs_merge(ours, theirs, base, prefer).await {
+    match runtime
+        .fs_merge_with_context(ours, theirs, base, prefer, context)
+        .await
+    {
         Ok(result) => {
             serde_json::to_value(&result).unwrap_or_else(|e| json!({ "error": e.to_string() }))
         }
