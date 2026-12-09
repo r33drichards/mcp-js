@@ -3139,9 +3139,11 @@ impl Engine {
                             .cloned()
                             .map(mcp_client::McpToolProvider::Upstream)
                     })
-                    .map(|provider| mcp_client::McpConfig {
-                        provider,
-                        hooks: self.mcp_tools_hooks.clone(),
+                    .and_then(|provider| {
+                        mcp_client::McpConfig::for_provider(
+                            provider,
+                            self.mcp_tools_hooks.clone(),
+                        )
                     });
                 let fm = fs_mount.clone();
                 let ast = artifact_state.clone();
@@ -3280,9 +3282,11 @@ impl Engine {
                 let mc = self
                     .mcp_client_manager
                     .as_ref()
-                    .map(|m| mcp_client::McpConfig {
-                        provider: mcp_client::McpToolProvider::Upstream((**m).clone()),
-                        hooks: self.mcp_tools_hooks.clone(),
+                    .and_then(|m| {
+                        mcp_client::McpConfig::for_provider(
+                            mcp_client::McpToolProvider::Upstream((**m).clone()),
+                            self.mcp_tools_hooks.clone(),
+                        )
                     });
 
                 let snap_mutex = self.snapshot_mutex.clone();

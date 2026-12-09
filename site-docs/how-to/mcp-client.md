@@ -67,7 +67,9 @@ mcp-v8 --http-port 8080 --mcp-config mcp-servers.json
 
 ## Call an upstream tool from JavaScript
 
-Inside a `run_js` execution the global `mcp` object is always available when servers are configured.
+Inside a `run_js` execution the global `mcp` object is available when servers and an
+`mcp_tools` policy, pre-dispatch hook, or authorizing stack are configured. Connecting
+a server without that authorization configuration does not expose it to guest JavaScript.
 
 ```js
 // List all tools across all servers
@@ -112,7 +114,8 @@ By default, every upstream tool is also listed in mcp-v8's own `list_tools` resp
 mcp-v8 --mcp-server myserver=stdio:mcp-my-server --mcp-stubs false
 ```
 
-With stubs disabled, upstream tools do not appear in `list_tools` at all; they remain callable from JavaScript via `mcp.callTool`.
+With stubs disabled, upstream tools do not appear in `list_tools` at all; authorized
+tools remain callable from JavaScript via `mcp.callTool`.
 
 ## Change the stub prefix
 
@@ -126,9 +129,13 @@ mcp-v8 \
 
 With this setting the stub tool appears as `up__github__create_issue`. The JavaScript `mcp` API is unaffected — always use the original server and tool names there.
 
-## Gate upstream calls with a policy
+## Enable and gate upstream calls with a policy
 
-Add an `mcp_tools` entry to your `--policies-json` config. The Rego entrypoint is `data.mcp.tools.allow` and the policy input is:
+Add an `mcp_tools` entry to your `--policies-json` config to expose connected
+servers to guest JavaScript. The configuration must contain a policy, pre hook,
+or authorizing stack layer that runs before dispatch; empty, post-only, and
+executor-only configurations cannot authorize a call.
+The Rego entrypoint is `data.mcp.tools.allow` and the policy input is:
 
 ```json
 {

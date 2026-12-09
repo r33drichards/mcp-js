@@ -249,8 +249,18 @@ impl RuntimeBootstrap {
             "data.mcp.fs_snapshot.allow",
             CAPS_GATE_ONLY,
         )?;
+        let mcp_tools = policies.mcp_tools;
+        if mcp_tools
+            .as_ref()
+            .is_some_and(|config| !mcp_tools_has_pre_dispatch_authority(config))
+        {
+            return Err(RuntimeError::InvalidConfig {
+                message: "mcp_tools configuration must declare policies, pre hooks, or an authorizing stack layer"
+                    .to_string(),
+            });
+        }
         let mcp_tools_hooks = build_op_hooks(
-            policies.mcp_tools,
+            mcp_tools,
             "mcp_tools",
             "mcp/tools",
             "data.mcp.tools.allow",
@@ -410,6 +420,16 @@ impl RuntimeBootstrap {
     pub(crate) fn build_with_runtime(self, tokio_runtime: tokio::runtime::Runtime) -> Arc<Engine> {
         Engine::from_engine_with_tokio_runtime(self.engine, tokio_runtime, self.cluster_node)
     }
+}
+
+/// Post hooks observe results after an upstream side effect may already have
+/// happened, so they cannot by themselves authorize guest MCP tool calls.
+fn mcp_tools_has_pre_dispatch_authority(config: &OperationPolicies) -> bool {
+    !config.policies.is_empty()
+        || !config.pre.is_empty()
+        || config.stack.iter().any(|entry| {
+            !matches!(entry, crate::engine::hooks::StackEntry::Builtin(name) if name == "@execute")
+        })
 }
 
 /// Build a hook chain (pre hooks → policies-as-final-pre-hook → post hooks,
@@ -1057,5 +1077,40 @@ mod tests {
         let mut fs = config(data_dir.path());
         fs.fs_store = StoreKind::S3;
         assert!(build_storage_engine(fs, None).await.is_err());
+    }
+
+    #[test]
+    fn mcp_tools_requires_pre_dispatch_authority() {
+        assert!(!mcp_tools_has_pre_dispatch_authority(
+            &OperationPolicies::default()
+        ));
+
+        let post_only: OperationPolicies = serde_json::from_str(
+            r#"{"post":[{"url":"https://policy.example/mcp/post"}]}"#,
+        )
+        .unwrap();
+        assert!(!mcp_tools_has_pre_dispatch_authority(&post_only));
+
+        let executor_only: OperationPolicies =
+            serde_json::from_str(r#"{"stack":["@execute"]}"#).unwrap();
+        assert!(!mcp_tools_has_pre_dispatch_authority(&executor_only));
+
+        let pre_hook: OperationPolicies = serde_json::from_str(
+            r#"{"pre":[{"url":"https://policy.example/mcp/pre"}]}"#,
+        )
+        .unwrap();
+        assert!(mcp_tools_has_pre_dispatch_authority(&pre_hook));
+
+        let policy: OperationPolicies = serde_json::from_str(
+            r#"{"policies":[{"url":"https://policy.example/mcp"}]}"#,
+        )
+        .unwrap();
+        assert!(mcp_tools_has_pre_dispatch_authority(&policy));
+
+        let layered: OperationPolicies = serde_json::from_str(
+            r#"{"stack":[{"url":"https://policy.example/mcp/layer"},"@execute"]}"#,
+        )
+        .unwrap();
+        assert!(mcp_tools_has_pre_dispatch_authority(&layered));
     }
 }

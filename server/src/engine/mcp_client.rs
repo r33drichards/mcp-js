@@ -868,10 +868,30 @@ fn is_oauth_unauthorized(error: &rmcp::service::ClientInitializeError) -> bool {
 #[derive(Clone)]
 pub struct McpConfig {
     pub provider: McpToolProvider,
-    /// Optional hook chain for `mcp.callTool()` calls: pre hooks may deny or
+    /// Required hook chain for `mcp.callTool()` calls: pre hooks may deny or
     /// mutate the call (server/tool/arguments), the policy gates the
     /// effective call, post hooks may deny or mutate the tool result.
-    pub hooks: Option<std::sync::Arc<super::hooks::HookChain>>,
+    pub hooks: std::sync::Arc<super::hooks::HookChain>,
+}
+
+impl McpConfig {
+    /// Build guest-visible MCP configuration. Upstream connectivity is not
+    /// authorization, so it requires an operator-supplied hook chain. Host
+    /// tools are already restricted to the request-scoped server/tool allowlist
+    /// supplied by the embedding host and retain that explicit opt-in behavior.
+    pub(super) fn for_provider(
+        provider: McpToolProvider,
+        hooks: Option<std::sync::Arc<super::hooks::HookChain>>,
+    ) -> Option<Self> {
+        let hooks = match (&provider, hooks) {
+            (_, Some(hooks)) => hooks,
+            (McpToolProvider::Host(_), None) => std::sync::Arc::new(
+                super::hooks::HookChain::permissive("request-scoped host tools"),
+            ),
+            (McpToolProvider::Upstream(_), None) => return None,
+        };
+        Some(Self { provider, hooks })
+    }
 }
 
 #[derive(Clone)]
@@ -952,13 +972,11 @@ async fn op_mcp_call_tool(
         let mut server_name = server_name;
         let mut tool_name = tool_name;
         let mut arguments = arguments;
-        let mut eff_input: Option<serde_json::Value> = None;
 
         // Layered-stack mode: the tool call is the innermost layer; layers
         // may rewrite the call, short-circuit with a synthetic result,
         // retry, or transform the result.
-        if let Some(ref hooks) = hooks {
-            if hooks.has_stack() {
+        if hooks.has_stack() {
                 let policy_input = McpToolPolicyInput {
                     operation: "mcp_call_tool",
                     server: server_name.clone(),
@@ -1004,11 +1022,10 @@ async fn op_mcp_call_tool(
                     .await
                     .map_err(|e| JsErrorBox::generic(e))?;
                 return Ok(output.to_string());
-            }
         }
 
-        // Run pre hooks + policy if configured; a hook may rewrite the call.
-        if let Some(ref hooks) = hooks {
+        // Every injected MCP provider has a hook chain; run it before dispatch
+        // and let a hook rewrite the effective call when configured to do so.
             let policy_input = McpToolPolicyInput {
                 operation: "mcp_call_tool",
                 server: server_name.clone(),
@@ -1059,8 +1076,6 @@ async fn op_mcp_call_tool(
                     )));
                 }
             };
-            eff_input = Some(effective);
-        }
 
         let result = provider
             .call_tool(&server_name, &tool_name, arguments)
@@ -1069,18 +1084,16 @@ async fn op_mcp_call_tool(
 
         // Post hooks see {"input": <effective call>, "output": <tool result>}
         // and may mutate or deny the result.
-        if let (Some(hooks), Some(eff_input)) = (hooks.as_ref(), eff_input.as_ref()) {
-            if hooks.has_post() {
-                return match hooks.run_post(eff_input, result).await.map_err(|e| {
-                    JsErrorBox::generic(format!("mcp.callTool: post hook error: {}", e))
-                })? {
-                    super::hooks::PostOutcome::Allow(v) => Ok(v.to_string()),
-                    super::hooks::PostOutcome::Deny(deny) => Err(JsErrorBox::generic(format!(
-                        "mcp.callTool result {}: {}.{}",
-                        deny, server_name, tool_name
-                    ))),
-                };
-            }
+        if hooks.has_post() {
+            return match hooks.run_post(&effective, result).await.map_err(|e| {
+                JsErrorBox::generic(format!("mcp.callTool: post hook error: {}", e))
+            })? {
+                super::hooks::PostOutcome::Allow(v) => Ok(v.to_string()),
+                super::hooks::PostOutcome::Deny(deny) => Err(JsErrorBox::generic(format!(
+                    "mcp.callTool result {}: {}.{}",
+                    deny, server_name, tool_name
+                ))),
+            };
         }
 
         Ok(result.to_string())
@@ -1240,6 +1253,30 @@ mod tests {
 
     fn tool(name: &'static str, desc: &'static str) -> Tool {
         Tool::new(name, desc, schema(json!({"x": {"type": "number"}})))
+    }
+
+    #[test]
+    fn upstream_config_requires_hooks_and_host_tools_remain_explicitly_available() {
+        let upstream = McpToolProvider::Upstream(McpClientManager::from_tools_for_test(
+            HashMap::new(),
+        ));
+        let host = McpToolProvider::Host(
+            super::super::host_tools::HostToolRun::create(
+                "host".into(),
+                vec![super::super::ToolDefinition {
+                    name: "echo".into(),
+                    description: None,
+                    input_schema_json: r#"{"type":"object"}"#.into(),
+                }],
+            )
+            .unwrap(),
+        );
+        let hooks = StdArc::new(super::super::hooks::HookChain::permissive("mcp_tools"));
+
+        assert!(McpConfig::for_provider(upstream.clone(), None).is_none());
+        assert!(McpConfig::for_provider(upstream, Some(hooks.clone())).is_some());
+        assert!(McpConfig::for_provider(host.clone(), None).is_some());
+        assert!(McpConfig::for_provider(host, Some(hooks)).is_some());
     }
 
     #[test]

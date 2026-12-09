@@ -464,6 +464,7 @@ async fn async_main(
         allow_external_modules: cli.allow_external_modules,
         run_js_file_access,
     };
+    let has_mcp_tools_authorization = policy_config.mcp_tools.is_some();
     let runtime_builder = runtime_builder.with_policy_config(policy_config, capability_config)?;
 
     // ── MCP server modules ────────────────────────────────────────────────
@@ -490,9 +491,15 @@ async fn async_main(
         )
         .await?;
     if has_upstream_mcp_servers {
-        tracing::info!(
-            "All MCP servers connected. JS code can use mcp.callTool(), mcp.listTools(), mcp.servers"
-        );
+        if has_mcp_tools_authorization {
+            tracing::info!(
+                "All MCP servers connected. JS access is gated by the mcp_tools authorization chain"
+            );
+        } else {
+            tracing::warn!(
+                "All MCP servers connected but unavailable to JS because no mcp_tools authorization chain is configured"
+            );
+        }
     }
 
     // ── Embedded runtime features ────────────────────────────────────────
