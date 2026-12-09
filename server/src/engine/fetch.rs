@@ -26,7 +26,7 @@ use deno_error::JsErrorBox;
 use serde::Serialize;
 
 use super::fetch_auth::{OAuthClientCredentialsTokenSource, OAuthTokenSourceConfig};
-use super::hooks::{Hook, HookChain, PostOutcome, PreOutcome};
+use super::hooks::{Hook, HookChain, PostOutcome, PreOutcomeWithPostInput};
 use super::opa::PolicyChain;
 
 // ── Configuration ────────────────────────────────────────────────────────
@@ -968,12 +968,18 @@ async fn do_fetch(
         return Ok(output.to_string());
     }
 
-    let effective = match hooks.run_pre_with(input_value, normalize_fetch_input).await? {
-        PreOutcome::Allow(v) => {
-            super::hooks::verify_operation(&v, "fetch", "fetch")?;
-            v
+    let (effective, post_hook_input) = match hooks
+        .run_pre_with_post_input(input_value, normalize_fetch_input)
+        .await?
+    {
+        PreOutcomeWithPostInput::Allow {
+            effective,
+            post_hook_input,
+        } => {
+            super::hooks::verify_operation(&effective, "fetch", "fetch")?;
+            (effective, post_hook_input)
         }
-        PreOutcome::Deny(deny) => {
+        PreOutcomeWithPostInput::Deny(deny) => {
             return Err(format!(
                 "fetch {}: {} {} is not allowed",
                 deny, method, url_str
@@ -984,10 +990,12 @@ async fn do_fetch(
     // Execute the request a pre hook may have rewritten.
     let result = execute_fetch_request(&http_client, effective.clone(), body).await?;
 
-    // Post hooks see {"input": <effective request>, "output": <response>} and
-    // may mutate the response (note: "body" is base64-encoded) or deny it.
+    // Post hooks see the effective request as it stood before native credential
+    // injection, plus the response. The policy and HTTP executor receive the
+    // fully effective request above, but operator credentials must not cross
+    // back into configured hook payloads.
     if hooks.has_post() {
-        return match hooks.run_post(&effective, result).await? {
+        return match hooks.run_post(&post_hook_input, result).await? {
             PostOutcome::Allow(v) => Ok(v.to_string()),
             PostOutcome::Deny(deny) => Err(format!(
                 "fetch response {}: {} {}",
