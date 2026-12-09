@@ -67,8 +67,8 @@ use swc_core::ecma::visit::swc_ecma_ast::Pass;
 use tokio::sync::Semaphore;
 
 use self::artifacts::{
-    Artifact, ArtifactMeta, ArtifactState, ArtifactStore, UploadGrant, UploadGrants,
-    UploadReservation,
+    Artifact, ArtifactMeta, ArtifactState, ArtifactStore, DEFAULT_ARTIFACT_MAX_TOTAL_BYTES,
+    UploadGrant, UploadGrants, UploadReservation,
 };
 use self::console::{ConsoleLogState, HostConsoleBridge, HostConsoleWriter};
 use self::execution::{
@@ -2021,6 +2021,7 @@ pub struct Engine {
     /// Execution registry for async execution tracking and console output.
     execution_registry: Option<Arc<ExecutionRegistry>>,
     artifact_store_override: Option<ArtifactStore>,
+    default_artifact_store: Arc<std::sync::OnceLock<Result<ArtifactStore, String>>>,
     host_console_bridge: Option<Arc<HostConsoleBridge>>,
     /// Module loader configuration controlling external module access and OPA auditing.
     module_loader_config: Arc<module_loader::ModuleLoaderConfig>,
@@ -2255,6 +2256,7 @@ impl Engine {
             fs_config: None,
             execution_registry: None,
             artifact_store_override: None,
+            default_artifact_store: Arc::new(std::sync::OnceLock::new()),
             host_console_bridge: None,
             module_loader_config: Arc::new(module_loader::ModuleLoaderConfig {
                 allow_external: false,
@@ -2312,6 +2314,7 @@ impl Engine {
             fs_config: None,
             execution_registry: None,
             artifact_store_override: None,
+            default_artifact_store: Arc::new(std::sync::OnceLock::new()),
             host_console_bridge: None,
             module_loader_config: Arc::new(module_loader::ModuleLoaderConfig {
                 allow_external: false,
@@ -2421,6 +2424,7 @@ impl Engine {
     /// Set the execution registry for async execution tracking.
     pub fn with_execution_registry(mut self, registry: Arc<ExecutionRegistry>) -> Self {
         self.execution_registry = Some(registry);
+        self.default_artifact_store = Arc::new(std::sync::OnceLock::new());
         self
     }
 
@@ -3256,7 +3260,12 @@ impl Engine {
             .execution_registry
             .as_ref()
             .ok_or_else(|| "Execution registry not configured".to_string())?;
-        Ok(ArtifactStore::new(registry.artifacts_tree()?))
+        self.default_artifact_store
+            .get_or_init(|| {
+                ArtifactStore::new(registry.artifacts_tree()?)
+                    .with_lru(DEFAULT_ARTIFACT_MAX_TOTAL_BYTES, None)
+            })
+            .clone()
     }
 
     /// Fetch an artifact stored via the `artifact(key, mime, bytes)` global.
@@ -3317,6 +3326,23 @@ pub use ffi::*;
 #[cfg(test)]
 mod execution_activity_tests {
     use super::*;
+
+    #[test]
+    fn ordinary_artifact_store_has_default_retention_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ExecutionRegistry::new(dir.path().to_str().unwrap()).unwrap());
+        let engine = Engine::new_stateless(64 * 1024 * 1024, 30, 1)
+            .with_execution_registry(registry);
+
+        assert_eq!(
+            engine
+                .artifact_store()
+                .unwrap()
+                .retention_limit_for_test()
+                .unwrap(),
+            Some(DEFAULT_ARTIFACT_MAX_TOTAL_BYTES)
+        );
+    }
 
     fn deny_all_filesystem_access(
         dir: &std::path::Path,

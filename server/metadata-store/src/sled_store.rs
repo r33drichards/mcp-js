@@ -21,6 +21,13 @@ impl MetadataStore for SledStore {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+    async fn delete(&self, tree: &str, key: &[u8]) -> Result<()> {
+        self.0
+            .open_tree(tree)
+            .and_then(|tree| tree.remove(key))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
     async fn scan(
         &self,
         tree: &str,
