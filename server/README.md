@@ -467,6 +467,7 @@ through `mcp.callTool()` and `mcp.listTools()`. Configure it with
       "scope": ["tools.read", "tools.call"],
       "client_id": "optional-registered-client-id",
       "client_secret": "optional-client-secret",
+      "authorization_server": "https://login.example.com",
       "redirect_port": 48123,
       "token_cache": "/home/alice/.cache/mcp-js/oauth-protected.json"
     }
@@ -474,11 +475,14 @@ through `mcp.callTool()` and `mcp.listTools()`. Configure it with
 ]
 ```
 
-`type` must be `oauth_browser`. Every other `auth` property is optional:
+`type` must be `oauth_browser`. Every other `auth` property is optional unless
+noted otherwise:
 
 - `scope` is an array of requested OAuth scopes.
 - `client_id` and `client_secret` select a pre-registered client. Omitting
   `client_id` uses OAuth dynamic client registration.
+- `authorization_server` pins discovery to an exact issuer. It is required when
+  `client_secret` is set; the discovered token endpoint must share its origin.
 - `redirect_port` requests a specific loopback callback port. Omit it to use an
   available ephemeral port. The redirect URI is always
   `http://localhost:<port>/callback`.
@@ -490,8 +494,11 @@ Protected-resource, authorization, token, and dynamic-registration endpoints
 require HTTPS unless they are loopback endpoints. This permits local OAuth test
 servers while refusing plaintext remote authorization infrastructure.
 
-The server discovers OAuth metadata before connecting. If a matching cache can
-provide an access token, it connects without showing a browser. OAuth
+The server discovers OAuth metadata before connecting. A configured
+`authorization_server` is contacted directly instead of trusting the protected
+resource to select it, and its metadata must name the configured issuer. If a
+matching cache can provide an access token, it connects without showing a
+browser. OAuth
 credentials are resolved on each initial connection or reconnect. Expired
 access tokens are refreshed with the cached refresh token during that
 resolution when possible; browser authorization runs only if no usable cached

@@ -222,6 +222,7 @@ available through the compact `--mcp-server` syntax.
       "scope": ["tools.read", "tools.call"],
       "client_id": "optional-registered-client-id",
       "client_secret": "optional-client-secret",
+      "authorization_server": "https://login.example.com",
       "redirect_port": 48123,
       "token_cache": "/home/alice/.cache/mcp-js/oauth-protected.json"
     }
@@ -229,9 +230,14 @@ available through the compact `--mcp-server` syntax.
 ]
 ```
 
-All fields inside `auth` other than `type` are optional. Without `client_id`,
+All fields inside `auth` other than `type` are optional unless `client_secret`
+is set, in which case `authorization_server` is required. Without `client_id`,
 the server uses OAuth dynamic client registration; otherwise it uses the
 provided registered client. `scope` is an array of requested scopes.
+`authorization_server` pins discovery to the configured issuer. For a pinned
+flow, discovered metadata must contain that exact issuer and its token endpoint
+must use the same origin, so a protected resource cannot redirect the static
+client secret to another authorization server.
 
 Protected-resource, authorization, token, and dynamic-registration endpoints
 require HTTPS unless they are loopback endpoints. This permits local OAuth test

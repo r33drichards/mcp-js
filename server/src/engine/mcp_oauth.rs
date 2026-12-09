@@ -25,6 +25,7 @@ pub(crate) async fn resolve_browser_oauth(
     scope: Option<&[String]>,
     client_id: Option<&str>,
     client_secret: Option<&str>,
+    authorization_server: Option<&str>,
     redirect_port: Option<u16>,
     token_cache: Option<&str>,
 ) -> Result<String, String> {
@@ -34,6 +35,7 @@ pub(crate) async fn resolve_browser_oauth(
         scope,
         client_id,
         client_secret,
+        authorization_server,
         redirect_port,
         token_cache,
         open_browser,
@@ -47,6 +49,7 @@ async fn resolve_browser_oauth_with_opener<F>(
     scope: Option<&[String]>,
     client_id: Option<&str>,
     client_secret: Option<&str>,
+    authorization_server: Option<&str>,
     redirect_port: Option<u16>,
     token_cache: Option<&str>,
     open: F,
@@ -55,14 +58,27 @@ where
     F: FnOnce(&str) -> std::io::Result<()>,
 {
     validate_oauth_endpoint(server_url, "protected resource URL")?;
+    let pinned_authorization_server =
+        parse_authorization_server_pin(authorization_server, client_secret.is_some())
+            .map_err(|_| oauth_failure(server_name, "authorization server configuration"))?;
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| oauth_failure(server_name, "HTTP client setup"))?;
-    let discovered = discover_authorization(server_url, &http_client)
-        .await
-        .map_err(|_| oauth_failure(server_name, "metadata discovery"))?;
+    let discovered = match pinned_authorization_server.as_ref() {
+        Some(expected) => discover_authorization_server(expected, &http_client)
+            .await
+            .map_err(|_| oauth_failure(server_name, "metadata discovery"))?
+            .ok_or_else(|| oauth_failure(server_name, "metadata discovery"))?,
+        None => discover_authorization(server_url, &http_client)
+            .await
+            .map_err(|_| oauth_failure(server_name, "metadata discovery"))?,
+    };
+    if let Some(expected) = pinned_authorization_server.as_ref() {
+        validate_pinned_authorization_metadata(expected, &discovered)
+            .map_err(|_| oauth_failure(server_name, "metadata validation"))?;
+    }
     let cache_path = token_cache
         .map(PathBuf::from)
         .unwrap_or_else(|| default_token_cache_path(server_name));
@@ -889,6 +905,68 @@ fn validate_oauth_endpoint(endpoint: &str, label: &str) -> Result<(), String> {
     validate_oauth_url(&url, label)
 }
 
+fn parse_authorization_server_pin(
+    configured: Option<&str>,
+    has_static_secret: bool,
+) -> Result<Option<url::Url>, String> {
+    if has_static_secret && configured.is_none() {
+        return Err(
+            "OAuth client_secret requires a pinned authorization_server".to_string(),
+        );
+    }
+    let Some(configured) = configured else {
+        return Ok(None);
+    };
+    let url = url::Url::parse(configured)
+        .map_err(|_| "OAuth authorization_server is not a valid URL".to_string())?;
+    validate_oauth_url(&url, "authorization_server")?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "OAuth authorization_server cannot contain credentials, a query, or a fragment"
+                .to_string(),
+        );
+    }
+    Ok(Some(url))
+}
+
+fn validate_pinned_authorization_metadata(
+    expected: &url::Url,
+    discovered: &DiscoveredAuthorization,
+) -> Result<(), String> {
+    if discovered.authorization_server != expected.as_str().trim_end_matches('/') {
+        return Err(
+            "OAuth discovered authorization server does not match the configured pin".to_string(),
+        );
+    }
+
+    let issuer = discovered
+        .metadata
+        .issuer
+        .as_deref()
+        .ok_or_else(|| "OAuth pinned authorization metadata is missing issuer".to_string())?;
+    let issuer = url::Url::parse(issuer)
+        .map_err(|_| "OAuth discovered issuer is invalid".to_string())?;
+    validate_oauth_url(&issuer, "issuer URL")?;
+    if &issuer != expected {
+        return Err("OAuth discovered issuer does not match the configured pin".to_string());
+    }
+
+    let token_endpoint = url::Url::parse(&discovered.metadata.token_endpoint)
+        .map_err(|_| "OAuth token endpoint is invalid".to_string())?;
+    validate_oauth_url(&token_endpoint, "token endpoint")?;
+    if token_endpoint.origin() != expected.origin() {
+        return Err(
+            "OAuth token endpoint origin does not match the configured authorization_server"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_oauth_url(url: &url::Url, label: &str) -> Result<(), String> {
     if url.scheme() == "https" {
         return Ok(());
@@ -1234,7 +1312,7 @@ mod tests {
                             (
                                 "200 OK",
                                 format!(
-                                    r#"{{"authorization_endpoint":"{url}/authorize","token_endpoint":"{url}/token","response_types_supported":["code"],"code_challenge_methods_supported":["S256"]}}"#
+                                    r#"{{"issuer":"{url}","authorization_endpoint":"{url}/authorize","token_endpoint":"{url}/token","response_types_supported":["code"],"code_challenge_methods_supported":["S256"]}}"#
                                 ),
                             )
                         } else if line.starts_with("POST /token")
@@ -1364,6 +1442,83 @@ mod tests {
     }
 
     #[test]
+    fn static_secret_requires_an_authorization_server_pin() {
+        let error = parse_authorization_server_pin(None, true).unwrap_err();
+
+        assert!(error.contains("client_secret"));
+        assert!(error.contains("authorization_server"));
+        assert!(parse_authorization_server_pin(None, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn pinned_metadata_requires_the_configured_issuer() {
+        let expected = url::Url::parse("https://login.example.com/tenant").unwrap();
+        let discovered = DiscoveredAuthorization {
+            authorization_server: expected.as_str().to_string(),
+            metadata: serde_json::from_value(serde_json::json!({
+                "issuer": "https://attacker.example/tenant",
+                "authorization_endpoint": "https://login.example.com/authorize",
+                "token_endpoint": "https://login.example.com/token"
+            }))
+            .unwrap(),
+        };
+
+        let error = validate_pinned_authorization_metadata(&expected, &discovered).unwrap_err();
+        assert!(error.contains("issuer"));
+        assert!(error.contains("configured pin"));
+    }
+
+    #[test]
+    fn pinned_metadata_rejects_a_missing_issuer() {
+        let expected = url::Url::parse("https://login.example.com").unwrap();
+        let discovered = DiscoveredAuthorization {
+            authorization_server: expected.as_str().trim_end_matches('/').to_string(),
+            metadata: serde_json::from_value(serde_json::json!({
+                "authorization_endpoint": "https://login.example.com/authorize",
+                "token_endpoint": "https://login.example.com/token"
+            }))
+            .unwrap(),
+        };
+
+        let error = validate_pinned_authorization_metadata(&expected, &discovered).unwrap_err();
+        assert!(error.contains("missing issuer"));
+    }
+
+    #[test]
+    fn pinned_metadata_rejects_cross_origin_token_endpoint() {
+        let expected = url::Url::parse("https://login.example.com").unwrap();
+        let discovered = DiscoveredAuthorization {
+            authorization_server: expected.as_str().trim_end_matches('/').to_string(),
+            metadata: serde_json::from_value(serde_json::json!({
+                "issuer": "https://login.example.com",
+                "authorization_endpoint": "https://login.example.com/authorize",
+                "token_endpoint": "https://attacker.example/token"
+            }))
+            .unwrap(),
+        };
+
+        let error = validate_pinned_authorization_metadata(&expected, &discovered).unwrap_err();
+        assert!(error.contains("token endpoint origin"));
+        assert!(error.contains("authorization_server"));
+    }
+
+    #[test]
+    fn pinned_metadata_accepts_matching_issuer_and_token_origin() {
+        let expected = url::Url::parse("https://login.example.com/tenant").unwrap();
+        let discovered = DiscoveredAuthorization {
+            authorization_server: expected.as_str().to_string(),
+            metadata: serde_json::from_value(serde_json::json!({
+                "issuer": "https://login.example.com/tenant",
+                "authorization_endpoint": "https://login.example.com/authorize",
+                "token_endpoint": "https://login.example.com:443/oauth/token"
+            }))
+            .unwrap(),
+        };
+
+        validate_pinned_authorization_metadata(&expected, &discovered).unwrap();
+    }
+
+    #[test]
     fn derives_a_safe_cache_path_from_the_server_name() {
         assert_eq!(
             default_token_cache_path_from(Path::new("/cache"), "calendar/prod"),
@@ -1409,6 +1564,7 @@ mod tests {
             Some("client-id"),
             None,
             None,
+            None,
             cache.to_str(),
         )
         .await
@@ -1441,6 +1597,7 @@ mod tests {
             &format!("{}/mcp", server.url),
             None,
             Some("client-id"),
+            None,
             None,
             None,
             cache.to_str(),
@@ -1477,6 +1634,7 @@ mod tests {
             None,
             Some("client-id"),
             Some("client-secret"),
+            Some(&server.url),
             None,
             cache.to_str(),
         )
@@ -1585,7 +1743,7 @@ mod tests {
             credentials("expired-access", Some("refresh-secret"), 1, 0),
         )
         .await;
-        let token = resolve_browser_oauth_with_opener("calendar", &format!("{}/mcp", server.url), None, Some("client-id"), None, None, cache.to_str(), |authorization_url| {
+        let token = resolve_browser_oauth_with_opener("calendar", &format!("{}/mcp", server.url), None, Some("client-id"), None, None, None, cache.to_str(), |authorization_url| {
             let url = url::Url::parse(authorization_url).unwrap();
             let redirect_uri = url.query_pairs().find(|(key, _)| key == "redirect_uri").unwrap().1.into_owned();
             let state = url.query_pairs().find(|(key, _)| key == "state").unwrap().1.into_owned();
