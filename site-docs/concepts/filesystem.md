@@ -1,16 +1,18 @@
 # Filesystem access
 
-An explanation of how `mcp-v8` gates filesystem operations, why the `fs` global only exists when a policy is present, and what the security implications are.
+An explanation of how `mcp-v8` gates host filesystem operations, how snapshot overlays remain isolated, and what the security implications are.
 
 ## The capability model
 
-`mcp-v8` follows an opt-in capability model for host access. Filesystem access is **entirely disabled by default**: if the server starts without a `filesystem` entry in `--policies-json`, the `fs` global is never injected into the V8 isolate and user code cannot interact with the host filesystem at all.
+`mcp-v8` follows an opt-in capability model for filesystem access. Filesystem access is **entirely disabled by default** when neither snapshot storage nor a `filesystem` policy is configured. Snapshot storage does not grant authority by itself: startup rejects `--fs-store dir|s3` unless `--policies-json` contains a validated nonempty `filesystem` policy. An explicitly empty policy or a stack containing only `@execute` is also rejected.
 
-When a `filesystem` policy chain is configured the server calls `inject_fs()` at runtime setup, which installs `globalThis.fs` as a collection of async methods backed by native Rust ops. The JS global is thin — it validates argument types and dispatches to `deno_core` ops; the actual I/O and policy evaluation happen on the Rust side.
+With that policy and `--fs-store`, the `fs` global operates against a content-addressed overlay. Every authorized execution gets a mount: an omitted or empty `fs` handle without a saved session snapshot creates a fresh empty overlay, and missing files return `ENOENT` instead of falling through to the host. `--fs-passthrough` is the explicit exception for read-only lower-layer host access and still requires the same nonempty policy.
+
+When a validated `filesystem` policy chain is configured the server calls `inject_fs()` at runtime setup, which installs `globalThis.fs` as a collection of async methods backed by native Rust ops. The JS global is thin — it validates argument types and dispatches to `deno_core` ops; the actual I/O and policy evaluation happen on the Rust side. Without snapshot storage, the policy preserves ordinary policy-gated host filesystem mode.
 
 ## Per-operation policy evaluation
 
-Every `fs.*` call — not just the first one — is individually evaluated by the policy chain before any I/O is performed. The evaluation input is a JSON object with these fields:
+When a filesystem policy is configured, every `fs.*` call — not just the first one — is individually evaluated by the policy chain before any I/O is performed. The evaluation input is a JSON object with these fields:
 
 | Field | Type | Present for |
 |---|---|---|

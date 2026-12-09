@@ -46,8 +46,8 @@ use serde::Serialize;
 
 use super::fs_mount::SessionMount;
 use super::fs_store::FileWriter;
-use super::hooks::{HookChain, PreOutcome};
-use super::opa::PolicyChain;
+use super::hooks::{HookChain, PreOutcome, StackEntry};
+use super::opa::{OperationPolicies, PolicyChain};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -73,26 +73,73 @@ pub const HOOK_CAPS: super::hooks::HookCaps = super::hooks::HookCaps {
     post: false,
 };
 
+/// A compiled filesystem policy that contains a real authorization layer.
+///
+/// The hook chain stays private so read-through access and the policy that
+/// authorizes it cannot be assembled or replaced independently.
+#[derive(Clone, Debug)]
+pub(crate) struct NonemptyFsPolicy {
+    hooks: Arc<HookChain>,
+}
+
+impl NonemptyFsPolicy {
+    pub(crate) fn from_operation_policies(config: OperationPolicies) -> Result<Self, String> {
+        let has_stack_hook = config
+            .stack
+            .iter()
+            .any(|entry| matches!(entry, StackEntry::Source(_)));
+        if config.policies.is_empty() && config.pre.is_empty() && !has_stack_hook {
+            return Err(
+                "filesystem configuration must declare policies, pre hooks, or a stack hook"
+                    .to_string(),
+            );
+        }
+        let hooks = super::hooks::build_hook_chain(
+            "filesystem",
+            &config,
+            "mcp/filesystem",
+            "data.mcp.filesystem.allow",
+            HOOK_CAPS,
+        )?;
+        Ok(Self {
+            hooks: Arc::new(hooks),
+        })
+    }
+}
+
+/// The filesystem's runtime access mode. Read-through carries the validated
+/// policy that authorized it, so a permissive or independently replaced hook
+/// chain cannot be combined with host reads from an overlay miss.
+#[derive(Clone, Debug)]
+enum FsAccess {
+    NoPassthrough(Arc<HookChain>),
+    ReadThrough(NonemptyFsPolicy),
+}
+
 /// Configuration for the fs module. Stored in deno_core's `OpState`.
 #[derive(Clone, Debug)]
 pub struct FsConfig {
-    pub hooks: Arc<HookChain>,
+    access: FsAccess,
     pub mcp_headers: Option<serde_json::Value>,
-    /// When a per-session overlay mount is attached, controls what happens on an
-    /// overlay miss: `false` (default) = overlay-only (the overlay is the whole
-    /// fs view; a miss is ENOENT). `true` = overlayfs-style — fall through to the
-    /// real filesystem as a read-only lower layer (still policy-gated), so
-    /// bundled paths like `/opt/languages` resolve while `/work` stays per-session.
-    pub passthrough: bool,
 }
 
 impl FsConfig {
     /// Create from a full [`HookChain`] (used with `--policies-json`).
     pub fn new_with_hooks(hooks: Arc<HookChain>) -> Self {
         Self {
-            hooks,
+            access: FsAccess::NoPassthrough(hooks),
             mcp_headers: None,
-            passthrough: false,
+        }
+    }
+
+    pub(crate) fn new_with_policy(policy: NonemptyFsPolicy) -> Self {
+        Self::new_with_hooks(policy.hooks)
+    }
+
+    pub(crate) fn new_read_through(policy: NonemptyFsPolicy) -> Self {
+        Self {
+            access: FsAccess::ReadThrough(policy),
+            mcp_headers: None,
         }
     }
 
@@ -106,9 +153,15 @@ impl FsConfig {
         self
     }
 
-    pub fn with_passthrough(mut self, passthrough: bool) -> Self {
-        self.passthrough = passthrough;
-        self
+    fn hooks(&self) -> &HookChain {
+        match &self.access {
+            FsAccess::NoPassthrough(hooks) => hooks,
+            FsAccess::ReadThrough(policy) => &policy.hooks,
+        }
+    }
+
+    fn read_through(&self) -> bool {
+        matches!(&self.access, FsAccess::ReadThrough(_))
     }
 }
 
@@ -471,7 +524,7 @@ impl FsService {
         encoding: Option<&str>,
     ) -> Result<FsEffective, FsError> {
         check_policy(
-            &self.config.hooks,
+            self.config.hooks(),
             op,
             path,
             destination,
@@ -513,7 +566,7 @@ impl FsService {
             // real filesystem as a read-only lower layer (already policy-gated above)
             // so bundled paths like /opt/languages resolve while /work stays the
             // per-session overlay.
-            if !self.config.passthrough {
+            if !self.config.read_through() {
                 return Err(FsError::not_found("readFile", &path));
             }
             let content = std::fs::read(&path).map_err(|e| FsError::io("readFile", &path, &e))?;
@@ -558,7 +611,7 @@ impl FsService {
                     .map_err(|e| FsError::overlay("readFile", &path, e))?;
             let content = match content {
                 Some(content) => content,
-                None if self.config.passthrough => {
+                None if self.config.read_through() => {
                     std::fs::read(&path).map_err(|e| FsError::io("readFile", &path, &e))?
                 }
                 None => return Err(FsError::not_found("readFile", &path)),
@@ -1246,7 +1299,7 @@ async fn op_fs_write_stream_open(
     // Mount branch runs inline (current-thread isolate runtime; deno_unsync needs it).
     if let Some(m) = mount {
         let path = check_policy(
-            &config.hooks,
+            config.hooks(),
             "writeFile",
             &path,
             None,
@@ -1271,7 +1324,7 @@ async fn op_fs_write_stream_open(
 
     tokio::spawn(async move {
         let path = check_policy(
-            &config.hooks,
+            config.hooks(),
             "writeFile",
             &path,
             None,

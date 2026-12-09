@@ -150,10 +150,11 @@ nested records (`ExecutionLimits`, `FilesystemAccess`, `BlobStore`) derive a
 UniFFI builder: each generated language gets a `<Record>Builder` object with
 chainable setters and a `build()` that fails with
 `RuntimeError::MissingRequiredField { record_type, field }` for the first
-unset required field. Limits are required; hook-gated filesystem access, heap
-persistence, and filesystem snapshots are independent optional axes, with
-directory or S3 blob stores under an optional `data_dir`. `create_stateless`
-and `create_with_filesystem` are conveniences over `create`.
+unset required field. Limits are required; hook-gated filesystem access and
+heap persistence are optional, while filesystem snapshot storage requires a
+validated nonempty filesystem policy. Blob stores use directory or S3 backends
+under an optional `data_dir`. `create_stateless` and `create_with_filesystem`
+are conveniences over `create`.
 
 ### Host filesystem access from native callers
 

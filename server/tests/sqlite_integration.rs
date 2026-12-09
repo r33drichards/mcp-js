@@ -61,6 +61,18 @@ impl Server {
             port
         };
         let database = dir.join("metadata.sqlite");
+        let filesystem_policy = dir.join("filesystem.rego");
+        std::fs::write(
+            &filesystem_policy,
+            "package mcp.filesystem\ndefault allow = true\n",
+        )
+        .unwrap();
+        let policies = json!({
+            "filesystem": {
+                "policies": [{"url": format!("file://{}", filesystem_policy.display())}]
+            }
+        })
+        .to_string();
         let mut command = command();
         command
             .args([
@@ -78,7 +90,9 @@ impl Server {
             .arg("--heap-dir")
             .arg(dir.join("heaps"))
             .arg("--fs-dir")
-            .arg(dir.join("blobs"));
+            .arg(dir.join("blobs"))
+            .arg("--policies-json")
+            .arg(policies);
         match selection {
             "sled" => {}
             "flag" => {

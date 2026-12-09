@@ -62,10 +62,12 @@ This is the default. To retain filesystem state while leaving heaps disabled:
 
 ```bash
 mcp-v8 --http-port 8080 --heap-store none --fs-store dir \
-  --session-db-path /var/lib/mcp-v8/sessions
+  --session-db-path /var/lib/mcp-v8/sessions \
+  --policies-json /etc/mcp-v8/policies.json
 ```
 
-WASM requires heap persistence to be off and can still use filesystem snapshots.
+The policy file must contain a validated nonempty `filesystem` entry; see
+[Filesystem access](filesystem.md). WASM requires heap persistence to be off and can still use filesystem snapshots.
 With both snapshot axes off, the stateless MCP surface returns output inline;
 execution metadata and artifact/console payload storage still exist.
 

@@ -208,13 +208,32 @@ impl RuntimeBootstrap {
             "data.mcp.modules.allow",
             CAPS_GATE_ONLY,
         )?;
-        let fs_hooks = build_op_hooks(
-            policies.filesystem,
-            "filesystem",
-            "mcp/filesystem",
-            "data.mcp.filesystem.allow",
-            CAPS_MUTATE,
-        )?;
+        let fs_policy = policies
+            .filesystem
+            .map(|config| -> Result<_, String> {
+                let summary = (
+                    config.policies.len(),
+                    config.pre.len(),
+                    config.post.len(),
+                    config.stack.len(),
+                    config.mode,
+                );
+                let policy =
+                    crate::engine::fs::NonemptyFsPolicy::from_operation_policies(config)?;
+                tracing::info!(
+                    "filesystem hook chain: {} policy(ies), {} pre hook(s), {} post hook(s), {} stack layer(s), mode={:?}",
+                    summary.0,
+                    summary.1,
+                    summary.2,
+                    summary.3,
+                    summary.4
+                );
+                Ok(policy)
+            })
+            .transpose()
+            .map_err(|message| RuntimeError::InvalidConfig {
+                message: format!("failed to build filesystem hook chain: {message}"),
+            })?;
         let fs_snapshot_hooks = build_op_hooks(
             policies.fs_snapshot,
             "fs_snapshot",
@@ -266,20 +285,23 @@ impl RuntimeBootstrap {
                     .with_header_rules(header_rules),
             );
         }
-        if let Some(chain) = fs_hooks {
-            self.engine = self.engine.with_fs_config(
-                crate::engine::fs::FsConfig::new_with_hooks(chain)
-                    .with_passthrough(capabilities.filesystem_passthrough),
-            );
-        } else if self.engine.fs_enabled() {
-            // A mount needs the fs surface present, so when snapshots are
-            // enabled but no fs policy was supplied, default to permissive.
-            self.engine = self.engine.with_fs_config(
-                crate::engine::fs::FsConfig::new_with_hooks(Arc::new(
-                    crate::engine::hooks::HookChain::permissive("filesystem"),
-                ))
-                .with_passthrough(capabilities.filesystem_passthrough),
-            );
+        let fs_config = match (capabilities.filesystem_passthrough, fs_policy) {
+            (true, Some(policy)) => Some(crate::engine::fs::FsConfig::new_read_through(policy)),
+            (true, None) => {
+                return Err(RuntimeError::InvalidConfig {
+                    message: "--fs-passthrough requires a non-empty filesystem policy with policies, pre hooks, or a stack hook".to_string(),
+                });
+            }
+            (false, Some(policy)) => Some(crate::engine::fs::FsConfig::new_with_policy(policy)),
+            (false, None) if self.engine.fs_enabled() => {
+                return Err(RuntimeError::InvalidConfig {
+                    message: "filesystem snapshot storage requires a non-empty filesystem policy with policies, pre hooks, or a stack hook".to_string(),
+                });
+            }
+            (false, None) => None,
+        };
+        if let Some(config) = fs_config {
+            self.engine = self.engine.with_fs_config(config);
         }
         if let Some(chain) = fs_snapshot_hooks {
             self.engine = self.engine.with_fs_snapshot_hooks(chain);
@@ -853,10 +875,168 @@ mod tests {
         config.heap_store = StoreKind::Dir;
         config.heap_dir = Some(data_dir.path().join("heaps").to_string_lossy().into_owned());
         config.fs_store = StoreKind::Dir;
-        let library = build_storage_engine(config, None).await.unwrap().build();
+        let library = build_storage_engine(config, None)
+            .await
+            .unwrap()
+            .with_policy_config(
+                PolicyBootstrapConfig {
+                    filesystem: Some(deny_all_filesystem_policy(data_dir.path())),
+                    ..PolicyBootstrapConfig::default()
+                },
+                CapabilityBootstrapConfig::default(),
+            )
+            .unwrap()
+            .build();
         assert!(library.heap_enabled());
         assert!(library.fs_enabled());
+        assert!(library.host_filesystem_enabled());
         assert!(library.session_capable());
+    }
+
+    async fn configure_filesystem(
+        data_dir: &std::path::Path,
+        fs_store: StoreKind,
+        filesystem: Option<OperationPolicies>,
+        passthrough: bool,
+    ) -> Result<RuntimeBootstrap, RuntimeError> {
+        let mut storage = config(data_dir);
+        storage.fs_store = fs_store;
+        if fs_store == StoreKind::Dir {
+            storage.fs_dir = Some(data_dir.join("fs-blobs").to_string_lossy().into_owned());
+        }
+        build_storage_engine(storage, None)
+            .await
+            .unwrap()
+            .with_policy_config(
+                PolicyBootstrapConfig {
+                    filesystem,
+                    ..PolicyBootstrapConfig::default()
+                },
+                CapabilityBootstrapConfig {
+                    filesystem_passthrough: passthrough,
+                    ..CapabilityBootstrapConfig::default()
+                },
+            )
+    }
+
+    fn deny_all_filesystem_policy(data_dir: &std::path::Path) -> OperationPolicies {
+        let policy = data_dir.join("filesystem.rego");
+        std::fs::write(
+            &policy,
+            "package mcp.filesystem\ndefault allow = false\n",
+        )
+        .unwrap();
+        serde_json::from_value(serde_json::json!({
+            "policies": [{"url": format!("file://{}", policy.display())}]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn filesystem_off_starts_without_policy_for_stateless_and_heap_only_engines() {
+        for heap_store in [StoreKind::None, StoreKind::Dir] {
+            let data_dir = tempfile::tempdir().unwrap();
+            let mut storage = config(data_dir.path());
+            storage.heap_store = heap_store;
+            if heap_store == StoreKind::Dir {
+                storage.heap_dir = Some(data_dir.path().join("heaps").to_string_lossy().into_owned());
+            }
+            let library = build_storage_engine(storage, None)
+                .await
+                .unwrap()
+                .with_policy_config(
+                    PolicyBootstrapConfig::default(),
+                    CapabilityBootstrapConfig::default(),
+                )
+                .unwrap()
+                .build();
+
+            assert_eq!(library.heap_enabled(), heap_store == StoreKind::Dir);
+            assert!(!library.fs_enabled());
+            assert!(!library.host_filesystem_enabled());
+        }
+    }
+
+    #[tokio::test]
+    async fn filesystem_snapshots_require_real_authority_without_passthrough() {
+        let empty = || OperationPolicies::default();
+        let executor_only =
+            || serde_json::from_value(serde_json::json!({"stack": ["@execute"]})).unwrap();
+
+        for (name, policy) in [
+            ("missing", None),
+            ("empty", Some(empty())),
+            ("executor-only", Some(executor_only())),
+        ] {
+            let data_dir = tempfile::tempdir().unwrap();
+            let result =
+                configure_filesystem(data_dir.path(), StoreKind::Dir, policy, false).await;
+            let error = match result {
+                Ok(_) => panic!("{name} filesystem authority must be rejected for snapshots"),
+                Err(error) => error,
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires a non-empty filesystem policy")
+                    || error.to_string().contains("must declare policies"),
+                "{name}: {error}"
+            );
+        }
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let library = configure_filesystem(
+            data_dir.path(),
+            StoreKind::Dir,
+            Some(deny_all_filesystem_policy(data_dir.path())),
+            false,
+        )
+        .await
+        .unwrap()
+        .build();
+        assert!(library.fs_enabled());
+        assert!(library.host_filesystem_enabled());
+    }
+
+    #[tokio::test]
+    async fn filesystem_passthrough_requires_real_authority_with_or_without_snapshots() {
+        let empty = || OperationPolicies::default();
+        let executor_only =
+            || serde_json::from_value(serde_json::json!({"stack": ["@execute"]})).unwrap();
+        for store in [StoreKind::None, StoreKind::Dir] {
+            for (name, policy) in [
+                ("missing", None),
+                ("empty", Some(empty())),
+                ("executor-only", Some(executor_only())),
+            ] {
+                let data_dir = tempfile::tempdir().unwrap();
+                let result = configure_filesystem(data_dir.path(), store, policy, true).await;
+                let error = match result {
+                    Ok(_) => panic!("{name} filesystem authority must be rejected for {store}"),
+                    Err(error) => error,
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("requires a non-empty filesystem policy")
+                        || error.to_string().contains("must declare policies"),
+                    "{name} for {store}: {error}"
+                );
+            }
+
+            let data_dir = tempfile::tempdir().unwrap();
+            let library = configure_filesystem(
+                data_dir.path(),
+                store,
+                Some(deny_all_filesystem_policy(data_dir.path())),
+                true,
+            )
+            .await
+            .unwrap()
+            .build();
+            assert!(library.host_filesystem_enabled());
+            assert_eq!(library.fs_enabled(), store == StoreKind::Dir);
+        }
     }
 
     #[tokio::test]

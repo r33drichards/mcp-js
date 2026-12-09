@@ -7,10 +7,10 @@
 //! of `Engine::create`; the older `create_stateless` and
 //! `create_with_filesystem` constructors are conveniences over it.
 //!
-//! The axes are independent, as they are for the server: execution limits,
-//! hook-gated filesystem access, heap persistence, and filesystem snapshots
-//! can each be present or absent. WASM modules are engine-level and cannot be
-//! combined with heap persistence, which is enforced at `create`.
+//! Execution limits, heap persistence, and filesystem storage are configured
+//! independently, but snapshot storage requires validated hook-gated filesystem
+//! access. WASM modules are engine-level and cannot be combined with heap
+//! persistence, which is enforced at `create`.
 
 use super::ffi::RuntimeError;
 use uniffi_builder_derive::UniffiBuilder;
@@ -61,7 +61,9 @@ pub struct FilesystemAccess {
     /// declare some authority: an empty configuration is rejected.
     pub policies_json: String,
     /// With an overlay mounted, let a miss fall through to the host filesystem
-    /// as a read-only lower layer. Default false.
+    /// as a read-only lower layer. Default false. When true, engine creation
+    /// requires `policies_json` to contain policies, pre hooks, or a real stack
+    /// hook; an empty or executor-only configuration is rejected.
     pub passthrough: Option<bool>,
 }
 
@@ -105,7 +107,8 @@ pub struct EngineConfig {
     /// by content hash and resumed with the `heap` argument.
     pub heap_store: Option<BlobStore>,
     /// Filesystem snapshots: a content-addressed overlay resumed with the
-    /// `fs` argument, with movable labels.
+    /// `fs` argument, with movable labels. Requires a validated nonempty
+    /// `filesystem` configuration, even when passthrough is disabled.
     pub fs_snapshot_store: Option<BlobStore>,
     /// Label database for filesystem snapshots (defaults to a path under the
     /// data directory).

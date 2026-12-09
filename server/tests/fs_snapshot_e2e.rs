@@ -168,11 +168,16 @@ async fn fs_handle_and_heap_handle_are_independent() {
 }
 
 #[tokio::test]
-async fn run_without_fs_handle_has_no_fs_ca_id() {
+async fn missing_and_empty_fs_handles_return_snapshot_ids() {
     ensure_v8();
     let h = build_harness();
-    let fs = run(&h.engine, r#"(async () => { 1 + 1; })()"#, None).await;
-    assert!(fs.is_none(), "no mount → no fs CA id");
+    for fs in [None, Some("")] {
+        let snapshot = run(&h.engine, r#"(async () => { 1 + 1; })()"#, fs).await;
+        assert!(
+            snapshot.is_some(),
+            "missing or empty fs handle must yield an isolated snapshot"
+        );
+    }
 }
 
 #[tokio::test]

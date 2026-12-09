@@ -136,6 +136,16 @@ async fn wait_settles_execution_and_filesystem_before_reply() {
 #[tokio::test]
 async fn explicit_wait_stays_inline_for_task_capable_http_clients() {
     let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("filesystem.rego");
+    std::fs::write(
+        &policy,
+        "package mcp.filesystem\ndefault allow = false\n",
+    )
+    .unwrap();
+    let policies = json!({
+        "filesystem": {"policies": [{"url": format!("file://{}", policy.display())}]}
+    })
+    .to_string();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -149,6 +159,8 @@ async fn explicit_wait_stays_inline_for_task_capable_http_clients() {
             "wire-proof",
             "--session-db-path",
             dir.path().to_str().unwrap(),
+            "--policies-json",
+            &policies,
         ])
         .kill_on_drop(true)
         .stdout(std::process::Stdio::null())

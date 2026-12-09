@@ -10,7 +10,9 @@ Heap and filesystem snapshots are separate selectors, both defaulting to `none`.
 Use `--heap-store dir|s3` and `--fs-store dir|s3` explicitly. The old
 `--stateless` and `--directory-path` flags are removed. Replace them with
 `--heap-store none` and `--heap-store dir --heap-dir PATH`, respectively.
-`--s3-bucket` alone does not enable either snapshot axis.
+`--s3-bucket` alone does not enable either snapshot axis. Filesystem snapshot
+startup now also requires a validated nonempty `filesystem` policy, even when
+`--fs-passthrough` is off.
 
 WASM modules require `--heap-store none`. Filesystem persistence can remain on;
 it does not automatically preserve a guest WASM database's linear memory.
