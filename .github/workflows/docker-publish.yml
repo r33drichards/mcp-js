@@ -200,11 +200,20 @@ jobs:
 
       - name: Install mcp-publisher
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MCP_PUBLISHER_VERSION: v1.8.23
         run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/mcp-publisher.tar.gz"
           curl --fail --silent --show-error --location --retry 3 \
-            "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" \
-            -o "$RUNNER_TEMP/mcp-publisher.tar.gz"
-          tar xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" \
+            -o "$archive"
+          gh attestation verify "$archive" \
+            --repo modelcontextprotocol/registry \
+            --source-ref "refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --predicate-type https://slsa.dev/provenance/v1
+          tar xzf "$archive" -C "$RUNNER_TEMP" mcp-publisher
 
       - name: Authenticate to MCP Registry
         run: '"$RUNNER_TEMP/mcp-publisher" login github-oidc'
