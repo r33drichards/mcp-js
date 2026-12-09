@@ -8,7 +8,12 @@ on:
       - '.github/actions/use-nix-cache/**'
       - '**/*.nix'
       - 'flake.lock'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'server/**'
+      - 'mcp-v8-client/**'
+      - 'mcp-v8-uniffi/**'
+      - 'mcp-v8-uniffi-python/**'
       - 'scheduler-*/**'
       - 'clients/typescript/**'
   workflow_dispatch:
