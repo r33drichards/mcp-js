@@ -50,7 +50,7 @@ Each hook source is:
 
 | Field | Meaning |
 |---|---|
-| `url` | `file://*.js` → JavaScript hook; other `file://` → Rego (regorus) file or directory; `http(s)://` → OPA-style REST endpoint |
+| `url` | `file://*.js` → JavaScript hook; `file://*.cedar` → Cedar policy set; other `file://` → Rego (regorus) file or directory; `http(s)://` → OPA-style REST endpoint |
 | `rule` | Rego: the eval rule (default derives from the operation's policy rule, `.allow` → `.pre`/`.post`). JS: the global function name (default `pre`/`post`) |
 | `policy_path` | Remote: the REST data path (default: the operation's policy path + `/pre` or `/post`, e.g. `mcp/fetch/pre`; note `mcp_tools` → `mcp/tools/pre`) |
 | `timeout_ms` | JS: per-call bound, default 5000; expiry terminates the script and fails the operation closed |
@@ -58,7 +58,7 @@ Each hook source is:
 
 ## The hook contract
 
-A hook evaluates to one of three shapes, in any backend:
+Rego, JavaScript, and remote hooks can return these results:
 
 | Result | Meaning |
 |---|---|
@@ -70,7 +70,7 @@ Abstention is what makes partial hooks compose: a hook only speaks when its cond
 
 Pre hooks receive the same input document the operation's policies see (for fetch: `{url, method, headers, url_parsed}`; for filesystem: `{operation, path, destination, …}`). Post hooks receive `{"input": <effective input>, "output": <operation output>}` — Rego reads `input.input`/`input.output`; JS gets them as two arguments.
 
-The same hook, in the two local backends:
+The same rewrite in Rego and JavaScript:
 
 ```rego
 package mcp.fetch
@@ -88,6 +88,25 @@ function pre(input) {
     }
 }
 ```
+
+## Cedar hooks
+
+Use a local `.cedar` file as a pre hook, post hook, or gate in a stack. Cedar uses its standard authorization semantics. A matching `permit` is required, any matching `forbid` takes precedence, and evaluation errors fail the operation. Cedar hooks only make allow/deny decisions. The hook source takes just the `url` field.
+
+The shipped `policies/fetch_hooks.cedar` requires HTTPS before fetch runs and withholds responses carrying an `x-internal-trace` header. To upgrade HTTP requests before enforcing HTTPS, place the Rego or JavaScript rewrite first in the pre-hook chain.
+
+```json
+{
+  "fetch": {
+    "pre":  [{"url": "file:///etc/policies/fetch_hooks.cedar"}],
+    "post": [{"url": "file:///etc/policies/fetch_hooks.cedar"}]
+  }
+}
+```
+
+The request principal is `HookPrincipal::"sandbox"`. The action is `Action::"pre"` for a pre hook or stack gate and `Action::"post"` for a post hook. The resource is a `HookResource` with the operation name as its ID. Read the current input from `context.input` and the current result from `context.output` in a post hook.
+
+JSON objects become Cedar records, arrays become unordered sets, and `null` becomes `Json::"null"`. Strings and booleans keep their types. Numeric context values must be signed 64-bit integers.
 
 ## JavaScript hooks
 
@@ -186,7 +205,7 @@ async function handle(input, next) {
 }
 ```
 
-A rejected `next` (an inner deny, a failed request) is an ordinary exception the layer may catch — that is what makes fallback expressible. Throwing out of `handle` fails the operation; returning nothing is an error, not an abstain (a layer that wants to pass through returns `next(input)`'s result). Rego and remote sources may also appear in a stack: they join as gate/rewrite layers with pre-hook semantics (abstain/deny/rewrite wrapping the descent).
+A rejected `next` (an inner deny, a failed request) is an ordinary exception the layer may catch — that is what makes fallback expressible. Throwing out of `handle` fails the operation; returning nothing is an error, not an abstain (a layer that wants to pass through returns `next(input)`'s result). Cedar sources can appear in a stack as pre-hook gates. Rego and remote sources may also appear in a stack: they join as gate/rewrite layers with pre-hook semantics (abstain/deny/rewrite wrapping the descent).
 
 ### Guarantees
 
@@ -243,10 +262,11 @@ The flat `pre`/`post` chain remains fully supported; a stack is opt-in per opera
 
 ## Worked examples
 
-The repository ships three tested example hook files:
+The repository ships four tested example hook files:
 
 - `policies/fetch_hooks.rego` — https upgrade, query-string credential refusal, response-header scrubbing, in Rego
 - `policies/fetch_hooks.js` — the same hooks in JavaScript
+- `policies/fetch_hooks.cedar` — HTTPS enforcement and refusal of responses with an internal trace header
 - `policies/audit_fs_hooks.js` — capability-bearing write-audit logging
 
 and an end-to-end test suite (`server/tests/hooks_e2e.rs`) that drives real guest `fetch()`/`fs.*` calls through mutating, denying, and auditing chains.
