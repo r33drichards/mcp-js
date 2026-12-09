@@ -21,6 +21,7 @@ use futures::FutureExt;
 use serde::Serialize;
 
 use super::hooks::{HookChain, PreOutcome};
+use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, read_response_limited};
 
 /// Per-request timeout for module fetches. Limits how long a single HTTP
 /// request (DNS + connect + transfer) can take. Prevents hanging on
@@ -217,6 +218,7 @@ struct ModuleUrlParsed {
 pub struct NetworkModuleLoader {
     client: reqwest::Client,
     config: ModuleLoaderConfig,
+    native_io_budget: NativeIoBudget,
 }
 
 fn package_specifier_parts(specifier: &str) -> Option<(String, String)> {
@@ -799,6 +801,10 @@ impl NetworkModuleLoader {
     }
 
     pub fn new() -> Self {
+        Self::new_with_budget(NativeIoBudget::default())
+    }
+
+    pub(crate) fn new_with_budget(native_io_budget: NativeIoBudget) -> Self {
         Self {
             client: Self::build_client(),
             config: ModuleLoaderConfig {
@@ -808,13 +814,22 @@ impl NetworkModuleLoader {
                 virtual_commonjs_modules: None,
                 virtual_files: None,
             },
+            native_io_budget,
         }
     }
 
     pub fn with_config(config: ModuleLoaderConfig) -> Self {
+        Self::with_config_and_budget(config, NativeIoBudget::default())
+    }
+
+    pub(crate) fn with_config_and_budget(
+        config: ModuleLoaderConfig,
+        native_io_budget: NativeIoBudget,
+    ) -> Self {
         Self {
             client: Self::build_client(),
             config,
+            native_io_budget,
         }
     }
 }
@@ -1206,6 +1221,7 @@ impl ModuleLoader for NetworkModuleLoader {
         let client = self.client.clone();
         let specifier = module_specifier.clone();
         let hooks = self.config.hooks.clone();
+        let native_io_budget = self.native_io_budget.clone();
         let specifier_url_str = specifier.to_string();
 
         let fut = async move {
@@ -1302,6 +1318,10 @@ impl ModuleLoader for NetworkModuleLoader {
                 }
             }
 
+            let _native_io_permit = native_io_budget
+                .reserve_operation("module loader")
+                .await
+                .map_err(JsErrorBox::generic)?;
             let resp = client.get(specifier.as_str()).send().await.map_err(|e| {
                 JsErrorBox::generic(format!("Failed to fetch module '{}': {}", specifier, e))
             })?;
@@ -1315,9 +1335,15 @@ impl ModuleLoader for NetworkModuleLoader {
             }
 
             let final_url = resp.url().clone();
-            let text = resp.text().await.map_err(|e| {
-                JsErrorBox::generic(format!("Failed to read module '{}': {}", specifier, e))
-            })?;
+            let body = read_response_limited(resp, MAX_NETWORK_BODY_BYTES, "network module body")
+                .await
+                .map_err(|e| {
+                    JsErrorBox::generic(format!("Failed to read module '{}': {}", specifier, e))
+                })?;
+            let text = match String::from_utf8(body) {
+                Ok(text) => text,
+                Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            };
 
             // Strip TypeScript types for .ts/.tsx URLs.
             let url_path = final_url.path();
