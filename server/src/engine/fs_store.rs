@@ -591,7 +591,7 @@ impl FsStore {
         }
         let id = *blake3::hash(&bytes).as_bytes();
         self.blobs
-            .put(&tree_key(&id), &bytes)
+            .put_immutable(&tree_key(&id), &bytes)
             .await
             .map_err(|e| anyhow::anyhow!("put tree node: {e}"))?;
         self.nodes.lock().unwrap().put(
@@ -892,7 +892,7 @@ impl FileWriter {
         let stored = maybe_compress(bytes);
         self.store
             .blobs
-            .put(&chunk_key(hash), &stored)
+            .put_immutable(&chunk_key(hash), &stored)
             .await
             .map_err(|e| anyhow::anyhow!("put chunk: {e}"))?;
         self.hashes.push(*hash);

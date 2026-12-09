@@ -226,6 +226,16 @@ pub fn unwrap_snapshot(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(payload.to_vec())
 }
 
+fn unwrap_snapshot_for_id(data: &[u8], requested_id: &str) -> Result<Vec<u8>, String> {
+    let payload = unwrap_snapshot(data)?;
+    let expected = parse_ca_hex(requested_id)
+        .ok_or_else(|| "Invalid snapshot: malformed content ID".to_string())?;
+    if sha256_hash(&payload) != expected {
+        return Err("Invalid snapshot: content ID mismatch".to_string());
+    }
+    Ok(payload)
+}
+
 // ── Bounded ArrayBuffer allocator ────────────────────────────────────────
 //
 // Typed arrays (Uint8Array, etc.) allocate backing stores through V8's
@@ -2975,12 +2985,13 @@ impl Engine {
             // and restores this execution's explicit heap handle itself.
             None
         } else if let Some(storage) = &self.heap_storage {
-            let snapshot = match &heap {
-                Some(h) if !h.is_empty() => storage.get(h).await.ok(),
-                _ => None,
-            };
-            match snapshot {
-                Some(data) if !data.is_empty() => Some(unwrap_snapshot(&data)?),
+            match &heap {
+                Some(h) if !h.is_empty() => match storage.get(h).await.ok() {
+                    Some(data) if !data.is_empty() => {
+                        Some(unwrap_snapshot_for_id(&data, h)?)
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         } else {
@@ -3563,7 +3574,10 @@ impl Engine {
 
                 match v8_result {
                     Ok((output, startup_data, content_hash)) => {
-                        if let Err(e) = storage.put(&content_hash, &startup_data).await {
+                        if let Err(e) = storage
+                            .put_immutable(&content_hash, &startup_data)
+                            .await
+                        {
                             registry.fail(&id, format!("Error saving heap: {}", e));
                             return;
                         }
@@ -3690,6 +3704,31 @@ impl Engine {
 }
 
 pub use ffi::*;
+
+#[cfg(test)]
+mod snapshot_content_id_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_payload_must_match_requested_content_id() {
+        let payload = vec![0x5a; MIN_SNAPSHOT_PAYLOAD + 1];
+        let wrapped = wrap_snapshot(&payload);
+
+        assert_eq!(
+            unwrap_snapshot_for_id(&wrapped.data, &wrapped.content_hash).unwrap(),
+            payload
+        );
+
+        let mut wrong_id = wrapped.content_hash.into_bytes();
+        wrong_id[0] = if wrong_id[0] == b'0' { b'1' } else { b'0' };
+        let error = unwrap_snapshot_for_id(
+            &wrapped.data,
+            std::str::from_utf8(&wrong_id).unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.contains("content ID mismatch"));
+    }
+}
 
 #[cfg(test)]
 mod execution_activity_tests {
