@@ -69,7 +69,8 @@ pub struct Cli {
     /// HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or
     /// `agent-session` header) verified against this JWKS, else it is rejected
     /// with 401. Leaving it unset keeps the server open (no auth). The openapi
-    /// spec route and CORS preflight (OPTIONS) are exempt.
+    /// spec route is exempt; valid CORS preflights receive a non-routing
+    /// response before authentication.
     #[arg(long, env = "JWKS_URL", help_heading = "Core")]
     pub jwks_url: Option<String>,
 

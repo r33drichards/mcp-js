@@ -206,6 +206,12 @@ impl SessionVerifier {
 
 // ── HTTP bearer-token enforcement ────────────────────────────────────────
 
+#[derive(Clone)]
+struct BearerAuthState {
+    verifier: Arc<SessionVerifier>,
+    allowed_origins: Arc<[String]>,
+}
+
 /// Extract the session JWT from an incoming request. `Authorization: Bearer
 /// <jwt>` takes precedence; otherwise the raw `agent-session` header is used
 /// (matching the MCP header-capture precedence).
@@ -227,20 +233,96 @@ pub fn extract_session_token(headers: &axum::http::HeaderMap) -> Option<String> 
         .map(str::to_string)
 }
 
-/// Axum middleware that rejects any request lacking a JWKS-verified bearer
-/// token with `401 Unauthorized`. Installed only when a [`SessionVerifier`]
-/// exists (i.e. `--jwks-url` / `JWKS_URL` is configured), so servers with no
-/// JWKS configured are unaffected. CORS preflight (`OPTIONS`) is exempt so the
-/// browser handshake is not blocked before the real (authenticated) request.
-pub async fn enforce_bearer_auth(
-    axum::extract::State(verifier): axum::extract::State<Arc<SessionVerifier>>,
+fn valid_cors_origin(origin: &str) -> bool {
+    if origin == "null" {
+        return true;
+    }
+    url::Url::parse(origin).is_ok_and(|origin| {
+        origin.host_str().is_some()
+            && origin.username().is_empty()
+            && origin.password().is_none()
+            && matches!(origin.path(), "" | "/")
+            && origin.query().is_none()
+            && origin.fragment().is_none()
+    })
+}
+
+/// Build a terminal response only for a well-formed CORS preflight. Returning
+/// the response here, rather than forwarding the request, keeps unauthenticated
+/// `OPTIONS` requests out of application handlers that use it as a real method.
+fn cors_preflight_response(
+    request: &axum::extract::Request,
+    allowed_origins: &[String],
+) -> Option<axum::response::Response> {
+    use axum::http::{HeaderName, Method, StatusCode, header};
+    use axum::response::IntoResponse;
+
+    if request.method() != Method::OPTIONS {
+        return None;
+    }
+    let origin = request.headers().get(header::ORIGIN)?;
+    let origin_text = origin.to_str().ok()?;
+    if !valid_cors_origin(origin_text) {
+        return None;
+    }
+    let requested_method = request
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_METHOD)?;
+    requested_method.to_str().ok()?.parse::<Method>().ok()?;
+    let requested_headers = request
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_HEADERS);
+    if requested_headers.is_some_and(|value| {
+        value.to_str().map_or(true, |value| {
+            value.split(',').any(|name| {
+                let name = name.trim();
+                name.is_empty() || HeaderName::from_bytes(name.as_bytes()).is_err()
+            })
+        })
+    }) {
+        return None;
+    }
+
+    if !allowed_origins.is_empty()
+        && !allowed_origins
+            .iter()
+            .any(|allowed| allowed == origin_text)
+    {
+        return Some(StatusCode::FORBIDDEN.into_response());
+    }
+
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        requested_method.clone(),
+    );
+    if let Some(requested_headers) = requested_headers {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            requested_headers.clone(),
+        );
+    }
+    headers.insert(
+        header::VARY,
+        axum::http::HeaderValue::from_static(
+            "origin, access-control-request-method, access-control-request-headers",
+        ),
+    );
+    Some(response)
+}
+
+async fn enforce_bearer_auth_inner(
+    verifier: &SessionVerifier,
+    allowed_origins: &[String],
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    if request.method() == axum::http::Method::OPTIONS {
-        return next.run(request).await;
+    if let Some(response) = cors_preflight_response(&request, allowed_origins) {
+        return response;
     }
 
     let authorized = match extract_session_token(request.headers()) {
@@ -268,17 +350,51 @@ pub async fn enforce_bearer_auth(
     }
 }
 
-/// Wrap `router` with [`enforce_bearer_auth`] when a verifier is present;
-/// otherwise return it unchanged. This is how `--jwks-url` turns from
-/// audit-logging into hard enforcement on the HTTP transports.
+/// Axum middleware that rejects any request lacking a JWKS-verified bearer
+/// token with `401 Unauthorized`. Installed only when a [`SessionVerifier`]
+/// exists (i.e. `--jwks-url` / `JWKS_URL` is configured), so servers with no
+/// JWKS configured are unaffected. A valid CORS preflight receives a terminal
+/// response here; every request forwarded to an application handler, including
+/// an application-level `OPTIONS`, must authenticate.
+pub async fn enforce_bearer_auth(
+    axum::extract::State(verifier): axum::extract::State<Arc<SessionVerifier>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    enforce_bearer_auth_inner(&verifier, &[], request, next).await
+}
+
+async fn enforce_bearer_auth_with_origins(
+    axum::extract::State(state): axum::extract::State<BearerAuthState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    enforce_bearer_auth_inner(&state.verifier, &state.allowed_origins, request, next).await
+}
+
+/// Wrap `router` with [`enforce_bearer_auth`] when a verifier is present.
 pub fn apply_auth_enforcement(
     router: axum::Router,
     verifier: &Option<Arc<SessionVerifier>>,
 ) -> axum::Router {
+    apply_auth_enforcement_with_origins(router, verifier, &[])
+}
+
+/// Apply bearer authentication and terminate valid preflights according to the
+/// transport's configured Origin allowlist. This is how `--jwks-url` turns from
+/// audit logging into hard enforcement without routing preflight requests.
+pub fn apply_auth_enforcement_with_origins(
+    router: axum::Router,
+    verifier: &Option<Arc<SessionVerifier>>,
+    allowed_origins: &[String],
+) -> axum::Router {
     match verifier {
         Some(verifier) => router.layer(axum::middleware::from_fn_with_state(
-            verifier.clone(),
-            enforce_bearer_auth,
+            BearerAuthState {
+                verifier: verifier.clone(),
+                allowed_origins: Arc::from(allowed_origins.to_vec()),
+            },
+            enforce_bearer_auth_with_origins,
         )),
         None => router,
     }
@@ -288,8 +404,9 @@ pub fn apply_auth_enforcement(
 mod tests {
     use super::{
         JWKS_REFRESH_INTERVAL, JwksKeyLoader, JwksKeyStore, JwksKeys,
-        extract_session_token,
+        cors_preflight_response, extract_session_token,
     };
+    use axum::http::{Method, Request, StatusCode, header};
     use futures::poll;
     use jsonwebtoken::DecodingKey;
     use std::collections::VecDeque;
@@ -388,6 +505,85 @@ mod tests {
         assert_eq!(extract_session_token(&header_map(&[("authorization", "Bearer ")])), None);
         // A non-bearer Authorization scheme is ignored (no agent-session fallback present).
         assert_eq!(extract_session_token(&header_map(&[("authorization", "Basic xyz")])), None);
+    }
+
+    fn request(method: Method, headers: &[(&str, &str)]) -> Request<axum::body::Body> {
+        let mut request = Request::builder().method(method).uri("/functions/v1/example");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.body(axum::body::Body::empty()).unwrap()
+    }
+
+    #[test]
+    fn valid_preflight_is_answered_without_routing() {
+        let request = request(
+            Method::OPTIONS,
+            &[
+                ("origin", "https://client.example"),
+                ("access-control-request-method", "POST"),
+                ("access-control-request-headers", "authorization, content-type"),
+            ],
+        );
+        let response = cors_preflight_response(
+            &request,
+            &["https://client.example".to_string()],
+        )
+        .expect("valid preflight must be handled before routing");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://client.example"
+        );
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
+            "POST"
+        );
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+            "authorization, content-type"
+        );
+    }
+
+    #[test]
+    fn disallowed_preflight_origin_is_rejected_without_routing() {
+        let request = request(
+            Method::OPTIONS,
+            &[
+                ("origin", "https://attacker.example"),
+                ("access-control-request-method", "POST"),
+            ],
+        );
+        let response = cors_preflight_response(
+            &request,
+            &["https://client.example".to_string()],
+        )
+        .expect("a disallowed preflight must be rejected before routing");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn application_and_malformed_options_continue_to_authentication() {
+        for request in [
+            request(Method::OPTIONS, &[]),
+            request(Method::OPTIONS, &[("origin", "https://client.example")]),
+            request(
+                Method::OPTIONS,
+                &[
+                    ("origin", "not an origin"),
+                    ("access-control-request-method", "POST"),
+                ],
+            ),
+            request(
+                Method::OPTIONS,
+                &[
+                    ("origin", "https://client.example"),
+                    ("access-control-request-method", "not a method"),
+                ],
+            ),
+        ] {
+            assert!(cors_preflight_response(&request, &[]).is_none());
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
