@@ -104,6 +104,36 @@ pub const DEFAULT_WASM_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// `FatalProcessOutOfMemory` → `abort()` or spurious OOM errors before
 /// user code runs.
 pub const MIN_HEAP_MEMORY_MB: usize = 16;
+const MAX_EXECUTION_TIMEOUT_SECS: u64 = 300;
+const BYTES_PER_MEGABYTE: usize = 1024 * 1024;
+
+fn normalize_execution_limits(
+    heap_memory_max_bytes: usize,
+    execution_timeout_secs: u64,
+    requested_heap_memory_max_mb: Option<usize>,
+    requested_execution_timeout_secs: Option<u64>,
+) -> Result<(usize, u64), String> {
+    let heap_ceiling_bytes =
+        heap_memory_max_bytes.max(MIN_HEAP_MEMORY_MB * BYTES_PER_MEGABYTE);
+    let max_bytes = match requested_heap_memory_max_mb {
+        Some(mb) => mb
+            .max(MIN_HEAP_MEMORY_MB)
+            .checked_mul(BYTES_PER_MEGABYTE)
+            .ok_or_else(|| "heap_memory_max_mb is too large for this platform".to_string())?
+            .min(heap_ceiling_bytes),
+        None => heap_ceiling_bytes,
+    };
+    let timeout = match requested_execution_timeout_secs {
+        Some(secs) if !(1..=MAX_EXECUTION_TIMEOUT_SECS).contains(&secs) => {
+            return Err(format!(
+                "execution_timeout_secs must be between 1 and {MAX_EXECUTION_TIMEOUT_SECS}"
+            ));
+        }
+        Some(secs) => secs.min(execution_timeout_secs),
+        None => execution_timeout_secs,
+    };
+    Ok((max_bytes, timeout))
+}
 
 // ── V8 initialization ───────────────────────────────────────────────────
 
@@ -250,18 +280,8 @@ fn unwrap_snapshot_for_id(data: &[u8], requested_id: &str) -> Result<Vec<u8>, St
     Ok(payload)
 }
 
-fn snapshot_read_limit(
-    configured_max_bytes: usize,
-    requested_max_mb: Option<usize>,
-) -> Result<usize, String> {
-    let payload_limit = match requested_max_mb {
-        Some(mb) => mb
-            .max(MIN_HEAP_MEMORY_MB)
-            .checked_mul(1024 * 1024)
-            .ok_or_else(|| "heap_memory_max_mb is too large for this platform".to_string())?,
-        None => configured_max_bytes.max(MIN_HEAP_MEMORY_MB * 1024 * 1024),
-    };
-    payload_limit
+fn snapshot_read_limit(heap_memory_max_bytes: usize) -> Result<usize, String> {
+    heap_memory_max_bytes
         .checked_add(SNAPSHOT_HEADER_LEN)
         .ok_or_else(|| "heap snapshot read limit is too large for this platform".to_string())
 }
@@ -2928,6 +2948,12 @@ impl Engine {
         mcp_headers: Option<serde_json::Value>,
         host_tools: Option<Arc<host_tools::HostToolRun>>,
     ) -> Result<ExecutionId, String> {
+        let (heap_memory_max_bytes, execution_timeout_secs) = normalize_execution_limits(
+            self.heap_memory_max_bytes,
+            self.execution_timeout_secs,
+            heap_memory_max_mb,
+            execution_timeout_secs,
+        )?;
         let registry = self
             .execution_registry
             .as_ref()
@@ -3021,8 +3047,7 @@ impl Engine {
                     // backend operation. In particular, absolute and parent
                     // paths never reach a filesystem-backed store.
                     parse_heap_snapshot_key(h)?;
-                    let max_bytes =
-                        snapshot_read_limit(self.heap_memory_max_bytes, heap_memory_max_mb)?;
+                    let max_bytes = snapshot_read_limit(heap_memory_max_bytes)?;
                     match storage.get_bounded(h, max_bytes).await.ok() {
                         Some(data) if !data.is_empty() => {
                             Some(unwrap_snapshot_for_id(&data, h)?)
@@ -3053,7 +3078,7 @@ impl Engine {
                     heap,
                     fs,
                     session,
-                    heap_memory_max_mb,
+                    heap_memory_max_bytes,
                     execution_timeout_secs,
                     tags,
                     raw_snapshot,
@@ -3117,8 +3142,8 @@ impl Engine {
         heap: Option<String>,
         fs: Option<String>,
         session: Option<String>,
-        heap_memory_max_mb: Option<usize>,
-        execution_timeout_secs: Option<u64>,
+        heap_memory_max_bytes: usize,
+        execution_timeout_secs: u64,
         tags: Option<HashMap<String, String>>,
         raw_snapshot: Option<Vec<u8>>,
         console_tree: mcp_metadata_store::RuntimeTree,
@@ -3131,13 +3156,8 @@ impl Engine {
             None => return,
         };
 
-        let max_bytes = heap_memory_max_mb
-            .map(|mb| mb.max(MIN_HEAP_MEMORY_MB) * 1024 * 1024)
-            .unwrap_or(
-                self.heap_memory_max_bytes
-                    .max(MIN_HEAP_MEMORY_MB * 1024 * 1024),
-            );
-        let timeout = execution_timeout_secs.unwrap_or(self.execution_timeout_secs);
+        let max_bytes = heap_memory_max_bytes;
+        let timeout = execution_timeout_secs;
         let timeout_dur = Duration::from_secs(timeout);
 
         // Bound concurrent V8 executions to avoid OS thread exhaustion.
@@ -3789,10 +3809,101 @@ mod snapshot_content_id_tests {
     #[test]
     fn snapshot_read_limit_includes_the_envelope_and_rejects_overflow() {
         assert_eq!(
-            snapshot_read_limit(64 * 1024 * 1024, None).unwrap(),
+            snapshot_read_limit(64 * 1024 * 1024).unwrap(),
             64 * 1024 * 1024 + SNAPSHOT_HEADER_LEN
         );
-        assert!(snapshot_read_limit(64 * 1024 * 1024, Some(usize::MAX)).is_err());
+        assert!(snapshot_read_limit(usize::MAX).is_err());
+    }
+}
+
+#[cfg(test)]
+mod execution_limit_tests {
+    use super::*;
+
+    const HEAP_CEILING_BYTES: usize = 64 * BYTES_PER_MEGABYTE;
+    const TIMEOUT_CEILING_SECS: u64 = 30;
+
+    #[test]
+    fn oversized_requests_are_bounded_by_operator_ceilings() {
+        assert_eq!(
+            normalize_execution_limits(
+                HEAP_CEILING_BYTES,
+                TIMEOUT_CEILING_SECS,
+                Some(128),
+                Some(MAX_EXECUTION_TIMEOUT_SECS),
+            ),
+            Ok((HEAP_CEILING_BYTES, TIMEOUT_CEILING_SECS))
+        );
+    }
+
+    #[test]
+    fn lower_and_default_limits_are_preserved() {
+        assert_eq!(
+            normalize_execution_limits(
+                HEAP_CEILING_BYTES,
+                TIMEOUT_CEILING_SECS,
+                Some(32),
+                Some(5),
+            ),
+            Ok((32 * BYTES_PER_MEGABYTE, 5))
+        );
+        assert_eq!(
+            normalize_execution_limits(
+                HEAP_CEILING_BYTES,
+                TIMEOUT_CEILING_SECS,
+                None,
+                None,
+            ),
+            Ok((HEAP_CEILING_BYTES, TIMEOUT_CEILING_SECS))
+        );
+        assert_eq!(
+            normalize_execution_limits(
+                HEAP_CEILING_BYTES,
+                TIMEOUT_CEILING_SECS,
+                Some(1),
+                Some(1),
+            ),
+            Ok((MIN_HEAP_MEMORY_MB * BYTES_PER_MEGABYTE, 1))
+        );
+    }
+
+    #[test]
+    fn invalid_requests_are_rejected_before_execution() {
+        for timeout in [0, MAX_EXECUTION_TIMEOUT_SECS + 1] {
+            assert!(
+                normalize_execution_limits(
+                    HEAP_CEILING_BYTES,
+                    TIMEOUT_CEILING_SECS,
+                    None,
+                    Some(timeout),
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            normalize_execution_limits(
+                HEAP_CEILING_BYTES,
+                TIMEOUT_CEILING_SECS,
+                Some(usize::MAX),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn snapshot_reads_use_the_clamped_heap_ceiling() {
+        let (heap_bytes, _) = normalize_execution_limits(
+            HEAP_CEILING_BYTES,
+            TIMEOUT_CEILING_SECS,
+            Some(128),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot_read_limit(heap_bytes).unwrap(),
+            HEAP_CEILING_BYTES + SNAPSHOT_HEADER_LEN
+        );
     }
 }
 

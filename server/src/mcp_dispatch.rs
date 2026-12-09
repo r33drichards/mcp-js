@@ -97,6 +97,16 @@ fn map_arg(args: &Value, key: &str) -> Option<HashMap<String, String>> {
     Some(m)
 }
 
+fn heap_memory_max_mb_arg(args: &Value) -> Result<Option<usize>, String> {
+    args.get("heap_memory_max_mb")
+        .and_then(Value::as_u64)
+        .map(|mb| {
+            usize::try_from(mb)
+                .map_err(|_| "heap_memory_max_mb is too large for this platform".to_string())
+        })
+        .transpose()
+}
+
 pub(crate) async fn submit_run_js(
     runtime: &Engine,
     session_id: Option<&str>,
@@ -113,8 +123,8 @@ pub(crate) async fn submit_run_js(
     if let Some(s) = session_id {
         req = req.session(s.to_string());
     }
-    if let Some(mb) = args.get("heap_memory_max_mb").and_then(Value::as_u64) {
-        req = req.heap_memory_max_mb(mb as usize);
+    if let Some(mb) = heap_memory_max_mb_arg(args)? {
+        req = req.heap_memory_max_mb(mb);
     }
     if let Some(secs) = args.get("execution_timeout_secs").and_then(Value::as_u64) {
         req = req.execution_timeout_secs(secs);
@@ -223,8 +233,12 @@ pub async fn run_js_blocking(
 ) -> ToolResponse {
     let mut req = runtime.run_js(string_arg(args, "code").unwrap_or_default());
     req = req.maybe_file(string_arg(args, "file"));
-    if let Some(mb) = args.get("heap_memory_max_mb").and_then(Value::as_u64) {
-        req = req.heap_memory_max_mb(mb as usize);
+    let heap_memory_max_mb = match heap_memory_max_mb_arg(args) {
+        Ok(mb) => mb,
+        Err(e) => return json!({ "error": e }).into(),
+    };
+    if let Some(mb) = heap_memory_max_mb {
+        req = req.heap_memory_max_mb(mb);
     }
     if let Some(secs) = args.get("execution_timeout_secs").and_then(Value::as_u64) {
         req = req.execution_timeout_secs(secs);
