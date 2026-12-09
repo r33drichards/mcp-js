@@ -1,5 +1,6 @@
 """Local JWKS and upstream HTTP fixture. The HMAC key is public test data."""
 import base64
+import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -7,8 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/jwks.json":
+            # Public deterministic fixture material, not a deployment credential.
             key = base64.urlsafe_b64encode(
-                b"nixos-http-functions-test-key-0123456789abcdef"
+                hashlib.sha256(b"mcp-js NixOS JWT fixture").digest()
             ).rstrip(b"=").decode()
             body = {"keys": [{"kty": "oct", "kid": "nixos-test", "alg": "HS256", "k": key}]}
         else:

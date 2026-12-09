@@ -71,8 +71,43 @@ pub struct Cli {
     /// with 401. Leaving it unset keeps the server open (no auth). The openapi
     /// spec route is exempt; valid CORS preflights receive a non-routing
     /// response before authentication.
-    #[arg(long, env = "JWKS_URL", help_heading = "Core")]
+    /// Requires --jwks-issuer, --jwks-audience, and --jwks-algorithm so tokens
+    /// are bound to this service rather than merely signed by a shared IdP.
+    #[arg(
+        long,
+        env = "JWKS_URL",
+        requires_all = ["jwks_issuer", "jwks_audience", "jwks_algorithm"],
+        help_heading = "Core"
+    )]
     pub jwks_url: Option<String>,
+
+    /// Exact `iss` claim required on every JWT accepted through --jwks-url.
+    #[arg(
+        long,
+        env = "JWKS_ISSUER",
+        requires = "jwks_url",
+        help_heading = "Core"
+    )]
+    pub jwks_issuer: Option<String>,
+
+    /// Audience value that every JWT accepted through --jwks-url must contain.
+    #[arg(
+        long,
+        env = "JWKS_AUDIENCE",
+        requires = "jwks_url",
+        help_heading = "Core"
+    )]
+    pub jwks_audience: Option<String>,
+
+    /// Only JWT signature algorithm accepted through --jwks-url. The token's
+    /// `alg` header must match this operator-selected value.
+    #[arg(
+        long,
+        env = "JWKS_ALGORITHM",
+        requires = "jwks_url",
+        help_heading = "Core"
+    )]
+    pub jwks_algorithm: Option<crate::session::JwtAlgorithm>,
 
     /// Fixed session id for this process, used when no X-MCP-Session-Id header
     /// is available (i.e. the stdio transport). Keys per-session heap+fs state
@@ -502,6 +537,9 @@ pub struct Cli {
             "http_port",
             "sse_port",
             "jwks_url",
+            "jwks_issuer",
+            "jwks_audience",
+            "jwks_algorithm",
             "wasm_modules",
             "wasm_config",
             "policies_json",
@@ -1305,5 +1343,36 @@ mod dynamodb_cli_tests {
         assert_eq!(cli.dynamodb_table.as_deref(), Some("metadata"));
         assert_eq!(cli.dynamodb_namespace, "pi");
         assert!(Cli::try_parse_from(["server", "--dynamodb-table", "metadata", "--cluster-port", "4000"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod jwks_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn jwks_auth_requires_recipient_binding_and_algorithm() {
+        assert!(
+            Cli::try_parse_from(["server", "--jwks-url", "https://idp.example/jwks"]).is_err()
+        );
+        let cli = Cli::try_parse_from([
+            "server",
+            "--jwks-url",
+            "https://idp.example/jwks",
+            "--jwks-issuer",
+            "https://idp.example/",
+            "--jwks-audience",
+            "mcp-v8",
+            "--jwks-algorithm",
+            "RS256",
+        ])
+        .expect("complete JWKS trust-domain configuration must parse");
+        assert_eq!(cli.jwks_issuer.as_deref(), Some("https://idp.example/"));
+        assert_eq!(cli.jwks_audience.as_deref(), Some("mcp-v8"));
+        assert_eq!(
+            cli.jwks_algorithm,
+            Some(crate::session::JwtAlgorithm::Rs256)
+        );
     }
 }

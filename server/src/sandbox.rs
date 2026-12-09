@@ -620,7 +620,16 @@ mod tests {
     fn egress_warning_trips_for_outbound_features() {
         for args in [
             vec!["--heap-store", "s3", "--s3-bucket", "b"],
-            vec!["--jwks-url", "https://idp/certs"],
+            vec![
+                "--jwks-url",
+                "https://idp/certs",
+                "--jwks-issuer",
+                "https://idp/",
+                "--jwks-audience",
+                "mcp-v8",
+                "--jwks-algorithm",
+                "RS256",
+            ],
             vec!["--cluster-port", "4000", "--cluster-token", "test-only"],
             vec!["--allow-external-modules"],
         ] {

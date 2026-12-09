@@ -4,23 +4,36 @@ These recipes cover enabling JWT/JWKS verification on mcp-v8 and presenting toke
 
 ## Enable JWKS verification
 
-JWKS verification is optional. It activates only when `--jwks-url` is supplied (or the `JWKS_URL` environment variable is set). The flag accepts any URL that returns a JSON Web Key Set.
+JWKS verification is optional. It activates only when `--jwks-url` is supplied
+(or the `JWKS_URL` environment variable is set). Enabling it also requires the
+exact token issuer, service audience, and accepted signature algorithm. The
+server refuses to start if any of these trust-domain settings is missing.
 
 **CLI flag:**
 
 ```bash
 mcp-v8 --http-port=3000 \
-       --jwks-url=https://idp.example.com/.well-known/jwks.json
+       --jwks-url=https://idp.example.com/.well-known/jwks.json \
+       --jwks-issuer=https://idp.example.com/ \
+       --jwks-audience=mcp-v8 \
+       --jwks-algorithm=RS256
 ```
 
 **Environment variable (useful in containers):**
 
 ```bash
 export JWKS_URL=https://idp.example.com/.well-known/jwks.json
+export JWKS_ISSUER=https://idp.example.com/
+export JWKS_AUDIENCE=mcp-v8
+export JWKS_ALGORITHM=RS256
 mcp-v8 --http-port=3000
 ```
 
-The server fetches keys from the JWKS endpoint at startup. If a token arrives with an unknown `kid`, the keys are refreshed automatically from the same URL.
+The server fetches keys from the JWKS endpoint at startup. If a token arrives
+with an unknown `kid`, the keys are refreshed automatically from the same URL.
+Accepted tokens must carry the configured `iss` and `aud`, include `exp` and
+`iat`, use the configured algorithm, and have a valid signature. `nbf` is
+validated when present, with 60 seconds of clock skew.
 
 ## Pass a token via Authorization: Bearer
 
@@ -80,18 +93,27 @@ docker compose -f docker-compose.secure-sessions.yml up --build -d
 
 ```bash
 JWKS_URL=http://keycloak:8080/realms/mcp/protocol/openid-connect/certs
+JWKS_ISSUER=http://localhost:8080/realms/mcp
+JWKS_AUDIENCE=mcp-client
+JWKS_ALGORITHM=RS256
 ```
 
-The `docker-compose.secure-sessions.yml` file sets this automatically via an environment variable inside the container.
+Add these values to the mcp-v8 service environment. In Keycloak, add an
+`oidc-audience-mapper` for `mcp-client` so access tokens contain
+`aud: mcp-client`; tokens acquired through the host URL use the configured
+`localhost` issuer.
 
 **Acquire a client-credentials token:**
+
+Set `MCP_CLIENT_SECRET` to the client secret provisioned for this deployment;
+do not commit it to the repository.
 
 ```bash
 TOKEN=$(curl -s \
   -X POST http://localhost:8080/realms/mcp/protocol/openid-connect/token \
   -d grant_type=client_credentials \
   -d client_id=mcp-client \
-  -d client_secret=mcp-client-secret \
+  -d client_secret="$MCP_CLIENT_SECRET" \
   | jq -r .access_token)
 ```
 
@@ -105,7 +127,7 @@ import { ClientCredentialsProvider } from "./scripts/oauth-client-credentials-pr
 const provider = new ClientCredentialsProvider({
   tokenUrl: "http://localhost:8080/realms/mcp/protocol/openid-connect/token",
   clientId: "mcp-client",
-  clientSecret: "mcp-client-secret",
+  clientSecret: process.env.MCP_CLIENT_SECRET!,
 });
 
 const transport = new StreamableHTTPClientTransport(

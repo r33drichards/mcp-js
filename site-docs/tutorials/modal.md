@@ -265,6 +265,9 @@ realm — `keycloak/mcp-realm.json`, realm `mcp` with a confidential client
 `mcp-client` — so you can stand up an issuer in one more service instead of
 wiring an IdP by hand.
 
+Before issuing production tokens, add an `oidc-audience-mapper` for
+`mcp-client` so the access token contains `aud: mcp-client`.
+
 Add a second Railway service for Keycloak. The realm is **declarative**:
 importing it on every boot recreates the client and its secret identically, so
 Keycloak's dev mode (ephemeral H2 storage) is enough here — a redeploy re-imports
@@ -309,18 +312,21 @@ serving the realm's JWKS at
 
 ## Require auth on the sandbox and connect Claude Code
 
-Point mcp-v8 at Keycloak's key set by adding one variable to the **mcp-js**
+Point mcp-v8 at Keycloak's key set and token trust domain by adding four variables to the **mcp-js**
 service (from the [Deploy it to Railway](#deploy-it-to-railway) step):
 
 ```env
 JWKS_URL=https://<keycloak-domain>/realms/mcp/protocol/openid-connect/certs
+JWKS_ISSUER=https://<keycloak-domain>/realms/mcp
+JWKS_AUDIENCE=mcp-client
+JWKS_ALGORITHM=RS256
 ```
 
 > **Bring Keycloak up first.** mcp-v8 fetches the JWKS at startup and **exits if
 > the endpoint is unreachable**, so confirm Keycloak is serving before you set
 > this. A quick check: `curl -sf https://<keycloak-domain>/realms/mcp/protocol/openid-connect/certs`
-> should return a JSON key set. Set `JWKS_URL` (and redeploy mcp-js) only after
-> that succeeds.
+> should return a JSON key set. Set all four `JWKS_*` values (and redeploy
+> mcp-js) only after that succeeds.
 
 With that set, mcp-v8 **enforces** auth: every request to `/mcp` *and* the HTTP
 API (`/api/exec`, `/api/fs/*`) must carry a valid `Authorization: Bearer <jwt>`,
@@ -329,12 +335,15 @@ so don't expose it publicly until this is set.) Mint a token with the
 client-credentials grant — no browser, no user, just the client id and secret
 from the realm:
 
+Export the provisioned secret as `MCP_CLIENT_SECRET`; keep it out of the
+repository and deployment documentation.
+
 ```bash
 TOKEN=$(curl -s \
   -X POST https://<keycloak-domain>/realms/mcp/protocol/openid-connect/token \
   -d grant_type=client_credentials \
   -d client_id=mcp-client \
-  -d client_secret=mcp-client-secret \
+  -d client_secret="$MCP_CLIENT_SECRET" \
   | jq -r .access_token)
 ```
 
@@ -371,7 +380,7 @@ run Keycloak in production mode against a database.
 | A call to `api.modal.com` works but another gRPC connect is denied | The policy (and the `--fetch-header` host) is pinned to `api.modal.com`; widen both to `*.modal.com` for the input-plane host. |
 | `UNAUTHENTICATED` from Modal | Header-injection rule missing/misspelled, or token invalid. The header names must be exactly `x-modal-token-id` / `x-modal-token-secret`, and the rule host must match the request (`*.modal.com`). |
 | Import fails | `--allow-external-modules` not set, or egress to esm.sh blocked by the OS sandbox or network policy. |
-| `401`/`403` from `/mcp` or `/api/*` | Missing or expired bearer token, or `JWKS_URL` doesn't point at the realm's `.../protocol/openid-connect/certs`. Mint a fresh token. |
+| `401`/`403` from `/mcp` or `/api/*` | Missing or expired bearer token, mismatched `JWKS_ISSUER`/`JWKS_AUDIENCE`/`JWKS_ALGORITHM`, or `JWKS_URL` doesn't point at the realm's `.../protocol/openid-connect/certs`. Mint a fresh token and compare its claims and header with the configured values. |
 | Native-module load error importing `modal` | The SDK's transitive deps include a native (N-API) addon; smoke-test the import (`console.log(typeof ModalClient)`) before a real call, and confirm esm.sh egress is allowed. |
 | Keycloak token request returns `invalid_client` | Wrong `client_id`/`client_secret`, or the realm didn't import — check the service logs for the `Imported realm mcp` line. |
 

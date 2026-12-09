@@ -100,7 +100,10 @@ workspace's **Templates** page, click **New Template**, then:
 | `MCP_V8_SESSION_DB_PATH` | `/data/sessions` | Session log + async-execution registry on the volume (default is `/tmp`, which is wiped on redeploy). |
 | `MCP_V8_ALLOWED_HOSTS` | `${{RAILWAY_PUBLIC_DOMAIN}},${{RAILWAY_PRIVATE_DOMAIN}}` | Narrows the image's `*` Host allowlist to the domains Railway actually serves, restoring DNS-rebinding protection on `/mcp`. |
 | `MCP_V8_SANDBOX_MANIFEST` | `{"version":"0.1.0","network":{"mode":"unrestricted"}}` | Confines the whole server process with the kernel-enforced [OS sandbox](https://r33drichards.github.io/mcp-js/how-to/os-sandbox/) (Landlock): filesystem access is limited to the server's own storage/config paths — the `/data` directories are granted automatically — while networking stays open so features that dial out (`JWKS_URL`, `fetch()` policies, S3 stores) keep working. |
-| `JWKS_URL` | *(optional, empty)* | Set to an OIDC JWKS endpoint (e.g. Keycloak certs URL) to require JWT bearer auth. Leave unset for an open server. |
+| `JWKS_URL` | *(optional, empty)* | Set to an OIDC JWKS endpoint (e.g. Keycloak certs URL) to require JWT bearer auth. Also set the three trust-domain variables below; leave all four unset for an open server. |
+| `JWKS_ISSUER` | *(required with `JWKS_URL`)* | Exact `iss` claim expected from the identity provider. |
+| `JWKS_AUDIENCE` | *(required with `JWKS_URL`)* | Service audience required in each token's `aud` claim. |
+| `JWKS_ALGORITHM` | *(required with `JWKS_URL`)* | Allowed JWT signature algorithm, such as `RS256`. |
 
 Notes:
 
@@ -129,7 +132,8 @@ Notes:
   isolate with network/filesystem/subprocess access denied by default — and
   with the manifest above, a kernel-enforced filesystem lockdown underneath
   it — but anyone with the URL can still burn CPU. For
-  anything beyond experiments, set `JWKS_URL`, front the service with an auth
+  anything beyond experiments, set all four `JWKS_*` authentication values,
+  front the service with an auth
   proxy, or skip the public domain and use
   [private networking](https://docs.railway.com/networking/private-networking)
   only.
@@ -157,7 +161,8 @@ Ready-to-paste overview for the publish form, following Railway's
 > automatically; host-header protection is scoped to the service's Railway
 > domains. The template deploys sandboxed by default: a kernel-enforced
 > (Landlock) OS sandbox restricts the process's filesystem access to its
-> own storage paths. Optional JWT auth is one `JWKS_URL` variable away.
+> own storage paths. Optional JWT auth accepts a JWKS URL plus an exact issuer,
+> audience, and signature algorithm.
 >
 > ## Common Use Cases
 >
