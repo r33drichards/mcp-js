@@ -31,7 +31,7 @@ use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::hooks::{HookChain, PostOutcome, PreOutcome};
-use super::native_io::{MAX_SUBPROCESS_STREAM_BYTES, NativeIoBudget};
+use super::native_io::{MAX_SUBPROCESS_STREAM_BYTES, NativeIoBudget, run_native_io_task};
 use super::opa::PolicyChain;
 
 // ── Configuration ────────────────────────────────────────────────────────
@@ -117,7 +117,7 @@ async fn op_subprocess_output(
 ) -> Result<String, JsErrorBox> {
     let (hooks, timeout, native_io_budget) = extract_runtime_config(&state)?;
 
-    tokio::spawn(async move {
+    run_native_io_task(async move {
         let display = command.clone();
         await_with_timeout("subprocess", &display, timeout, async move {
             let args: Vec<String> = serde_json::from_str(&args_json)
@@ -205,7 +205,7 @@ async fn op_subprocess_exec(
 ) -> Result<String, JsErrorBox> {
     let (hooks, timeout, native_io_budget) = extract_runtime_config(&state)?;
 
-    tokio::spawn(async move {
+    run_native_io_task(async move {
         let display = command.clone();
         await_with_timeout("subprocess", &display, timeout, async move {
             let options: SubprocessOptions = serde_json::from_str(&options_json)

@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::{Arc, LazyLock};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -17,6 +18,19 @@ const GLOBAL_NATIVE_IO_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 static GLOBAL_NATIVE_IO_BUDGET: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(GLOBAL_NATIVE_IO_BUDGET_BYTES)));
 static FALLBACK_NATIVE_IO_BUDGET: LazyLock<NativeIoBudget> = LazyLock::new(NativeIoBudget::default);
+
+/// Run the native future on its own Tokio task. If V8 drops the op (for
+/// example, when an execution ends), dropping the set also aborts the task
+/// and releases any pending or held memory reservation.
+pub(crate) async fn run_native_io_task<F>(future: F) -> Result<F::Output, tokio::task::JoinError>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(future);
+    tasks.join_next().await.expect("one native I/O task was spawned")
+}
 
 /// Native-output budget shared by all fetch, module, and subprocess producers
 /// in one JavaScript execution. The process-wide semaphore independently caps
@@ -126,6 +140,32 @@ pub(crate) async fn read_response_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_the_op_releases_its_native_reservation() {
+        let budget = NativeIoBudget::default();
+        let expected_permits = budget.execution.available_permits();
+        let operation_budget = budget.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
+        let op = tokio::spawn(run_native_io_task(async move {
+            // Drop the reservation before signaling that this worker has stopped.
+            let _stopped = stopped_tx;
+            let _permit = operation_budget.reserve_operation("test").await.unwrap();
+            ready_tx.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }));
+
+        ready_rx.await.unwrap();
+        assert_eq!(budget.execution.available_permits(), 0);
+        op.abort();
+        assert!(op.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(2), stopped_rx)
+            .await
+            .expect("cancelling the op must also cancel the worker")
+            .unwrap_err();
+        assert_eq!(budget.execution.available_permits(), expected_permits);
+    }
 
     #[test]
     fn declared_length_above_limit_is_rejected() {

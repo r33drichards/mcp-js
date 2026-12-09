@@ -27,7 +27,7 @@ use serde::Serialize;
 
 use super::fetch_auth::{OAuthClientCredentialsTokenSource, OAuthTokenSourceConfig};
 use super::hooks::{Hook, HookChain, PostOutcome, PreOutcome};
-use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, read_response_limited};
+use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, read_response_limited, run_native_io_task};
 use super::opa::PolicyChain;
 
 // ── Configuration ────────────────────────────────────────────────────────
@@ -482,11 +482,11 @@ async fn op_fetch(
     let body = if body.is_empty() { None } else { Some(body) };
 
     // Spawn on a separate tokio task so deno_core's op driver only sees a
-    // simple JoinHandle future. Without this, the deeply nested async state
+    // simple task join future. Without this, the deeply nested async state
     // machine from PolicyChain → PolicyEvaluatorKind → reqwest triggers a
     // RefCell re-entrancy panic in deno_core's FuturesUnorderedDriver on
     // some Rust toolchains (observed with stable, not nightly).
-    tokio::spawn(async move {
+    run_native_io_task(async move {
         do_fetch(
             url,
             method,
