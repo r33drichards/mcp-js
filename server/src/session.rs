@@ -2,42 +2,108 @@ use jsonwebtoken::{decode, decode_header, DecodingKey, Validation};
 use jsonwebtoken::jwk::JwkSet;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::time::Duration;
+use tokio::sync::{Mutex, RwLock};
+use tokio::time::Instant;
+
+const JWKS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const JWKS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_JWKS_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_JWKS_KEYS: usize = 100;
+
+type JwksKeys = HashMap<String, DecodingKey>;
+
+#[async_trait::async_trait]
+trait JwksKeyLoader: Send + Sync {
+    async fn load_keys(&self) -> Result<JwksKeys, String>;
+}
+
+struct ReqwestJwksKeyLoader {
+    jwks_url: String,
+    client: reqwest::Client,
+}
 
 /// Marker for a successful JWT verification.
 
 /// Cached JWKS key store that fetches public keys from a JWKS endpoint.
 pub struct JwksKeyStore {
-    jwks_url: String,
-    client: reqwest::Client,
-    keys: RwLock<HashMap<String, DecodingKey>>,
+    key_loader: Arc<dyn JwksKeyLoader>,
+    keys: RwLock<JwksKeys>,
+    last_refresh_attempt: Mutex<Instant>,
 }
 
 impl JwksKeyStore {
     /// Create a new key store and perform an initial fetch.
     pub async fn new(jwks_url: String) -> Result<Self, String> {
-        let client = reqwest::Client::new();
-        let keys = Self::fetch_keys_inner(&client, &jwks_url).await?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(JWKS_CONNECT_TIMEOUT)
+            .timeout(JWKS_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| format!("JWKS client setup failed: {}", e))?;
+        Self::new_with_loader(Arc::new(ReqwestJwksKeyLoader { jwks_url, client })).await
+    }
+
+    async fn new_with_loader(key_loader: Arc<dyn JwksKeyLoader>) -> Result<Self, String> {
+        let keys = key_loader.load_keys().await?;
         Ok(Self {
-            jwks_url,
-            client,
+            key_loader,
             keys: RwLock::new(keys),
+            last_refresh_attempt: Mutex::new(Instant::now()),
         })
     }
 
     async fn fetch_keys_inner(
         client: &reqwest::Client,
         url: &str,
-    ) -> Result<HashMap<String, DecodingKey>, String> {
-        let resp = client
+    ) -> Result<JwksKeys, String> {
+        let mut resp = client
             .get(url)
             .send()
             .await
             .map_err(|e| format!("JWKS fetch failed: {}", e))?;
-        let jwks: JwkSet = resp
-            .json()
+        if !resp.status().is_success() {
+            return Err(format!(
+                "JWKS endpoint returned non-success status {}",
+                resp.status()
+            ));
+        }
+
+        if let Some(content_length) = resp.content_length() {
+            if content_length > MAX_JWKS_RESPONSE_BYTES as u64 {
+                return Err(format!(
+                    "JWKS response exceeds {} byte limit",
+                    MAX_JWKS_RESPONSE_BYTES
+                ));
+            }
+        }
+
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
+            .map_err(|e| format!("JWKS body read failed: {}", e))?
+        {
+            let Some(response_len) = body.len().checked_add(chunk.len()) else {
+                return Err("JWKS response size overflow".to_string());
+            };
+            if response_len > MAX_JWKS_RESPONSE_BYTES {
+                return Err(format!(
+                    "JWKS response exceeds {} byte limit",
+                    MAX_JWKS_RESPONSE_BYTES
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        let jwks: JwkSet = serde_json::from_slice(&body)
             .map_err(|e| format!("JWKS parse failed: {}", e))?;
+        if jwks.keys.len() > MAX_JWKS_KEYS {
+            return Err(format!(
+                "JWKS endpoint returned more than {} keys",
+                MAX_JWKS_KEYS
+            ));
+        }
 
         let mut map = HashMap::new();
         for jwk in &jwks.keys {
@@ -65,8 +131,29 @@ impl JwksKeyStore {
                 return Some(dk.clone());
             }
         }
-        tracing::info!(kid, "Unknown kid, refreshing JWKS keys");
-        match Self::fetch_keys_inner(&self.client, &self.jwks_url).await {
+
+        // Hold this lock through the fetch so concurrent misses share one
+        // refresh. Recheck the cache after waiting in case that refresh loaded
+        // the requested key.
+        let mut last_refresh_attempt = self.last_refresh_attempt.lock().await;
+        {
+            let cache = self.keys.read().await;
+            if let Some(dk) = cache.get(kid) {
+                return Some(dk.clone());
+            }
+        }
+
+        // This global cooldown is also a bounded negative cache: repeated and
+        // rotating unknown kids cannot grow attacker-controlled cache state or
+        // trigger another outbound request until the interval expires.
+        if last_refresh_attempt.elapsed() < JWKS_REFRESH_INTERVAL {
+            tracing::debug!("Unknown kid during JWKS refresh cooldown");
+            return None;
+        }
+        *last_refresh_attempt = Instant::now();
+
+        tracing::info!("Unknown kid after cooldown, refreshing JWKS keys");
+        match self.key_loader.load_keys().await {
             Ok(new_keys) => {
                 let result = new_keys.get(kid).cloned();
                 *self.keys.write().await = new_keys;
@@ -77,6 +164,13 @@ impl JwksKeyStore {
                 None
             }
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl JwksKeyLoader for ReqwestJwksKeyLoader {
+    async fn load_keys(&self) -> Result<JwksKeys, String> {
+        JwksKeyStore::fetch_keys_inner(&self.client, &self.jwks_url).await
     }
 }
 
@@ -192,7 +286,68 @@ pub fn apply_auth_enforcement(
 
 #[cfg(test)]
 mod tests {
-    use super::extract_session_token;
+    use super::{
+        JWKS_REFRESH_INTERVAL, JwksKeyLoader, JwksKeyStore, JwksKeys,
+        extract_session_token,
+    };
+    use futures::poll;
+    use jsonwebtoken::DecodingKey;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::task::Poll;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    type KeyDelivery = oneshot::Receiver<Result<JwksKeys, String>>;
+
+    #[derive(Clone, Default)]
+    struct CountingGatedKeyLoader {
+        count: Arc<AtomicUsize>,
+        deliveries: Arc<StdMutex<VecDeque<KeyDelivery>>>,
+    }
+
+    impl CountingGatedKeyLoader {
+        fn enqueue(&self) -> oneshot::Sender<Result<JwksKeys, String>> {
+            let (sender, receiver) = oneshot::channel();
+            self.deliveries.lock().unwrap().push_back(receiver);
+            sender
+        }
+
+        fn count(&self) -> usize {
+            self.count.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JwksKeyLoader for CountingGatedKeyLoader {
+        async fn load_keys(&self) -> Result<JwksKeys, String> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            let delivery = self
+                .deliveries
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected extra JWKS key load");
+            delivery.await.expect("JWKS key delivery dropped")
+        }
+    }
+
+    fn signing_keys(kids: &[&str]) -> JwksKeys {
+        kids.iter()
+            .map(|kid| ((*kid).to_string(), DecodingKey::from_secret(kid.as_bytes())))
+            .collect()
+    }
+
+    async fn store_with_key_a(loader: &CountingGatedKeyLoader) -> Arc<JwksKeyStore> {
+        let initial = loader.enqueue();
+        assert!(initial.send(Ok(signing_keys(&["A"]))).is_ok());
+        let store = JwksKeyStore::new_with_loader(Arc::new(loader.clone()))
+            .await
+            .expect("initial JWKS key load");
+        assert_eq!(loader.count(), 1);
+        Arc::new(store)
+    }
 
     fn header_map(pairs: &[(&str, &str)]) -> axum::http::HeaderMap {
         let mut map = axum::http::HeaderMap::new();
@@ -233,5 +388,117 @@ mod tests {
         assert_eq!(extract_session_token(&header_map(&[("authorization", "Bearer ")])), None);
         // A non-bearer Authorization scheme is ignored (no agent-session fallback present).
         assert_eq!(extract_session_token(&header_map(&[("authorization", "Basic xyz")])), None);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn jwks_refresh_replay_coalesces_signing_key_rotation() {
+        let loader = CountingGatedKeyLoader::default();
+        let store = store_with_key_a(&loader).await;
+
+        tokio::time::advance(Duration::from_millis(29_999)).await;
+        let before_cooldown = store.get_key("B");
+        tokio::pin!(before_cooldown);
+        assert!(
+            matches!(poll!(before_cooldown.as_mut()), Poll::Ready(None)),
+            "unknown key lookup before the cooldown should finish immediately"
+        );
+        assert_eq!(loader.count(), 1);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let rotation = loader.enqueue();
+        let first = store.get_key("B");
+        let second = store.get_key("B");
+        tokio::pin!(first, second);
+        assert!(
+            matches!(poll!(first.as_mut()), Poll::Pending),
+            "first rotation lookup should await the controlled delivery"
+        );
+        assert!(
+            matches!(poll!(second.as_mut()), Poll::Pending),
+            "second rotation lookup should await the in-flight refresh"
+        );
+        assert_eq!(loader.count(), 2);
+
+        let cached = store.get_key("A");
+        tokio::pin!(cached);
+        assert!(
+            matches!(poll!(cached.as_mut()), Poll::Ready(Some(_))),
+            "cached key A should remain available during refresh"
+        );
+
+        assert!(rotation.send(Ok(signing_keys(&["A", "B"]))).is_ok());
+        assert!(
+            matches!(poll!(first.as_mut()), Poll::Ready(Some(_))),
+            "first rotation lookup should receive key B"
+        );
+        assert!(
+            matches!(poll!(second.as_mut()), Poll::Ready(Some(_))),
+            "coalesced rotation lookup should receive cached key B"
+        );
+        assert_eq!(loader.count(), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn jwks_refresh_replay_retries_from_failed_attempt_start() {
+        let loader = CountingGatedKeyLoader::default();
+        let store = store_with_key_a(&loader).await;
+
+        tokio::time::advance(JWKS_REFRESH_INTERVAL).await;
+        let failure = loader.enqueue();
+        let failed_lookup = store.get_key("B");
+        tokio::pin!(failed_lookup);
+        assert!(
+            matches!(poll!(failed_lookup.as_mut()), Poll::Pending),
+            "rotation lookup should await the controlled failure"
+        );
+        assert_eq!(loader.count(), 2);
+
+        let cached_during_failure = store.get_key("A");
+        tokio::pin!(cached_during_failure);
+        assert!(
+            matches!(poll!(cached_during_failure.as_mut()), Poll::Ready(Some(_))),
+            "cached key A should remain available while the provider is pending"
+        );
+        assert_eq!(loader.count(), 2);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(failure.send(Err("controlled provider failure".to_string())).is_ok());
+        assert!(
+            matches!(poll!(failed_lookup.as_mut()), Poll::Ready(None)),
+            "failed refresh should return no rotated key"
+        );
+
+        let cached_after_failure = store.get_key("A");
+        tokio::pin!(cached_after_failure);
+        assert!(
+            matches!(poll!(cached_after_failure.as_mut()), Poll::Ready(Some(_))),
+            "cached key A should survive a provider failure"
+        );
+        assert_eq!(loader.count(), 2);
+
+        tokio::time::advance(Duration::from_millis(27_999)).await;
+        let suppressed = store.get_key("B");
+        tokio::pin!(suppressed);
+        assert!(
+            matches!(poll!(suppressed.as_mut()), Poll::Ready(None)),
+            "failed refresh should retain its cooldown through 59.999 seconds"
+        );
+        assert_eq!(loader.count(), 2);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let retry_delivery = loader.enqueue();
+        let retry = store.get_key("B");
+        tokio::pin!(retry);
+        assert!(
+            matches!(poll!(retry.as_mut()), Poll::Pending),
+            "retry at 60 seconds should await the controlled delivery"
+        );
+        assert_eq!(loader.count(), 3);
+        assert!(retry_delivery.send(Ok(signing_keys(&["A", "B"]))).is_ok());
+        assert!(
+            matches!(poll!(retry.as_mut()), Poll::Ready(Some(_))),
+            "successful retry should return rotated key B"
+        );
+        assert_eq!(loader.count(), 3);
     }
 }
