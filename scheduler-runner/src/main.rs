@@ -21,6 +21,8 @@ struct Config {
     admission_addr: String,
     admission_bearer_env: String,
     cluster_bearer_env: String,
+    cluster_signing_key_env: String,
+    cluster_public_key_envs: std::collections::HashMap<String, String>,
     #[serde(default)]
     limits: Limits,
     #[serde(default)]
@@ -93,6 +95,21 @@ async fn main() -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
     let (peers, peer_addrs) = ClusterConfig::parse_peers(&config.peers);
+    let signing_key =
+        mcp_js_scheduler_runner::scheduled_worker::secret(&config.cluster_signing_key_env)?;
+    let public_keys = config
+        .cluster_public_key_envs
+        .iter()
+        .map(|(node_id, reference)| {
+            mcp_js_scheduler_runner::scheduled_worker::secret(reference)
+                .map(|key| (node_id.clone(), key))
+        })
+        .collect::<Result<_, _>>()?;
+    let cluster_identity =
+        mcp_js_scheduler_runner::cluster::FixedPeerIdentity::from_base64(
+            &signing_key,
+            public_keys,
+        )?;
     let path = std::path::Path::new(&config.data_dir);
     let existing = path.exists()
         && std::fs::read_dir(path)
@@ -124,6 +141,7 @@ async fn main() -> Result<(), String> {
         },
         db,
         mcp_js_scheduler_runner::scheduled_worker::secret(&config.cluster_bearer_env)?,
+        cluster_identity,
     )?;
     node.start().await;
     let mut source = PulseSource::start().await?;

@@ -2,8 +2,10 @@ use chrono::{Duration as Delta, TimeZone, Utc};
 use mcp_js_scheduler_core::{Definition, Limits, MissedRuns, Outcome, Overlap, Policy, Status};
 use mcp_js_scheduler_runner::{
     Replicated,
-    cluster::{ClusterConfig, ClusterNode, Role},
+    cluster::{ClusterConfig, ClusterNode, FixedPeerIdentity, Role},
 };
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::{sync::Arc, time::Duration};
 
 // A reported leader can lose its term while restarted peers catch up. Only a
@@ -96,11 +98,7 @@ async fn fixed_cluster_takeover_restart_and_no_quorum_do_not_replay_consumed_wor
     let dbs: Vec<_> = (0..3)
         .map(|_| sled::Config::new().temporary(true).open().unwrap())
         .collect();
-    let nodes: Vec<_> = configs
-        .iter()
-        .zip(&dbs)
-        .map(|(c, d)| authenticated_node(c.clone(), d.clone()).unwrap())
-        .collect();
+    let nodes = authenticated_nodes(&configs, &dbs).unwrap();
     for n in &nodes {
         n.start().await;
     }
@@ -146,11 +144,7 @@ async fn fixed_cluster_takeover_restart_and_no_quorum_do_not_replay_consumed_wor
         n.shutdown();
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let restarted: Vec<_> = configs
-        .iter()
-        .zip(&dbs)
-        .map(|(c, d)| authenticated_node(c.clone(), d.clone()).unwrap())
-        .collect();
+    let restarted = authenticated_nodes(&configs, &dbs).unwrap();
     for n in &restarted {
         n.start().await;
     }
@@ -292,5 +286,47 @@ fn authenticated_node(
     config: ClusterConfig,
     db: sled::Db,
 ) -> std::result::Result<Arc<ClusterNode>, String> {
-    ClusterNode::new_fixed_authenticated(config, db, std::env::var("PATH").unwrap())
+    authenticated_nodes(&[config], &[db]).map(|mut nodes| nodes.remove(0))
+}
+
+fn authenticated_nodes(
+    configs: &[ClusterConfig],
+    dbs: &[sled::Db],
+) -> std::result::Result<Vec<Arc<ClusterNode>>, String> {
+    let random = SystemRandom::new();
+    let material = configs
+        .iter()
+        .map(|config| {
+            let private_key = Ed25519KeyPair::generate_pkcs8(&random)
+                .map_err(|_| "generate test cluster key")?;
+            let key_pair = Ed25519KeyPair::from_pkcs8(private_key.as_ref())
+                .map_err(|_| "parse test cluster key")?;
+            Ok((
+                config.node_id.clone(),
+                private_key.as_ref().to_vec(),
+                key_pair.public_key().as_ref().to_vec(),
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let public_keys = material
+        .iter()
+        .map(|(node_id, _, public_key)| (node_id.clone(), public_key.clone()))
+        .collect();
+    configs
+        .iter()
+        .cloned()
+        .zip(dbs.iter().cloned())
+        .zip(material)
+        .map(|((config, db), (_, signing_key_pkcs8, _))| {
+            ClusterNode::new_fixed_authenticated(
+                config,
+                db,
+                std::env::var("PATH").unwrap(),
+                FixedPeerIdentity {
+                    signing_key_pkcs8,
+                    public_keys: public_keys.clone(),
+                },
+            )
+        })
+        .collect()
 }

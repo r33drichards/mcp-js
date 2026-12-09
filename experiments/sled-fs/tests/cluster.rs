@@ -46,6 +46,9 @@ fn real_cluster_stops_acknowledging_when_sled_disk_is_full() -> turmoil::Result 
                 leader_commit: index,
                 peer_addrs: None,
                 learner_addrs: None,
+                election_proof: vec![],
+                commit_proof: vec![],
+                signature: None,
             };
             assert!(node.handle_append_entries(request(1, 1)).await.success);
             assert_eq!(node.get("receipt").await?, Some("value-1".into()));
