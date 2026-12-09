@@ -77,7 +77,7 @@ http-body-util = "0.1"
 regorus = "0.5"
 # "http2" lets fetch() negotiate HTTP/2 via ALPN on https URLs (h1 remains the
 # floor; plaintext http stays h1 because h2c needs prior knowledge).
-reqwest = { version = "0.12", features = ["json", "rustls-tls", "http2"], default-features = false }
+reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls", "http2"], default-features = false }
 # WebSocket client for the policy-gated `WebSocket` global. rustls to match
 # reqwest's TLS stack (rustls 0.23 / tokio-rustls 0.26 already in-tree).
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
@@ -118,6 +118,7 @@ nono = { version = "0.53", default-features = false }
 # main dependencies used by the verifier).
 jsonwebtoken = "9"
 base64 = "0.22"
+tokio = { version = "1.45.0", features = ["test-util"] }
 deno_ast = { version = "0.52", features = ["cjs"] }
 merve = "1.2.2"
 tower = { version = "0.5", features = ["util"] }
