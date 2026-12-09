@@ -4,8 +4,10 @@ use mcp_metadata_store::{
     content::{ObjectKind, ObjectRef},
 };
 use server::engine::{
-    console::{BLOB_PAGE_SIZE, ConsoleLogState},
-    execution::ExecutionRegistry,
+    console::{
+        BLOB_PAGE_SIZE, CONSOLE_TRUNCATION_MARKER, ConsoleLogState, MAX_CONSOLE_OUTPUT_BYTES,
+    },
+    execution::{ExecutionRegistry, MAX_CONSOLE_OUTPUT_PAGE_BYTES, MAX_CONSOLE_OUTPUT_PAGE_LINES},
     heap_storage::{FileHeapStorage, MemoryHeapStorage, WriteThroughCacheHeapStorage},
 };
 use std::{
@@ -58,6 +60,81 @@ async fn console_batches_one_megabyte_into_four_blob_writes() {
     assert_eq!(result.data, "x".repeat(16));
     assert_eq!(result.total_bytes, 1024 * 1024);
     assert_eq!(blobs.gets.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn console_capture_stops_at_the_per_execution_byte_budget() {
+    let blobs = Arc::new(Counting::default());
+    let registry = registry(blobs);
+    let tree = registry.register("bounded").unwrap();
+    let state = ConsoleLogState::new(tree);
+
+    state.write(&vec![b'x'; MAX_CONSOLE_OUTPUT_BYTES + 1024]);
+    state.write(b"ignored after truncation");
+    state.flush().unwrap();
+
+    let marker_start = MAX_CONSOLE_OUTPUT_BYTES - CONSOLE_TRUNCATION_MARKER.len();
+    let marker = registry
+        .get_console_output(
+            "bounded",
+            None,
+            None,
+            Some(marker_start as u64),
+            Some(CONSOLE_TRUNCATION_MARKER.len() as u64),
+        )
+        .unwrap();
+    assert_eq!(marker.total_bytes, MAX_CONSOLE_OUTPUT_BYTES as u64);
+    assert_eq!(marker.data.as_bytes(), CONSOLE_TRUNCATION_MARKER);
+    assert!(!marker.has_more);
+}
+
+#[tokio::test]
+async fn console_reads_cap_caller_selected_byte_and_line_limits() {
+    let blobs = Arc::new(Counting::default());
+    let registry = registry(blobs);
+    let bytes_tree = registry.register("bounded-bytes").unwrap();
+    bytes_tree
+        .insert(
+            0u64.to_be_bytes(),
+            vec![b'x'; MAX_CONSOLE_OUTPUT_PAGE_BYTES as usize + 1],
+        )
+        .unwrap();
+
+    let bytes = registry
+        .get_console_output("bounded-bytes", None, None, Some(0), Some(u64::MAX))
+        .unwrap();
+    assert_eq!(bytes.data.len(), MAX_CONSOLE_OUTPUT_PAGE_BYTES as usize);
+    assert!(bytes.has_more);
+    assert!(
+        registry
+            .get_console_output("bounded-bytes", Some(1), Some(u64::MAX), None, None)
+            .unwrap_err()
+            .contains("use byte_offset pagination")
+    );
+
+    let lines_tree = registry.register("bounded-lines").unwrap();
+    let lines = "x\n".repeat(MAX_CONSOLE_OUTPUT_PAGE_LINES as usize + 1);
+    lines_tree.insert(0u64.to_be_bytes(), lines).unwrap();
+    let page = registry
+        .get_console_output("bounded-lines", Some(1), Some(u64::MAX), None, None)
+        .unwrap();
+    assert_eq!(page.end_line, MAX_CONSOLE_OUTPUT_PAGE_LINES);
+    assert!(page.has_more);
+}
+
+#[test]
+fn host_owned_quota_keeps_existing_raw_console_pages_readable() {
+    let db = sled::Config::new().temporary(true).open().unwrap();
+    db.open_tree("ex:legacy")
+        .unwrap()
+        .insert(0u64.to_be_bytes(), b"legacy raw page\n")
+        .unwrap();
+
+    let registry = ExecutionRegistry::from_db(db).unwrap();
+    let page = registry
+        .get_console_output("legacy", Some(1), Some(1), None, None)
+        .unwrap();
+    assert_eq!(page.data, "legacy raw page");
 }
 #[tokio::test]
 async fn early_console_windows_do_not_fetch_missing_later_objects() {

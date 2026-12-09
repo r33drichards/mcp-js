@@ -18,6 +18,11 @@ use super::artifacts::ArtifactMeta;
 
 pub type ExecutionId = String;
 
+/// Maximum bytes assembled into one console-output response.
+pub const MAX_CONSOLE_OUTPUT_PAGE_BYTES: u64 = 1024 * 1024;
+/// Maximum logical lines selected by one console-output response.
+pub const MAX_CONSOLE_OUTPUT_PAGE_LINES: u64 = 10_000;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionStatus {
@@ -95,6 +100,7 @@ pub struct ExecutionRegistry {
     executions: Arc<DashMap<ExecutionId, ExecutionRecord>>,
     db: Option<sled::Db>,
     remote: Option<RuntimeStore>,
+    console_quota: Option<RuntimeStore>,
     payloads: Option<RuntimeStore>,
     artifact_payloads: Option<RuntimeStore>,
     persistence_errors: Arc<DashMap<String, String>>,
@@ -113,6 +119,7 @@ impl ExecutionRegistry {
             executions: Arc::new(DashMap::new()),
             db: Some(db),
             remote: None,
+            console_quota: None,
             payloads: Some(payloads),
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
@@ -124,11 +131,16 @@ impl ExecutionRegistry {
     pub fn from_db(db: sled::Db) -> Result<Self, String> {
         // Host-owned mode: no registry-level payload store. Blobs live in the
         // host-owned SledHeapStorage/FsStore; console pages stay inline in the
-        // ex:<id> trees.
+        // existing ex:<id> trees, while a RuntimeStore on the same database
+        // persists deployment-wide quota accounting without changing their
+        // legacy raw-page encoding.
+        let console_quota =
+            RuntimeStore::new(Arc::new(mcp_metadata_store::SledStore(db.clone())))?;
         Ok(Self {
             executions: Arc::new(DashMap::new()),
             db: Some(db),
             remote: None,
+            console_quota: Some(console_quota),
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
@@ -137,6 +149,9 @@ impl ExecutionRegistry {
 
     /// Append one WAL console page on the owning host, never from a V8 worker.
     pub fn write_console_page(&self, id: &str, seq: u64, bytes: &[u8]) -> Result<(), String> {
+        if let Some(store) = &self.console_quota {
+            store.reserve_console_bytes(bytes.len() as u64)?;
+        }
         let tree = self.tree(&format!("ex:{}", id))?;
         tree.insert(seq.to_be_bytes(), bytes)
             .map_err(|e| format!("Failed to write console page: {}", e))?;
@@ -148,6 +163,7 @@ impl ExecutionRegistry {
             executions: Arc::new(DashMap::new()),
             db: None,
             remote: Some(RuntimeStore::new(store)?),
+            console_quota: None,
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
@@ -159,6 +175,7 @@ impl ExecutionRegistry {
             executions: Arc::new(DashMap::new()),
             db: None,
             remote: Some(remote),
+            console_quota: None,
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
@@ -535,10 +552,11 @@ impl ExecutionRegistry {
                 .ok_or("console line count overflow")
         })?;
         if let Some(byte_offset) = byte_offset {
+            let byte_limit = byte_limit
+                .unwrap_or(4096)
+                .min(MAX_CONSOLE_OUTPUT_PAGE_BYTES);
             let start = byte_offset.min(total_bytes);
-            let end = start
-                .saturating_add(byte_limit.unwrap_or(4096))
-                .min(total_bytes);
+            let end = start.saturating_add(byte_limit).min(total_bytes);
             let mut offset = 0u64;
             let mut previous_lines = 0u64;
             let mut start_line = total_lines + 1;
@@ -589,7 +607,7 @@ impl ExecutionRegistry {
         }
         let line_offset = line_offset.unwrap_or(1);
         let skip = line_offset.saturating_sub(1);
-        let limit = line_limit.unwrap_or(100);
+        let limit = line_limit.unwrap_or(100).min(MAX_CONSOLE_OUTPUT_PAGE_LINES);
         let unterminated = pages
             .iter()
             .rev()
@@ -616,6 +634,7 @@ impl ExecutionRegistry {
         let mut end_byte = 0u64;
         let mut output = Vec::new();
         let mut selected_lines = 0u64;
+        let mut response_full = false;
         for page in &pages {
             if start_byte.is_none()
                 && (remaining > page.newlines
@@ -643,6 +662,10 @@ impl ExecutionRegistry {
                 break;
             }
             while local < bytes.len() {
+                if output.len() == MAX_CONSOLE_OUTPUT_PAGE_BYTES as usize {
+                    response_full = true;
+                    break;
+                }
                 let byte = bytes[local];
                 output.push(byte);
                 local += 1;
@@ -657,7 +680,25 @@ impl ExecutionRegistry {
             if selected_lines == limit {
                 break;
             }
+            if response_full
+                || (output.len() == MAX_CONSOLE_OUTPUT_PAGE_BYTES as usize
+                    && end_byte < total_bytes)
+            {
+                response_full = true;
+                break;
+            }
             offset += page.length;
+        }
+        if response_full && output.last() != Some(&b'\n') {
+            let Some(last_newline) = output.iter().rposition(|&byte| byte == b'\n') else {
+                return Err(format!(
+                    "console line exceeds the {} byte response limit; use byte_offset pagination",
+                    MAX_CONSOLE_OUTPUT_PAGE_BYTES
+                ));
+            };
+            output.truncate(last_newline + 1);
+            end_byte = start_byte.unwrap_or(total_bytes) + output.len() as u64;
+            selected_lines = output.iter().filter(|&&byte| byte == b'\n').count() as u64;
         }
         if !output.is_empty() && output.last() != Some(&b'\n') {
             selected_lines += 1;
