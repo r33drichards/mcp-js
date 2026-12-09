@@ -434,6 +434,7 @@ impl RaftState {
 
 pub struct ClusterNode {
     pub config: ClusterConfig,
+    bind_host: std::net::IpAddr,
     pub state: Arc<RwLock<RaftState>>,
     pub db: sled::Db,
     http_client: reqwest::Client,
@@ -574,6 +575,7 @@ impl ClusterNode {
 
         Arc::new(Self {
             config,
+            bind_host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             state: Arc::new(RwLock::new(raft_state)),
             db,
             peer_rpc: Arc::new(HttpPeerRpc { client: http_client.clone() }),
@@ -585,6 +587,17 @@ impl ClusterNode {
             rpc_bearer: None,
             fail_flush: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Create a dynamic cluster node with authenticated inbound and outbound
+    /// HTTP transport. Credentials remain process-local.
+    pub fn new_authenticated(
+        config: ClusterConfig,
+        db: sled::Db,
+        token: String,
+    ) -> Result<Arc<Self>, String> {
+        let client = rpc_client(Some(&token))?;
+        Ok(Self::install_rpc_bearer(Self::new(config, db), token, client))
     }
 
     /// Opt-in fixed voter set for scheduler fencing. All voters must use the
@@ -641,9 +654,17 @@ impl ClusterNode {
     }
 
     /// Install a peer transport before sharing or starting the node.
-    /// The caller must preserve the cluster credential when using fixed voters.
+    /// The caller must preserve cluster authentication for any network transport.
     pub fn with_peer_rpc(mut self: Arc<Self>, rpc: Arc<dyn PeerRpc>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("install peer transport before sharing").peer_rpc = rpc;
+        self
+    }
+
+    /// Select the local dynamic-cluster interface before sharing or starting the node.
+    pub fn with_bind_host(mut self: Arc<Self>, bind_host: std::net::IpAddr) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("select cluster bind host before sharing")
+            .bind_host = bind_host;
         self
     }
 
@@ -654,12 +675,36 @@ impl ClusterNode {
     /// Credentials are process-local and never persisted with membership or logs.
     pub fn new_fixed_authenticated(config: ClusterConfig, db: sled::Db, token: String) -> Result<Arc<Self>, String> {
         let client = rpc_client(Some(&token))?;
-        let mut node = Self::new_fixed(config, db)?;
+        let node = Self::new_fixed(config, db)?;
+        Ok(Self::install_rpc_bearer(node, token, client))
+    }
+
+    fn install_rpc_bearer(
+        mut node: Arc<Self>,
+        token: String,
+        client: reqwest::Client,
+    ) -> Arc<Self> {
         let exclusive = Arc::get_mut(&mut node).expect("unshared new node");
         exclusive.rpc_bearer = Some(token);
         exclusive.peer_rpc = Arc::new(HttpPeerRpc { client: client.clone() });
         exclusive.http_client = client;
-        Ok(node)
+        node
+    }
+
+    /// Register this authenticated node with a dynamic cluster seed.
+    pub async fn join_seed(&self, seed_addr: &str, req: JoinRequest) -> Result<(), String> {
+        let response = self
+            .http_client
+            .post(format!("http://{seed_addr}/raft/join"))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(response.text().await.unwrap_or_default())
+        }
     }
 
     /// In-process scheduler authority. The generic HTTP data API cannot mutate
@@ -709,8 +754,8 @@ impl ClusterNode {
     /// Start Raft loops without binding an OS listener. Used by simulations
     /// that serve the same HTTP handler over a different Tokio transport.
     pub fn start_background_tasks(self: &Arc<Self>) -> Result<(), String> {
-        if self.has_fixed_voters() && self.rpc_bearer.is_none() {
-            return Err("fixed-voter networking requires a cluster credential".into());
+        if self.rpc_bearer.is_none() {
+            return Err("cluster networking requires a cluster credential".into());
         }
         let node = self.clone();
         tokio::spawn(async move { node.run_election_timer().await });
@@ -1981,12 +2026,11 @@ async fn route(
     node: Arc<ClusterNode>,
     req: Request<Incoming>,
 ) -> Result<Response<String>, Infallible> {
-    if let Some(token) = &node.rpc_bearer {
-        if !bearer_matches(req.headers().get("authorization").and_then(|h| h.to_str().ok()), token) {
-            return Ok(error_response(401, "unauthorized cluster request"));
-        }
-    } else if node.has_fixed_voters() {
+    let Some(token) = &node.rpc_bearer else {
         return Ok(error_response(503, "cluster authentication unavailable"));
+    };
+    if !bearer_matches(req.headers().get("authorization").and_then(|h| h.to_str().ok()), token) {
+        return Ok(error_response(401, "unauthorized cluster request"));
     }
     if req.headers().get("content-length").and_then(|h| h.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n > MAX_RAFT_BODY_BYTES as u64) {
@@ -2137,12 +2181,17 @@ where
 pub async fn start_cluster_server(
     node: Arc<ClusterNode>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if node.has_fixed_voters() && node.rpc_bearer.is_none() {
-        return Err("fixed-voter networking requires a cluster credential".into());
+    if node.rpc_bearer.is_none() {
+        return Err("cluster networking requires a cluster credential".into());
     }
     let addr = if node.has_fixed_voters() {
-        node.config.advertise_addr.clone().unwrap_or_else(|| format!("127.0.0.1:{}", node.config.cluster_port))
-    } else { format!("0.0.0.0:{}", node.config.cluster_port) };
+        node.config
+            .advertise_addr
+            .clone()
+            .unwrap_or_else(|| format!("127.0.0.1:{}", node.config.cluster_port))
+    } else {
+        std::net::SocketAddr::new(node.bind_host, node.config.cluster_port).to_string()
+    };
     let tcp_listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(
         "[{}] Cluster HTTP server listening on {}",

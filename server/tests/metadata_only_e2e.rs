@@ -12,6 +12,8 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 
+const CLUSTER_TOKEN: &str = "metadata-e2e-cluster-token";
+
 /// Reserve a free localhost port (released before the server binds it).
 async fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind to an ephemeral port");
@@ -42,7 +44,7 @@ async fn wait_for_role(port: u16, role: &str) -> serde_json::Value {
     let url = format!("http://127.0.0.1:{port}/raft/status");
     let client = reqwest::Client::new();
     for _ in 0..150 {
-        if let Ok(response) = client.get(&url).send().await {
+        if let Ok(response) = client.get(&url).bearer_auth(CLUSTER_TOKEN).send().await {
             if let Ok(status) = response.json::<serde_json::Value>().await {
                 if status["role"] == role {
                     return status;
@@ -65,6 +67,7 @@ async fn metadata_only_node_leads_and_replicates_data() {
     let _node = spawn_server(&[
         "--metadata-only",
         "--cluster-port", &port_str,
+        "--cluster-token", CLUSTER_TOKEN,
         "--node-id", "meta1",
         "--advertise-addr", &advertise,
         "--session-db-path", &db_path,
@@ -79,6 +82,7 @@ async fn metadata_only_node_leads_and_replicates_data() {
     let client = reqwest::Client::new();
     let put = client
         .post(format!("http://127.0.0.1:{port}/data/put"))
+        .bearer_auth(CLUSTER_TOKEN)
         .json(&serde_json::json!({"key": "session:abc", "value": "heap-123"}))
         .send()
         .await
@@ -87,6 +91,7 @@ async fn metadata_only_node_leads_and_replicates_data() {
 
     let get: serde_json::Value = client
         .get(format!("http://127.0.0.1:{port}/data/get/session:abc"))
+        .bearer_auth(CLUSTER_TOKEN)
         .send()
         .await
         .expect("get request")
@@ -114,6 +119,7 @@ async fn full_node_joins_metadata_leader_as_learner() {
     let _meta = spawn_server(&[
         "--metadata-only",
         "--cluster-port", &meta_port_str,
+        "--cluster-token", CLUSTER_TOKEN,
         "--node-id", "meta1",
         "--advertise-addr", &meta_advertise,
         "--session-db-path", &meta_db,
@@ -133,6 +139,7 @@ async fn full_node_joins_metadata_leader_as_learner() {
         "--heap-store", "dir",
         "--heap-dir", &heap_dir,
         "--cluster-port", &worker_cluster_str,
+        "--cluster-token", CLUSTER_TOKEN,
         "--node-id", "worker1",
         "--advertise-addr", &worker_advertise,
         "--join", &meta_advertise,
@@ -147,6 +154,7 @@ async fn full_node_joins_metadata_leader_as_learner() {
     for _ in 0..100 {
         let status: serde_json::Value = client
             .get(format!("http://127.0.0.1:{meta_port}/raft/status"))
+            .bearer_auth(CLUSTER_TOKEN)
             .send()
             .await
             .expect("leader status")
@@ -169,6 +177,7 @@ async fn full_node_joins_metadata_leader_as_learner() {
     for _ in 0..100 {
         let put = client
             .post(format!("http://127.0.0.1:{worker_cluster_port}/data/put"))
+            .bearer_auth(CLUSTER_TOKEN)
             .json(&serde_json::json!({"key": "session:xyz", "value": "heap-456"}))
             .send()
             .await
@@ -183,6 +192,7 @@ async fn full_node_joins_metadata_leader_as_learner() {
 
     let leader_get: serde_json::Value = client
         .get(format!("http://127.0.0.1:{meta_port}/data/get/session:xyz"))
+        .bearer_auth(CLUSTER_TOKEN)
         .send()
         .await
         .expect("leader get")
@@ -195,6 +205,7 @@ async fn full_node_joins_metadata_leader_as_learner() {
     for _ in 0..100 {
         let worker_get: serde_json::Value = client
             .get(format!("http://127.0.0.1:{worker_cluster_port}/data/get/session:xyz"))
+            .bearer_auth(CLUSTER_TOKEN)
             .send()
             .await
             .expect("worker get")
@@ -253,6 +264,16 @@ async fn metadata_only_requires_cluster_port() {
 }
 
 #[tokio::test]
+async fn cluster_port_requires_cluster_token() {
+    let (success, stderr) = run_expecting_failure(&["--cluster-port", "39905"]).await;
+    assert!(!success, "--cluster-port without --cluster-token should fail");
+    assert!(
+        stderr.contains("--cluster-token"),
+        "error should point at the missing --cluster-token, got: {stderr}"
+    );
+}
+
+#[tokio::test]
 async fn metadata_only_conflicts_with_mcp_transports_and_js_config() {
     for conflicting in [
         vec!["--http-port", "39901"],
@@ -260,7 +281,13 @@ async fn metadata_only_conflicts_with_mcp_transports_and_js_config() {
         vec!["--policies-json", "{}"],
         vec!["--allow-run-js-file"],
     ] {
-        let mut args = vec!["--metadata-only", "--cluster-port", "39900"];
+        let mut args = vec![
+            "--metadata-only",
+            "--cluster-port",
+            "39900",
+            "--cluster-token",
+            CLUSTER_TOKEN,
+        ];
         args.extend(conflicting.iter().copied());
         let (success, stderr) = run_expecting_failure(&args).await;
         assert!(
@@ -287,6 +314,7 @@ async fn metadata_only_rejects_conflicting_config_file_values() {
     let (success, stderr) = run_expecting_failure(&[
         "--metadata-only",
         "--cluster-port", "39904",
+        "--cluster-token", CLUSTER_TOKEN,
         "--config", &config,
     ])
     .await;

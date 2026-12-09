@@ -228,6 +228,11 @@ async fn async_main(
 
     // Start cluster node if cluster_port is specified.
     let cluster_node: Option<Arc<ClusterNode>> = if let Some(cluster_port) = cli.cluster_port {
+        let cluster_token = cli
+            .cluster_token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--cluster-port requires a non-empty --cluster-token or MCP_V8_CLUSTER_TOKEN"))?;
         let cluster_config = ClusterConfig {
             node_id: cli.node_id.clone(),
             peers: peer_addrs_list,
@@ -247,7 +252,13 @@ async fn async_main(
         let cluster_db =
             sled::open(&cluster_db_path).expect("Failed to open cluster sled database");
 
-        let node = ClusterNode::new(cluster_config, cluster_db);
+        let node = ClusterNode::new_authenticated(
+            cluster_config,
+            cluster_db,
+            cluster_token.to_owned(),
+        )
+        .map_err(|e| anyhow::anyhow!("invalid cluster credential: {e}"))?
+        .with_bind_host(cli.cluster_bind_host);
         node.start().await;
         tracing::info!(
             "Cluster node {} started on port {}",
@@ -267,15 +278,9 @@ async fn async_main(
                 addr: my_addr,
                 as_learner: cli.join_as_learner,
             };
-            let client = reqwest::Client::new();
-            let url = format!("http://{}/raft/join", seed_addr);
-            match client.post(&url).json(&join_req).send().await {
-                Ok(resp) if resp.status().is_success() => {
+            match node.join_seed(seed_addr, join_req).await {
+                Ok(()) => {
                     tracing::info!("Successfully joined cluster via {}", seed_addr);
-                }
-                Ok(resp) => {
-                    let body = resp.text().await.unwrap_or_default();
-                    tracing::warn!("Join request returned error: {}", body);
                 }
                 Err(e) => {
                     tracing::warn!("Failed to join cluster via {}: {}", seed_addr, e);

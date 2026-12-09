@@ -568,7 +568,14 @@ mod tests {
 
     #[test]
     fn listener_ports_are_carried() {
-        let cli = parse(&["--http-port", "8080", "--cluster-port", "4000"]);
+        let cli = parse(&[
+            "--http-port",
+            "8080",
+            "--cluster-port",
+            "4000",
+            "--cluster-token",
+            "test-only",
+        ]);
         assert_eq!(SandboxPlan::from_cli(&cli).bind_ports, vec![8080, 4000]);
     }
 
@@ -614,7 +621,7 @@ mod tests {
         for args in [
             vec!["--heap-store", "s3", "--s3-bucket", "b"],
             vec!["--jwks-url", "https://idp/certs"],
-            vec!["--cluster-port", "4000"],
+            vec!["--cluster-port", "4000", "--cluster-token", "test-only"],
             vec!["--allow-external-modules"],
         ] {
             let cli = parse(&args);

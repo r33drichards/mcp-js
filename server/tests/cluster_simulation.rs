@@ -114,7 +114,8 @@ async fn test_5_node_cluster_crash_and_recovery() {
     for i in 0..5 {
         let config = make_config(i, &ports);
         let db = temp_sled(&format!("node{}", i + 1));
-        let node = ClusterNode::new(config, db);
+        let node =
+            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
         node.start().await;
         nodes.push(node);
     }
@@ -264,7 +265,8 @@ async fn test_5_node_cluster_crash_and_recovery() {
     let restart_node = |idx: usize| {
         let config = make_config(idx, &ports);
         let db = temp_sled(&format!("node{}-restart", idx + 1));
-        let node = ClusterNode::new(config, db);
+        let node =
+            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
         node
     };
 
@@ -329,7 +331,8 @@ async fn test_full_cluster_crash_and_restart() {
     for i in 0..5 {
         let config = make_config(i, &ports);
         let db = temp_sled(&format!("full-crash-node{}", i + 1));
-        let node = ClusterNode::new(config, db);
+        let node =
+            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
         node.start().await;
         nodes.push(node);
     }
@@ -362,7 +365,8 @@ async fn test_full_cluster_crash_and_restart() {
     for i in 0..5 {
         let config = make_config(i, &ports);
         let db = temp_sled(&format!("full-crash-restart-node{}", i + 1));
-        let node = ClusterNode::new(config, db);
+        let node =
+            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
         node.start().await;
         new_nodes.push(node);
     }
@@ -408,7 +412,8 @@ async fn test_election_timing() {
     for i in 0..5 {
         let config = make_config(i, &ports);
         let db = temp_sled(&format!("timing-node{}", i + 1));
-        let node = ClusterNode::new(config, db);
+        let node =
+            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
         node.start().await;
         nodes.push(node);
     }

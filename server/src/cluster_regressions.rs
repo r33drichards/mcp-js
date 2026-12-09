@@ -385,12 +385,94 @@ async fn fixed_http_rejects_forged_peers_status_disclosure_and_large_bodies() {
 }
 
 #[tokio::test]
-async fn unauthenticated_fixed_node_cannot_start_networking_or_elections() {
-    let n = ClusterNode::new_fixed(ClusterConfig::default(), sled::Config::new().temporary(true).open().unwrap()).unwrap();
-    n.start().await;
-    assert!(start_cluster_server(n.clone()).await.is_err());
-    assert_eq!(n.state.read().await.role, Role::Follower);
+async fn dynamic_http_rejects_missing_and_invalid_credentials_on_every_route() {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    let n = ClusterNode::new_authenticated(
+        ClusterConfig {
+            cluster_port: address.port(),
+            advertise_addr: Some(address.to_string()),
+            ..Default::default()
+        },
+        sled::Config::new().temporary(true).open().unwrap(),
+        "dynamic-cluster-test-only".into(),
+    )
+    .unwrap();
+    let serving = n.clone();
+    let server = tokio::spawn(async move { start_cluster_server(serving).await.unwrap() });
+    let client = reqwest::Client::new();
+    let origin = format!("http://{address}");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while client.get(format!("{origin}/raft/status")).send().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for token in [None, Some("wrong-token")] {
+        for path in ["/raft/status", "/data/get/session:test"] {
+            let mut request = client.get(format!("{origin}{path}"));
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            assert_eq!(request.send().await.unwrap().status(), 401);
+        }
+        for path in [
+            "/raft/append-entries",
+            "/raft/request-vote",
+            "/raft/join",
+            "/raft/leave",
+            "/data/put",
+            "/data/cas",
+        ] {
+            let mut request = client.post(format!("{origin}{path}")).body("{}");
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            assert_eq!(request.send().await.unwrap().status(), 401);
+        }
+    }
+    assert!(n.state.read().await.log.is_empty());
     assert_eq!(n.state.read().await.current_term, 0);
+    assert_eq!(
+        client
+            .get(format!("{origin}/raft/status"))
+            .bearer_auth("dynamic-cluster-test-only")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    n.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn unauthenticated_nodes_cannot_start_networking_or_elections() {
+    let dynamic = node();
+    assert!(dynamic.start_background_tasks().is_err());
+    assert!(start_cluster_server(dynamic.clone()).await.is_err());
+    assert_eq!(dynamic.state.read().await.role, Role::Follower);
+    assert_eq!(dynamic.state.read().await.current_term, 0);
+
+    let fixed = ClusterNode::new_fixed(
+        ClusterConfig::default(),
+        sled::Config::new().temporary(true).open().unwrap(),
+    )
+    .unwrap();
+    assert!(fixed.start_background_tasks().is_err());
+    assert!(start_cluster_server(fixed).await.is_err());
+
+    assert!(dynamic.bind_host.is_loopback());
+    assert!(ClusterNode::new_authenticated(
+        ClusterConfig::default(),
+        sled::Config::new().temporary(true).open().unwrap(),
+        String::new(),
+    )
+    .is_err());
     assert!(!bearer_matches(Some("Bearer prefix-secret"), "prefix-secrex"));
     assert!(!bearer_matches(None, "secret"));
     assert!(bearer_matches(Some("Bearer secret"), "secret"));

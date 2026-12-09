@@ -59,7 +59,12 @@ async fn learner_replicates_but_does_not_break_quorum() {
 
     // node1: the sole voter. Starts with no peers, so it elects itself (a
     // one-voter majority) and becomes the stable leader / "main writer".
-    let node1 = ClusterNode::new(base_config("node1", p1), temp_sled("voter"));
+    let node1 = ClusterNode::new_authenticated(
+        base_config("node1", p1),
+        temp_sled("voter"),
+        "cluster-test-only".into(),
+    )
+    .unwrap();
 
     // node2: a learner that knows the leader and runs in learner mode.
     let mut cfg2 = base_config("node2", p2);
@@ -67,7 +72,12 @@ async fn learner_replicates_but_does_not_break_quorum() {
     cfg2.peer_addrs
         .insert("node1".to_string(), format!("127.0.0.1:{}", p1));
     cfg2.learner = true;
-    let node2 = ClusterNode::new(cfg2, temp_sled("learner"));
+    let node2 = ClusterNode::new_authenticated(
+        cfg2,
+        temp_sled("learner"),
+        "cluster-test-only".into(),
+    )
+    .unwrap();
 
     node1.start().await;
     node2.start().await;

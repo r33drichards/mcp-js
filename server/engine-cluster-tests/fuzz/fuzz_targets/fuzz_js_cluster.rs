@@ -28,6 +28,7 @@ use tokio::{
 use turmoil::net::{TcpListener, TcpStream};
 
 const PORT: u16 = 4200;
+const CLUSTER_TOKEN: &str = "cluster-test-only";
 type RpcFuture<'a, T> = PeerRpcFuture<'a, T>;
 
 struct SimRpc;
@@ -71,7 +72,7 @@ async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
         let mut stream = TcpStream::connect((name, port)).await.ok()?;
         let body = serde_json::to_vec(req).ok()?;
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {name}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST {path} HTTP/1.1\r\nHost: {name}\r\nAuthorization: Bearer {CLUSTER_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
         stream.write_all(head.as_bytes()).await.ok()?;
@@ -286,7 +287,9 @@ fuzz_target!(|data: &[u8]| {
             let config = config.clone();
             async move {
                 let db = sled::Config::new().path(db_path).open().expect("sled");
-                let node = ClusterNode::new(config, db).with_peer_rpc(Arc::new(SimRpc));
+                let node = ClusterNode::new_authenticated(config, db, CLUSTER_TOKEN.into())
+                    .unwrap()
+                    .with_peer_rpc(Arc::new(SimRpc));
                 let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
                 shared.borrow_mut().insert(name.to_owned(), node.clone());
                 node.start_background_tasks().expect("start loops");

@@ -463,7 +463,13 @@ mod tests {
     fn metadata_only_conflicts_with_pre_run_scripts() {
         let cli = parse_with_config(
             "init_script = \"globalThis.a = 1\"",
-            &["--metadata-only", "--cluster-port", "7000"],
+            &[
+                "--metadata-only",
+                "--cluster-port",
+                "7000",
+                "--cluster-token",
+                "test-only",
+            ],
         );
         // Config-file values are clap defaults, so the conflict is enforced by
         // the runtime re-check in main.rs; here both flags must at least parse

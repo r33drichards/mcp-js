@@ -174,7 +174,13 @@ pub(super) fn run_scenario(sc: &Scenario) -> ScenarioResult {
                 let db = sled::Config::new().path("/scenario-db")
                     .flush_every_ms(None).simulated_power_loss(crash_flag).open()?;
                 let generation = opened.fetch_add(1, Ordering::SeqCst) + 1;
-                let node = ClusterNode::new(cfg, db.clone()).with_peer_rpc(Arc::new(SimRpc));
+                let node = ClusterNode::new_authenticated(
+                    cfg,
+                    db.clone(),
+                    CLUSTER_TOKEN.into(),
+                )
+                .unwrap()
+                .with_peer_rpc(Arc::new(SimRpc));
                 let host = Arc::new(ScenarioHost::new_with_generation(node.clone(), db, generation));
                 let raft = TcpListener::bind(("0.0.0.0", PORT)).await?;
                 let observer = TcpListener::bind(("0.0.0.0", HOST_PORT)).await?;
