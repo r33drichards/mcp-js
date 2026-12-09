@@ -524,21 +524,22 @@ impl McpClientManager {
         // the whole call on the connection's runtime and await the JoinHandle
         // (safe to poll from any runtime) — mirrors S3HeapStorage::*_blocking.
         let call = async move {
-            let make_req = || {
-                let mut req = CallToolRequestParams::new(tool_name.clone());
-                req.arguments = arguments.clone();
-                req
-            };
+            let mut req = CallToolRequestParams::new(tool_name.clone());
+            req.arguments = arguments;
 
             let peer = { server.live.read().await.peer.clone() };
-            let result = match peer.call_tool(make_req()).await {
+            // The request is consumed by this one physical attempt. The
+            // recovery branch cannot replay it without explicitly constructing
+            // a new request, keeping transparent retries out of the normal path.
+            let result = match peer.call_tool(req).await {
                 Ok(r) => r,
                 Err(e) => {
                     // A call can fail because the tool errored OR because the
                     // downstream connection died (e.g. the server restarted).
                     // Probe to tell them apart: if the connection is still
-                    // healthy the error is genuine; otherwise reconnect and retry
-                    // once so a restarted downstream heals transparently.
+                    // healthy the error is genuine. A dead connection leaves the
+                    // tool outcome ambiguous, so reconnect for future calls but
+                    // never replay this request: it may already have taken effect.
                     if is_healthy(&peer).await {
                         return Err(format!(
                             "mcp.callTool({}.{}): {}",
@@ -546,23 +547,18 @@ impl McpClientManager {
                         ));
                     }
                     tracing::warn!(
-                        "MCP server '{}' looks disconnected ({}); reconnecting and retrying",
+                        "MCP server '{}' looks disconnected after an ambiguous tool call ({}); reconnecting without retrying the request",
                         server_name,
                         e
                     );
-                    reconnect(&server).await.map_err(|re| {
-                        format!(
-                            "mcp.callTool({}.{}): reconnect failed: {}",
-                            server_name, tool_name, re
-                        )
-                    })?;
-                    let peer = { server.live.read().await.peer.clone() };
-                    peer.call_tool(make_req()).await.map_err(|e| {
-                        format!(
-                            "mcp.callTool({}.{}): {} (after reconnect)",
-                            server_name, tool_name, e
-                        )
-                    })?
+                    let recovery = match reconnect(&server).await {
+                        Ok(()) => "connection restored for future calls".to_string(),
+                        Err(re) => format!("reconnect failed: {}", re),
+                    };
+                    return Err(format!(
+                        "mcp.callTool({}.{}): outcome unknown after connection failure: {}; {}; request was not retried",
+                        server_name, tool_name, e, recovery
+                    ));
                 }
             };
 
