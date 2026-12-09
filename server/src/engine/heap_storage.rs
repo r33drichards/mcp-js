@@ -2,7 +2,7 @@ use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
 use futures::TryStreamExt;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 use mcp_metadata_store::blob::BlobStaging;
@@ -12,6 +12,17 @@ use std::sync::{Arc, Mutex};
 
 /// Compatibility name for the shared blob backend used by heaps, filesystems and runtime payloads.
 pub use mcp_metadata_store::blob::BlobStorage as HeapStorage;
+
+fn validate_blob_key(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || Path::new(name)
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("invalid blob key".into());
+    }
+    Ok(())
+}
 
 /// Consumer-side ceilings for the two filesystem object kinds. Chunk writers
 /// emit at most 4 MiB of plaintext and retain compressed bytes only when they
@@ -754,6 +765,7 @@ impl HeapStorage for FileHeapStorage {
     }
 
     async fn put_immutable(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        validate_blob_key(name)?;
         let _lease = if name.starts_with("runtime/v2/") {
             Some(self.runtime_read_lease()?)
         } else {
@@ -763,6 +775,7 @@ impl HeapStorage for FileHeapStorage {
         self.atomic_write(name, data, true)
     }
     async fn put(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        validate_blob_key(name)?;
         let _lease = if name.starts_with("runtime/v2/") {
             Some(self.runtime_read_lease()?)
         } else {
@@ -772,6 +785,7 @@ impl HeapStorage for FileHeapStorage {
         self.atomic_write(name, data, false)
     }
     async fn get(&self, name: &str) -> Result<Vec<u8>, String> {
+        validate_blob_key(name)?;
         let _lease = if name.starts_with("runtime/v2/") {
             Some(self.runtime_read_lease()?)
         } else {
@@ -781,6 +795,7 @@ impl HeapStorage for FileHeapStorage {
         read_blob_file(name, &path)
     }
     async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        validate_blob_key(name)?;
         let _lease = if name.starts_with("runtime/v2/") {
             Some(self.runtime_read_lease()?)
         } else {
@@ -812,6 +827,7 @@ impl HeapStorage for FileHeapStorage {
         Ok(out)
     }
     async fn delete(&self, name: &str) -> Result<(), String> {
+        validate_blob_key(name)?;
         let path = self.dir.join(name);
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -820,9 +836,11 @@ impl HeapStorage for FileHeapStorage {
         }
     }
     async fn contains(&self, name: &str) -> Result<bool, String> {
+        validate_blob_key(name)?;
         Ok(self.dir.join(name).exists())
     }
-    async fn warm(&self, _name: &str) -> Result<(), String> {
+    async fn warm(&self, name: &str) -> Result<(), String> {
+        validate_blob_key(name)?;
         Ok(()) // this backend IS the local layer
     }
 }
@@ -1144,6 +1162,7 @@ impl<P: HeapStorage + Clone> WriteThroughCacheHeapStorage<P> {
     /// File cache operations are synchronous. Serialize writes and eviction
     /// accounting so eviction cannot delete a key another task just reinserted.
     fn cache_blob(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        validate_blob_key(name)?;
         let mut bound = self.bound.lock().unwrap();
         self.write_cache(&mut bound, name, data)
     }
@@ -1161,6 +1180,7 @@ impl<P: HeapStorage + Clone> WriteThroughCacheHeapStorage<P> {
     }
 
     async fn warm_reserved(&self, name: &str, owner: Option<u64>) -> Result<(), String> {
+        validate_blob_key(name)?;
         {
             let mut bound = self.bound.lock().unwrap();
             if let Some(owner) = owner {
@@ -1186,6 +1206,7 @@ impl<P: HeapStorage + Clone> WriteThroughCacheHeapStorage<P> {
 #[async_trait]
 impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
     async fn put_immutable(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        validate_blob_key(name)?;
         self.primary.put_immutable(name, data).await?;
         // The primary is durable; an unavailable cache must not invalidate it.
         let _ = self.cache_blob(name, data);
@@ -1193,11 +1214,13 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
     }
 
     async fn put(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        validate_blob_key(name)?;
         // Write-through: write to both FS cache and primary
         self.primary.put(name, data).await?;
         self.cache_blob(name, data)
     }
     async fn get(&self, name: &str) -> Result<Vec<u8>, String> {
+        validate_blob_key(name)?;
         // Check FS cache first
         {
             let _bound = self.bound.lock().unwrap();
@@ -1217,6 +1240,7 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
         Ok(data)
     }
     async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        validate_blob_key(name)?;
         {
             let _bound = self.bound.lock().unwrap();
             let path = self.cache.dir.join(name);
@@ -1238,6 +1262,7 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
         self.primary.list().await
     }
     async fn delete(&self, name: &str) -> Result<(), String> {
+        validate_blob_key(name)?;
         // Remove from both layers; the cache delete is best-effort.
         {
             let mut bound = self.bound.lock().unwrap();
@@ -1247,9 +1272,11 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
         self.primary.delete(name).await
     }
     async fn contains(&self, name: &str) -> Result<bool, String> {
+        validate_blob_key(name)?;
         self.cache.contains(name).await
     }
     async fn warm(&self, name: &str) -> Result<(), String> {
+        validate_blob_key(name)?;
         self.warm_reserved(name, None).await
     }
 
@@ -1397,6 +1424,38 @@ impl BlobBackendConfig {
 #[cfg(test)]
 mod prefetch_cache_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_blob_keys_stay_within_the_configured_root() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = FileHeapStorage::new(root.path());
+        storage.put("nested/object", b"inside").await.unwrap();
+        assert_eq!(storage.get("nested/object").await.unwrap(), b"inside");
+
+        for invalid in ["", "../outside", "/tmp/outside", "nested/../../outside"] {
+            assert!(storage.put(invalid, b"data").await.is_err());
+            assert!(storage.get(invalid).await.is_err());
+            assert!(storage.get_bounded(invalid, 4).await.is_err());
+            assert!(storage.delete(invalid).await.is_err());
+            assert!(storage.contains(invalid).await.is_err());
+            assert!(storage.warm(invalid).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn filesystem_cache_rejects_non_normal_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let cache =
+            WriteThroughCacheHeapStorage::new(MemoryHeapStorage::new(), root.path().join("cache"));
+        for invalid in ["../outside", "/tmp/outside", "nested/../../outside"] {
+            assert!(cache.put(invalid, b"data").await.is_err());
+            assert!(cache.get(invalid).await.is_err());
+            assert!(cache.get_bounded(invalid, 4).await.is_err());
+            assert!(cache.delete(invalid).await.is_err());
+            assert!(cache.contains(invalid).await.is_err());
+            assert!(cache.warm(invalid).await.is_err());
+        }
+    }
 
     #[test]
     fn reservations_only_track_resident_and_queued_keys() {
