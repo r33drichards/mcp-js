@@ -3,29 +3,27 @@ let
   craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
   inherit (pkgs) lib;
 
-  # Preserve the standalone server lock and the existing fixed-output vendor
-  # fetch, including its workspace-inherited metadata fixes. Crane consumes a
-  # config.toml at the root of its vendor directory with absolute store paths.
-  serverVendor = (pkgs.callPackage ./fetch-cargo-vendor.nix {
-    cargo = rustToolchain;
-  } {
-    src = ../server;
-    # The staging output includes a copy of the standalone Cargo.lock.
-    hash = "sha256-URyO2kl8iMo0sJZ34+ti74O6sZvBGNQQu/oTWXE1IY8=";
-  });
-  serverVendorDir = pkgs.runCommand "mcp-js-crane-vendor" { } ''
-    mkdir -p "$out"
-    for source in ${serverVendor}/source-*; do
-      ln -s "$source" "$out/"
-    done
-    substitute ${serverVendor}/.cargo/config.toml "$out/config.toml" \
-      --replace-fail '@vendor@' "$out"
-  '';
+  # Build the server from the same workspace and lockfile as Cargo CI.
+  serverSrc = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../server
+      ../mcp-v8-client
+      ../mcp-v8-uniffi
+      ../mcp-v8-uniffi-python
+    ];
+  };
+  serverVendorDir = craneLib.vendorCargoDeps {
+    cargoLock = ../Cargo.lock;
+  };
 
   serverCommon = {
     pname = "mcp-js-server";
     version = "0.1.0";
-    src = ../server;
+    src = serverSrc;
+    cargoExtraArgs = "--locked -p server";
     cargoVendorDir = serverVendorDir;
     nativeBuildInputs = with pkgs; [ clang git llvmPackages.bintools pkg-config ];
     buildInputs = [ pkgs.openssl ];
@@ -39,9 +37,9 @@ let
       inherit (serverCommon) src;
       # Downstream dependencies need the real API of this local registry patch.
       extraDummyScript = ''
-        rm -rf "$out/vendor/url"
-        mkdir -p "$out/vendor"
-        cp -R ${../server/vendor/url} "$out/vendor/url"
+        rm -rf "$out/server/vendor/url"
+        mkdir -p "$out/server/vendor"
+        cp -R ${../server/vendor/url} "$out/server/vendor/url"
       '';
     };
   });
