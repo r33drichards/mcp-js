@@ -1309,12 +1309,7 @@ mod tests {
                                 format!(r#"{{"authorization_servers":["{url}"]}}"#),
                             )
                         } else if line.contains("oauth-authorization-server") {
-                            (
-                                "200 OK",
-                                format!(
-                                    r#"{{"issuer":"{url}","authorization_endpoint":"{url}/authorize","token_endpoint":"{url}/token","response_types_supported":["code"],"code_challenge_methods_supported":["S256"]}}"#
-                                ),
-                            )
+                            ("200 OK", test_authorization_metadata(&url).to_string())
                         } else if line.starts_with("POST /token")
                             && request.contains("grant_type=refresh_token")
                         {
@@ -1370,18 +1365,26 @@ mod tests {
         .unwrap()
     }
 
+    fn test_authorization_metadata(issuer: &str) -> serde_json::Value {
+        serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"]
+        })
+    }
+
     fn test_discovered(server_url: &str) -> DiscoveredAuthorization {
-        let authorization_server = server_url.trim_end_matches("/mcp").to_string();
+        let issuer = server_url.strip_suffix("/mcp").unwrap_or(server_url);
         DiscoveredAuthorization {
-            authorization_server: authorization_server.clone(),
-            metadata: serde_json::from_value(serde_json::json!({
-                "authorization_endpoint": format!("{authorization_server}/authorize"),
-                "token_endpoint": format!("{authorization_server}/token"),
-                "response_types_supported": ["code"],
-                "code_challenge_methods_supported": ["S256"]
-            }))
-            .unwrap(),
+            authorization_server: issuer.to_owned(),
+            metadata: serde_json::from_value(test_authorization_metadata(issuer)).unwrap(),
         }
+    }
+
+    fn unexpected_cache_test_browser(_: &str) -> std::io::Result<()> {
+        panic!("cache reuse and refresh must complete without opening a browser")
     }
 
     async fn save_cache(path: PathBuf, credentials: StoredCredentials) {
@@ -1557,7 +1560,7 @@ mod tests {
             credentials("cached-access", Some("refresh-secret"), 3600, now()),
         )
         .await;
-        let token = resolve_browser_oauth(
+        let token = resolve_browser_oauth_with_opener(
             "calendar",
             &format!("{}/mcp", server.url),
             None,
@@ -1566,6 +1569,7 @@ mod tests {
             None,
             None,
             cache.to_str(),
+            unexpected_cache_test_browser,
         )
         .await
         .unwrap();
@@ -1592,7 +1596,7 @@ mod tests {
             credentials("expired-access", Some("refresh-secret"), 1, 0),
         )
         .await;
-        let token = resolve_browser_oauth(
+        let token = resolve_browser_oauth_with_opener(
             "calendar",
             &format!("{}/mcp", server.url),
             None,
@@ -1601,6 +1605,7 @@ mod tests {
             None,
             None,
             cache.to_str(),
+            unexpected_cache_test_browser,
         )
         .await
         .unwrap();
@@ -1628,7 +1633,7 @@ mod tests {
         )
         .await;
 
-        let token = resolve_browser_oauth(
+        let token = resolve_browser_oauth_with_opener(
             "calendar",
             &format!("{}/mcp", server.url),
             None,
@@ -1637,6 +1642,7 @@ mod tests {
             Some(&server.url),
             None,
             cache.to_str(),
+            unexpected_cache_test_browser,
         )
         .await
         .unwrap();
