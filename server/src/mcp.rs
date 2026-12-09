@@ -1240,6 +1240,20 @@ impl ServerHandler for StatelessMcpService {
     }
 }
 
+struct McpHeaderLogSummary<'a> {
+    header_names: Vec<&'a str>,
+    header_count: usize,
+}
+
+fn mcp_header_log_summary(headers: &HashMap<String, String>) -> McpHeaderLogSummary<'_> {
+    let mut header_names: Vec<&str> = headers.keys().map(String::as_str).collect();
+    header_names.sort_unstable();
+    McpHeaderLogSummary {
+        header_count: header_names.len(),
+        header_names,
+    }
+}
+
 /// Shared initialize-time header handling: authenticated-principal propagation,
 /// X-MCP-* header capture, and (optionally) the session id.
 pub(crate) async fn capture_mcp_headers(
@@ -1284,16 +1298,18 @@ pub(crate) async fn capture_mcp_headers(
 
     if let Some(session_id) = session_id {
         if let Some(sid) = mcp_header_map.get("session-id") {
-            tracing::info!(
-                session_id = sid.as_str(),
-                "Session ID from X-MCP-Session-Id header"
-            );
+            tracing::info!("Session ID captured from X-MCP-Session-Id header");
             let _ = session_id.set(sid.clone());
         }
     }
 
     if !mcp_header_map.is_empty() {
-        tracing::info!(?mcp_header_map, "X-MCP-* headers captured");
+        let header_summary = mcp_header_log_summary(&mcp_header_map);
+        tracing::info!(
+            header_names = ?header_summary.header_names,
+            header_count = header_summary.header_count,
+            "X-MCP-* headers captured"
+        );
         let _ = mcp_headers.set(McpRequestHeaders {
             values: mcp_header_map,
         });
@@ -1302,8 +1318,9 @@ pub(crate) async fn capture_mcp_headers(
 
 #[cfg(test)]
 mod tests {
-    use super::apply_run_js_description_override;
+    use super::{apply_run_js_description_override, mcp_header_log_summary};
     use rmcp::model::Tool;
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     fn tool(name: &'static str, desc: &'static str) -> Tool {
@@ -1325,6 +1342,25 @@ mod tests {
         let mut tools = vec![tool("run_js", "original")];
         apply_run_js_description_override(&mut tools, None);
         assert_eq!(tools[0].description.as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn mcp_header_log_summary_omits_values() {
+        let headers = HashMap::from([
+            (
+                "session-id".to_string(),
+                "sentinel-session-secret".to_string(),
+            ),
+            ("tenant".to_string(), "sentinel-tenant-secret".to_string()),
+        ]);
+
+        let summary = mcp_header_log_summary(&headers);
+        assert_eq!(summary.header_count, 2);
+        assert_eq!(summary.header_names, vec!["session-id", "tenant"]);
+
+        let formatted_names = format!("{:?}", summary.header_names);
+        assert!(!formatted_names.contains("sentinel-session-secret"));
+        assert!(!formatted_names.contains("sentinel-tenant-secret"));
     }
 
     use super::filter_tools_by_capability;
