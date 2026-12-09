@@ -6,11 +6,12 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Run Tests
-    # Main branch protection expects this check name on pull requests.
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
 
     steps:
