@@ -17,12 +17,14 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Result;
 use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
 
 use super::fetch_auth::{OAuthClientCredentialsTokenSource, OAuthTokenSourceConfig};
@@ -37,7 +39,9 @@ use super::opa::PolicyChain;
 #[derive(Clone, Debug)]
 pub struct FetchConfig {
     pub hooks: Arc<HookChain>,
-    pub http_client: reqwest::Client,
+    // Private so callers cannot replace the client and bypass the resolver
+    // that enforces the guest-network boundary.
+    http_client: reqwest::Client,
     pub header_rules: Vec<HeaderRule>,
 }
 
@@ -289,6 +293,24 @@ fn normalize_oauth_config(config: OAuthClientCredentialsConfig) -> Result<OAuthC
 }
 
 fn build_fetch_http_client() -> reqwest::Client {
+    build_http_client()
+        // A proxy would resolve the request hostname outside this process and
+        // bypass PolicyDnsResolver's address validation and pinning.
+        .no_proxy()
+        .dns_resolver(Arc::new(PolicyDnsResolver))
+        .build()
+        .expect("Failed to create fetch HTTP client")
+}
+
+fn build_credential_http_client() -> reqwest::Client {
+    // OAuth token endpoints are trusted operator configuration rather than a
+    // guest-selected destination. Keep their existing resolver/proxy behavior.
+    build_http_client()
+        .build()
+        .expect("Failed to create credential HTTP client")
+}
+
+fn build_http_client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         // Never auto-follow redirects: a 3xx is returned to the caller unfollowed
@@ -297,8 +319,6 @@ fn build_fetch_http_client() -> reqwest::Client {
         // destinations below the policy layer, letting an allowed host redirect
         // to a policy-denied one and return its body.
         .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("Failed to create fetch HTTP client")
 }
 
 fn build_dynamic_auth_source(
@@ -308,7 +328,7 @@ fn build_dynamic_auth_source(
         HeaderInjection::Static { .. } => None,
         HeaderInjection::OAuthClientCredentials(config) => Some(Arc::new(
             OAuthClientCredentialsTokenSource::new(
-                build_fetch_http_client(),
+                build_credential_http_client(),
                 OAuthTokenSourceConfig {
                     header: config.header_name.clone(),
                     token_url: config.token_url.clone(),
@@ -426,6 +446,149 @@ pub async fn apply_header_rules_tracked(
     }
 
     Ok(injected)
+}
+
+// ── Network target validation ───────────────────────────────────────────
+
+/// Reqwest resolver used for guest-selected fetch destinations. DNS is
+/// resolved once here; every answer is validated before the exact returned
+/// socket addresses are handed to reqwest's connector.
+#[derive(Debug)]
+struct PolicyDnsResolver;
+
+impl Resolve for PolicyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addresses = resolve_network_target(&host, 0).await.map_err(|message| {
+                let error: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, message),
+                );
+                error
+            })?;
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Resolve a hostname into the only socket addresses a caller may connect to.
+///
+/// Private/special-use IP literals remain available because the policy sees
+/// that literal as the requested host and can explicitly authorize it. The
+/// same applies to reserved local aliases used by the bundled policy. Ordinary
+/// DNS names, however, may resolve only to public unicast addresses; rejecting
+/// the complete answer set avoids resolver fallback to a prohibited address.
+pub(crate) async fn resolve_network_target(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Some(ip) = parse_ip_literal(host) {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("failed to resolve network target '{host}': {e}"))?
+        .collect();
+    validate_resolved_addresses(host, addresses)
+}
+
+fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse()
+        .ok()
+}
+
+fn validate_resolved_addresses(
+    host: &str,
+    addresses: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, String> {
+    if addresses.is_empty() {
+        return Err(format!("network target '{host}' resolved to no addresses"));
+    }
+
+    let host_without_dot = host.trim_end_matches('.');
+    let is_localhost = host_without_dot.eq_ignore_ascii_case("localhost")
+        || host_without_dot.to_ascii_lowercase().ends_with(".localhost");
+    let is_docker_host = host_without_dot.eq_ignore_ascii_case("host.docker.internal");
+    for address in &addresses {
+        let ip = address.ip();
+        let allowed = if is_localhost {
+            ip.is_loopback()
+        } else {
+            is_docker_host || is_public_unicast(ip)
+        };
+        if !allowed {
+            return Err(format!(
+                "network target '{host}' resolved to prohibited address {ip}"
+            ));
+        }
+    }
+
+    // Preserve resolver preference while ensuring reqwest/h2 never receives a
+    // second representation of the same socket target.
+    let mut unique = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        if !unique.contains(&address) {
+            unique.push(address);
+        }
+    }
+    Ok(unique)
+}
+
+fn is_public_unicast(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => is_public_ipv4(address),
+        IpAddr::V6(address) => is_public_ipv6(address),
+    }
+}
+
+fn is_public_ipv4(address: Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224)
+}
+
+fn is_public_ipv6(address: Ipv6Addr) -> bool {
+    if let Some(address) = address.to_ipv4_mapped() {
+        return is_public_ipv4(address);
+    }
+
+    let segments = address.segments();
+
+    // DNS64's well-known prefix represents an IPv4 destination. Classify the
+    // embedded address instead of rejecting legitimate public NAT64 traffic.
+    if segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return is_public_ipv4(Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        ));
+    }
+
+    // Public IPv6 unicast is allocated from 2000::/3. Exclude special-use
+    // ranges inside it, including transition mechanisms that can encode a
+    // prohibited IPv4 destination.
+    (segments[0] & 0xe000) == 0x2000
+        && !(segments[0] == 0x2001 && segments[1] <= 0x01ff)
+        && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
+        && segments[0] != 0x2002
+        && !(segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
 }
 
 // ── OPA policy input ─────────────────────────────────────────────────────
@@ -1380,6 +1543,73 @@ allow if {{
         assert!(rule.matches("example.com", "POST"));
         assert!(rule.matches("example.com", "DELETE"));
         assert!(rule.matches("example.com", "PATCH"));
+    }
+
+    #[test]
+    fn test_dns_answers_reject_non_public_and_mixed_targets() {
+        for address in [
+            "127.0.0.1:80",
+            "10.0.0.1:80",
+            "169.254.169.254:80",
+            "224.0.0.1:80",
+            "[::1]:80",
+            "[fc00::1]:80",
+            "[fe80::1]:80",
+            "[::ffff:127.0.0.1]:80",
+            "[64:ff9b::7f00:1]:80",
+        ] {
+            let error = validate_resolved_addresses(
+                "allowed.example",
+                vec![address.parse().expect("test address should parse")],
+            )
+            .expect_err("a DNS name must not resolve to a non-public address");
+            assert!(error.contains("prohibited address"), "unexpected error: {error}");
+        }
+
+        let error = validate_resolved_addresses(
+            "allowed.example",
+            vec![
+                "93.184.216.34:443".parse().unwrap(),
+                "10.0.0.1:443".parse().unwrap(),
+            ],
+        )
+        .expect_err("one private fallback must reject the complete DNS answer set");
+        assert!(error.contains("10.0.0.1"));
+    }
+
+    #[test]
+    fn test_dns_answers_preserve_public_and_explicit_local_targets() {
+        let public = vec![
+            "93.184.216.34:443".parse().unwrap(),
+            "[2606:2800:220:1:248:1893:25c8:1946]:443"
+                .parse()
+                .unwrap(),
+        ];
+        assert_eq!(
+            validate_resolved_addresses("allowed.example", public.clone()).unwrap(),
+            public
+        );
+
+        let loopback = vec!["127.0.0.1:4010".parse().unwrap()];
+        assert_eq!(
+            validate_resolved_addresses("host.docker.internal", loopback.clone()).unwrap(),
+            loopback
+        );
+        assert!(validate_resolved_addresses("service.localhost", loopback).is_ok());
+        let other = vec!["192.0.2.1:4010".parse().unwrap()];
+        assert!(validate_resolved_addresses("service.LOCALHOST.", other).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_ip_literal_is_pinned_without_dns_classification() {
+        assert_eq!(
+            resolve_network_target("127.0.0.1", 4010).await.unwrap(),
+            vec!["127.0.0.1:4010".parse().unwrap()]
+        );
+        assert_eq!(
+            resolve_network_target("[::1]", 4010).await.unwrap(),
+            vec!["[::1]:4010".parse().unwrap()]
+        );
     }
 
     #[tokio::test]
