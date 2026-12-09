@@ -330,8 +330,9 @@ nix build github:r33drichards/mcp-js   # → ./result/bin/server
 nix develop      # then: cargo build -p server
 ```
 
-A plain `cargo build --release` inside `server/` also works if your toolchain can
-build `deno_core`/V8.
+Nix and Cargo both use the workspace `Cargo.lock` for the server. To build with
+your own toolchain and V8 dependencies, run `cargo build --locked --release -p server`
+from the repository root.
 
 ## Limitations
 

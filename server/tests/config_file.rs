@@ -114,6 +114,44 @@ async fn json_config_file_configures_the_server() {
 }
 
 #[tokio::test]
+async fn cedar_hook_file_is_validated_at_server_startup() {
+    let dir = temp_dir("cedar");
+    let port = free_port().await;
+    let cedar_path = write_config(&dir, "fetch.cedar", "invalid Cedar policy");
+    let config = serde_json::json!({
+        "http_port": port,
+        "session_db_path": dir.path().join("sessions").to_string_lossy(),
+        "policies": {"fetch": {"pre": [{"url": format!("file://{cedar_path}")}]}},
+    });
+    let config_path = write_config(&dir, "server.json", &config.to_string());
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new(env!("CARGO_BIN_EXE_server"))
+            .args(["--config", &config_path])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("invalid Cedar hook should fail startup")
+    .expect("run server binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "server accepted invalid Cedar");
+    assert!(
+        stderr.contains("fetch hook chain")
+            && stderr.contains("Failed to parse Cedar hook")
+            && stderr.contains(&cedar_path),
+        "error should name the operation and file: {stderr}"
+    );
+
+    write_config(&dir, "fetch.cedar", "permit(principal, action, resource);");
+    let mut child = spawn_server(&["--config", &config_path], &[]);
+    wait_for_http(port).await;
+    let _ = child.kill().await;
+}
+
+#[tokio::test]
 async fn cli_flag_beats_config_file() {
     let dir = temp_dir("cli-wins");
     let config_port = free_port().await;

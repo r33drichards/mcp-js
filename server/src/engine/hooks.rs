@@ -11,6 +11,7 @@
 //! Hook backends mirror policy sources, plus a JavaScript one:
 //! - `file://` URLs ending in `.js` run a JavaScript hook in a bare,
 //!   capability-free V8 isolate (see [`LocalJsHookEvaluator`])
+//! - `file://` URLs ending in `.cedar` evaluate a local Cedar policy set
 //! - other `file://` URLs evaluate a Rego rule locally via `regorus`
 //! - `http://` / `https://` URLs query an OPA-style REST endpoint
 //!   (`POST {base}/v1/data/{path}` with `{"input": ...}`, result unwrapped
@@ -61,6 +62,9 @@ use serde_json::Value;
 
 use super::opa::{OperationPolicies, PolicyChain, build_policy_chain};
 
+mod cedar;
+use cedar::CedarHookEvaluator;
+
 // ── Configuration ────────────────────────────────────────────────────────
 
 /// A single hook source in `--policies-json` (`pre` / `post` arrays).
@@ -70,6 +74,7 @@ pub struct HookSource {
     /// - `http://` / `https://` → OPA-style REST endpoint
     /// - `file://` ending in `.js` → local JavaScript hook (see
     ///   [`LocalJsHookEvaluator`])
+    /// - `file://` ending in `.cedar` → local Cedar authorization hook
     /// - `file://` otherwise → local `.rego` file or directory of `.rego` files
     pub url: String,
     /// (Remote only) REST API data path, e.g. `"mcp/fetch/pre"`. Defaults to
@@ -904,6 +909,7 @@ pub fn verify_operation(effective: &Value, expected: &str, op: &str) -> Result<(
 #[derive(Debug)]
 pub enum Hook {
     Local(LocalHookEvaluator),
+    Cedar(CedarHookEvaluator),
     LocalJs(LocalJsHookEvaluator),
     Remote(RemoteHookEvaluator),
     Policy(Arc<PolicyChain>),
@@ -964,6 +970,19 @@ impl Hook {
                 return Ok(Ok(replaced));
             }
             Hook::Local(eval) => eval.evaluate(payload)?,
+            Hook::Cedar(eval) => {
+                let start = std::time::Instant::now();
+                let result = eval.deny_reason(phase, payload, op);
+                let elapsed = start.elapsed();
+                tracing::debug!(operation = op, phase = phase.name(), elapsed_us = elapsed.as_micros(), "Cedar hook evaluated");
+                if elapsed >= std::time::Duration::from_secs(1) {
+                    tracing::warn!(operation = op, phase = phase.name(), elapsed_ms = elapsed.as_millis(), "Slow Cedar hook evaluation");
+                }
+                return Ok(match result? {
+                    Some(reason) => Err(format!("denied by {} ({reason})", phase.name())),
+                    None => Ok(current),
+                });
+            }
             Hook::LocalJs(eval) => {
                 // JS hooks take positional arguments: pre(input) and
                 // post(input, output), unwrapped from the combined payload.
@@ -1017,7 +1036,7 @@ impl Hook {
 /// operation at run time.
 #[derive(Debug)]
 pub enum Layer {
-    /// A gate/rewrite layer with pre-hook semantics (Rego, remote OPA, the
+    /// A gate/rewrite layer with pre-hook semantics (Rego, Cedar, remote OPA, the
     /// policy chain, native injection): abstain or rewrite wraps `next`,
     /// deny stops the descent.
     Gate(Hook),
@@ -1433,6 +1452,15 @@ fn build_hook(
                 path, function, timeout_ms, capabilities,
             )?));
         }
+        if path.extension().and_then(|x| x.to_str()) == Some("cedar") && !path.is_dir() {
+            if source.rule.is_some() || source.policy_path.is_some() || source.timeout_ms.is_some() {
+                return Err(format!(
+                    "Hook '{}': Cedar hooks accept only 'url'",
+                    source.url
+                ));
+            }
+            return Ok(Hook::Cedar(CedarHookEvaluator::from_file(path)?));
+        }
         let rule = source
             .rule
             .clone()
@@ -1538,7 +1566,7 @@ pub fn build_hook_chain(
 /// `policies` chain (auto-appended before `@execute` when policies are
 /// configured but not placed); `"@inject"` reserves the header-injection
 /// slot filled by `FetchConfig::with_header_rules`. JS sources use the
-/// layered `handle(input, next)` contract; Rego/remote sources join as
+/// layered `handle(input, next)` contract; Rego, Cedar, and remote sources join as
 /// gate/rewrite layers with pre-hook semantics. The same JS file may appear
 /// only once per stack: layer calls through one file share a serialized
 /// worker, so a nested self-call would deadlock.
@@ -1758,6 +1786,197 @@ mod tests {
         input_mutation: false,
         post: false,
     };
+
+    #[tokio::test]
+    async fn cedar_hook_gates_effective_input_and_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let rego = write_rego(
+            dir.path(),
+            "rewrite.rego",
+            r#"
+            package t
+            pre := {"input": {"method": "GET", "port": null}}
+        "#,
+        );
+        let cedar = dir.path().join("gate.cedar");
+        std::fs::write(
+            &cedar,
+            r#"
+            permit(principal == HookPrincipal::"sandbox", action == Action::"pre",
+                   resource == HookResource::"fetch")
+            when { context.input.method == "GET" && context.input.port == Json::"null" };
+            permit(principal, action == Action::"post", resource);
+            forbid(principal, action == Action::"post", resource)
+            when { context.input.method == "GET" && context.output.status >= 400 };
+        "#,
+        )
+        .unwrap();
+        let source: HookSource = serde_json::from_value(
+            serde_json::json!({"url": format!("file://{}", cedar.display())}),
+        )
+        .unwrap();
+        let chain = build_hook_chain(
+            "fetch",
+            &op_config(
+                vec![],
+                vec![file_hook(&rego, "data.t.pre"), source.clone()],
+                vec![source],
+            ),
+            "mcp/fetch",
+            "data.mcp.fetch.allow",
+            CAPS_FULL,
+        )
+        .unwrap();
+
+        let PreOutcome::Allow(input) = chain
+            .run_pre(serde_json::json!({"method": "POST"}))
+            .await
+            .unwrap()
+        else {
+            panic!("Cedar should permit the rewritten input");
+        };
+        let output = serde_json::json!({"status": 200});
+        assert!(matches!(
+            chain.run_post(&input, output.clone()).await.unwrap(),
+            PostOutcome::Allow(value) if value == output
+        ));
+        assert!(matches!(
+            chain
+                .run_post(&input, serde_json::json!({"status": 500}))
+                .await
+                .unwrap(),
+            PostOutcome::Deny(reason) if reason == "denied by post hook (Cedar forbid matched)"
+        ));
+    }
+
+    #[test]
+    fn shipped_fetch_hooks_cedar_example_evaluates() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies/fetch_hooks.cedar");
+        let evaluator = CedarHookEvaluator::from_file(&path).unwrap();
+        let https = serde_json::json!({"url_parsed": {"scheme": "https", "port": null}});
+        let http = serde_json::json!({"url_parsed": {"scheme": "http", "port": null}});
+        assert_eq!(
+            evaluator.deny_reason(&Phase::Pre, &https, "fetch").unwrap(),
+            None
+        );
+        assert_eq!(
+            evaluator.deny_reason(&Phase::Pre, &http, "fetch").unwrap(),
+            Some("no Cedar permit matched")
+        );
+    }
+
+    #[tokio::test]
+    async fn cedar_hook_gates_stack_descent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.cedar");
+        std::fs::write(
+            &path,
+            r#"
+            permit(principal, action == Action::"pre", resource == HookResource::"filesystem")
+            when { context.input.operation == "readFile" };
+        "#,
+        )
+        .unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "stack": [{"url": format!("file://{}", path.display())}, "@execute"]
+        }))
+        .unwrap();
+        let chain = build_hook_chain(
+            "filesystem",
+            &config,
+            "mcp/filesystem",
+            "data.mcp.filesystem.allow",
+            CAPS_GATE_ONLY,
+        )
+        .unwrap();
+
+        let read = serde_json::json!({"operation": "readFile", "path": "/x"});
+        assert_eq!(
+            chain
+                .run_stack_gate(read.clone(), |_| Ok(()))
+                .await
+                .unwrap(),
+            read
+        );
+        let write = serde_json::json!({"operation": "writeFile", "path": "/x"});
+        assert!(
+            chain
+                .run_stack_gate(write, |_| Ok(()))
+                .await
+                .unwrap_err()
+                .contains("denied by pre hook")
+        );
+    }
+
+    #[test]
+    fn cedar_hook_denies_by_default_and_rejects_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.cedar");
+        std::fs::write(
+            &path,
+            "permit(principal, action == Action::\"post\", resource);",
+        )
+        .unwrap();
+        let evaluator = CedarHookEvaluator::from_file(&path).unwrap();
+        let input = serde_json::json!({});
+        assert_eq!(
+            evaluator.deny_reason(&Phase::Pre, &input, "fetch").unwrap(),
+            Some("no Cedar permit matched")
+        );
+
+        std::fs::write(
+            &path,
+            r#"
+            permit(principal, action, resource);
+            forbid(principal, action, resource) when { context.input.missing };
+        "#,
+        )
+        .unwrap();
+        let evaluator = CedarHookEvaluator::from_file(&path).unwrap();
+        assert!(
+            evaluator
+                .deny_reason(&Phase::Pre, &input, "fetch")
+                .unwrap_err()
+                .contains("Cedar hook evaluation failed")
+        );
+
+        std::fs::write(&path, "invalid Cedar").unwrap();
+        assert!(
+            CedarHookEvaluator::from_file(&path)
+                .unwrap_err()
+                .contains("Failed to parse Cedar hook")
+        );
+    }
+
+    #[test]
+    fn cedar_hook_represents_exact_decimals_and_rejects_unsupported_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.cedar");
+        std::fs::write(
+            &path,
+            r#"permit(principal, action, resource)
+                when { context.output.score == decimal("1.25") };"#,
+        )
+        .unwrap();
+        let evaluator = CedarHookEvaluator::from_file(&path).unwrap();
+        let payload = serde_json::json!({"input": {}, "output": {"score": 1.25}});
+        assert_eq!(
+            evaluator
+                .deny_reason(&Phase::Post, &payload, "mcp_tools")
+                .unwrap(),
+            None
+        );
+
+        for score in [serde_json::json!(1.23456), serde_json::json!(u64::MAX)] {
+            let payload = serde_json::json!({"input": {}, "output": {"score": score}});
+            assert!(
+                evaluator
+                    .deny_reason(&Phase::Post, &payload, "mcp_tools")
+                    .unwrap_err()
+                    .contains("Invalid Cedar hook context")
+            );
+        }
+    }
 
     // ── Pre hook basics ──────────────────────────────────────────────────
 

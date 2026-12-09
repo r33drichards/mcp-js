@@ -75,6 +75,7 @@ sha1 = "0.10"
 hmac = "0.12"
 http-body-util = "0.1"
 regorus = "0.5"
+cedar-policy = "4.15"
 # "http2" lets fetch() negotiate HTTP/2 via ALPN on https URLs (h1 remains the
 # floor; plaintext http stays h1 because h2c needs prior knowledge).
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "http2"], default-features = false }
@@ -128,6 +129,3 @@ futures = "0.3"
 tempfile = "3"
 chrono = { version = "0.4", features = ["serde"] }
 sled = "0.34"
-
-[patch.crates-io]
-url = { path = "vendor/url" }
