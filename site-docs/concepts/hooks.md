@@ -210,7 +210,7 @@ Because every sandbox effect crosses through exactly one operation seam, the hoo
 }
 ```
 
-A stack replaces `pre`/`post` (mutually exclusive) with one explicit, ordered list. Built-ins are addressable: `"@inject"` places header injection, `"@policy"` places the `policies` chain (auto-appended before `@execute` when policies are configured but not placed), and `"@execute"` is the real executor — required, and last, because the executor is the innermost layer and nothing can run "after" it.
+A stack replaces `pre`/`post` (mutually exclusive) with one explicit, ordered list. Built-ins are addressable: `"@inject"` places header injection, `"@policy"` places the `policies` chain (auto-appended before `@execute` when policies are configured but not placed), and `"@execute"` is the real executor — required, and last, because the executor is the innermost layer and nothing can run "after" it. Injection and policy are non-orderable final gates: all configured layers must precede them, `"@inject"` must precede `"@policy"` when both are present, and unsafe arrangements fail at startup.
 
 ### The layer contract
 
@@ -233,8 +233,8 @@ A rejected `next` (an inner deny, a failed request) is an ordinary exception the
 
 ### Guarantees
 
-- **Every descent is re-checked.** `normalize` re-derives computed fields (`url_parsed`) and the `operation` discriminator is pinned on every `next` — a retry cannot slip a different operation past the layers below, and `@policy` gates *each* input that reaches it, including retries.
-- **Credentials stay inside.** With `"@inject"` placed after user layers, a layer never sees operator credentials, and injection keys off exactly the input the layer passed down.
+- **Every descent is re-checked.** `normalize` re-derives computed fields (`url_parsed`) and the `operation` discriminator is pinned on every `next` — a retry cannot slip a different operation past the final policy, which gates each input immediately before execution.
+- **Credentials stay inside.** `"@inject"` is always after configured layers, so they never see operator credentials, and injection keys off exactly the final normalized destination.
 - **Timeout is per layer call**, terminating runaway script and abandoning hung descents (fail closed).
 - **One worker per file.** Calls through one JS file are serialized on its warm isolate; the same file may appear only once per stack (a nested self-call would deadlock — enforced at startup).
 

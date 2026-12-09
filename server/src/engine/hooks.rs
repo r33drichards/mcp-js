@@ -100,10 +100,11 @@ pub struct HookSource {
     pub capabilities: Option<Vec<String>>,
 }
 
-/// One entry in a layered `stack`: a hook source, or a built-in position
-/// marker — `"@inject"` (fetch header injection), `"@policy"` (the
+/// One entry in a layered `stack`: a hook source, or a built-in security or
+/// execution marker — `"@inject"` (fetch header injection), `"@policy"` (the
 /// operation's `policies` chain), `"@execute"` (the real executor; required
-/// and last).
+/// and last). Injection and policy must be the final gates, in that order,
+/// with no configured layer between them and execution.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum StackEntry {
@@ -1141,8 +1142,9 @@ impl HookChain {
     }
 
     /// Fill (or place) the fetch header-injection layer in a stack: the
-    /// `"@inject"` slot when the config reserved one, otherwise immediately
-    /// before the policy gate (or innermost, before the executor).
+    /// terminal `"@inject"` slot when the config reserved one, otherwise
+    /// immediately before the final policy gate (or innermost, before the
+    /// executor).
     pub fn attach_stack_header_rules(&mut self, rules: Vec<super::fetch::HeaderRule>) {
         if let Some(slot) = self
             .stack
@@ -1155,7 +1157,12 @@ impl HookChain {
         let at = self
             .stack
             .iter()
-            .position(|l| matches!(l, Layer::Gate(Hook::Policy(_))))
+            .position(|l| {
+                matches!(
+                    l,
+                    Layer::Gate(Hook::Policy(_)) | Layer::VirtualJs(_)
+                )
+            })
             .unwrap_or(self.stack.len());
         self.stack.insert(at, Layer::Gate(Hook::FetchHeaderInject(rules)));
     }
@@ -1577,8 +1584,10 @@ pub fn build_hook_chain(
 /// innermost layer — nothing can run "after" it); `"@policy"` places the
 /// `policies` chain (auto-appended before `@execute` when policies are
 /// configured but not placed); `"@inject"` reserves the header-injection
-/// slot filled by `FetchConfig::with_header_rules`. JS sources use the
-/// layered `handle(input, next)` contract; Rego, Cedar, and remote sources join as
+/// slot filled by `FetchConfig::with_header_rules`. Place configured layers
+/// before header injection and policy evaluation. When both are present,
+/// injection precedes policy. JS sources use the layered `handle(input, next)`
+/// contract. Rego, Cedar, and remote sources join as
 /// gate/rewrite layers with pre-hook semantics. The same JS file may appear
 /// only once per stack: layer calls through one file share a serialized
 /// worker, so a nested self-call would deadlock.
@@ -1675,6 +1684,13 @@ fn build_stack_chain(
                     if saw_inject {
                         return Err(format!("stack for '{}': duplicate '@inject'", op));
                     }
+                    if saw_policy {
+                        return Err(format!(
+                            "stack for '{}': '@inject' must precede '@policy' so credentials are \
+                             bound before the final authorization gate",
+                            op
+                        ));
+                    }
                     saw_inject = true;
                     layers.push(Layer::InjectSlot);
                 }
@@ -1686,6 +1702,17 @@ fn build_stack_chain(
                 }
             },
             StackEntry::Source(source) => {
+                if saw_inject || saw_policy {
+                    let gate = if saw_policy { "@policy" } else { "@inject" };
+                    return Err(format!(
+                        "stack for '{}': configured layer at position {} follows '{}' — \
+                         '@inject' and '@policy' must be the final gates immediately before \
+                         '@execute'",
+                        op,
+                        i + 1,
+                        gate
+                    ));
+                }
                 let is_js = source.url.strip_prefix("file://").is_some_and(|p| {
                     Path::new(p).extension().and_then(|x| x.to_str()) == Some("js")
                 });
@@ -1721,7 +1748,6 @@ fn build_stack_chain(
                 }
             }
         }
-        let _ = i;
     }
     if !saw_execute {
         return Err(format!(
@@ -3183,6 +3209,131 @@ async function pre(input) {{
         )
         .unwrap_err();
         assert!(err.contains("appears more than once"), "got: {err}");
+    }
+
+    #[test]
+    fn stack_security_gates_are_final_and_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = write_js(
+            dir.path(),
+            "layer.js",
+            "function handle(input, next) { return next(input); }\n",
+        );
+        let policy = write_rego(
+            dir.path(),
+            "policy.rego",
+            "package mcp.fetch\ndefault allow = true\n",
+        );
+        let policy_source = || PolicySource {
+            url: format!("file://{}", policy.display()),
+            policy_path: None,
+            rule: None,
+        };
+
+        let mut policy_before_layer = stack_config(vec![
+            builtin("@policy"),
+            StackEntry::Source(js_hook(&layer, None)),
+            builtin("@execute"),
+        ]);
+        policy_before_layer.policies = vec![policy_source()];
+        let err = build_hook_chain(
+            "fetch",
+            &policy_before_layer,
+            "mcp/fetch",
+            "data.mcp.fetch.allow",
+            CAPS_FULL,
+        )
+        .unwrap_err();
+        assert!(err.contains("must be the final gates"), "got: {err}");
+
+        let inject_before_layer = stack_config(vec![
+            builtin("@inject"),
+            StackEntry::Source(js_hook(&layer, None)),
+            builtin("@execute"),
+        ]);
+        let err = build_hook_chain(
+            "fetch",
+            &inject_before_layer,
+            "mcp/fetch",
+            "data.mcp.fetch.allow",
+            CAPS_FULL,
+        )
+        .unwrap_err();
+        assert!(err.contains("must be the final gates"), "got: {err}");
+
+        let mut policy_before_inject = stack_config(vec![
+            builtin("@policy"),
+            builtin("@inject"),
+            builtin("@execute"),
+        ]);
+        policy_before_inject.policies = vec![policy_source()];
+        let err = build_hook_chain(
+            "fetch",
+            &policy_before_inject,
+            "mcp/fetch",
+            "data.mcp.fetch.allow",
+            CAPS_FULL,
+        )
+        .unwrap_err();
+        assert!(err.contains("must precede '@policy'"), "got: {err}");
+
+        let mut safe = stack_config(vec![
+            StackEntry::Source(js_hook(&layer, None)),
+            builtin("@inject"),
+            builtin("@policy"),
+            builtin("@execute"),
+        ]);
+        safe.policies = vec![policy_source()];
+        let chain = build_hook_chain(
+            "fetch",
+            &safe,
+            "mcp/fetch",
+            "data.mcp.fetch.allow",
+            CAPS_FULL,
+        )
+        .unwrap();
+        assert!(matches!(
+            chain.stack.as_slice(),
+            [
+                Layer::Js(_),
+                Layer::InjectSlot,
+                Layer::Gate(Hook::Policy(_))
+            ]
+        ));
+    }
+
+    #[test]
+    fn stack_default_injection_precedes_virtual_executor() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = write_js(
+            dir.path(),
+            "executor.js",
+            "function handle(input) { return { status: 200 }; }\n",
+        );
+        let mut chain = build_hook_chain(
+            "fetch",
+            &stack_config(vec![StackEntry::Execute {
+                execute: js_hook(&executor, None),
+            }]),
+            "mcp/fetch",
+            "data.mcp.fetch.allow",
+            CAPS_FULL,
+        )
+        .unwrap();
+        let rule = super::super::fetch::HeaderRule::static_header(
+            "example.com".to_string(),
+            vec![],
+            "authorization".to_string(),
+            "Bearer secret".to_string(),
+        )
+        .unwrap();
+
+        chain.attach_stack_header_rules(vec![rule]);
+
+        assert!(matches!(
+            chain.stack.as_slice(),
+            [Layer::Gate(Hook::FetchHeaderInject(_)), Layer::VirtualJs(_)]
+        ));
     }
 
     // ── virtual executors ────────────────────────────────────────────────
