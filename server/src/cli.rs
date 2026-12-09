@@ -128,7 +128,7 @@ pub struct Cli {
     )]
     pub bind_host: String,
 
-    /// `Host` header allowlist for the Streamable HTTP transport, which rejects
+    /// `Host` header allowlist for the HTTP and SSE transports, which rejects
     /// unlisted hosts with 403 to blunt DNS-rebinding attacks. Entries are
     /// hostnames or `host:port` authorities (a bare hostname matches any port);
     /// `*` allows any host. Defaults to loopback-only (`localhost`, `127.0.0.1`,
@@ -145,7 +145,7 @@ pub struct Cli {
     )]
     pub allowed_hosts: Vec<String>,
 
-    /// `Origin` header allowlist for the Streamable HTTP transport, for browser
+    /// `Origin` header allowlist for the HTTP and SSE transports, for browser
     /// clients. Entries must include a scheme (`https://app.example.com`);
     /// `null` matches a sandboxed browser's `Origin: null`. Empty (the default)
     /// skips Origin validation entirely; when non-empty, a request carrying an
@@ -1035,7 +1035,7 @@ pub fn parse() -> Cli {
     cli
 }
 
-/// Resolve the effective `Host` allowlist for the Streamable HTTP transport.
+/// Resolve the effective `Host` allowlist for the HTTP and SSE transports.
 ///
 /// rmcp defaults this to loopback-only as DNS-rebinding protection. The attack
 /// is not a page fetching `http://localhost:<port>` directly — that request
