@@ -43,7 +43,7 @@ sequenceDiagram
         K-->>S: updated JWK Set
         S->>S: verify signature with new key
     end
-    S->>S: validate iss, aud, exp, iat, and optional nbf
+    S->>S: validate iss, aud, sub, exp, iat, and optional nbf
     alt token valid
         S-->>C: request proceeds to handler
     else missing or invalid
@@ -61,16 +61,18 @@ sequenceDiagram
 4. **Look up the key by `kid`** — if not cached, re-fetch the JWKS endpoint.
 5. **Verify the signature** — uses the configured algorithm and corresponding public key.
 6. **Bind the trust domain** — `iss` must exactly match `--jwks-issuer`, and `aud` must contain `--jwks-audience`.
-7. **Validate token time** — `exp` and `iat` are required, future `iat` values are rejected, and `nbf` is validated when present. Time checks allow 60 seconds of clock skew.
+7. **Bind ownership** — `sub` must exactly match `--jwks-subject`.
+8. **Validate token time** — `exp` and `iat` are required, future `iat` values are rejected, and `nbf` is validated when present. Time checks allow 60 seconds of clock skew.
 
 Other claims remain application metadata:
 
 | Claim / field | Status |
 |---|---|
-| `sub`, `azp`, custom claims | Not used for authorization |
+| `azp`, custom claims | Not used for authorization |
 
-The service does not currently implement role- or subject-based authorization;
-all accepted principals receive the same protected API capabilities.
+The service deliberately uses a single-principal authorization model. Only the
+configured issuer/subject pair is admitted, and that owner receives the
+protected API capabilities. Run separate deployments for separate owners.
 
 ## Enforcement behavior
 
@@ -80,7 +82,7 @@ and rejects it with `401 Unauthorized` (and a `WWW-Authenticate: Bearer` header)
 unless it carries a token that verifies against the JWKS:
 
 - A request with **no token** is rejected.
-- A token with an **invalid signature, issuer, audience, time claim, or algorithm** is rejected.
+- A token with an **invalid signature, issuer, audience, subject, time claim, or algorithm** is rejected.
 - A **valid token intended for this service** is admitted and the request proceeds.
 
 This covers both `/mcp` (the MCP transport) and the plain HTTP API (`/api/*`),
@@ -101,7 +103,9 @@ The JWT and the session identifier are independent:
 - The JWT identifies **who** is connecting (authenticates the bearer).
 - The session ID (`X-MCP-Session-Id` header, also captured at `initialize`) identifies **which heap chain** to attach to.
 
-A single JWT can be reused across multiple session connections. The session ID is never read from the JWT payload.
+A single JWT can be reused across multiple session connections owned by the
+configured subject. The session ID is never read from the JWT payload, and a
+token for any other subject is rejected before it can select a session.
 
 ## Relationship to fetch token injection
 
@@ -111,9 +115,9 @@ The `--fetch-header` / `--fetch-header-config` mechanism is entirely separate. I
 
 When `--jwks-url` is configured:
 
-- `--jwks-issuer`, `--jwks-audience`, and `--jwks-algorithm` are mandatory; authenticated mode fails startup without them.
-- mcp-v8 trusts only current, correctly signed tokens whose issuer and audience match that configuration.
-- The JWKS endpoint itself is fetched over plain HTTP or HTTPS; in production, the URL should point to an HTTPS endpoint to prevent key substitution.
+- `--jwks-issuer`, `--jwks-audience`, `--jwks-subject`, and `--jwks-algorithm` are mandatory; authenticated mode fails startup without them.
+- mcp-v8 trusts only current, correctly signed tokens whose issuer, audience, and subject match that configuration.
+- The JWKS endpoint requires HTTPS by default. Plain HTTP requires an explicit opt-in and is limited to literal loopback addresses for local development.
 - Verification is an access-control gate: a request without a valid token is rejected with `401` (see [Enforcement behavior](#enforcement-behavior)).
 
 ## See also

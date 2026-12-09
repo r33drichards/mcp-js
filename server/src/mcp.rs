@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::engine::{Engine, McpRequestHeaders, ToolCallRequest};
-use crate::session::SessionVerifier;
+use crate::session::{AuthenticatedPrincipal, SessionVerifier};
 
 // ── Embedded documentation resources ───────────────────────────────────
 
@@ -1240,8 +1240,8 @@ impl ServerHandler for StatelessMcpService {
     }
 }
 
-/// Shared initialize-time header handling: JWT verification (if configured),
-/// capturing X-MCP-* headers, and (optionally) the session id.
+/// Shared initialize-time header handling: authenticated-principal propagation,
+/// X-MCP-* header capture, and (optionally) the session id.
 pub(crate) async fn capture_mcp_headers(
     context: &RequestContext<RoleServer>,
     session_id: Option<&Arc<OnceLock<String>>>,
@@ -1263,27 +1263,13 @@ pub(crate) async fn capture_mcp_headers(
         "capturing MCP request headers"
     );
 
-    if let Some(verifier) = verifier {
-        let token = http_request_part
-            .headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .or_else(|| {
-                http_request_part
-                    .headers
-                    .get("agent-session")
-                    .and_then(|v| v.to_str().ok())
-            });
-        match token {
-            Some(token) => {
-                if verifier.verify(token).await {
-                    tracing::info!("JWT verified");
-                } else {
-                    tracing::warn!("JWT present but failed verification");
-                }
-            }
-            None => tracing::debug!("No Authorization/AgentSession header in initialize request"),
+    if verifier.is_some() {
+        match http_request_part.extensions.get::<AuthenticatedPrincipal>() {
+            Some(principal) => tracing::info!(
+                issuer = principal.issuer(),
+                "authenticated JWT principal propagated to MCP handler"
+            ),
+            None => tracing::warn!("authenticated JWT principal missing from MCP request"),
         }
     }
 

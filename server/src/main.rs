@@ -584,7 +584,7 @@ async fn async_main(
         // Validate here as well as in Clap: config-file values are installed as
         // defaults, and Clap does not apply cross-argument requirements to
         // defaults. Authenticated mode must never start without recipient
-        // binding and an operator-selected algorithm.
+        // binding, a single owner, and an operator-selected algorithm.
         let expected_issuer = cli
             .jwks_issuer
             .as_deref()
@@ -597,6 +597,12 @@ async fn async_main(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| anyhow::anyhow!("--jwks-url requires a non-empty --jwks-audience"))?;
+        let expected_subject = cli
+            .jwks_subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires a non-empty --jwks-subject"))?;
         let algorithm = cli
             .jwks_algorithm
             .ok_or_else(|| anyhow::anyhow!("--jwks-url requires --jwks-algorithm"))?;
@@ -608,6 +614,7 @@ async fn async_main(
             Arc::new(key_store),
             expected_issuer.to_string(),
             expected_audience.to_string(),
+            expected_subject.to_string(),
             algorithm,
         )))
     } else {

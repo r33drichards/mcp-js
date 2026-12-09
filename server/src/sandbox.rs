@@ -627,6 +627,8 @@ mod tests {
                 "https://idp/",
                 "--jwks-audience",
                 "mcp-v8",
+                "--jwks-subject",
+                "service-account-mcp-v8",
                 "--jwks-algorithm",
                 "RS256",
             ],

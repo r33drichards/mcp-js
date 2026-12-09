@@ -71,12 +71,13 @@ pub struct Cli {
     /// with 401. Leaving it unset keeps the server open (no auth). The openapi
     /// spec route is exempt; valid CORS preflights receive a non-routing
     /// response before authentication.
-    /// Requires --jwks-issuer, --jwks-audience, and --jwks-algorithm so tokens
-    /// are bound to this service rather than merely signed by a shared IdP.
+    /// Requires --jwks-issuer, --jwks-audience, --jwks-subject, and
+    /// --jwks-algorithm so tokens are bound to one principal at this service
+    /// rather than merely signed by a shared IdP.
     #[arg(
         long,
         env = "JWKS_URL",
-        requires_all = ["jwks_issuer", "jwks_audience", "jwks_algorithm"],
+        requires_all = ["jwks_issuer", "jwks_audience", "jwks_subject", "jwks_algorithm"],
         help_heading = "Core"
     )]
     pub jwks_url: Option<String>,
@@ -98,6 +99,17 @@ pub struct Cli {
         help_heading = "Core"
     )]
     pub jwks_audience: Option<String>,
+
+    /// Exact `sub` claim required on every JWT accepted through --jwks-url.
+    /// This makes authenticated mode single-principal: all protected sessions,
+    /// executions, artifacts, and stored state belong to this configured owner.
+    #[arg(
+        long,
+        env = "JWKS_SUBJECT",
+        requires = "jwks_url",
+        help_heading = "Core"
+    )]
+    pub jwks_subject: Option<String>,
 
     /// Only JWT signature algorithm accepted through --jwks-url. The token's
     /// `alg` header must match this operator-selected value.
@@ -539,6 +551,7 @@ pub struct Cli {
             "jwks_url",
             "jwks_issuer",
             "jwks_audience",
+            "jwks_subject",
             "jwks_algorithm",
             "wasm_modules",
             "wasm_config",
@@ -1356,6 +1369,20 @@ mod jwks_cli_tests {
         assert!(
             Cli::try_parse_from(["server", "--jwks-url", "https://idp.example/jwks"]).is_err()
         );
+        assert!(
+            Cli::try_parse_from([
+                "server",
+                "--jwks-url",
+                "https://idp.example/jwks",
+                "--jwks-issuer",
+                "https://idp.example/",
+                "--jwks-audience",
+                "mcp-v8",
+                "--jwks-algorithm",
+                "RS256",
+            ])
+            .is_err()
+        );
         let cli = Cli::try_parse_from([
             "server",
             "--jwks-url",
@@ -1364,12 +1391,18 @@ mod jwks_cli_tests {
             "https://idp.example/",
             "--jwks-audience",
             "mcp-v8",
+            "--jwks-subject",
+            "service-account-mcp-v8",
             "--jwks-algorithm",
             "RS256",
         ])
         .expect("complete JWKS trust-domain configuration must parse");
         assert_eq!(cli.jwks_issuer.as_deref(), Some("https://idp.example/"));
         assert_eq!(cli.jwks_audience.as_deref(), Some("mcp-v8"));
+        assert_eq!(
+            cli.jwks_subject.as_deref(),
+            Some("service-account-mcp-v8")
+        );
         assert_eq!(
             cli.jwks_algorithm,
             Some(crate::session::JwtAlgorithm::Rs256)

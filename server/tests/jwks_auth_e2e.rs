@@ -23,6 +23,7 @@ const HMAC_SECRET: &[u8] = b"jwks-auth-e2e-shared-secret-0123456789abcdef";
 const KEY_ID: &str = "jwks-auth-e2e-key";
 const EXPECTED_ISSUER: &str = "https://issuer.example/";
 const EXPECTED_AUDIENCE: &str = "mcp-v8";
+const EXPECTED_SUBJECT: &str = "service-account-mcp-v8";
 
 // ── Minimal JWKS endpoint ──────────────────────────────────────────────────
 //
@@ -76,6 +77,7 @@ async fn start_jwks_server() -> (String, tokio::task::JoinHandle<()>) {
 fn token(
     issuer: &str,
     audience: &str,
+    subject: &str,
     include_expiration: bool,
     algorithm: jsonwebtoken::Algorithm,
 ) -> String {
@@ -86,7 +88,7 @@ fn token(
         .unwrap()
         .as_secs();
     let mut claims = json!({
-        "sub": "jwks-auth-e2e",
+        "sub": subject,
         "iss": issuer,
         "aud": audience,
         "iat": now,
@@ -102,6 +104,7 @@ fn valid_token() -> String {
     token(
         EXPECTED_ISSUER,
         EXPECTED_AUDIENCE,
+        EXPECTED_SUBJECT,
         true,
         jsonwebtoken::Algorithm::HS256,
     )
@@ -137,6 +140,8 @@ impl HttpServer {
                 EXPECTED_ISSUER,
                 "--jwks-audience",
                 EXPECTED_AUDIENCE,
+                "--jwks-subject",
+                EXPECTED_SUBJECT,
                 "--jwks-algorithm",
                 "HS256",
                 "--allowed-origins",
@@ -305,24 +310,35 @@ async fn sessionless_requests_fail_closed_without_valid_token() {
         token(
             EXPECTED_ISSUER,
             "other-application",
+            EXPECTED_SUBJECT,
             true,
             jsonwebtoken::Algorithm::HS256,
         ),
         token(
             "https://other-issuer.example/",
             EXPECTED_AUDIENCE,
+            EXPECTED_SUBJECT,
             true,
             jsonwebtoken::Algorithm::HS256,
         ),
         token(
             EXPECTED_ISSUER,
             EXPECTED_AUDIENCE,
+            "service-account-other-client",
+            true,
+            jsonwebtoken::Algorithm::HS256,
+        ),
+        token(
+            EXPECTED_ISSUER,
+            EXPECTED_AUDIENCE,
+            EXPECTED_SUBJECT,
             false,
             jsonwebtoken::Algorithm::HS256,
         ),
         token(
             EXPECTED_ISSUER,
             EXPECTED_AUDIENCE,
+            EXPECTED_SUBJECT,
             true,
             jsonwebtoken::Algorithm::HS384,
         ),
@@ -338,8 +354,8 @@ async fn sessionless_requests_fail_closed_without_valid_token() {
         );
     }
 
-    // A current token with the configured issuer, audience, and algorithm
-    // remains authorized and reaches the ordinary execution path.
+    // A current token with the configured issuer, audience, subject, and
+    // algorithm remains authorized and reaches the ordinary execution path.
     let resp = sessionless_request(&client, &url, Some(&valid_token()))
         .send()
         .await

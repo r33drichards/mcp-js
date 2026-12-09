@@ -27,7 +27,7 @@ use rmcp_legacy::{
 use serde_json::json;
 
 use crate::engine::{Engine, McpRequestHeaders, ToolCallRequest};
-use crate::session::SessionVerifier;
+use crate::session::{AuthenticatedPrincipal, SessionVerifier};
 
 const LLMS_TXT: &str = include_str!("llms_txt.md");
 const README_MD: &str = include_str!("../README.md");
@@ -295,18 +295,13 @@ impl ServerHandler for SseService {
         if let Some(http_request_part) = context.extensions.get::<axum::http::request::Parts>() {
             let headers = &http_request_part.headers;
 
-            if let Some(ref verifier) = self.verifier {
-                let token = headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Bearer "))
-                    .or_else(|| headers.get("agent-session").and_then(|v| v.to_str().ok()));
-                if let Some(token) = token {
-                    if verifier.verify(token).await {
-                        tracing::info!("JWT verified (SSE)");
-                    } else {
-                        tracing::warn!("JWT present but failed verification (SSE)");
-                    }
+            if self.verifier.is_some() {
+                match http_request_part.extensions.get::<AuthenticatedPrincipal>() {
+                    Some(principal) => tracing::info!(
+                        issuer = principal.issuer(),
+                        "authenticated JWT principal propagated to SSE handler"
+                    ),
+                    None => tracing::warn!("authenticated JWT principal missing from SSE request"),
                 }
             }
 

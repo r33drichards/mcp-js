@@ -49,6 +49,7 @@ in {
         jwks_url = "http://127.0.0.1:8081/jwks.json";
         jwks_issuer = "https://issuer.nixos.test/";
         jwks_audience = "mcp-v8";
+        jwks_subject = "nixos-test";
         jwks_algorithm = "HS256";
         policies.fetch.policies = [{ url = "file://${fetchPolicy}"; }];
         fetch_headers = [{

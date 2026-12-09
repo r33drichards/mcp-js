@@ -319,6 +319,7 @@ service (from the [Deploy it to Railway](#deploy-it-to-railway) step):
 JWKS_URL=https://<keycloak-domain>/realms/mcp/protocol/openid-connect/certs
 JWKS_ISSUER=https://<keycloak-domain>/realms/mcp
 JWKS_AUDIENCE=mcp-client
+JWKS_SUBJECT=service-account-mcp-client
 JWKS_ALGORITHM=RS256
 ```
 
@@ -380,7 +381,7 @@ run Keycloak in production mode against a database.
 | A call to `api.modal.com` works but another gRPC connect is denied | The policy (and the `--fetch-header` host) is pinned to `api.modal.com`; widen both to `*.modal.com` for the input-plane host. |
 | `UNAUTHENTICATED` from Modal | Header-injection rule missing/misspelled, or token invalid. The header names must be exactly `x-modal-token-id` / `x-modal-token-secret`, and the rule host must match the request (`*.modal.com`). |
 | Import fails | `--allow-external-modules` not set, or egress to esm.sh blocked by the OS sandbox or network policy. |
-| `401`/`403` from `/mcp` or `/api/*` | Missing or expired bearer token, mismatched `JWKS_ISSUER`/`JWKS_AUDIENCE`/`JWKS_ALGORITHM`, or `JWKS_URL` doesn't point at the realm's `.../protocol/openid-connect/certs`. Mint a fresh token and compare its claims and header with the configured values. |
+| `401`/`403` from `/mcp` or `/api/*` | Missing or expired bearer token, mismatched `JWKS_ISSUER`/`JWKS_AUDIENCE`/`JWKS_SUBJECT`/`JWKS_ALGORITHM`, or `JWKS_URL` doesn't point at the realm's `.../protocol/openid-connect/certs`. Mint a fresh token and compare its claims and header with the configured values. |
 | Native-module load error importing `modal` | The SDK's transitive deps include a native (N-API) addon; smoke-test the import (`console.log(typeof ModalClient)`) before a real call, and confirm esm.sh egress is allowed. |
 | Keycloak token request returns `invalid_client` | Wrong `client_id`/`client_secret`, or the realm didn't import — check the service logs for the `Imported realm mcp` line. |
 

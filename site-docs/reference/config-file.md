@@ -178,7 +178,7 @@ Comma-separated list of seed peer addresses. Peers can also join dynamically via
 
 ### `jwks_url`
 
-JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route and CORS preflight (OPTIONS) are exempt. Requires --jwks-issuer, --jwks-audience, and --jwks-algorithm so tokens are bound to this service rather than merely signed by a shared IdP
+JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route is exempt; valid CORS preflights receive a non-routing response before authentication. Requires --jwks-issuer, --jwks-audience, --jwks-subject, and --jwks-algorithm so tokens are bound to one principal at this service rather than merely signed by a shared IdP
 
 - CLI flag: `--jwks-url`
 - Environment: `JWKS_URL`
@@ -196,6 +196,13 @@ Audience value that every JWT accepted through --jwks-url must contain
 
 - CLI flag: `--jwks-audience`
 - Environment: `JWKS_AUDIENCE`
+
+### `jwks_subject`
+
+Exact `sub` claim required on every JWT accepted through --jwks-url. This makes authenticated mode single-principal: all protected sessions, executions, artifacts, and stored state belong to this configured owner
+
+- CLI flag: `--jwks-subject`
+- Environment: `JWKS_SUBJECT`
 
 ### `jwks_algorithm`
 
