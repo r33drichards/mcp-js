@@ -7,6 +7,8 @@
 
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/mcp-js?referralCode=cj5P6Z&utm_medium=integration&utm_source=template&utm_campaign=generic)
 
+Railway deployments require a signing-key endpoint before startup. Set
+`JWKS_URL` when following the [deployment guide](./RAILWAY.md).
 
 **mcp-v8** is a [Model Context Protocol](https://modelcontextprotocol.io) server,
 written in Rust, that lets an AI agent **run JavaScript and TypeScript in a
@@ -67,8 +69,8 @@ the `docker-compose.*.yml` stacks), or [build from source](#build-from-source).
 
 Prefer a hosted server? [Deploy on Railway](./RAILWAY.md) — the repo's
 `railway.json` configures the build, healthcheck, and restart policy, and
-[RAILWAY.md](./RAILWAY.md) walks through the volume, variables, and one-click
-template setup.
+[RAILWAY.md](./RAILWAY.md) walks through the volume, variables, mandatory
+public-listener authentication, and one-click template setup.
 
 ### Connect an MCP client
 
