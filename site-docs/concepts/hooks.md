@@ -104,9 +104,33 @@ The shipped `policies/fetch_hooks.cedar` requires HTTPS before fetch runs and wi
 }
 ```
 
-The request principal is `HookPrincipal::"sandbox"`. The action is `Action::"pre"` for a pre hook or stack gate and `Action::"post"` for a post hook. The resource is a `HookResource` with the operation name as its ID. Read the current input from `context.input` and the current result from `context.output` in a post hook.
+### Cedar request context
 
-JSON objects become Cedar records, arrays become unordered sets, and `null` becomes `Json::"null"`. Strings and booleans keep their types. Numeric context values must be signed 64-bit integers.
+Every request uses `HookPrincipal::"sandbox"`, a fixed principal for sandbox operations. Caller and session identity are outside the principal model. On operations that supply `mcp_headers`, policies can inspect those headers as input fields. The resource is `HookResource::"<operation>"`. The action is `Action::"pre"` for pre hooks and stack gates, and `Action::"post"` for post hooks.
+
+Cedar reads the same effective operation document that Rego sees, under `context.input`. Post hooks also receive the current result under `context.output`.
+
+| Operation | Input fields | Post-hook output |
+|---|---|---|
+| `fetch` | `operation`, `url`, `method`, `headers`, `url_parsed` (`scheme`, `host`, `port`, `path`, `query`) | `status`, `statusText`, `url`, `headers`, base64 `body`, `bodyEncoding`, `redirected` |
+| `subprocess` | `operation`, `command`, `args`, `stdin`, optional `cwd` and `env` | `code`, `stdout`, `stderr` |
+| `mcp_tools` | `operation`, `server`, `tool`, `arguments` | MCP tool result |
+| `filesystem` | `operation`, `path`, optional `destination`, `recursive`, `encoding`, `mcp_headers` | — |
+| `run_js_file` | `operation`, `path`, optional `mcp_headers` | — |
+| `websocket` | `operation`, `url`, `protocols`, `headers`, `url_parsed` | — |
+| `http2` | Connect uses `operation`, `url`, `url_parsed`. Requests use `operation`, `scheme`, `authority`, `method`, `path`, `headers` | — |
+| `modules` | `specifier`, `specifier_type`, `resolved_url`, `url_parsed` | — |
+| `fs_snapshot` | `op`, `label`, `ca_id` | — |
+
+Fetch response `headers` is a record keyed by lowercase header names. Cedar record lookups are case-sensitive, so use `context.output.headers has "x-internal-trace"` to match that header. The response body stays encoded even for JSON responses.
+
+JSON objects become Cedar records, arrays become unordered sets, and `null` becomes `Json::"null"`. Strings and booleans keep their types. Signed 64-bit integers become Cedar `Long` values. Floating-point JSON numbers become Cedar decimals when representable in its fixed-point range with at most four fractional digits. Unsupported numbers cause a context error and deny the operation.
+
+### Loading and troubleshooting Cedar hooks
+
+Cedar files are read and parsed at startup. An unreadable or malformed file stops startup with the operation and file path in the error. Deploy the configured files with the server and restart it after an edit.
+
+Denials indicate whether a Cedar forbid matched or no permit matched. Cedar evaluates locally without a per-call timeout. Keep policy sets small and conditions simple. The server logs evaluations of one second or longer with the operation, phase, and elapsed time.
 
 ## JavaScript hooks
 

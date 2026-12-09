@@ -23,12 +23,12 @@ impl CedarHookEvaluator {
         Ok(Self { policies })
     }
 
-    pub(super) fn evaluate(
+    pub(super) fn deny_reason(
         &self,
         phase: &Phase,
         payload: &Value,
         op: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<&'static str>, String> {
         let (action, fields) = match phase {
             Phase::Pre => ("pre", vec![("input".to_string(), cedar_value(payload)?)]),
             Phase::Post => (
@@ -56,7 +56,13 @@ impl CedarHookEvaluator {
         if let Some(error) = response.diagnostics().errors().next() {
             return Err(format!("Cedar hook evaluation failed: {error}"));
         }
-        Ok(response.decision() == Decision::Allow)
+        match response.decision() {
+            Decision::Allow => Ok(None),
+            Decision::Deny if response.diagnostics().reason().next().is_some() => {
+                Ok(Some("Cedar forbid matched"))
+            }
+            Decision::Deny => Ok(Some("no Cedar permit matched")),
+        }
     }
 }
 
@@ -76,10 +82,16 @@ fn cedar_value(value: &Value) -> Result<RestrictedExpression, String> {
         )?)),
         Value::Bool(value) => Ok(RestrictedExpression::new_bool(*value)),
         Value::String(value) => Ok(RestrictedExpression::new_string(value.clone())),
-        Value::Number(value) => value
-            .as_i64()
-            .map(RestrictedExpression::new_long)
-            .ok_or_else(|| "Cedar hook context numbers must be signed 64-bit integers".to_string()),
+        Value::Number(value) => {
+            if let Some(integer) = value.as_i64() {
+                Ok(RestrictedExpression::new_long(integer))
+            } else if value.is_f64() {
+                // Context construction checks Cedar's fixed-point range and precision.
+                Ok(RestrictedExpression::new_decimal(value.to_string()))
+            } else {
+                Err("Invalid Cedar hook context: integer outside the signed 64-bit range".into())
+            }
+        }
         Value::Array(values) => {
             let values = values
                 .iter()

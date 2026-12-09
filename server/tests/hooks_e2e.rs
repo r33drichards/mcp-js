@@ -40,7 +40,7 @@ async fn start_server() -> String {
     async fn secret_handler() -> impl IntoResponse {
         (
             StatusCode::OK,
-            [("x-contains-secret", "yes")],
+            [("x-contains-secret", "yes"), ("X-Internal-Trace", "test")],
             "token=hunter2",
         )
     }
@@ -322,6 +322,62 @@ post := {"output": patched} if {
     .await;
     assert!(
         out.contains("denied by post hook (response contains a secret)"),
+        "got: {out}"
+    );
+}
+
+#[tokio::test]
+async fn fetch_cedar_example_gates_requests_and_real_responses() {
+    ensure_v8();
+    let base = start_server().await;
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies/fetch_hooks.cedar");
+    let source = HookSource {
+        url: format!("file://{}", path.display()),
+        policy_path: None,
+        rule: None,
+        timeout_ms: None,
+        capabilities: None,
+    };
+    let engine_for = |op| {
+        let chain = build_hook_chain(
+            "fetch",
+            &op,
+            "mcp/fetch",
+            "data.mcp.fetch.allow",
+            HookCaps {
+                input_mutation: true,
+                post: true,
+            },
+        )
+        .unwrap();
+        build_engine().with_fetch_config(FetchConfig::new_with_hooks(Arc::new(chain)))
+    };
+    let engine = engine_for(OperationPolicies {
+        pre: vec![source.clone()],
+        ..Default::default()
+    });
+    let echo = format!(r#"fetch("{base}/echo").then(r => r.text())"#);
+    let out = eval(&engine, echo.clone()).await;
+    assert!(
+        out.contains("denied by pre hook (no Cedar permit matched)"),
+        "got: {out}"
+    );
+
+    // The fixture serves HTTP, so install only the example's post gate to
+    // exercise the real response document built by reqwest's fetch path.
+    let engine = engine_for(OperationPolicies {
+        post: vec![source],
+        ..Default::default()
+    });
+    assert_eq!(eval(&engine, echo).await, "echo hooked=absent");
+    let out = eval(
+        &engine,
+        format!(r#"fetch("{base}/secret").then(r => r.text())"#),
+    )
+    .await;
+    assert!(
+        out.contains("denied by post hook (Cedar forbid matched)"),
         "got: {out}"
     );
 }

@@ -970,7 +970,19 @@ impl Hook {
                 return Ok(Ok(replaced));
             }
             Hook::Local(eval) => eval.evaluate(payload)?,
-            Hook::Cedar(eval) => Some(Value::Bool(eval.evaluate(phase, payload, op)?)),
+            Hook::Cedar(eval) => {
+                let start = std::time::Instant::now();
+                let result = eval.deny_reason(phase, payload, op);
+                let elapsed = start.elapsed();
+                tracing::debug!(operation = op, phase = phase.name(), elapsed_us = elapsed.as_micros(), "Cedar hook evaluated");
+                if elapsed >= std::time::Duration::from_secs(1) {
+                    tracing::warn!(operation = op, phase = phase.name(), elapsed_ms = elapsed.as_millis(), "Slow Cedar hook evaluation");
+                }
+                return Ok(match result? {
+                    Some(reason) => Err(format!("denied by {} ({reason})", phase.name())),
+                    None => Ok(current),
+                });
+            }
             Hook::LocalJs(eval) => {
                 // JS hooks take positional arguments: pre(input) and
                 // post(input, output), unwrapped from the combined payload.
@@ -1833,7 +1845,7 @@ mod tests {
                 .run_post(&input, serde_json::json!({"status": 500}))
                 .await
                 .unwrap(),
-            PostOutcome::Deny(_)
+            PostOutcome::Deny(reason) if reason == "denied by post hook (Cedar forbid matched)"
         ));
     }
 
@@ -1843,13 +1855,14 @@ mod tests {
         let evaluator = CedarHookEvaluator::from_file(&path).unwrap();
         let https = serde_json::json!({"url_parsed": {"scheme": "https", "port": null}});
         let http = serde_json::json!({"url_parsed": {"scheme": "http", "port": null}});
-        assert!(evaluator.evaluate(&Phase::Pre, &https, "fetch").unwrap());
-        assert!(!evaluator.evaluate(&Phase::Pre, &http, "fetch").unwrap());
-
-        let mut result = serde_json::json!({"input": https, "output": {"headers": {}}});
-        assert!(evaluator.evaluate(&Phase::Post, &result, "fetch").unwrap());
-        result["output"]["headers"]["x-internal-trace"] = serde_json::json!("internal");
-        assert!(!evaluator.evaluate(&Phase::Post, &result, "fetch").unwrap());
+        assert_eq!(
+            evaluator.deny_reason(&Phase::Pre, &https, "fetch").unwrap(),
+            None
+        );
+        assert_eq!(
+            evaluator.deny_reason(&Phase::Pre, &http, "fetch").unwrap(),
+            Some("no Cedar permit matched")
+        );
     }
 
     #[tokio::test]
@@ -1906,7 +1919,10 @@ mod tests {
         .unwrap();
         let evaluator = CedarHookEvaluator::from_file(&path).unwrap();
         let input = serde_json::json!({});
-        assert!(!evaluator.evaluate(&Phase::Pre, &input, "fetch").unwrap());
+        assert_eq!(
+            evaluator.deny_reason(&Phase::Pre, &input, "fetch").unwrap(),
+            Some("no Cedar permit matched")
+        );
 
         std::fs::write(
             &path,
@@ -1919,7 +1935,7 @@ mod tests {
         let evaluator = CedarHookEvaluator::from_file(&path).unwrap();
         assert!(
             evaluator
-                .evaluate(&Phase::Pre, &input, "fetch")
+                .deny_reason(&Phase::Pre, &input, "fetch")
                 .unwrap_err()
                 .contains("Cedar hook evaluation failed")
         );
@@ -1930,6 +1946,36 @@ mod tests {
                 .unwrap_err()
                 .contains("Failed to parse Cedar hook")
         );
+    }
+
+    #[test]
+    fn cedar_hook_represents_exact_decimals_and_rejects_unsupported_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.cedar");
+        std::fs::write(
+            &path,
+            r#"permit(principal, action, resource)
+                when { context.output.score == decimal("1.25") };"#,
+        )
+        .unwrap();
+        let evaluator = CedarHookEvaluator::from_file(&path).unwrap();
+        let payload = serde_json::json!({"input": {}, "output": {"score": 1.25}});
+        assert_eq!(
+            evaluator
+                .deny_reason(&Phase::Post, &payload, "mcp_tools")
+                .unwrap(),
+            None
+        );
+
+        for score in [serde_json::json!(1.23456), serde_json::json!(u64::MAX)] {
+            let payload = serde_json::json!({"input": {}, "output": {"score": score}});
+            assert!(
+                evaluator
+                    .deny_reason(&Phase::Post, &payload, "mcp_tools")
+                    .unwrap_err()
+                    .contains("Invalid Cedar hook context")
+            );
+        }
     }
 
     // ── Pre hook basics ──────────────────────────────────────────────────
