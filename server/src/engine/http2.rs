@@ -83,6 +83,7 @@ struct H2Session {
     scheme: String,
     authority: String,
     host: String,
+    port: u16,
 }
 
 #[derive(Clone)]
@@ -318,6 +319,7 @@ async fn do_h2_connect(
         scheme,
         authority,
         host,
+        port,
     })
 }
 
@@ -392,10 +394,17 @@ async fn do_h2_request(
         }
     }
 
-    // Server-side credential injection, scoped by the session's host — gRPC
+    // Server-side credential injection, scoped by the session's origin — gRPC
     // metadata rides plain HTTP/2 headers, so this is where x-api-key-style
     // rules land without the isolate ever seeing the values.
-    apply_header_rules(&header_rules, &session.host, &method, &mut headers)
+    apply_header_rules(
+        &header_rules,
+        &session.scheme,
+        &session.host,
+        Some(session.port),
+        &method,
+        &mut headers,
+    )
         .await
         .map_err(|e| {
             format!(

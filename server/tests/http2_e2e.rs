@@ -405,7 +405,9 @@ async fn header_injection_applies_per_stream_for_matching_host() {
         "x-api-key".to_string(),
         "grpc-credential".to_string(),
     )
-    .expect("rule should be valid");
+    .expect("rule should be valid")
+    .with_origin("http".to_string(), Some(server.addr.port()))
+    .expect("test origin should be valid");
     let engine = build_engine(
         Http2Config::new_with_chain(allow_all_chain()).with_header_rules(vec![rule]),
     );
@@ -450,7 +452,9 @@ async fn secret_never_sent_to_non_matching_host() {
         "authorization".to_string(),
         "Bearer super-secret".to_string(),
     )
-    .expect("rule should be valid");
+    .expect("rule should be valid")
+    .with_origin("http".to_string(), Some(server.addr.port()))
+    .expect("test origin should be valid");
     let engine = build_engine(
         Http2Config::new_with_chain(allow_all_chain()).with_header_rules(vec![rule]),
     );

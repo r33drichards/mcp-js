@@ -49,7 +49,9 @@ in {
         jwks_url = "http://127.0.0.1:8081/jwks.json";
         policies.fetch.policies = [{ url = "file://${fetchPolicy}"; }];
         fetch_headers = [{
+          scheme = "http";
           host = "127.0.0.1";
+          port = 8081;
           headers."X-Upstream-Token" = "server-injected-test-value";
         }];
       };
