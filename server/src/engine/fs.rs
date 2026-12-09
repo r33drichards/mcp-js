@@ -46,6 +46,7 @@ use serde::Serialize;
 
 use super::fs_mount::SessionMount;
 use super::fs_store::FileWriter;
+use super::host_fs;
 use super::hooks::{HookChain, PreOutcome, StackEntry};
 use super::opa::{OperationPolicies, PolicyChain};
 use std::collections::HashMap;
@@ -197,7 +198,13 @@ struct FsPolicyInput {
     operation: String,
     path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    requested_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_destination: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_requested_destination: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recursive: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -536,6 +543,31 @@ impl FsService {
         .map_err(FsError::gate)
     }
 
+    /// Resolve host paths before policy and return the normalized effective
+    /// values. Host operations must use only descriptor-bound `host_fs`
+    /// helpers after this gate; reopening these strings would reintroduce a
+    /// policy-to-use race.
+    async fn gate_host(
+        &self,
+        op: &str,
+        path: &str,
+        destination: Option<&str>,
+        recursive: Option<bool>,
+        encoding: Option<&str>,
+    ) -> Result<FsEffective, FsError> {
+        check_host_policy(
+            &self.config.hooks,
+            op,
+            path,
+            destination,
+            recursive,
+            encoding,
+            self.config.mcp_headers.as_ref(),
+        )
+        .await
+        .map_err(FsError::gate)
+    }
+
     /// Gate a two-path operation and return the effective `(path, destination)`.
     /// `check_policy` fails closed if a hook dropped `destination`, so the
     /// fallback never rewrites the operation.
@@ -544,14 +576,18 @@ impl FsService {
         Ok((eff.path, eff.destination.unwrap_or_else(|| to.to_string())))
     }
 
+    async fn gate2_host(&self, op: &str, from: &str, to: &str) -> Result<FsEffective, FsError> {
+        self.gate_host(op, from, Some(to), None, None).await
+    }
+
     /// Read a file as bytes. `encoding` is the policy input's encoding field
     /// (`"utf8"` or `"buffer"`). Returns the effective path with the content.
     async fn read_bytes(&self, path: &str, encoding: &str) -> Result<(String, Vec<u8>), FsError> {
-        let path = self
-            .gate("readFile", path, None, None, Some(encoding))
-            .await?
-            .path;
         if let Some(m) = &self.mount {
+            let path = self
+                .gate("readFile", path, None, None, Some(encoding))
+                .await?
+                .path;
             if let Some(content) =
                 m.0.lock()
                     .await
@@ -563,16 +599,34 @@ impl FsService {
             }
             // Overlay miss. With passthrough off (default) the overlay is the whole
             // fs view, so this is ENOENT. With passthrough on, fall through to the
-            // real filesystem as a read-only lower layer (already policy-gated above)
-            // so bundled paths like /opt/languages resolve while /work stays the
-            // per-session overlay.
+            // real filesystem as a read-only lower layer. The resolved host path is
+            // gated separately below, so bundled paths like /opt/languages resolve
+            // while /work stays the per-session overlay.
             if !self.config.read_through() {
                 return Err(FsError::not_found("readFile", &path));
             }
-            let content = std::fs::read(&path).map_err(|e| FsError::io("readFile", &path, &e))?;
+            let path = self
+                .gate_host("readFile", &path, None, None, Some(encoding))
+                .await?
+                .path;
+            let file = host_fs::open_read(&path).map_err(|e| FsError::io("readFile", &path, &e))?;
+            let mut file = tokio::fs::File::from_std(file);
+            let mut content = Vec::new();
+            use tokio::io::AsyncReadExt;
+            file.read_to_end(&mut content)
+                .await
+                .map_err(|e| FsError::io("readFile", &path, &e))?;
             return Ok((path, content));
         }
-        let content = tokio::fs::read(&path)
+        let path = self
+            .gate_host("readFile", path, None, None, Some(encoding))
+            .await?
+            .path;
+        let file = host_fs::open_read(&path).map_err(|e| FsError::io("readFile", &path, &e))?;
+        let mut file = tokio::fs::File::from_std(file);
+        let mut content = Vec::new();
+        use tokio::io::AsyncReadExt;
+        file.read_to_end(&mut content)
             .await
             .map_err(|e| FsError::io("readFile", &path, &e))?;
         Ok((path, content))
@@ -597,12 +651,12 @@ impl FsService {
         offset: u64,
         max_bytes: u64,
     ) -> Result<Vec<u8>, FsError> {
-        let path = self
-            .gate("readFile", path, None, None, Some("buffer"))
-            .await?
-            .path;
         let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
         if let Some(m) = &self.mount {
+            let path = self
+                .gate("readFile", path, None, None, Some("buffer"))
+                .await?
+                .path;
             let content =
                 m.0.lock()
                     .await
@@ -612,7 +666,19 @@ impl FsService {
             let content = match content {
                 Some(content) => content,
                 None if self.config.read_through() => {
-                    std::fs::read(&path).map_err(|e| FsError::io("readFile", &path, &e))?
+                    let host_path = self
+                        .gate_host("readFile", &path, None, None, Some("buffer"))
+                        .await?
+                        .path;
+                    let file = host_fs::open_read(&host_path)
+                        .map_err(|e| FsError::io("readFile", &host_path, &e))?;
+                    let mut file = tokio::fs::File::from_std(file);
+                    let mut content = Vec::new();
+                    use tokio::io::AsyncReadExt;
+                    file.read_to_end(&mut content)
+                        .await
+                        .map_err(|e| FsError::io("readFile", &host_path, &e))?;
+                    content
                 }
                 None => return Err(FsError::not_found("readFile", &path)),
             };
@@ -622,10 +688,13 @@ impl FsService {
             let end = start.saturating_add(max).min(content.len());
             return Ok(content[start..end].to_vec());
         }
+        let path = self
+            .gate_host("readFile", path, None, None, Some("buffer"))
+            .await?
+            .path;
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let mut file = tokio::fs::File::open(&path)
-            .await
-            .map_err(|e| FsError::io("readFile", &path, &e))?;
+        let file = host_fs::open_read(&path).map_err(|e| FsError::io("readFile", &path, &e))?;
+        let mut file = tokio::fs::File::from_std(file);
         if file
             .metadata()
             .await
@@ -649,8 +718,8 @@ impl FsService {
     /// The canonical path of an existing path, resolving symlinks. Gated as a
     /// `stat`, which is the guest operation with the same follow semantics.
     pub async fn canonical_path(&self, path: &str) -> Result<String, FsError> {
-        let path = self.gate("stat", path, None, None, None).await?.path;
         if let Some(m) = &self.mount {
+            let path = self.gate("stat", path, None, None, None).await?.path;
             // The overlay has no symlink resolution; it reports the stat'ed path.
             m.0.lock()
                 .await
@@ -659,15 +728,14 @@ impl FsService {
                 .map_err(|e| FsError::overlay("stat", &path, e))?;
             return Ok(path);
         }
-        let canonical = tokio::fs::canonicalize(&path)
-            .await
-            .map_err(|e| FsError::io("stat", &path, &e))?;
-        Ok(canonical.to_string_lossy().into_owned())
+        let path = self.gate_host("stat", path, None, None, None).await?.path;
+        host_fs::metadata(&path, true).map_err(|e| FsError::io("stat", &path, &e))?;
+        Ok(path)
     }
 
     pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
-        let path = self.gate("writeFile", path, None, None, None).await?.path;
         if let Some(m) = &self.mount {
+            let path = self.gate("writeFile", path, None, None, None).await?.path;
             return m
                 .0
                 .lock()
@@ -676,14 +744,25 @@ impl FsService {
                 .await
                 .map_err(|e| FsError::overlay("writeFile", &path, e));
         }
-        tokio::fs::write(&path, data)
+        let path = self
+            .gate_host("writeFile", path, None, None, None)
+            .await?
+            .path;
+        let file =
+            host_fs::open_write(&path, false).map_err(|e| FsError::io("writeFile", &path, &e))?;
+        let mut file = tokio::fs::File::from_std(file);
+        use tokio::io::AsyncWriteExt;
+        file.write_all(data)
+            .await
+            .map_err(|e| FsError::io("writeFile", &path, &e))?;
+        file.flush()
             .await
             .map_err(|e| FsError::io("writeFile", &path, &e))
     }
 
     pub async fn append_file(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
-        let path = self.gate("appendFile", path, None, None, None).await?.path;
         if let Some(m) = &self.mount {
+            let path = self.gate("appendFile", path, None, None, None).await?.path;
             let mut guard = m.0.lock().await;
             let mut existing = guard.read(Path::new(&path)).await.unwrap_or_default();
             existing.extend_from_slice(data);
@@ -692,13 +771,14 @@ impl FsService {
                 .await
                 .map_err(|e| FsError::overlay("appendFile", &path, e));
         }
+        let path = self
+            .gate_host("appendFile", path, None, None, None)
+            .await?
+            .path;
         use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await
-            .map_err(|e| FsError::io("appendFile", &path, &e))?;
+        let file =
+            host_fs::open_write(&path, true).map_err(|e| FsError::io("appendFile", &path, &e))?;
+        let mut file = tokio::fs::File::from_std(file);
         file.write_all(data)
             .await
             .map_err(|e| FsError::io("appendFile", &path, &e))?;
@@ -710,8 +790,8 @@ impl FsService {
     }
 
     pub async fn readdir(&self, path: &str) -> Result<Vec<String>, FsError> {
-        let path = self.gate("readdir", path, None, None, None).await?.path;
         if let Some(m) = &self.mount {
+            let path = self.gate("readdir", path, None, None, None).await?.path;
             return m
                 .0
                 .lock()
@@ -720,20 +800,11 @@ impl FsService {
                 .await
                 .map_err(|e| FsError::overlay("readdir", &path, e));
         }
-        let mut entries = Vec::new();
-        let mut dir = tokio::fs::read_dir(&path)
-            .await
-            .map_err(|e| FsError::io("readdir", &path, &e))?;
-        while let Some(entry) = dir
-            .next_entry()
-            .await
-            .map_err(|e| FsError::io("readdir", &path, &e))?
-        {
-            if let Some(name) = entry.file_name().to_str() {
-                entries.push(name.to_string());
-            }
-        }
-        Ok(entries)
+        let path = self
+            .gate_host("readdir", path, None, None, None)
+            .await?
+            .path;
+        host_fs::read_dir(&path).map_err(|e| FsError::io("readdir", &path, &e))
     }
 
     /// Metadata for a path. `follow` selects Node `stat` (follow a final
@@ -741,8 +812,8 @@ impl FsService {
     /// stat already has lstat semantics.
     pub async fn stat(&self, path: &str, follow: bool) -> Result<FsStat, FsError> {
         let op = if follow { "stat" } else { "lstat" };
-        let path = self.gate(op, path, None, None, None).await?.path;
         if let Some(m) = &self.mount {
+            let path = self.gate(op, path, None, None, None).await?.path;
             let s =
                 m.0.lock()
                     .await
@@ -751,18 +822,14 @@ impl FsService {
                     .map_err(|e| FsError::overlay(op, &path, e))?;
             return Ok(FsStat::from_mount(&s));
         }
-        let metadata = if follow {
-            tokio::fs::metadata(&path).await
-        } else {
-            tokio::fs::symlink_metadata(&path).await
-        }
-        .map_err(|e| FsError::io(op, &path, &e))?;
+        let path = self.gate_host(op, path, None, None, None).await?.path;
+        let metadata = host_fs::metadata(&path, follow).map_err(|e| FsError::io(op, &path, &e))?;
         Ok(FsStat::from_metadata(&metadata))
     }
 
     pub async fn readlink(&self, path: &str) -> Result<String, FsError> {
-        let path = self.gate("readlink", path, None, None, None).await?.path;
         if let Some(m) = &self.mount {
+            let path = self.gate("readlink", path, None, None, None).await?.path;
             let target =
                 m.0.lock()
                     .await
@@ -771,18 +838,19 @@ impl FsService {
                     .map_err(|e| FsError::overlay("readlink", &path, e))?;
             return Ok(target.to_string_lossy().into_owned());
         }
-        let target = tokio::fs::read_link(&path)
-            .await
-            .map_err(|e| FsError::io("readlink", &path, &e))?;
-        Ok(target.to_string_lossy().into_owned())
+        let path = self
+            .gate_host("readlink", path, None, None, None)
+            .await?
+            .path;
+        host_fs::read_link(&path).map_err(|e| FsError::io("readlink", &path, &e))
     }
 
     /// Create a symlink at `link` pointing to `target` (Node `fs.symlink(target, path)`).
     /// The policy gates on the link path being created; the target is carried as
     /// the destination so a policy can constrain both sides.
     pub async fn symlink(&self, target: &str, link: &str) -> Result<(), FsError> {
-        let (link, target) = self.gate2("symlink", link, target).await?;
         if let Some(m) = &self.mount {
+            let (link, target) = self.gate2("symlink", link, target).await?;
             return m
                 .0
                 .lock()
@@ -791,17 +859,27 @@ impl FsService {
                 .await
                 .map_err(|e| FsError::overlay2("symlink", &link, &target, e));
         }
-        symlink_impl(&target, &link)
-            .await
-            .map_err(|e| FsError::io2("symlink", &link, &target, &e))
+        let effective = self.gate2_host("symlink", link, target).await?;
+        let link = effective.path;
+        let resolved_target = effective.destination.unwrap_or_else(|| target.to_string());
+        // Preserve relative-link behavior when the hook chain left the
+        // submitted target unchanged. Policies still saw its resolved target.
+        let target = match (
+            effective.requested_destination,
+            effective.resolved_requested_destination,
+        ) {
+            (Some(requested), Some(resolved)) if resolved == resolved_target => requested,
+            _ => resolved_target,
+        };
+        host_fs::symlink(&target, &link).map_err(|e| FsError::io2("symlink", &link, &target, &e))
     }
 
     pub async fn mkdir(&self, path: &str, recursive: bool) -> Result<(), FsError> {
-        let path = self
-            .gate("mkdir", path, None, Some(recursive), None)
-            .await?
-            .path;
         if let Some(m) = &self.mount {
+            let path = self
+                .gate("mkdir", path, None, Some(recursive), None)
+                .await?
+                .path;
             return m
                 .0
                 .lock()
@@ -810,20 +888,19 @@ impl FsService {
                 .await
                 .map_err(|e| FsError::overlay("mkdir", &path, e));
         }
-        if recursive {
-            tokio::fs::create_dir_all(&path).await
-        } else {
-            tokio::fs::create_dir(&path).await
-        }
-        .map_err(|e| FsError::io("mkdir", &path, &e))
+        let path = self
+            .gate_host("mkdir", path, None, Some(recursive), None)
+            .await?
+            .path;
+        host_fs::mkdir(&path, recursive).map_err(|e| FsError::io("mkdir", &path, &e))
     }
 
     pub async fn rm(&self, path: &str, recursive: bool) -> Result<(), FsError> {
-        let path = self
-            .gate("rm", path, None, Some(recursive), None)
-            .await?
-            .path;
         if let Some(m) = &self.mount {
+            let path = self
+                .gate("rm", path, None, Some(recursive), None)
+                .await?
+                .path;
             return m
                 .0
                 .lock()
@@ -832,24 +909,16 @@ impl FsService {
                 .await
                 .map_err(|e| FsError::overlay("rm", &path, e));
         }
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .map_err(|e| FsError::io("rm", &path, &e))?;
-        if metadata.is_dir() {
-            if recursive {
-                tokio::fs::remove_dir_all(&path).await
-            } else {
-                tokio::fs::remove_dir(&path).await
-            }
-        } else {
-            tokio::fs::remove_file(&path).await
-        }
-        .map_err(|e| FsError::io("rm", &path, &e))
+        let path = self
+            .gate_host("rm", path, None, Some(recursive), None)
+            .await?
+            .path;
+        host_fs::remove(&path, recursive).map_err(|e| FsError::io("rm", &path, &e))
     }
 
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), FsError> {
-        let (from, to) = self.gate2("rename", from, to).await?;
         if let Some(m) = &self.mount {
+            let (from, to) = self.gate2("rename", from, to).await?;
             return m
                 .0
                 .lock()
@@ -858,14 +927,15 @@ impl FsService {
                 .await
                 .map_err(|e| FsError::overlay2("rename", &from, &to, e));
         }
-        tokio::fs::rename(&from, &to)
-            .await
-            .map_err(|e| FsError::io2("rename", &from, &to, &e))
+        let effective = self.gate2_host("rename", from, to).await?;
+        let from = effective.path;
+        let to = effective.destination.unwrap_or_else(|| to.to_string());
+        host_fs::rename(&from, &to).map_err(|e| FsError::io2("rename", &from, &to, &e))
     }
 
     pub async fn copy_file(&self, from: &str, to: &str) -> Result<(), FsError> {
-        let (from, to) = self.gate2("copyFile", from, to).await?;
         if let Some(m) = &self.mount {
+            let (from, to) = self.gate2("copyFile", from, to).await?;
             // Copy by reference: clones the content-addressed entry, no rechunk.
             return m
                 .0
@@ -875,32 +945,39 @@ impl FsService {
                 .await
                 .map_err(|e| FsError::overlay2("copyFile", &from, &to, e));
         }
-        tokio::fs::copy(&from, &to)
+        let effective = self.gate2_host("copyFile", from, to).await?;
+        let from = effective.path;
+        let to = effective.destination.unwrap_or_else(|| to.to_string());
+        let (source, destination) =
+            host_fs::open_copy(&from, &to).map_err(|e| FsError::io2("copyFile", &from, &to, &e))?;
+        let permissions = source
+            .metadata()
+            .map_err(|e| FsError::io2("copyFile", &from, &to, &e))?
+            .permissions();
+        let mut source = tokio::fs::File::from_std(source);
+        let mut destination = tokio::fs::File::from_std(destination);
+        tokio::io::copy(&mut source, &mut destination)
             .await
-            .map(|_| ())
+            .map_err(|e| FsError::io2("copyFile", &from, &to, &e))?;
+        use tokio::io::AsyncWriteExt;
+        destination
+            .flush()
+            .await
+            .map_err(|e| FsError::io2("copyFile", &from, &to, &e))?;
+        destination
+            .set_permissions(permissions)
+            .await
             .map_err(|e| FsError::io2("copyFile", &from, &to, &e))
     }
 
     pub async fn exists(&self, path: &str) -> Result<bool, FsError> {
-        let path = self.gate("exists", path, None, None, None).await?.path;
         if let Some(m) = &self.mount {
+            let path = self.gate("exists", path, None, None, None).await?.path;
             return Ok(m.0.lock().await.exists(Path::new(&path)).await);
         }
-        Ok(tokio::fs::try_exists(&path).await.unwrap_or(false))
+        let path = self.gate_host("exists", path, None, None, None).await?.path;
+        host_fs::exists(&path).map_err(|e| FsError::io("exists", &path, &e))
     }
-}
-
-#[cfg(unix)]
-async fn symlink_impl(target: &str, link: &str) -> std::io::Result<()> {
-    tokio::fs::symlink(target, link).await
-}
-
-#[cfg(not(unix))]
-async fn symlink_impl(_target: &str, _link: &str) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "symlinks are not supported on this platform",
-    ))
 }
 
 // ── Async deno_core ops ──────────────────────────────────────────────────
@@ -1323,22 +1400,15 @@ async fn op_fs_write_stream_open(
     }
 
     tokio::spawn(async move {
-        let path = check_policy(
-            config.hooks(),
-            "writeFile",
-            &path,
-            None,
-            None,
-            None,
-            config.mcp_headers.as_ref(),
-        )
-        .await?
-        .path;
-
-        let f = tokio::fs::File::create(&path)
+        let service = FsService::host(config);
+        let path = service
+            .gate_host("writeFile", &path, None, None, None)
             .await
+            .map_err(|e| e.to_string())?
+            .path;
+        let f = host_fs::open_write(&path, false)
             .map_err(|e| io_err("createWriteStream", &path, &e))?;
-        let ow = OpenWrite::Real(f);
+        let ow = OpenWrite::Real(tokio::fs::File::from_std(f));
         let mut g = writers.0.lock().await;
         let id = g.next;
         g.next = g.next.wrapping_add(1);
@@ -1877,6 +1947,85 @@ struct FsEffective {
     path: String,
     #[serde(default)]
     destination: Option<String>,
+    #[serde(default)]
+    requested_destination: Option<String>,
+    #[serde(default)]
+    resolved_requested_destination: Option<String>,
+}
+
+fn leave_policy_paths_raw(_input: &mut serde_json::Value) -> Result<(), String> {
+    Ok(())
+}
+
+/// Normalize host paths initially and after every hook mutation. Policies see
+/// resolved absolute paths in `path`/`destination`; submitted strings remain
+/// available as context in `requested_path`/`requested_destination`.
+fn normalize_host_policy_input(input: &mut serde_json::Value) -> Result<(), String> {
+    let operation = input
+        .get("operation")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "filesystem input lost its string 'operation'".to_string())?
+        .to_string();
+    let path = input
+        .get("path")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "filesystem input lost its string 'path'".to_string())?
+        .to_string();
+    let recursive = input
+        .get("recursive")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+
+    let follow_path = !matches!(
+        operation.as_str(),
+        "lstat" | "readlink" | "rm" | "rename" | "symlink"
+    ) && !(operation == "mkdir" && !recursive);
+    let normalized_path = if follow_path {
+        host_fs::normalize_follow(&path)
+    } else {
+        host_fs::normalize_nofollow(&path)
+    }
+    .map_err(|error| format!("cannot resolve host path '{path}': {error}"))?;
+    input["path"] = serde_json::Value::String(normalized_path.clone());
+
+    let Some(destination) = input
+        .get("destination")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+    else {
+        return Ok(());
+    };
+
+    let normalized_destination = match operation.as_str() {
+        "rename" => host_fs::normalize_nofollow(&destination),
+        "symlink" => {
+            let requested = input
+                .get("requested_destination")
+                .and_then(|value| value.as_str())
+                .unwrap_or(&destination)
+                .to_string();
+            let previous_resolved = input
+                .get("resolved_requested_destination")
+                .and_then(|value| value.as_str());
+            let still_requested = destination == requested
+                || previous_resolved.is_some_and(|resolved| destination == resolved);
+            let resolved_requested =
+                host_fs::normalize_symlink_target(&normalized_path, &requested).map_err(
+                    |error| format!("cannot resolve symlink target '{requested}': {error}"),
+                )?;
+            input["resolved_requested_destination"] =
+                serde_json::Value::String(resolved_requested.clone());
+            if still_requested {
+                Ok(resolved_requested)
+            } else {
+                host_fs::normalize_symlink_target(&normalized_path, &destination)
+            }
+        }
+        _ => host_fs::normalize_follow(&destination),
+    }
+    .map_err(|error| format!("cannot resolve host destination '{destination}': {error}"))?;
+    input["destination"] = serde_json::Value::String(normalized_destination);
+    Ok(())
 }
 
 async fn check_policy(
@@ -1888,29 +2037,86 @@ async fn check_policy(
     encoding: Option<&str>,
     mcp_headers: Option<&serde_json::Value>,
 ) -> Result<FsEffective, String> {
+    check_policy_with(
+        hooks,
+        operation,
+        path,
+        destination,
+        recursive,
+        encoding,
+        mcp_headers,
+        false,
+        leave_policy_paths_raw,
+    )
+    .await
+}
+
+async fn check_host_policy(
+    hooks: &HookChain,
+    operation: &str,
+    path: &str,
+    destination: Option<&str>,
+    recursive: Option<bool>,
+    encoding: Option<&str>,
+    mcp_headers: Option<&serde_json::Value>,
+) -> Result<FsEffective, String> {
+    check_policy_with(
+        hooks,
+        operation,
+        path,
+        destination,
+        recursive,
+        encoding,
+        mcp_headers,
+        true,
+        normalize_host_policy_input,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_policy_with(
+    hooks: &HookChain,
+    operation: &str,
+    path: &str,
+    destination: Option<&str>,
+    recursive: Option<bool>,
+    encoding: Option<&str>,
+    mcp_headers: Option<&serde_json::Value>,
+    host_paths: bool,
+    normalize: fn(&mut serde_json::Value) -> Result<(), String>,
+) -> Result<FsEffective, String> {
     let input = FsPolicyInput {
         operation: operation.to_string(),
         path: path.to_string(),
+        requested_path: host_paths.then(|| path.to_string()),
         destination: destination.map(|s| s.to_string()),
+        requested_destination: if host_paths {
+            destination.map(str::to_string)
+        } else {
+            None
+        },
+        resolved_requested_destination: None,
         recursive,
         encoding: encoding.map(|s| s.to_string()),
         mcp_headers: mcp_headers.cloned(),
     };
 
-    let input_value = serde_json::to_value(&input)
+    let mut input_value = serde_json::to_value(&input)
         .map_err(|e| format!("fs.{}: failed to serialize policy input: {}", operation, e))?;
+    normalize(&mut input_value).map_err(|error| format!("fs.{operation}: {error}"))?;
 
     let effective = if hooks.has_stack() {
         // Gate-mode stack: layers gate/rewrite/observe with full next()
         // mechanics; the terminal captures the effective input, which this
         // operation then executes.
         hooks
-            .run_stack_gate(input_value, |_| Ok(()))
+            .run_stack_gate(input_value, normalize)
             .await
             .map_err(|e| format!("fs.{}: {}", operation, e))?
     } else {
         match hooks
-            .run_pre(input_value)
+            .run_pre_with(input_value, normalize)
             .await
             .map_err(|e| format!("fs.{}: hook chain error: {}", operation, e))?
         {
@@ -1956,7 +2162,10 @@ mod tests {
         let input = FsPolicyInput {
             operation: "readFile".to_string(),
             path: "/tmp/test.txt".to_string(),
+            requested_path: None,
             destination: None,
+            requested_destination: None,
+            resolved_requested_destination: None,
             recursive: None,
             encoding: Some("utf8".to_string()),
             mcp_headers: None,
@@ -1975,7 +2184,10 @@ mod tests {
         let input = FsPolicyInput {
             operation: "readFile".to_string(),
             path: "/data/workspace/abc-123/file.txt".to_string(),
+            requested_path: None,
             destination: None,
+            requested_destination: None,
+            resolved_requested_destination: None,
             recursive: None,
             encoding: None,
             mcp_headers: Some(serde_json::json!({"session-id": "abc-123"})),
@@ -1983,6 +2195,38 @@ mod tests {
         let json = serde_json::to_string(&input).unwrap();
         assert!(json.contains("\"mcp_headers\""));
         assert!(json.contains("abc-123"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_policy_paths_are_resolved_and_requested_paths_are_retained() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("allowed");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, allowed.join("escape")).unwrap();
+        let requested = allowed.join("escape/secret").to_string_lossy().into_owned();
+        let mut input = serde_json::json!({
+            "operation": "readFile",
+            "path": requested.clone(),
+            "requested_path": requested.clone(),
+            "encoding": "buffer"
+        });
+
+        normalize_host_policy_input(&mut input).unwrap();
+
+        assert_eq!(
+            input["path"],
+            outside
+                .join("secret")
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(input["requested_path"], requested);
     }
 
     #[test]
@@ -2087,7 +2331,10 @@ mod tests {
         let input = FsPolicyInput {
             operation: "rename".to_string(),
             path: "/tmp/old.txt".to_string(),
+            requested_path: None,
             destination: Some("/tmp/new.txt".to_string()),
+            requested_destination: None,
+            resolved_requested_destination: None,
             recursive: None,
             encoding: None,
             mcp_headers: None,

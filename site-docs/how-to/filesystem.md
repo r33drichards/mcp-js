@@ -41,8 +41,16 @@ package mcp.filesystem
 default allow = false
 
 allow if {
-    startswith(input.path, "/var/mcp-workspace/")
+    within_workspace(input.path)
     check_destination
+}
+
+within_workspace(path) if {
+    path == "/var/mcp-workspace"
+}
+
+within_workspace(path) if {
+    startswith(path, "/var/mcp-workspace/")
 }
 
 # Operations with no destination (readFile, writeFile, stat, etc.) always pass
@@ -50,12 +58,19 @@ check_destination if {
     not input.destination
 }
 
-# For rename and copyFile, the destination must also be within the sandbox
+# For rename, copyFile, and symlink, the destination must also be within the sandbox
 check_destination if {
     input.destination
-    startswith(input.destination, "/var/mcp-workspace/")
+    within_workspace(input.destination)
 }
 ```
+
+For host-backed calls, `input.path` and `input.destination` are absolute,
+symlink-resolved paths. The server performs I/O through the verified object or
+parent-directory descriptors used to establish those values, so `..`, symlink,
+and path-replacement races cannot redirect an allowed operation outside the
+workspace. The original strings remain available as `input.requested_path` and
+`input.requested_destination` when a policy also needs them for auditing.
 
 Point your policies configuration at this file and restart the server. Any attempt to read or write outside `/var/mcp-workspace/` will be denied with:
 

@@ -17,8 +17,11 @@ When a filesystem policy is configured, every `fs.*` call — not just the first
 | Field | Type | Present for |
 |---|---|---|
 | `operation` | string | all calls |
-| `path` | string | all calls |
-| `destination` | string | `rename`, `copyFile` |
+| `path` | string | all calls; resolved absolute host path for host I/O |
+| `requested_path` | string | host calls; the path submitted by the caller |
+| `destination` | string | `rename`, `copyFile`, `symlink`; resolved for host I/O |
+| `requested_destination` | string | host two-path calls; the submitted destination or symlink target |
+| `resolved_requested_destination` | string | host `symlink`; resolved form paired with the preserved target string |
 | `recursive` | boolean | `mkdir`, `rm` |
 | `encoding` | string | `readFile` text (`"utf8"`) and buffer (`"buffer"`) |
 | `mcp_headers` | object | all calls when MCP session headers are forwarded |
@@ -37,13 +40,14 @@ sequenceDiagram
     participant Host as Host filesystem
 
     JS->>Ops: op_fs_read_file_text(path)
-    Ops->>Policy: evaluate({operation:"readFile", path:..., encoding:"utf8"})
+    Ops->>Host: resolve path to effective object
+    Ops->>Policy: evaluate({operation:"readFile", path:resolved, requested_path:..., encoding:"utf8"})
     alt policy denies
         Policy-->>Ops: false
         Ops-->>JS: Error: denied by policy
     else policy allows
         Policy-->>Ops: true
-        Ops->>Host: tokio::fs::read(path)
+        Ops->>Host: read from the verified descriptor
         Host-->>Ops: bytes
         Ops-->>JS: UTF-8 string
     end
@@ -54,10 +58,11 @@ sequenceDiagram
 **Application policy and optional OS isolation.** Without `--sandbox-manifest`,
 there is no additional OS-level confinement beyond process permissions — `mcp-v8` runs with whatever filesystem permissions the host process has. The Rego policy is therefore the critical control point; a permissive `default allow = true` policy grants access to every file the process user can read or write.
 
-**Path strings are not normalized before policy evaluation.** The `path` value passed to the policy is the exact string the JS code provides. A policy checking `startswith(input.path, "/safe/dir/")` can be bypassed with `"/safe/dir/../../etc/passwd"` if the Rego does not also normalise or disallow `..` sequences. An optional [OS sandbox](os-sandbox.md) adds Landlock/Seatbelt confinement for
-the entire server process. Path policies should validate that paths do not contain `..` components, or resolve paths to canonical form at the application layer before calling `fs.*`.
+**Host paths are resolved and descriptor-bound.** Before a host-backed operation reaches policy, `path` and `destination` are made absolute, `..` is resolved, and existing symlinks are resolved. The operation then uses the same verified file descriptor, or a verified parent-directory descriptor plus a non-followed final name for creation and removal. A symlink or directory replacement after policy therefore fails closed or affects only the object already bound to the authorized descriptor. `requested_path` and `requested_destination` retain the submitted strings for logging or additional policy checks.
 
-**Two-path operations.** `rename` and `copyFile` supply both `path` (source) and `destination` (target) in the policy input. A policy that checks only `input.path` leaves the destination unconstrained. The example policy in `policies/filesystem.rego` demonstrates the correct pattern: a `check_destination` helper validates the destination with the same prefix check as the source.
+Snapshot-overlay operations continue to use their virtual paths because they never traverse the host namespace. When read-only passthrough is enabled, an overlay miss performs a second policy evaluation with the resolved host path before opening the lower-layer descriptor. An optional [OS sandbox](os-sandbox.md) adds Landlock/Seatbelt confinement for the entire server process as defense in depth.
+
+**Two-path operations.** `rename`, `copyFile`, and `symlink` supply both `path` and `destination` in the policy input. Both host operands are resolved before policy and bound independently for use. A policy that checks only `input.path` still leaves the destination unconstrained, so validate both fields as shown in the example policy.
 
 **`fs.unlink` shares the `rm` policy operation.** Internally `fs.unlink(path)` delegates to the same Rust op as `fs.rm(path)` with `recursive = false`. Policies see `operation = "rm"` for both, not `"unlink"`.
 
