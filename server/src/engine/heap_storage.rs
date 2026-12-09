@@ -1,5 +1,7 @@
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
+use futures::TryStreamExt;
+use std::io::Read;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -10,6 +12,120 @@ use std::sync::{Arc, Mutex};
 
 /// Compatibility name for the shared blob backend used by heaps, filesystems and runtime payloads.
 pub use mcp_metadata_store::blob::BlobStorage as HeapStorage;
+
+/// Consumer-side ceilings for the two filesystem object kinds. Chunk writers
+/// emit at most 4 MiB of plaintext and retain compressed bytes only when they
+/// are smaller; tree writers enforce the matching serialized-node ceiling.
+pub const MAX_FS_CHUNK_BLOB_BYTES: usize = 4 * 1024 * 1024 + 1;
+pub const MAX_FS_TREE_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+fn fs_blob_size_limit(name: &str) -> Option<usize> {
+    if name.starts_with("fschunk:") {
+        Some(MAX_FS_CHUNK_BLOB_BYTES)
+    } else if name.starts_with("fstree:") {
+        Some(MAX_FS_TREE_BLOB_BYTES)
+    } else {
+        None
+    }
+}
+
+fn ensure_blob_size(name: &str, size: u64) -> Result<(), String> {
+    if let Some(limit) = fs_blob_size_limit(name) {
+        if size > limit as u64 {
+            return Err(format!(
+                "filesystem blob exceeds size limit: {name} is {size} bytes (max {limit})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_requested_size(name: &str, size: usize, max_bytes: usize) -> Result<(), String> {
+    if size > max_bytes {
+        return Err(format!(
+            "blob exceeds requested size limit: {name} is {size} bytes (max {max_bytes})"
+        ));
+    }
+    Ok(())
+}
+
+fn effective_blob_limit(name: &str, requested: Option<usize>) -> Option<usize> {
+    match (fs_blob_size_limit(name), requested) {
+        (Some(kind), Some(requested)) => Some(kind.min(requested)),
+        (kind, requested) => kind.or(requested),
+    }
+}
+
+fn read_blob_file_with_limit(
+    name: &str,
+    path: &std::path::Path,
+    requested: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    let Some(limit) = effective_blob_limit(name, requested) else {
+        return std::fs::read(path).map_err(|e| e.to_string());
+    };
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let announced = file.metadata().map_err(|e| e.to_string())?.len();
+    ensure_blob_size(name, announced)?;
+    if announced > limit as u64 {
+        return Err(format!(
+            "blob exceeds requested size limit: {name} is {announced} bytes (max {limit})"
+        ));
+    }
+    let announced = usize::try_from(announced)
+        .map_err(|_| format!("blob size is unsupported on this platform: {name}"))?;
+    let mut out = Vec::with_capacity(announced);
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    ensure_blob_size(name, out.len() as u64)?;
+    ensure_requested_size(name, out.len(), limit)?;
+    Ok(out)
+}
+
+fn read_blob_file(name: &str, path: &std::path::Path) -> Result<Vec<u8>, String> {
+    read_blob_file_with_limit(name, path, None)
+}
+
+async fn collect_s3_body(
+    name: &str,
+    body: ByteStream,
+    content_length: Option<i64>,
+    requested: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    let Some(limit) = effective_blob_limit(name, requested) else {
+        let data = body.collect().await.map_err(|e| e.to_string())?;
+        return Ok(data.into_bytes().to_vec());
+    };
+    if let Some(size) = content_length {
+        if size < 0 {
+            return Err(format!(
+                "invalid Content-Length for filesystem blob: {name}"
+            ));
+        }
+        ensure_blob_size(name, size as u64)?;
+        let size = usize::try_from(size)
+            .map_err(|_| format!("blob size is unsupported on this platform: {name}"))?;
+        ensure_requested_size(name, size, limit)?;
+    }
+
+    let mut body = body;
+    let mut out = Vec::with_capacity(
+        content_length
+            .and_then(|size| usize::try_from(size).ok())
+            .unwrap_or(0),
+    );
+    while let Some(part) = body.try_next().await.map_err(|e| e.to_string())? {
+        let next = out
+            .len()
+            .checked_add(part.len())
+            .ok_or_else(|| format!("filesystem blob size overflow: {name}"))?;
+        ensure_blob_size(name, next as u64)?;
+        ensure_requested_size(name, next, limit)?;
+        out.extend_from_slice(&part);
+    }
+    Ok(out)
+}
 
 /// In-memory blob backend. Primarily for tests and the `FsStore::in_memory`
 /// constructor, but kept in the normal build so integration test crates (which
@@ -53,12 +169,17 @@ impl HeapStorage for MemoryHeapStorage {
         Ok(())
     }
     async fn get(&self, name: &str) -> Result<Vec<u8>, String> {
-        self.map
-            .lock()
-            .unwrap()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("not found: {name}"))
+        let map = self.map.lock().unwrap();
+        let data = map.get(name).ok_or_else(|| format!("not found: {name}"))?;
+        ensure_blob_size(name, data.len() as u64)?;
+        Ok(data.clone())
+    }
+    async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let map = self.map.lock().unwrap();
+        let data = map.get(name).ok_or_else(|| format!("not found: {name}"))?;
+        ensure_blob_size(name, data.len() as u64)?;
+        ensure_requested_size(name, data.len(), max_bytes)?;
+        Ok(data.clone())
     }
     async fn list(&self) -> Result<Vec<String>, String> {
         Ok(self.map.lock().unwrap().keys().cloned().collect())
@@ -80,6 +201,7 @@ use tokio::sync::{mpsc, oneshot};
 enum HostBlobRequest {
     Put(String, Vec<u8>, oneshot::Sender<Result<(), String>>),
     Get(String, oneshot::Sender<Result<Vec<u8>, String>>),
+    GetBounded(String, usize, oneshot::Sender<Result<Vec<u8>, String>>),
     List(oneshot::Sender<Result<Vec<String>, String>>),
     Delete(String, oneshot::Sender<Result<(), String>>),
     Contains(String, oneshot::Sender<Result<bool, String>>),
@@ -107,6 +229,9 @@ impl HostBlobStorage {
                     }
                     HostBlobRequest::Get(name, reply) => {
                         let _ = reply.send(storage.get(&name).await);
+                    }
+                    HostBlobRequest::GetBounded(name, max_bytes, reply) => {
+                        let _ = reply.send(storage.get_bounded(&name, max_bytes).await);
                     }
                     HostBlobRequest::List(reply) => {
                         let _ = reply.send(storage.list().await);
@@ -145,6 +270,10 @@ impl HeapStorage for HostBlobStorage {
     }
     async fn get(&self, name: &str) -> Result<Vec<u8>, String> {
         self.call(|reply| HostBlobRequest::Get(name.to_owned(), reply))
+            .await
+    }
+    async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        self.call(|reply| HostBlobRequest::GetBounded(name.to_owned(), max_bytes, reply))
             .await
     }
     async fn list(&self) -> Result<Vec<String>, String> {
@@ -186,11 +315,24 @@ impl HeapStorage for SledHeapStorage {
     }
 
     async fn get(&self, name: &str) -> Result<Vec<u8>, String> {
-        self.blobs
+        let data = self
+            .blobs
             .get(name.as_bytes())
             .map_err(|e| e.to_string())?
-            .map(|v| v.to_vec())
-            .ok_or_else(|| format!("not found: {name}"))
+            .ok_or_else(|| format!("not found: {name}"))?;
+        ensure_blob_size(name, data.len() as u64)?;
+        Ok(data.to_vec())
+    }
+
+    async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let data = self
+            .blobs
+            .get(name.as_bytes())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("not found: {name}"))?;
+        ensure_blob_size(name, data.len() as u64)?;
+        ensure_requested_size(name, data.len(), max_bytes)?;
+        Ok(data.to_vec())
     }
 
     async fn list(&self) -> Result<Vec<String>, String> {
@@ -421,7 +563,7 @@ impl FileHeapStorage {
                 match std::fs::hard_link(&temp, &path) {
                     Ok(()) => (),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if std::fs::read(&path).map_err(|e| e.to_string())? != data {
+                        if read_blob_file(name, &path)? != data {
                             return Err("immutable object conflict".into());
                         }
                         std::fs::File::open(&path)
@@ -594,7 +736,16 @@ impl HeapStorage for FileHeapStorage {
             None
         };
         let path = self.dir.join(name);
-        std::fs::read(path).map_err(|e| e.to_string())
+        read_blob_file(name, &path)
+    }
+    async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let _lease = if name.starts_with("runtime/v2/") {
+            Some(self.runtime_read_lease()?)
+        } else {
+            None
+        };
+        let path = self.dir.join(name);
+        read_blob_file_with_limit(name, &path, Some(max_bytes))
     }
     async fn list(&self) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
@@ -720,7 +871,7 @@ impl S3HeapStorage {
         .await
     }
 
-    async fn get_blocking(&self, name: &str) -> Result<Vec<u8>, String> {
+    async fn get_blocking(&self, name: &str, max_bytes: Option<usize>) -> Result<Vec<u8>, String> {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
         let name = name.to_string();
@@ -728,12 +879,12 @@ impl S3HeapStorage {
             let output = client
                 .get_object()
                 .bucket(bucket)
-                .key(name)
+                .key(&name)
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
-            let data = output.body.collect().await.map_err(|e| e.to_string())?;
-            Ok::<Vec<u8>, String>(data.into_bytes().to_vec())
+            let content_length = output.content_length();
+            collect_s3_body(&name, output.body, content_length, max_bytes).await
         })
         .await
     }
@@ -768,13 +919,11 @@ impl HeapStorage for S3HeapStorage {
                         .key(&name)
                         .send()
                         .await
-                        .map_err(|e| format!("immutable object verification: {e}"))?
-                        .body
-                        .collect()
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .into_bytes();
-                    if existing.as_ref() == data.as_slice() {
+                        .map_err(|e| format!("immutable object verification: {e}"))?;
+                    let content_length = existing.content_length();
+                    let existing =
+                        collect_s3_body(&name, existing.body, content_length, None).await?;
+                    if existing.as_slice() == data.as_slice() {
                         Ok(())
                     } else {
                         Err("immutable object conflict".into())
@@ -790,7 +939,10 @@ impl HeapStorage for S3HeapStorage {
         self.put_blocking(name, data).await
     }
     async fn get(&self, name: &str) -> Result<Vec<u8>, String> {
-        self.get_blocking(name).await
+        self.get_blocking(name, None).await
+    }
+    async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        self.get_blocking(name, Some(max_bytes)).await
     }
 }
 
@@ -973,6 +1125,7 @@ impl<P: HeapStorage + Clone> WriteThroughCacheHeapStorage<P> {
                 bound.pin(owner, name);
             }
             if let Ok(meta) = std::fs::metadata(self.cache.dir.join(name)) {
+                ensure_blob_size(name, meta.len())?;
                 if owner.is_some() && !bound.entries.contains_key(name) {
                     self.record_cached(&mut bound, name, meta.len());
                 }
@@ -1006,13 +1159,34 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
         // Check FS cache first
         {
             let _bound = self.bound.lock().unwrap();
-            if let Ok(data) = std::fs::read(self.cache.dir.join(name)) {
-                return Ok(data);
+            let path = self.cache.dir.join(name);
+            match read_blob_file(name, &path) {
+                Ok(data) => return Ok(data),
+                Err(error) if path.exists() => return Err(error),
+                Err(_) => (),
             }
         }
         // Cache miss: fetch from primary and populate cache
         let data = self.primary.get(name).await?;
         // Best-effort cache population; don't fail if local write fails
+        if let Err(e) = self.cache_blob(name, &data) {
+            tracing::warn!("Failed to populate FS cache for {}: {}", name, e);
+        }
+        Ok(data)
+    }
+    async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        {
+            let _bound = self.bound.lock().unwrap();
+            let path = self.cache.dir.join(name);
+            match read_blob_file_with_limit(name, &path, Some(max_bytes)) {
+                Ok(data) => {
+                    return Ok(data);
+                }
+                Err(error) if path.exists() => return Err(error),
+                Err(_) => (),
+            }
+        }
+        let data = self.primary.get_bounded(name, max_bytes).await?;
         if let Err(e) = self.cache_blob(name, &data) {
             tracing::warn!("Failed to populate FS cache for {}: {}", name, e);
         }
@@ -1107,6 +1281,13 @@ impl HeapStorage for AnyHeapStorage {
             AnyHeapStorage::S3WithFsCache(inner) => inner.get(name).await,
         }
     }
+    async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        match self {
+            AnyHeapStorage::File(inner) => inner.get_bounded(name, max_bytes).await,
+            AnyHeapStorage::S3(inner) => inner.get_bounded(name, max_bytes).await,
+            AnyHeapStorage::S3WithFsCache(inner) => inner.get_bounded(name, max_bytes).await,
+        }
+    }
     async fn list(&self) -> Result<Vec<String>, String> {
         match self {
             AnyHeapStorage::File(inner) => inner.list().await,
@@ -1131,6 +1312,9 @@ impl<T: HeapStorage> HeapStorage for RuntimeHeapStorage<T> {
     }
     async fn get(&self, name: &str) -> Result<Vec<u8>, String> {
         self.0.get(name).await
+    }
+    async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        self.0.get_bounded(name, max_bytes).await
     }
     async fn put_immutable(&self, name: &str, data: &[u8]) -> Result<(), String> {
         self.0.put_immutable(name, data).await
