@@ -16,10 +16,11 @@ use server::bootstrap::{
     CapabilityBootstrapConfig, FeatureBootstrapConfig, PolicyBootstrapConfig, RunJsFileAccess,
 };
 use server::cli::{Cli, FetchHeaderKey, StoreKind};
+use server::engine::execution_worker::{ChildEnvironment, ExecutionWorkerConfig};
 use server::engine::fetch::OAuthClientCredentialsConfig;
 use server::engine::mcp_client::{McpServerConfig, McpServerTransport, StubConfig};
 use server::engine::wasm_stub::WasmStubConfig;
-use server::engine::{Engine, HardeningConfig, WasmModule};
+use server::engine::{Engine, HardeningConfig, McpRequestHeaders, WasmModule};
 use server::mcp::{McpService, StatelessMcpService};
 use server::session::{JwksKeyStore, SessionVerifier, apply_auth_enforcement};
 use server::{api, bootstrap, cli, cluster, mcp_sse, sandbox};
@@ -29,22 +30,37 @@ use tokio_util::sync::CancellationToken;
 use utoipa::OpenApi as _;
 
 fn main() -> Result<()> {
+    let worker_environment =
+        server::engine::execution_worker::take_child_environment().map_err(anyhow::Error::msg)?;
+    let worker_mode = worker_environment.is_some();
+
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
 
-    let cli = cli::parse();
-    if server::scheduled_worker::configured() && cli.heap_store != StoreKind::None {
-        anyhow::bail!("scheduled-only worker requires --heap-store none: cancelling SnapshotCreator executions is unsupported");
+    let mut cli = cli::parse();
+    let worker_headers = match worker_environment.as_ref() {
+        Some(environment) => configure_execution_worker(&mut cli, environment)?,
+        None => None,
+    };
+    let worker_fs_label = worker_environment
+        .as_ref()
+        .and_then(|environment| environment.fs_label.clone());
+    if !worker_mode && server::scheduled_worker::configured() && cli.heap_store != StoreKind::None {
+        anyhow::bail!(
+            "scheduled-only worker requires --heap-store none: cancelling SnapshotCreator executions is unsupported"
+        );
     }
-    if server::scheduled_worker::configured() && (cli.http_port.is_none() || cli.sse_port.is_some())
+    if !worker_mode
+        && server::scheduled_worker::configured()
+        && (cli.http_port.is_none() || cli.sse_port.is_some())
     {
         anyhow::bail!("scheduled-only worker requires --http-port and forbids SSE/stdio execution");
     }
 
     // ── --print-openapi: dump spec and exit ─────────────────────────────
-    if cli.print_openapi {
+    if !worker_mode && cli.print_openapi {
         let spec = api::ApiDoc::openapi();
         println!(
             "{}",
@@ -54,7 +70,7 @@ fn main() -> Result<()> {
     }
 
     // The OS sandbox must be installed before Tokio or V8 spawn threads.
-    if cli.sandbox_manifest.is_some() {
+    if !worker_mode && cli.sandbox_manifest.is_some() {
         sandbox::apply(&cli)?;
     }
 
@@ -62,7 +78,64 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .expect("build tokio runtime")
-        .block_on(async_main(cli))
+        .block_on(async_main(
+            cli,
+            worker_mode,
+            worker_headers,
+            worker_fs_label,
+        ))
+}
+
+fn configure_execution_worker(
+    cli: &mut Cli,
+    environment: &ChildEnvironment,
+) -> Result<Option<McpRequestHeaders>> {
+    // Preserve the parent's default fs-blob location before replacing the
+    // metadata directory with this worker's disposable directory.
+    if cli.fs_store == StoreKind::Dir && cli.fs_dir.is_none() {
+        cli.fs_dir = Some(format!("{}/fs-blobs", cli.session_db_path));
+    }
+    let data_dir = environment
+        .data_dir
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("execution worker data directory is not UTF-8"))?
+        .to_string();
+    cli.session_db_path = data_dir.clone();
+    cli.fs_labels_db = Some(format!("{data_dir}/fs-labels"));
+    cli.http_port = None;
+    cli.sse_port = None;
+    cli.cluster_port = None;
+    cli.join = None;
+    cli.peers.clear();
+    cli.metadata_only = false;
+    cli.dynamodb_table = None;
+    cli.sqlite_path = None;
+    cli.session_fork_from = None;
+    cli.session_id = environment.session.clone();
+    cli.jwks_url = None;
+    cli.print_openapi = false;
+    cli.max_concurrent_executions = 1;
+
+    environment
+        .headers
+        .as_ref()
+        .map(|headers| {
+            let values = headers
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("execution worker headers must be an object"))?
+                .iter()
+                .map(|(name, value)| {
+                    value
+                        .as_str()
+                        .map(|value| (name.clone(), value.to_string()))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("execution worker header '{name}' must be a string")
+                        })
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(McpRequestHeaders { values })
+        })
+        .transpose()
 }
 
 #[derive(Debug)]
@@ -80,7 +153,12 @@ fn startup_log_summary(cli: &Cli) -> StartupLogSummary {
     }
 }
 
-async fn async_main(cli: Cli) -> Result<()> {
+async fn async_main(
+    cli: Cli,
+    execution_worker: bool,
+    worker_headers: Option<McpRequestHeaders>,
+    worker_fs_label: Option<(String, String)>,
+) -> Result<()> {
     let startup = startup_log_summary(&cli);
     tracing::info!(
         has_config_file = startup.has_config_file,
@@ -472,6 +550,26 @@ async fn async_main(cli: Cli) -> Result<()> {
         public_url: cli.public_url.clone(),
     };
     let runtime_builder = runtime_builder.with_feature_config(feature_config)?;
+    let runtime_builder = if execution_worker {
+        runtime_builder
+    } else {
+        let command = std::env::current_exe()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("server executable path is not UTF-8"))?;
+        let args = std::env::args_os()
+            .skip(1)
+            .map(|arg| {
+                arg.into_string()
+                    .map_err(|_| anyhow::anyhow!("server argument is not UTF-8"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        runtime_builder.with_execution_worker(ExecutionWorkerConfig::new(
+            command,
+            args,
+            sandbox::execution_worker_dir(&cli),
+        ))
+    };
 
     // ── Build session verifier (if --jwks-url) ─────────────────────────
     let session_verifier: Option<Arc<SessionVerifier>> = if let Some(ref jwks_url) = cli.jwks_url {
@@ -485,8 +583,14 @@ async fn async_main(cli: Cli) -> Result<()> {
     };
 
     let runtime = runtime_builder.build();
+    if let Some((label, ca_id)) = worker_fs_label {
+        runtime
+            .seed_execution_worker_fs_label(&label, &ca_id)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
     // Initialize once; HTTP and every MCP session share revisions and capacity.
-    if !server::scheduled_worker::configured() {
+    if !execution_worker && !server::scheduled_worker::configured() {
         let _ = server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?;
     }
 
@@ -550,15 +654,19 @@ async fn async_main(cli: Cli) -> Result<()> {
         start_sse_server(runtime.clone(), bind_host, port, verifier).await
     } else {
         tracing::info!("Starting stdio transport");
-        if runtime.session_capable() {
+        if runtime.session_capable() || execution_worker {
             async {
                 let service = McpService::new(runtime.clone(), None)
                     .with_session_id(cli.session_id.clone())
-                    .serve(stdio())
-                    .await
-                    .inspect_err(|e| {
-                        tracing::error!("serving error: {:?}", e);
-                    })?;
+                    .with_mcp_headers(worker_headers);
+                let service = if execution_worker {
+                    service.with_execution_worker_mode()
+                } else {
+                    service
+                };
+                let service = service.serve(stdio()).await.inspect_err(|e| {
+                    tracing::error!("serving error: {:?}", e);
+                })?;
                 service.waiting().await.map(|_| ()).map_err(Into::into)
             }
             .await

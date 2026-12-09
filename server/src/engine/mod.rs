@@ -4,6 +4,7 @@ pub mod console;
 pub mod crypto;
 pub mod encoding;
 pub mod execution;
+pub mod execution_worker;
 pub mod fetch;
 pub mod fetch_auth;
 pub mod ffi;
@@ -2037,6 +2038,9 @@ pub struct Engine {
     fs_config: Option<Arc<fs::FsConfig>>,
     /// Execution registry for async execution tracking and console output.
     execution_registry: Option<Arc<ExecutionRegistry>>,
+    /// Disposable process launcher used by the long-lived server. Embedded
+    /// callers leave this unset and retain their explicit host lifecycle.
+    execution_worker: Option<execution_worker::ExecutionWorkerConfig>,
     artifact_store_override: Option<ArtifactStore>,
     host_console_bridge: Option<Arc<HostConsoleBridge>>,
     /// Module loader configuration controlling external module access and OPA auditing.
@@ -2271,6 +2275,7 @@ impl Engine {
             net_tcp_config: None,
             fs_config: None,
             execution_registry: None,
+            execution_worker: None,
             artifact_store_override: None,
             host_console_bridge: None,
             module_loader_config: Arc::new(module_loader::ModuleLoaderConfig {
@@ -2328,6 +2333,7 @@ impl Engine {
             net_tcp_config: None,
             fs_config: None,
             execution_registry: None,
+            execution_worker: None,
             artifact_store_override: None,
             host_console_bridge: None,
             module_loader_config: Arc::new(module_loader::ModuleLoaderConfig {
@@ -2439,6 +2445,35 @@ impl Engine {
     pub fn with_execution_registry(mut self, registry: Arc<ExecutionRegistry>) -> Self {
         self.execution_registry = Some(registry);
         self
+    }
+
+    /// Route guest V8 execution through a fresh child process. The server
+    /// enables this at startup; the child deliberately leaves it disabled so
+    /// exactly one process boundary is crossed per execution.
+    pub fn with_execution_worker(
+        mut self,
+        worker: execution_worker::ExecutionWorkerConfig,
+    ) -> Self {
+        self.execution_worker = Some(worker);
+        self
+    }
+
+    /// Seed one host-resolved label into a disposable worker's private label
+    /// database. This preserves label-based policy inputs without sharing the
+    /// host's mutable metadata store with the child.
+    #[doc(hidden)]
+    pub async fn seed_execution_worker_fs_label(
+        &self,
+        label: &str,
+        ca_id: &str,
+    ) -> Result<(), String> {
+        let id = parse_ca_hex(ca_id)
+            .ok_or_else(|| "Execution worker fs label has an invalid CA id".to_string())?;
+        self.label_store
+            .as_ref()
+            .ok_or_else(|| "Execution worker fs labels are not configured".to_string())?
+            .create(label, id, None)
+            .await
     }
 
     /// Route console pages through the owning simulated host, not V8 workers.
@@ -2801,7 +2836,11 @@ impl Engine {
         };
 
         // For stateful mode, unwrap snapshot before spawning background task.
-        let raw_snapshot = if let Some(storage) = &self.heap_storage {
+        let raw_snapshot = if self.execution_worker.is_some() {
+            // The disposable worker opens the same content-addressed backend
+            // and restores this execution's explicit heap handle itself.
+            None
+        } else if let Some(storage) = &self.heap_storage {
             let snapshot = match &heap {
                 Some(h) if !h.is_empty() => storage.get(h).await.ok(),
                 _ => None,
@@ -2909,15 +2948,6 @@ impl Engine {
             None => return,
         };
 
-        // Resolve and attach the fs overlay mount (independent of the heap).
-        let fs_mount = match self.build_fs_mount(&fs).await {
-            Ok(m) => m,
-            Err(e) => {
-                registry.fail(&id, e);
-                return;
-            }
-        };
-
         let max_bytes = heap_memory_max_mb
             .map(|mb| mb.max(MIN_HEAP_MEMORY_MB) * 1024 * 1024)
             .unwrap_or(
@@ -2932,6 +2962,134 @@ impl Engine {
             Ok(p) => p,
             Err(_) => {
                 registry.fail(&id, "V8 semaphore closed".to_string());
+                return;
+            }
+        };
+
+        if let Some(worker) = &self.execution_worker {
+            if host_tools.is_some() || host_console_writer.is_some() {
+                registry.fail(
+                    &id,
+                    "Host-local execution bridges are unavailable in a process-isolated server worker"
+                        .to_string(),
+                );
+                drop(permit);
+                return;
+            }
+
+            // Labels are mutable host metadata and worker metadata is
+            // intentionally private. Carry an existing label's immutable CA id
+            // so the child can seed its private label store while retaining the
+            // original label in policy inputs. An unknown label keeps its
+            // existing empty-overlay semantics.
+            let (worker_fs, worker_fs_label) = match fs.as_deref() {
+                Some(handle) if parse_ca_hex(handle).is_none() => {
+                    match &self.label_store {
+                        Some(labels) => match labels.resolve(handle).await {
+                            Ok(Some(id)) => (
+                                fs.clone(),
+                                Some((handle.to_string(), ca_to_hex(&id))),
+                            ),
+                            Ok(None) => (fs.clone(), None),
+                            Err(error) => {
+                                registry.fail(&id, error);
+                                drop(permit);
+                                return;
+                            }
+                        },
+                        None => (fs.clone(), None),
+                    }
+                }
+                _ => (fs.clone(), None),
+            };
+            let artifact_store = self.artifact_store().ok();
+            // Preserve stateful execution ordering even though workers have
+            // independent V8 globals; callers have historically observed one
+            // snapshot-creator execution at a time.
+            let _snapshot_guard = if self.heap_storage.is_some() {
+                Some(self.snapshot_mutex.lock().await)
+            } else {
+                None
+            };
+            let worker_deadline = timeout_dur.saturating_add(Duration::from_secs(30));
+            let worker_result = tokio::time::timeout(
+                worker_deadline,
+                worker.execute(
+                    &registry,
+                    &id,
+                    artifact_store.as_ref(),
+                    code.clone(),
+                    heap.clone(),
+                    worker_fs,
+                    worker_fs_label,
+                    session.clone(),
+                    max_bytes / (1024 * 1024),
+                    timeout,
+                    mcp_headers,
+                ),
+            )
+            .await;
+
+            match worker_result {
+                Err(_) => registry.timed_out(&id),
+                Ok(Err(error)) => registry.fail(&id, error),
+                Ok(Ok(execution_worker::WorkerRun::Cancelled)) => {
+                    // The registry already carries the caller's cancellation.
+                }
+                Ok(Ok(execution_worker::WorkerRun::Finished(outcome))) => {
+                    registry.set_fs(&id, outcome.fs.clone());
+                    match outcome.status.as_str() {
+                        "completed" => {
+                            if let (Some(session_name), Some(log)) =
+                                (&session, &self.session_log)
+                            {
+                                let entry = SessionLogEntry {
+                                    input_heap: heap.clone(),
+                                    output_heap: outcome.heap.clone().unwrap_or_default(),
+                                    output_fs: outcome.fs.clone(),
+                                    code,
+                                    timestamp: chrono::Utc::now().to_rfc3339(),
+                                };
+                                if let Err(error) = log.append(session_name, entry).await {
+                                    tracing::warn!("Failed to log session entry: {}", error);
+                                }
+                            }
+                            if let (Some(tags), Some(output_heap), Some(tag_store)) =
+                                (tags, outcome.heap.as_ref(), &self.heap_tag_store)
+                            {
+                                if let Err(error) = tag_store.set_tags(output_heap, tags).await {
+                                    tracing::warn!("Failed to store heap tags: {}", error);
+                                }
+                            }
+                            registry.complete(
+                                &id,
+                                outcome.result.unwrap_or_default(),
+                                outcome.heap,
+                            );
+                        }
+                        "timed_out" => registry.timed_out(&id),
+                        "cancelled" => {
+                            let _ = registry.cancel(&id);
+                        }
+                        _ => registry.fail(
+                            &id,
+                            outcome
+                                .error
+                                .unwrap_or_else(|| "Execution worker failed".to_string()),
+                        ),
+                    }
+                }
+            }
+            drop(permit);
+            return;
+        }
+
+        // Resolve and attach the fs overlay mount (independent of the heap).
+        let fs_mount = match self.build_fs_mount(&fs).await {
+            Ok(m) => m,
+            Err(e) => {
+                registry.fail(&id, e);
+                drop(permit);
                 return;
             }
         };

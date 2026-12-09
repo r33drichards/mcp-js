@@ -3,7 +3,8 @@
 /// These tests verify that the heap_limits parameter correctly constrains
 /// V8 isolate memory usage, preventing unbounded heap growth.
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
+use std::time::Duration;
 use server::engine::ExecutionConfig;
 
 static INIT: Once = Once::new();
@@ -286,4 +287,79 @@ fn test_extreme_oom_1mb_heap_subprocess_stateless() {
 #[test]
 fn test_extreme_oom_1mb_heap_subprocess_stateful() {
     run_extreme_oom_subprocess("stateful");
+}
+
+async fn wait_for_terminal(
+    engine: &server::engine::Engine,
+    execution_id: String,
+) -> server::engine::execution::ExecutionInfo {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let info = engine.get_execution(execution_id.clone()).unwrap();
+            if !matches!(info.status.as_str(), "pending" | "running") {
+                return info;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("execution should reach a terminal state")
+}
+
+/// Production Engine submissions cross the disposable-process boundary. A
+/// structural V8 OOM may abort that child, but the host registry remains alive
+/// and a subsequent ordinary execution still completes.
+#[tokio::test]
+async fn fatal_oom_worker_exit_does_not_abort_server_engine() {
+    let data = tempfile::tempdir().unwrap();
+    let registry = Arc::new(
+        server::engine::execution::ExecutionRegistry::new(
+            data.path().join("registry").to_str().unwrap(),
+        )
+        .unwrap(),
+    );
+    let engine = server::engine::Engine::new_stateless(16 * 1024 * 1024, 30, 1)
+        .with_execution_registry(registry)
+        .with_execution_worker(server::engine::execution_worker::ExecutionWorkerConfig::new(
+            env!("CARGO_BIN_EXE_server"),
+            Vec::new(),
+            data.path().join("workers"),
+        ));
+
+    let fatal = engine
+        .run_js("new Array(1e9).fill(0)")
+        .execute()
+        .await
+        .unwrap();
+    let fatal = wait_for_terminal(&engine, fatal).await;
+    assert_eq!(fatal.status, "failed");
+    assert!(
+        fatal
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Execution worker terminated")),
+        "fatal worker exit should become an execution failure: {fatal:?}"
+    );
+
+    engine
+        .put_artifact("worker-input", "text/plain", b"preserved")
+        .unwrap();
+    let ordinary = engine
+        .run_js(
+            r#"
+            const input = artifact.get("worker-input");
+            if (new TextDecoder().decode(input.bytes) !== "preserved") throw new Error("artifact input");
+            artifact("worker-output", "text/plain", "copied");
+            1 + 1;
+            "#,
+        )
+        .execute()
+        .await
+        .unwrap();
+    let ordinary = wait_for_terminal(&engine, ordinary).await;
+    assert_eq!(ordinary.status, "completed", "{ordinary:?}");
+    assert_eq!(
+        engine.get_artifact("worker-output").unwrap().bytes,
+        b"copied"
+    );
 }
