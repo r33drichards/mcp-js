@@ -14,8 +14,12 @@ Create the parent directory, then start the server:
 ```bash
 mkdir -p ./data
 mcp-v8 --http-port 8080 --sqlite-path ./data/metadata.sqlite \
-  --heap-store none --fs-store dir --session-db-path ./data/local
+  --heap-store none --fs-store dir --session-db-path ./data/local \
+  --policies-json /etc/mcp-v8/policies.json
 ```
+
+The policy file must include a validated nonempty `filesystem` entry whenever
+filesystem snapshot storage is enabled.
 
 `MCP_V8_SQLITE_PATH` and the config key `sqlite_path` select the same file.
 Namespaces separate sessions, tags, labels, and runtime records. The runtime
@@ -35,7 +39,8 @@ credentials and region through the SDK's normal chain:
 ```bash
 mcp-v8 --http-port 8080 --heap-store none --fs-store s3 \
   --dynamodb-table mcp-metadata --dynamodb-namespace my-app \
-  --s3-bucket my-mcp-blobs --cache-dir ./data/cache
+  --s3-bucket my-mcp-blobs --cache-dir ./data/cache \
+  --policies-json /etc/mcp-v8/policies.json
 ```
 
 `MCP_V8_DYNAMODB_TABLE`, `MCP_V8_DYNAMODB_NAMESPACE`, and equivalent config keys

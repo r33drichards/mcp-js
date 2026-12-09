@@ -6,11 +6,35 @@ The HTTP and CLI examples assume a server reachable at `http://localhost:3000`; 
 
 ## Enable the feature
 
-Filesystem snapshots are off by default. Turn them on with `--fs-store dir`:
+Filesystem snapshots are off by default. Snapshot storage requires a nonempty filesystem policy, even when passthrough is disabled. For example, `/etc/mcp-v8/filesystem.rego` can authorize the virtual paths used below:
+
+```rego
+package mcp.filesystem
+default allow = false
+allow if { startswith(input.path, "/data/") }
+allow if { startswith(input.path, "/work/") }
+```
+
+Reference that policy from `/etc/mcp-v8/policies.json`:
+
+```json
+{
+  "filesystem": {
+    "policies": [{"url": "file:///etc/mcp-v8/filesystem.rego"}]
+  }
+}
+```
+
+Then turn snapshots on with `--fs-store dir`:
 
 ```bash
-mcp-v8 --http-port=3000 --fs-store dir
+mcp-v8 --http-port=3000 --fs-store dir \
+       --policies-json=/etc/mcp-v8/policies.json
 ```
+
+The server rejects a missing policy, an explicitly empty policy, or an executor-only filesystem stack. With a valid policy, snapshot mode injects the `fs` global against an isolated overlay. An execution without a nonempty `fs` handle or a saved session snapshot receives a fresh empty overlay, so an omitted handle cannot select the host filesystem and overlay misses return `ENOENT`.
+
+To expose policy-authorized host files as a read-only lower layer, add `--fs-passthrough`. Passthrough uses the same required policy and remains disabled by default; see [Filesystem access](filesystem.md).
 
 Two stores are created. Both default under `--session-db-path` and can be overridden:
 
@@ -22,7 +46,8 @@ Two stores are created. Both default under `--session-db-path` and can be overri
 ```bash
 mcp-v8 --http-port=3000 --fs-store dir \
        --fs-dir=/var/lib/mcp-v8/fs-blobs \
-       --fs-labels-db=/var/lib/mcp-v8/fs-labels
+       --fs-labels-db=/var/lib/mcp-v8/fs-labels \
+       --policies-json=/etc/mcp-v8/policies.json
 ```
 
 ### Cluster storage requirement
@@ -34,7 +59,8 @@ mcp-v8 --http-port=3000 --cluster-port=4000 --node-id=node1 \
        --peers=node2@node2:4000,node3@node3:4000 \
        --fs-store s3 \
        --s3-bucket=my-mcp-fs \
-       --cache-dir=/var/lib/mcp-v8/fs-cache
+       --cache-dir=/var/lib/mcp-v8/fs-cache \
+       --policies-json=/etc/mcp-v8/policies.json
 ```
 
 With `--fs-store s3 --s3-bucket BUCKET`, blobs and tree nodes live in S3 (so every node resolves them identically), and `--cache-dir` is a **size-bounded** local write-through cache in front of it — it never tries to mirror the whole bucket, so a multi-terabyte snapshot store stays usable on a node with a modest local disk.

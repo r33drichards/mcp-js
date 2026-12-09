@@ -125,11 +125,12 @@ This example opens an in-memory guest SQLite database. Its data lives only for
 that execution. V8 heap snapshots cannot preserve it: `--heap-store dir|s3`
 is incompatible with `--wasm-module` and is rejected at startup.
 
-Filesystem snapshots (`--fs-store dir|s3`) can be enabled independently, but
-saving guest database contents requires explicit serialization/file support;
-this wrapper does not automatically save them. For the server's own durable
-session and execution metadata, see [SQLite metadata](../how-to/metadata-backends.md).
-That backend is independent of this guest WASM database.
+Filesystem snapshots (`--fs-store dir|s3`) can be enabled independently when a
+validated nonempty `filesystem` policy is configured, but saving guest database
+contents requires explicit serialization/file support; this wrapper does not
+automatically save them. For the server's own durable session and execution
+metadata, see [SQLite metadata](../how-to/metadata-backends.md). That backend is
+independent of this guest WASM database.
 
 ## Things to keep in mind
 

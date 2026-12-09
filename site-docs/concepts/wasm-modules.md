@@ -86,9 +86,10 @@ rejects `--wasm-module` or `--wasm-config` when `--heap-store` is not `none`.
 Use `--heap-store none` for WASM; modules are loaded into each fresh execution.
 
 Filesystem snapshots are a separate axis: `--fs-store dir|s3` can be combined
-with WASM. This does not automatically persist a WASM module's linear memory
-or an in-memory guest database. The application must explicitly save and
-reload its data through supported file or serialization APIs.
+with WASM when a validated nonempty `filesystem` policy is configured. This
+does not automatically persist a WASM module's linear memory or an in-memory
+guest database. The application must explicitly save and reload its data
+through supported file or serialization APIs.
 
 ## Discovery: WASM stub tools
 

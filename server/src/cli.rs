@@ -16,7 +16,8 @@ fn default_max_concurrent() -> usize {
 /// `none` disables that axis entirely; `dir` uses a node-local directory; `s3`
 /// uses the shared `--s3-bucket` (optionally fronted by `--cache-dir`). Heap and
 /// filesystem persistence are independent: any combination of the two is valid
-/// (neither / heap-only / fs-only / both).
+/// (neither / heap-only / fs-only / both), with filesystem storage additionally
+/// requiring a validated nonempty filesystem policy at startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum StoreKind {
     None,
@@ -236,8 +237,10 @@ pub struct Cli {
     /// persistence. `dir` = node-local blob store (`--fs-dir`). `s3` = shared
     /// `--s3-bucket`. When enabled, the `fs` parameter of run_js can mount a
     /// snapshot (by label or CA id) and the `fs_*` tools / `/api/fs/...`
-    /// endpoints become functional. Works with any isolate (compatible with
-    /// `--wasm-module`).
+    /// endpoints become functional. Requires a non-empty `filesystem` policy;
+    /// executions without a snapshot handle get a fresh empty isolated overlay,
+    /// so snapshot storage never falls through to host files. Works with any
+    /// isolate (compatible with `--wasm-module`).
     ///
     /// In cluster mode labels replicate cluster-wide, but blobs/manifests are
     /// only shared when stored on shared storage — so `--fs-store s3` is required
@@ -271,6 +274,8 @@ pub struct Cli {
     /// — fall through to the real filesystem as a read-only lower layer (still
     /// gated by the filesystem policy), so bundled read-only paths like
     /// `/opt/languages` resolve while `/work` stays the per-session overlay.
+    /// Requires a non-empty `filesystem` policy containing policies, pre hooks,
+    /// or a real stack hook, whether or not snapshot storage is enabled.
     #[arg(
         long = "fs-passthrough",
         env = "MCP_V8_FS_PASSTHROUGH",

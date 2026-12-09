@@ -97,10 +97,11 @@ flags, and extensions; test retained heaps when upgrading the runtime.
 ## Stateful vs stateless mode
 
 Heap features require `--heap-store dir|s3`; both snapshot axes default to
-`none`. When only `--fs-store dir|s3` is enabled, sessions still record filesystem
-state without capturing V8 globals. Heap tags require heap persistence. With
-both axes off there is no session log or heap-tag store, but runtime payload and
-execution bookkeeping remain separate concerns.
+`none`. When only `--fs-store dir|s3` and its required nonempty filesystem
+policy are enabled, sessions still record filesystem state without capturing
+V8 globals. Heap tags require heap persistence. With both axes off there is no
+session log or heap-tag store, but runtime payload and execution bookkeeping
+remain separate concerns.
 
 ## See also
 

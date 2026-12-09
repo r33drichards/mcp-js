@@ -531,21 +531,17 @@ impl Engine {
             });
         }
 
-        // Filesystem authority is explicit: an empty chain would permit everything.
+        // Bootstrap validates and compiles filesystem authority once for both
+        // ordinary host mode and snapshot read-through mode.
         let filesystem = config
             .filesystem
             .as_ref()
             .map(|access| {
-                let policies: opa::OperationPolicies = serde_json::from_str(&access.policies_json)
-                    .map_err(|error| RuntimeError::InvalidConfig {
+                serde_json::from_str::<opa::OperationPolicies>(&access.policies_json).map_err(
+                    |error| RuntimeError::InvalidConfig {
                         message: format!("filesystem policies_json: {error}"),
-                    })?;
-                if policies.policies.is_empty() && policies.pre.is_empty() && policies.stack.is_empty() {
-                    return Err(RuntimeError::InvalidConfig {
-                        message: "filesystem configuration must declare policies, pre hooks, or a stack".into(),
-                    });
-                }
-                Ok(policies)
+                    },
+                )
             })
             .transpose()?;
 
@@ -2073,9 +2069,33 @@ mod tests {
             .build()
             .unwrap();
         assert!(matches!(Engine::create(bucketless), Err(RuntimeError::InvalidConfig { .. })));
+        let missing_snapshot_authority = EngineConfigBuilder::new()
+            .limits(limits.clone())
+            .fs_snapshot_store(
+                BlobStoreBuilder::new()
+                    .backend(StoreBackend::Directory)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let error = match Engine::create(missing_snapshot_authority) {
+            Ok(_) => panic!("snapshot storage without filesystem authority must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("snapshot storage requires"),
+            "{error}"
+        );
         let empty_authority = EngineConfigBuilder::new()
-            .limits(limits)
+            .limits(limits.clone())
             .filesystem(FilesystemAccessBuilder::new().policies_json("{}".into()).build().unwrap())
+            .fs_snapshot_store(
+                BlobStoreBuilder::new()
+                    .backend(StoreBackend::Directory)
+                    .build()
+                    .unwrap(),
+            )
             .build()
             .unwrap();
         let error = match Engine::create(empty_authority) {
@@ -2083,6 +2103,106 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("must declare"), "{error}");
+
+        let executor_only = EngineConfigBuilder::new()
+            .limits(limits)
+            .filesystem(
+                FilesystemAccessBuilder::new()
+                    .policies_json(r#"{"stack":["@execute"]}"#.into())
+                    .build()
+                    .unwrap(),
+            )
+            .fs_snapshot_store(
+                BlobStoreBuilder::new()
+                    .backend(StoreBackend::Directory)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let error = match Engine::create(executor_only) {
+            Ok(_) => panic!("executor-only filesystem authority must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("must declare"), "{error}");
+    }
+
+    #[test]
+    fn engine_create_accepts_filesystem_off_and_policy_gated_snapshots() {
+        let limits = || {
+            ExecutionLimitsBuilder::new()
+                .heap_memory_max_mb(64)
+                .execution_timeout_secs(5)
+                .build()
+                .unwrap()
+        };
+
+        let engine = Engine::create(
+            EngineConfigBuilder::new()
+                .limits(limits())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!engine.fs_enabled());
+        assert!(!engine.host_filesystem_enabled());
+        engine.close().unwrap();
+
+        let heap_dir = tempfile::tempdir().unwrap();
+        let engine = Engine::create(
+            EngineConfigBuilder::new()
+                .limits(limits())
+                .data_dir(heap_dir.path().to_string_lossy().into_owned())
+                .heap_store(
+                    BlobStoreBuilder::new()
+                        .backend(StoreBackend::Directory)
+                        .build()
+                        .unwrap(),
+                )
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(engine.heap_enabled());
+        assert!(!engine.fs_enabled());
+        assert!(!engine.host_filesystem_enabled());
+        engine.close().unwrap();
+
+        let snapshot_dir = tempfile::tempdir().unwrap();
+        let policy = snapshot_dir.path().join("filesystem.rego");
+        std::fs::write(
+            &policy,
+            "package mcp.filesystem\ndefault allow = false\n",
+        )
+        .unwrap();
+        let engine = Engine::create(
+            EngineConfigBuilder::new()
+                .limits(limits())
+                .data_dir(snapshot_dir.path().to_string_lossy().into_owned())
+                .filesystem(
+                    FilesystemAccessBuilder::new()
+                        .policies_json(
+                            serde_json::json!({
+                                "policies": [{"url": format!("file://{}", policy.display())}]
+                            })
+                            .to_string(),
+                        )
+                        .build()
+                        .unwrap(),
+                )
+                .fs_snapshot_store(
+                    BlobStoreBuilder::new()
+                        .backend(StoreBackend::Directory)
+                        .build()
+                        .unwrap(),
+                )
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(engine.fs_enabled());
+        assert!(engine.host_filesystem_enabled());
+        engine.close().unwrap();
     }
 
     #[tokio::test]

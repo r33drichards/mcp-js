@@ -16,8 +16,9 @@ Heap and filesystem persistence are independent, disabled-by-default axes.
 `--heap-dir` applies when `--heap-store dir`; its default is
 `/tmp/mcp-v8-heaps`. `--fs-dir` applies when `--fs-store dir`; its default is
 `<session-db-path>/fs-blobs`. Setting a directory or bucket alone does not enable
-heap or filesystem persistence. Runtime payloads still need storage when both
-snapshot axes are `none`.
+heap or filesystem persistence. Enabling filesystem snapshots also requires a
+validated nonempty `filesystem` policy. Runtime payloads still need storage
+when both snapshot axes are `none`.
 
 ```mermaid
 flowchart TD

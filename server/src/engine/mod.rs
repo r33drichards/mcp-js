@@ -2597,13 +2597,17 @@ impl Engine {
 
     /// Resolve a `run_js` `fs` handle to an attached overlay mount. The handle
     /// is a label name (mounted at its current head) or a 64-hex CA id (mounted
-    /// detached/pinned). Returns `None` when no handle was supplied.
+    /// detached/pinned). When snapshot storage is configured, a missing or
+    /// empty handle receives a fresh empty overlay; `None` is reserved for
+    /// ordinary host-filesystem mode without a snapshot store.
     async fn build_fs_mount(
         &self,
         fs: &Option<String>,
     ) -> Result<Option<fs::FsMountHandle>, String> {
         let Some(handle) = fs.as_ref().filter(|s| !s.is_empty()) else {
-            return Ok(None);
+            return Ok(self.fs_store.as_ref().map(|store| {
+                fs::FsMountHandle::new(fs_mount::SessionMount::empty((**store).clone()))
+            }));
         };
         self.check_fs_snapshot_policy("pull", Some(handle), None)
             .await?;
@@ -3314,6 +3318,61 @@ pub use ffi::*;
 mod execution_activity_tests {
     use super::*;
 
+    fn deny_all_filesystem_access(
+        dir: &std::path::Path,
+    ) -> ffi_config::FilesystemAccess {
+        let policy = dir.join("filesystem.rego");
+        std::fs::write(
+            &policy,
+            "package mcp.filesystem\ndefault allow = false\n",
+        )
+        .unwrap();
+        ffi_config::FilesystemAccessBuilder::new()
+            .policies_json(
+                serde_json::json!({
+                    "policies": [{"url": format!("file://{}", policy.display())}]
+                })
+                .to_string(),
+            )
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn missing_and_empty_snapshot_handles_mount_an_isolated_overlay() {
+        use ffi_config::{
+            BlobStoreBuilder, EngineConfigBuilder, ExecutionLimitsBuilder, StoreBackend,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::create(
+            EngineConfigBuilder::new()
+                .limits(
+                    ExecutionLimitsBuilder::new()
+                        .heap_memory_max_mb(64)
+                        .execution_timeout_secs(2)
+                        .build()
+                        .unwrap(),
+                )
+                .data_dir(dir.path().to_string_lossy().to_string())
+                .filesystem(deny_all_filesystem_access(dir.path()))
+                .fs_snapshot_store(
+                    BlobStoreBuilder::new()
+                        .backend(StoreBackend::Directory)
+                        .build()
+                        .unwrap(),
+                )
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert!(engine.fs_config.is_some());
+        for handle in [None, Some(String::new())] {
+            assert!(engine.build_fs_mount(&handle).await.unwrap().is_some());
+        }
+        engine.shutdown().await;
+    }
+
     #[tokio::test]
     async fn inline_wait_does_not_confuse_cancelled_with_stopped() {
         use ffi_config::{BlobStoreBuilder, EngineConfigBuilder, ExecutionLimitsBuilder, StoreBackend};
@@ -3321,6 +3380,7 @@ mod execution_activity_tests {
         let engine = Engine::create(EngineConfigBuilder::new()
             .limits(ExecutionLimitsBuilder::new().heap_memory_max_mb(64).execution_timeout_secs(2).build().unwrap())
             .data_dir(dir.path().to_string_lossy().to_string())
+            .filesystem(deny_all_filesystem_access(dir.path()))
             .fs_snapshot_store(BlobStoreBuilder::new().backend(StoreBackend::Directory).build().unwrap())
             .build().unwrap()).unwrap();
         let registry = engine.execution_registry.as_ref().unwrap();

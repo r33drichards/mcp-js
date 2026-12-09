@@ -5,7 +5,8 @@ server that executes **JavaScript and TypeScript inside a V8 isolate**. LLM agen
 call a single `run_js` tool to run code; the server transpiles TypeScript, enforces
 memory and time limits. Heap and filesystem persistence are independent opt-ins:
 `--heap-store dir|s3` saves V8 state between calls; `--fs-store dir|s3` saves the
-virtual filesystem. Both default to `none`.
+virtual filesystem and requires a validated nonempty `filesystem` policy. Both
+stores default to `none`.
 
 Code can be granted carefully scoped host capabilities — network (`fetch`),
 filesystem, subprocess, WebAssembly, ES-module imports, and calls to *other* MCP

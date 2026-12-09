@@ -1,6 +1,6 @@
 # Filesystem snapshots
 
-mcp-v8 can give a `run_js` execution a snapshottable, content-addressed filesystem alongside the V8 heap. A snapshot is an immutable directory tree identified by a hash; a label is a movable name that points at one. This page explains the two-plane model the feature is built on, why the mount is an ephemeral overlay, how pushes, the reflog, and merges work, and what changes in a cluster.
+mcp-v8 can give a policy-authorized `run_js` execution a snapshottable, content-addressed filesystem alongside the V8 heap. Snapshot storage requires a validated nonempty `filesystem` policy; storage alone never enables the guest filesystem. A snapshot is an immutable directory tree identified by a hash; a label is a movable name that points at one. This page explains the two-plane model the feature is built on, why the mount is an ephemeral overlay, how pushes, the reflog, and merges work, and what changes in a cluster.
 
 ## Two planes: content and pointers
 
