@@ -68,11 +68,15 @@ If both `Authorization: Bearer` and `agent-session` are present, `Authorization:
 
 ## Use Keycloak as the JWKS issuer
 
-The repository ships a pre-built Keycloak realm at `keycloak/mcp-realm.json`. The realm is named `mcp` and contains a confidential client `mcp-client`.
+The repository ships a pre-built Keycloak realm at
+`keycloak/mcp-realm.json`. The realm is named `mcp` and contains a confidential
+client `mcp-client`. Set a unique client secret and a separate administrator password before the first realm import. Keep these values in your shell for the commands below.
 
 **Start the stack:**
 
 ```bash
+export MCP_CLIENT_SECRET="$(openssl rand -hex 32)"
+export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
 docker compose -f docker-compose.secure-sessions.yml up --build -d
 ```
 
@@ -91,7 +95,7 @@ TOKEN=$(curl -s \
   -X POST http://localhost:8080/realms/mcp/protocol/openid-connect/token \
   -d grant_type=client_credentials \
   -d client_id=mcp-client \
-  -d client_secret=mcp-client-secret \
+  --data-urlencode "client_secret=${MCP_CLIENT_SECRET}" \
   | jq -r .access_token)
 ```
 
@@ -105,7 +109,7 @@ import { ClientCredentialsProvider } from "./scripts/oauth-client-credentials-pr
 const provider = new ClientCredentialsProvider({
   tokenUrl: "http://localhost:8080/realms/mcp/protocol/openid-connect/token",
   clientId: "mcp-client",
-  clientSecret: "mcp-client-secret",
+  clientSecret: Deno.env.get("MCP_CLIENT_SECRET")!,
 });
 
 const transport = new StreamableHTTPClientTransport(

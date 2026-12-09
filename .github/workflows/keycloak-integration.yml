@@ -4,6 +4,21 @@ on:
   push:
     branches: [main]
     paths:
+      - .github/workflows/keycloak-integration.yml
+      - Dockerfile.source
+      - docker-compose.secure-sessions.yml
+      - keycloak/**
+      - scripts/test-keycloak-sessions.ts
+      - scripts/oauth-client-credentials-provider.ts
+      - server/src/session.rs
+      - server/src/mcp.rs
+      - server/src/main.rs
+      - policies/**
+
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/keycloak-integration.yml
       - Dockerfile.source
       - docker-compose.secure-sessions.yml
       - keycloak/**
@@ -15,6 +30,9 @@ on:
       - policies/**
 
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   keycloak-integration:
@@ -30,6 +48,15 @@ jobs:
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
+
+      - name: Generate credentials for this test run
+        shell: bash
+        run: |
+          for name in MCP_CLIENT_SECRET KC_BOOTSTRAP_ADMIN_PASSWORD; do
+            value="$(openssl rand -hex 32)"
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
 
       - name: Start services
         run: docker compose -f docker-compose.secure-sessions.yml up --build -d

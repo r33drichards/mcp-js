@@ -930,6 +930,8 @@ The same precedence rule applies to dynamic OAuth injection: if user code sets `
 For a quick local smoke test, `docker-compose.secure-sessions.yml` starts mcp-js with a dynamic `--fetch-header` rule pointed at this repo's local Keycloak realm, and the helper verifies bearer injection and token reuse:
 
 ```bash
+export MCP_CLIENT_SECRET="$(openssl rand -hex 32)"
+export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
 docker compose -f docker-compose.secure-sessions.yml up --build -d
 deno run -A scripts/test-keycloak-fetch-injection.ts
 docker compose -f docker-compose.secure-sessions.yml down -v
