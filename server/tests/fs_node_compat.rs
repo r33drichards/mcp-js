@@ -13,19 +13,15 @@
 //! Driven through `execute_stateless` against the real filesystem (a temp dir),
 //! with assertions read back from captured `console.log` output.
 
-use std::sync::Once;
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
 
 use server::engine::fs::{FsConfig, FsMountHandle};
 use server::engine::fs_mount::SessionMount;
 use server::engine::fs_store::FsStore;
 use server::engine::opa::{EvalMode, PolicyChain};
-use server::engine::{initialize_v8, ExecutionConfig, HardeningConfig};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(initialize_v8);
-}
+use server::engine::{ExecutionConfig, HardeningConfig};
 
 /// An fs config whose policy chain allows every operation (empty chain in
 /// `All` mode is vacuously true).

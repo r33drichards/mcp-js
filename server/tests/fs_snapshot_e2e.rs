@@ -7,7 +7,11 @@
 //! we assert on the durable artifact — the pushed manifest — by reading it back
 //! out of the shared `FsStore`.
 
-use std::sync::{Arc, Once};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
 
 use server::engine::execution::ExecutionRegistry;
 use server::engine::fs::FsConfig;
@@ -15,12 +19,7 @@ use server::engine::fs_labels::LabelStore;
 use server::engine::fs_mount::SessionMount;
 use server::engine::fs_store::FsStore;
 use server::engine::opa::{EvalMode, PolicyChain};
-use server::engine::{initialize_v8, parse_ca_hex, Engine};
-
-static INIT: Once = Once::new();
-fn ensure_v8() {
-    INIT.call_once(initialize_v8);
-}
+use server::engine::{parse_ca_hex, Engine};
 
 fn tmp_dir(tag: &str) -> String {
     std::env::temp_dir()

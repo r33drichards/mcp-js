@@ -3,16 +3,11 @@
 /// These tests verify that the heap_limits parameter correctly constrains
 /// V8 isolate memory usage, preventing unbounded heap growth.
 
-use std::sync::Once;
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
 use server::engine::ExecutionConfig;
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        server::engine::initialize_v8();
-    });
-}
 
 /// JS code that allocates a large amount of memory by building a huge array of strings.
 /// Each string element is ~10 bytes, so 2M elements ≈ 20MB+ of heap.

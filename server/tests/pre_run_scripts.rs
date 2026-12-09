@@ -11,18 +11,14 @@
 ///
 /// Since all code runs as ES modules (no expression return values), tests use
 /// console.log() to capture output via sled and assert on the captured content.
-use std::sync::{Arc, Once};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
 
 use server::engine::{Engine, ExecutionConfig, execute_stateful, execute_stateless, unwrap_snapshot};
 use server::engine::execution::ExecutionRegistry;
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        server::engine::initialize_v8();
-    });
-}
 
 const HEAP_BYTES: usize = 32 * 1024 * 1024;
 

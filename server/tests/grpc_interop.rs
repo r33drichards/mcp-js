@@ -14,22 +14,18 @@
 /// official case list. Network-dependent tests are `#[ignore]`d, matching
 /// this repo's convention (see module_imports.rs); run them with
 /// `cargo test --test grpc_interop -- --ignored`.
-use std::sync::{Arc, Once};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
 
 use bytes::Bytes;
 use server::engine::execution::ExecutionRegistry;
 use server::engine::http2::Http2Config;
 use server::engine::module_loader::ModuleLoaderConfig;
 use server::engine::opa::{EvalMode, PolicyChain};
-use server::engine::{Engine, initialize_v8};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
+use server::engine::Engine;
 
 // ── Minimal protobuf wire helpers ────────────────────────────────────────
 

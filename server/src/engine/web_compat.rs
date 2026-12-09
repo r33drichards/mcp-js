@@ -75,12 +75,7 @@ pub fn inject_web_compat_extras(runtime: &mut JsRuntime) -> Result<(), String> {
 pub fn inject_web_compat_extras_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
-    for (name, source) in extras_sources() {
-        runtime
-            .execute_script(name, source)
-            .map_err(|e| format!("Failed to install {}: {}", name, e))?;
-    }
-    Ok(())
+    inject_web_compat_extras(runtime)
 }
 
 pub fn inject_web_compat(runtime: &mut JsRuntime) -> Result<(), String> {
@@ -98,13 +93,5 @@ pub fn inject_web_compat(runtime: &mut JsRuntime) -> Result<(), String> {
 pub fn inject_web_compat_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
-    runtime
-        .execute_script("<web-compat-ua>", user_agent_prelude())
-        .map_err(|e| format!("Failed to set user agent: {}", e))?;
-    for (name, source) in WEB_COMPAT_FILES {
-        runtime
-            .execute_script(*name, source.to_string())
-            .map_err(|e| format!("Failed to install {}: {}", name, e))?;
-    }
-    Ok(())
+    inject_web_compat(runtime)
 }

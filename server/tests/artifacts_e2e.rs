@@ -3,7 +3,11 @@
 //! dispatch tools (image/* rendered as MCP image content), and the raw-bytes
 //! REST endpoints.
 
-use std::sync::{Arc, Once};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -15,15 +19,7 @@ use tokio::time::{Duration, sleep, timeout};
 
 use server::engine::artifacts::ArtifactContent;
 use server::engine::execution::ExecutionRegistry;
-use server::engine::{Engine, initialize_v8};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
+use server::engine::Engine;
 
 fn rand_id() -> u64 {
     use std::time::SystemTime;

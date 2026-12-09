@@ -36,17 +36,11 @@
 //! resource, and a deserializer fed bytes it was designed to trust. Those are
 //! the ones exercised here and in the fetch tests.
 
-use std::sync::Once;
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
 
 use server::engine::{ExecutionConfig, HardeningConfig};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        server::engine::initialize_v8();
-    });
-}
 
 /// A temp sled tree for capturing console output, mirroring `sandbox_ops.rs`.
 fn console_tree() -> (sled::Tree, std::path::PathBuf) {

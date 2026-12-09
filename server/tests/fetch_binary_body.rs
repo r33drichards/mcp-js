@@ -9,7 +9,11 @@
 /// which makes the corruption deterministic and detectable without a network
 /// call or a real binary asset.
 
-use std::sync::{Arc, Once};
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
+use std::sync::Arc;
 
 use axum::{
     body::Bytes,
@@ -21,15 +25,7 @@ use axum::{
 use server::engine::execution::ExecutionRegistry;
 use server::engine::fetch::FetchConfig;
 use server::engine::opa::{EvalMode, LocalPolicyEvaluator, PolicyChain, PolicyEvaluatorKind};
-use server::engine::{initialize_v8, Engine};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(|| {
-        initialize_v8();
-    });
-}
+use server::engine::Engine;
 
 /// Every byte value once, in order.
 fn all_bytes() -> Vec<u8> {

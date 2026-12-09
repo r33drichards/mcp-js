@@ -24,21 +24,19 @@
 //! Set WPT_REPORT=/path/to/wptreport.json to also emit a wpt.fyi-style
 //! report (one {test, status, subtests} record per file).
 
+#[path = "support/v8.rs"]
+mod v8;
+use v8::ensure_v8;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use server::engine::opa::{EvalMode, PolicyChain};
-use server::engine::{fetch::FetchConfig, initialize_v8, ExecutionConfig};
-
-static INIT: Once = Once::new();
-
-fn ensure_v8() {
-    INIT.call_once(initialize_v8);
-}
+use server::engine::{fetch::FetchConfig, ExecutionConfig};
 
 const BOOTSTRAP_JS: &str = include_str!("wpt/runner/bootstrap.js");
 // Alternative URL backing for A/B benchmarking (WPT_URL_IMPL=whatwg):

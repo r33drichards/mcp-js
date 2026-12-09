@@ -6,6 +6,7 @@ snapshot.*.bin
 snapshot.bin
 .DS_Store
 node_modules
+/tests/nixos/vendor/isomorphic-git-bundle.mjs
 site/
 .worktrees/
 .claude/worktrees/
