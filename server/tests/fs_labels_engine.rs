@@ -8,7 +8,7 @@ use server::engine::execution::ExecutionRegistry;
 use server::engine::fs::FsConfig;
 use server::engine::fs_labels::LabelStore;
 use server::engine::fs_store::FsStore;
-use server::engine::opa::{EvalMode, PolicyChain};
+use server::engine::opa::PolicyChain;
 use server::engine::{
     Engine, FsPushOutcome, McpRequestHeaders, ToolCallRequest, ca_to_hex,
 };
@@ -31,7 +31,7 @@ fn tmp(tag: &str) -> String {
 fn engine() -> Arc<Engine> {
     let registry = ExecutionRegistry::new(&tmp("reg")).unwrap();
     Engine::from_engine(Engine::new_stateless(32 * 1024 * 1024, 30, 2)
-        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All))))
+        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
         .with_execution_registry(Arc::new(registry))
         .with_fs_snapshots(
             Arc::new(FsStore::in_memory()),
@@ -70,7 +70,7 @@ fn engine_with_policy(rego: &str) -> Arc<Engine> {
     let registry = ExecutionRegistry::new(&tmp("reg")).unwrap();
     Engine::from_engine(
         Engine::new_stateless(32 * 1024 * 1024, 30, 2)
-            .with_fs_config(FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All))))
+            .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
             .with_execution_registry(Arc::new(registry))
             .with_fs_snapshots(
                 Arc::new(FsStore::in_memory()),

@@ -72,19 +72,19 @@ JSON config mapping global names to .wasm file paths or objects (a path to a JSO
 
 Shape: an array. Feeds `--mcp-config` (schema below).
 
-JSON config for MCP server modules (a path to a JSON file, or inline JSON — also settable as the `mcp_servers` section of a --config file). Format: [{"name": "srv", "transport": "stdio", "command": "cmd", "args": ["a"]}, {"name": "srv2", "transport": "sse", "url": "http://..."}, {"name": "srv3", "transport": "http", "url": "https://...", "auth": {"type": "oauth_browser", "scope": ["read"], "client_id": "...", "client_secret": "...", "redirect_port": 48123, "token_cache": "/path/to/cache.json"}}] `oauth_browser` is supported for HTTP only through `--mcp-config` and structured JSON/TOML `mcp_servers` configuration; compact `--mcp-server` syntax does not support it. Protected-resource and discovered OAuth endpoints require HTTPS unless loopback. It prints an authorization URL only when no cached credential can provide a token; cached refresh tokens renew access on connection or reconnect without opening a browser. The callback binds to localhost on redirect_port (or an available port). See the README for headless authorization and cache-file security
+JSON config for MCP server modules (a path to a JSON file, or inline JSON — also settable as the `mcp_servers` section of a --config file). Format: [{"name": "srv", "transport": "stdio", "command": "cmd", "args": ["a"]}, {"name": "srv2", "transport": "sse", "url": "http://..."}, {"name": "srv3", "transport": "http", "url": "https://...", "auth": {"type": "oauth_browser", "scope": ["read"], "client_id": "...", "client_secret": "...", "authorization_server": "https://issuer.example.com", "redirect_port": 48123, "token_cache": "/path/to/cache.json"}}] `oauth_browser` is supported for HTTP only through `--mcp-config` and structured JSON/TOML `mcp_servers` configuration; compact `--mcp-server` syntax does not support it. A static client_secret requires authorization_server; discovery must return that issuer and a same-origin token endpoint. Protected-resource and discovered OAuth endpoints require HTTPS unless loopback. It prints an authorization URL only when no cached credential can provide a token; cached refresh tokens renew access on connection or reconnect without opening a browser. The callback binds to localhost on redirect_port (or an available port). See the README for headless authorization and cache-file security
 
 ### `fetch_headers`
 
 Shape: an array. Feeds `--fetch-header-config` (schema below).
 
-JSON array of header injection rules (a path to a JSON file, or inline JSON — also settable as the `fetch_headers` section of a --config file). Each rule sets "host" (plus optional "methods") and exactly one of "headers" or "auth". A "headers" rule may also set "override" (bool, default true): true overwrites a same-named header the sandbox already set, false only fills it when absent. Static: [{"host": "api.github.com", "methods": ["GET","POST"], "headers": {"Authorization": "Bearer ..."}, "override": true}] OAuth: [{"host": "api.example.com", "auth": {"type": "oauth_client_credentials", "header": "Authorization", "token_url": "https://issuer.example.com/token", "client_id": "abc", "client_secret": "xyz", "scope": "read:all", "refresh_buffer_secs": 30}}]
+JSON array of header injection rules (a path to a JSON file, or inline JSON — also settable as the `fetch_headers` section of a --config file). Each rule sets "host", optional "scheme" (default "https"), optional "port" (default for the scheme), optional "methods", and exactly one of "headers" or "auth". A "headers" rule may also set "override" (bool, default true): true overwrites a same-named header the sandbox already set, false only fills it when absent. Static: [{"scheme": "https", "host": "api.github.com", "port": 443, "methods": ["GET","POST"], "headers": {"Authorization": "Bearer ..."}, "override": true}] OAuth: [{"scheme": "https", "host": "api.example.com", "port": 443, "auth": {"type": "oauth_client_credentials", "header": "Authorization", "token_url": "https://issuer.example.com/token", "client_id": "abc", "client_secret": "xyz", "scope": "read:all", "refresh_buffer_secs": 30}}]
 
 ### `policies`
 
 Shape: a table/object. Feeds `--policies-json` (schema below).
 
-JSON policy and hook configuration (inline JSON or path to a JSON file). Enables per-operation gating (fetch, modules, filesystem, …) via local Rego files and/or remote OPA servers, plus composable pre/post hooks that can deny or mutate operation inputs and outputs. Policies run as the final pre hook, so they always evaluate the effective (post-mutation) input. Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}' Schema per operation: { "mode": "all"|"any", "policies": [{"url": "...", "policy_path": "...", "rule": "..."}], "pre": [{"url": "...", ...}], "post": [{"url": "...", ...}] }. Hook sources: file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST). A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; an undefined result abstains. Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools. Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last); JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed). The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
+JSON policy and hook configuration (inline JSON or path to a JSON file). Enables per-operation gating (fetch, modules, filesystem, …) via local Rego files and/or remote OPA servers, plus composable pre/post hooks that can deny or mutate operation inputs and outputs. Policies run as the final pre hook, so they always evaluate the effective (post-mutation) input. Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}' Schema per operation: { "mode": "all"|"any", "policies": [{"url": "...", "policy_path": "...", "rule": "..."}], "pre": [{"url": "...", ...}], "post": [{"url": "...", ...}] }. Hook sources: file://*.cedar (Cedar authorization gate), file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST). A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; an undefined result abstains. Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools. Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed). The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
 
 ### `sandbox`
 
@@ -96,10 +96,25 @@ Confine the whole server process with an OS-enforced sandbox (nono: Landlock on 
 
 ### `cluster_port`
 
-Port for the Raft cluster HTTP server. Enables cluster mode when set
+Port for the Raft cluster HTTP server. Enables cluster mode when set and requires a shared cluster credential
 
 - CLI flag: `--cluster-port`
 - Environment: `MCP_V8_CLUSTER_PORT`
+
+### `cluster_token`
+
+Shared bearer credential for Raft, membership, and replicated data requests. Every node in a cluster must use the same non-empty value
+
+- CLI flag: `--cluster-token`
+- Environment: `MCP_V8_CLUSTER_TOKEN`
+
+### `cluster_bind_host`
+
+IP address for the cluster listener. Defaults to IPv4 loopback; set an explicit private interface address when peers run on other hosts
+
+- CLI flag: `--cluster-bind-host`
+- Environment: `MCP_V8_CLUSTER_BIND_HOST`
+- Default: `127.0.0.1`
 
 ### `metadata_only`
 
@@ -178,10 +193,20 @@ Comma-separated list of seed peer addresses. Peers can also join dynamically via
 
 ### `jwks_url`
 
-JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route and CORS preflight (OPTIONS) are exempt
+HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). Plain HTTP is rejected unless the endpoint is a literal loopback IP and --allow-insecure-loopback-jwks is explicitly enabled. When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route and CORS preflight (OPTIONS) are exempt
 
 - CLI flag: `--jwks-url`
 - Environment: `JWKS_URL`
+
+### `allow_insecure_loopback_jwks`
+
+Permit a plain-HTTP JWKS URL for local development only. The URL must use a literal loopback IP address (127.0.0.0/8 or ::1); remote HTTP and hostnames such as localhost remain rejected. Requires --jwks-url
+
+- CLI flag: `--allow-insecure-loopback-jwks`
+- Environment: `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS`
+- Default: `false`
+- Possible values: `true`, `false`
+- Type: boolean
 
 ### `session_id`
 
@@ -299,7 +324,7 @@ Externally reachable base URL of this server, e.g. `https://mcp.example.com`. Us
 
 ### `fetch_header_config`
 
-JSON array of header injection rules (a path to a JSON file, or inline JSON — also settable as the `fetch_headers` section of a --config file). Each rule sets "host" (plus optional "methods") and exactly one of "headers" or "auth". A "headers" rule may also set "override" (bool, default true): true overwrites a same-named header the sandbox already set, false only fills it when absent. Static: [{"host": "api.github.com", "methods": ["GET","POST"], "headers": {"Authorization": "Bearer ..."}, "override": true}] OAuth: [{"host": "api.example.com", "auth": {"type": "oauth_client_credentials", "header": "Authorization", "token_url": "https://issuer.example.com/token", "client_id": "abc", "client_secret": "xyz", "scope": "read:all", "refresh_buffer_secs": 30}}]
+JSON array of header injection rules (a path to a JSON file, or inline JSON — also settable as the `fetch_headers` section of a --config file). Each rule sets "host", optional "scheme" (default "https"), optional "port" (default for the scheme), optional "methods", and exactly one of "headers" or "auth". A "headers" rule may also set "override" (bool, default true): true overwrites a same-named header the sandbox already set, false only fills it when absent. Static: [{"scheme": "https", "host": "api.github.com", "port": 443, "methods": ["GET","POST"], "headers": {"Authorization": "Bearer ..."}, "override": true}] OAuth: [{"scheme": "https", "host": "api.example.com", "port": 443, "auth": {"type": "oauth_client_credentials", "header": "Authorization", "token_url": "https://issuer.example.com/token", "client_id": "abc", "client_secret": "xyz", "scope": "read:all", "refresh_buffer_secs": 30}}]
 
 - CLI flag: `--fetch-header-config`
 - Environment: `MCP_V8_FETCH_HEADER_CONFIG`
@@ -308,7 +333,7 @@ JSON array of header injection rules (a path to a JSON file, or inline JSON — 
 
 ### `fs_store`
 
-Content-addressed `/work` filesystem backend. `none` (default) = no fs persistence. `dir` = node-local blob store (`--fs-dir`). `s3` = shared `--s3-bucket`. `dir` and `s3` require a validated nonempty `filesystem` policy. When enabled, the `fs` parameter of run_js can mount a snapshot (by label or CA id) and the `fs_*` tools / `/api/fs/...` endpoints become functional. Executions without a snapshot handle get a fresh empty isolated overlay, so snapshot storage never falls through to host files. Works with any isolate (compatible with `--wasm-module`). In cluster mode labels replicate cluster-wide, but blobs/manifests are only shared when stored on shared storage — so `--fs-store s3` is required when running fs persistence in a cluster.
+Content-addressed `/work` filesystem backend. `none` (default) = no fs persistence. `dir` = node-local blob store (`--fs-dir`). `s3` = shared `--s3-bucket`. When enabled, the `fs` parameter of run_js can mount a snapshot (by label or CA id) and the `fs_*` tools / `/api/fs/...` endpoints become functional. Requires a non-empty `filesystem` policy; executions without a snapshot handle get a fresh empty isolated overlay, so snapshot storage never falls through to host files. Works with any isolate (compatible with `--wasm-module`). In cluster mode labels replicate cluster-wide, but blobs/manifests are only shared when stored on shared storage — so `--fs-store s3` is required when running fs persistence in a cluster.
 
 - CLI flag: `--fs-store`
 - Environment: `MCP_V8_FS_STORE`
@@ -361,7 +386,7 @@ Directory for the heap-snapshot store when `--heap-store dir`. Defaults to /tmp/
 
 ### `mcp_config`
 
-JSON config for MCP server modules (a path to a JSON file, or inline JSON — also settable as the `mcp_servers` section of a --config file). Format: [{"name": "srv", "transport": "stdio", "command": "cmd", "args": ["a"]}, {"name": "srv2", "transport": "sse", "url": "http://..."}, {"name": "srv3", "transport": "http", "url": "https://...", "auth": {"type": "oauth_browser", "scope": ["read"], "client_id": "...", "client_secret": "...", "redirect_port": 48123, "token_cache": "/path/to/cache.json"}}] `oauth_browser` is supported for HTTP only through `--mcp-config` and structured JSON/TOML `mcp_servers` configuration; compact `--mcp-server` syntax does not support it. Protected-resource and discovered OAuth endpoints require HTTPS unless loopback. It prints an authorization URL only when no cached credential can provide a token; cached refresh tokens renew access on connection or reconnect without opening a browser. The callback binds to localhost on redirect_port (or an available port). See the README for headless authorization and cache-file security
+JSON config for MCP server modules (a path to a JSON file, or inline JSON — also settable as the `mcp_servers` section of a --config file). Format: [{"name": "srv", "transport": "stdio", "command": "cmd", "args": ["a"]}, {"name": "srv2", "transport": "sse", "url": "http://..."}, {"name": "srv3", "transport": "http", "url": "https://...", "auth": {"type": "oauth_browser", "scope": ["read"], "client_id": "...", "client_secret": "...", "authorization_server": "https://issuer.example.com", "redirect_port": 48123, "token_cache": "/path/to/cache.json"}}] `oauth_browser` is supported for HTTP only through `--mcp-config` and structured JSON/TOML `mcp_servers` configuration; compact `--mcp-server` syntax does not support it. A static client_secret requires authorization_server; discovery must return that issuer and a same-origin token endpoint. Protected-resource and discovered OAuth endpoints require HTTPS unless loopback. It prints an authorization URL only when no cached credential can provide a token; cached refresh tokens renew access on connection or reconnect without opening a browser. The callback binds to localhost on redirect_port (or an available port). See the README for headless authorization and cache-file security
 
 - CLI flag: `--mcp-config`
 - Environment: `MCP_V8_MCP_CONFIG`
@@ -409,7 +434,7 @@ Confine the whole server process with an OS-enforced sandbox (nono: Landlock on 
 
 ### `policies_json`
 
-JSON policy and hook configuration (inline JSON or path to a JSON file). Enables per-operation gating (fetch, modules, filesystem, …) via local Rego files and/or remote OPA servers, plus composable pre/post hooks that can deny or mutate operation inputs and outputs. Policies run as the final pre hook, so they always evaluate the effective (post-mutation) input. Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}' Schema per operation: { "mode": "all"|"any", "policies": [{"url": "...", "policy_path": "...", "rule": "..."}], "pre": [{"url": "...", ...}], "post": [{"url": "...", ...}] }. Hook sources: file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST). A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; an undefined result abstains. Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools. Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last); JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed). The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
+JSON policy and hook configuration (inline JSON or path to a JSON file). Enables per-operation gating (fetch, modules, filesystem, …) via local Rego files and/or remote OPA servers, plus composable pre/post hooks that can deny or mutate operation inputs and outputs. Policies run as the final pre hook, so they always evaluate the effective (post-mutation) input. Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}' Schema per operation: { "mode": "all"|"any", "policies": [{"url": "...", "policy_path": "...", "rule": "..."}], "pre": [{"url": "...", ...}], "post": [{"url": "...", ...}] }. Hook sources: file://*.cedar (Cedar authorization gate), file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST). A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; an undefined result abstains. Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools. Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed). The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
 
 - CLI flag: `--policies-json`
 - Environment: `MCP_V8_POLICIES_JSON`

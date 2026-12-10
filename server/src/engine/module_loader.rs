@@ -18,10 +18,11 @@ use deno_core::ResolutionKind;
 use deno_core::resolve_import;
 use deno_error::{AdditionalProperties, JsErrorBox, JsErrorClass, PropertyValue};
 use futures::FutureExt;
+use reqwest::{StatusCode, header::LOCATION};
 use serde::Serialize;
 
 use super::hooks::{HookChain, PreOutcome};
-use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, read_response_limited};
+use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, NativeIoPermit, read_response_limited};
 
 /// Per-request timeout for module fetches. Limits how long a single HTTP
 /// request (DNS + connect + transfer) can take. Prevents hanging on
@@ -30,6 +31,9 @@ const MODULE_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connect-phase timeout. Fails fast when the remote host is unreachable
 /// (e.g. non-existent domain) without waiting for the full request timeout.
 const MODULE_FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Match reqwest's former default while keeping every destination above the
+/// module-policy boundary.
+const MAX_MODULE_REDIRECTS: usize = 10;
 const FILE_ROOT_PREFIX: &str = "mcp-v8:file-root:";
 const FILE_MAP_PREFIX: &str = "mcp-v8:file-map:";
 const PACKAGE_MAP_PREFIX: &str = "mcp-v8:package-map:";
@@ -191,7 +195,8 @@ fn allowed_file_path(config: &ModuleLoaderConfig, specifier: &ModuleSpecifier) -
 /// Input sent to OPA for module import auditing.
 #[derive(Serialize)]
 struct ModulePolicyInput {
-    /// The original specifier as written in code (e.g. "npm:lodash-es@4.17.21").
+    /// The normalized URL currently being authorized. On redirects this is
+    /// the new destination, not the initial module URL.
     specifier: String,
     /// The type of specifier: "npm", "jsr", "url", or "relative".
     specifier_type: String,
@@ -206,6 +211,138 @@ struct ModuleUrlParsed {
     scheme: String,
     host: String,
     path: String,
+}
+
+fn module_specifier_type(url: &ModuleSpecifier) -> &'static str {
+    if url.scheme() != "https" || url.host_str() != Some("esm.sh") || url.port().is_some()
+        || !url.username().is_empty() || url.password().is_some()
+    {
+        return "url";
+    }
+    if url.path().starts_with("/jsr/") { "jsr" } else { "npm" }
+}
+
+async fn authorize_module_url(
+    hooks: Option<&HookChain>,
+    url: &ModuleSpecifier,
+) -> Result<(), JsErrorBox> {
+    let Some(hooks) = hooks else {
+        return Ok(());
+    };
+
+    let chain_input = ModulePolicyInput {
+        specifier: url.to_string(),
+        specifier_type: module_specifier_type(url).to_string(),
+        resolved_url: url.to_string(),
+        url_parsed: ModuleUrlParsed {
+            scheme: url.scheme().to_string(),
+            host: url.host_str().unwrap_or("").to_string(),
+            path: url.path().to_string(),
+        },
+    };
+    let input_value = serde_json::to_value(&chain_input).map_err(|error| {
+        JsErrorBox::generic(format!("Failed to serialize module policy input: {error}"))
+    })?;
+
+    if hooks.has_stack() {
+        hooks
+            .run_stack_gate(input_value, |_| Ok(()))
+            .await
+            .map_err(|error| JsErrorBox::generic(format!("Module import '{url}': {error}")))?;
+    } else {
+        match hooks.run_pre(input_value).await.map_err(|error| {
+            JsErrorBox::generic(format!(
+                "Module hook chain check failed for '{url}': {error}"
+            ))
+        })? {
+            PreOutcome::Allow(_) => {}
+            PreOutcome::Deny(deny) => {
+                return Err(JsErrorBox::generic(format!(
+                    "Module import {deny}: '{url}' is not allowed"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_module_redirect(
+    current_url: &ModuleSpecifier,
+    location: &str,
+) -> Result<ModuleSpecifier, JsErrorBox> {
+    let next_url = current_url.join(location).map_err(|error| {
+        JsErrorBox::generic(format!(
+            "Invalid redirect from module '{current_url}': {error}"
+        ))
+    })?;
+    if next_url.scheme() != "https" && next_url.scheme() != "http" {
+        return Err(JsErrorBox::generic(format!(
+            "Cannot redirect module '{current_url}' to '{next_url}': only https/http modules are supported"
+        )));
+    }
+    if current_url.scheme() == "https" && next_url.scheme() != "https" {
+        return Err(JsErrorBox::generic(format!(
+            "Cannot redirect module '{current_url}' to '{next_url}': HTTPS downgrade is not allowed"
+        )));
+    }
+    Ok(next_url)
+}
+
+async fn fetch_module_response(
+    client: &reqwest::Client,
+    hooks: Option<&HookChain>,
+    initial_url: &ModuleSpecifier,
+    budget: &NativeIoBudget,
+) -> Result<(reqwest::Response, ModuleSpecifier, NativeIoPermit), JsErrorBox> {
+    let mut current_url = initial_url.clone();
+    let mut redirects = 0;
+    let deadline = tokio::time::Instant::now() + MODULE_FETCH_TIMEOUT;
+
+    loop {
+        // Authorize the normalized destination immediately before every send.
+        authorize_module_url(hooks, &current_url).await?;
+        // A policy hook may need native I/O of its own. Reserve only for this
+        // authorized hop and keep the final permit through body consumption.
+        let permit = budget.reserve_operation("module loader").await.map_err(JsErrorBox::generic)?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(JsErrorBox::generic(format!(
+                "Failed to fetch module '{initial_url}': request timed out"
+            )));
+        }
+        let response = client
+            .get(current_url.clone())
+            .timeout(remaining)
+            .send()
+            .await
+            .map_err(|error| {
+                JsErrorBox::generic(format!("Failed to fetch module '{current_url}': {error}"))
+            })?;
+
+        if !matches!(
+            response.status(),
+            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+        ) {
+            return Ok((response, current_url, permit));
+        }
+        let Some(location) = response.headers().get(LOCATION) else {
+            return Ok((response, current_url, permit));
+        };
+        let location = location.to_str().map_err(|_| {
+            JsErrorBox::generic(format!(
+                "Invalid redirect Location for module '{current_url}'"
+            ))
+        })?;
+        if redirects == MAX_MODULE_REDIRECTS {
+            return Err(JsErrorBox::generic(format!(
+                "Failed to fetch module '{initial_url}': exceeded redirect limit of {MAX_MODULE_REDIRECTS}"
+            )));
+        }
+        current_url = resolve_module_redirect(&current_url, location)?;
+        redirects += 1;
+    }
 }
 
 /// Module loader that resolves `npm:`, `jsr:`, and URL imports by fetching
@@ -796,6 +933,8 @@ impl NetworkModuleLoader {
         reqwest::Client::builder()
             .connect_timeout(MODULE_FETCH_CONNECT_TIMEOUT)
             .timeout(MODULE_FETCH_TIMEOUT)
+            // Redirects must stay visible so policy can authorize every hop.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build reqwest client")
     }
@@ -1222,69 +1361,8 @@ impl ModuleLoader for NetworkModuleLoader {
         let specifier = module_specifier.clone();
         let hooks = self.config.hooks.clone();
         let native_io_budget = self.native_io_budget.clone();
-        let specifier_url_str = specifier.to_string();
 
         let fut = async move {
-            // Evaluate the hook chain (pre hooks + policy) if configured.
-            if let Some(ref hooks) = hooks {
-                let parsed = url::Url::parse(specifier_url_str.as_str()).ok();
-                let url_parsed = parsed
-                    .as_ref()
-                    .map(|p| ModuleUrlParsed {
-                        scheme: p.scheme().to_string(),
-                        host: p.host_str().unwrap_or("").to_string(),
-                        path: p.path().to_string(),
-                    })
-                    .unwrap_or(ModuleUrlParsed {
-                        scheme: String::new(),
-                        host: String::new(),
-                        path: String::new(),
-                    });
-
-                let spec_type = if specifier_url_str.contains("esm.sh/jsr/") {
-                    "jsr"
-                } else if specifier_url_str.contains("esm.sh/") {
-                    "npm"
-                } else {
-                    "url"
-                };
-
-                let chain_input = ModulePolicyInput {
-                    specifier: specifier_url_str.clone(),
-                    specifier_type: spec_type.to_string(),
-                    resolved_url: specifier_url_str.clone(),
-                    url_parsed,
-                };
-
-                let input_value = serde_json::to_value(&chain_input).map_err(|e| {
-                    JsErrorBox::generic(format!("Failed to serialize module policy input: {}", e))
-                })?;
-
-                if hooks.has_stack() {
-                    hooks
-                        .run_stack_gate(input_value, |_| Ok(()))
-                        .await
-                        .map_err(|e| {
-                            JsErrorBox::generic(format!("Module import '{}': {}", specifier, e))
-                        })?;
-                } else {
-                    match hooks.run_pre(input_value).await.map_err(|e| {
-                        JsErrorBox::generic(format!(
-                            "Module hook chain check failed for '{}': {}",
-                            specifier, e
-                        ))
-                    })? {
-                        PreOutcome::Allow(_) => {}
-                        PreOutcome::Deny(deny) => {
-                            return Err(JsErrorBox::generic(format!(
-                                "Module import {}: '{}' is not allowed",
-                                deny, specifier
-                            )));
-                        }
-                    }
-                }
-            }
-
             // esm.sh rewrites Node builtins to browser shim URLs. Those shims
             // are often stubs (and stream's default export is not a constructor).
             // Serve our embedded builtins instead, after the same module policy
@@ -1307,6 +1385,7 @@ impl ModuleLoader for NetworkModuleLoader {
                             .any(|(n, _)| n == name)
                     })
                 {
+                    authorize_module_url(hooks.as_deref(), &specifier).await?;
                     return Ok(ModuleSource::new(
                         ModuleType::JavaScript,
                         ModuleSourceCode::String(FastString::from(format!(
@@ -1318,13 +1397,8 @@ impl ModuleLoader for NetworkModuleLoader {
                 }
             }
 
-            let _native_io_permit = native_io_budget
-                .reserve_operation("module loader")
-                .await
-                .map_err(JsErrorBox::generic)?;
-            let resp = client.get(specifier.as_str()).send().await.map_err(|e| {
-                JsErrorBox::generic(format!("Failed to fetch module '{}': {}", specifier, e))
-            })?;
+            let (resp, final_url, _native_io_permit) =
+                fetch_module_response(&client, hooks.as_deref(), &specifier, &native_io_budget).await?;
 
             if !resp.status().is_success() {
                 return Err(JsErrorBox::generic(format!(
@@ -1334,7 +1408,6 @@ impl ModuleLoader for NetworkModuleLoader {
                 )));
             }
 
-            let final_url = resp.url().clone();
             let body = read_response_limited(resp, MAX_NETWORK_BODY_BYTES, "network module body")
                 .await
                 .map_err(|e| {
@@ -1385,6 +1458,202 @@ impl ModuleLoader for NetworkModuleLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::opa::{
+        EvalMode, LocalPolicyEvaluator, PolicyChain, PolicyEvaluatorKind,
+    };
+
+    fn module_policy_allowing_urls(urls: &[&str]) -> HookChain {
+        let allowed_urls = urls
+            .iter()
+            .map(|url| serde_json::to_string(url).unwrap())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let directory = tempfile::tempdir().unwrap();
+        let policy_path = directory.path().join("modules.rego");
+        std::fs::write(
+            &policy_path,
+            format!(
+                "package mcp.modules\ndefault allow = false\nallowed_urls := {{{allowed_urls}}}\nallow if {{ allowed_urls[input.resolved_url] }}\n"
+            ),
+        )
+        .unwrap();
+        let evaluator = LocalPolicyEvaluator::from_file(
+            &policy_path,
+            "data.mcp.modules.allow".to_string(),
+        )
+        .unwrap();
+        HookChain::from_policy(
+            "modules",
+            Arc::new(PolicyChain::new(
+                vec![PolicyEvaluatorKind::Local(evaluator)],
+                EvalMode::All,
+            )),
+        )
+    }
+
+    #[tokio::test]
+    async fn redirect_target_is_policy_checked_before_request() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::response::Redirect;
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        async fn denied_handler(State(hits): State<Arc<AtomicUsize>>) -> &'static str {
+            hits.fetch_add(1, Ordering::SeqCst);
+            "export const secret = true;"
+        }
+
+        let denied_hits = Arc::new(AtomicUsize::new(0));
+        let denied_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let denied_url = format!(
+            "http://{}/secret.js",
+            denied_listener.local_addr().unwrap()
+        );
+        {
+            let hits = denied_hits.clone();
+            tokio::spawn(async move {
+                let app = Router::new()
+                    .route("/secret.js", get(denied_handler))
+                    .with_state(hits);
+                axum::serve(denied_listener, app).await.unwrap();
+            });
+        }
+
+        async fn redirect_handler(State(target): State<String>) -> Redirect {
+            Redirect::temporary(&target)
+        }
+
+        let allowed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let allowed_url = format!("http://{}/start", allowed_listener.local_addr().unwrap());
+        {
+            let target = denied_url.clone();
+            tokio::spawn(async move {
+                let app = Router::new()
+                    .route("/start", get(redirect_handler))
+                    .with_state(target);
+                axum::serve(allowed_listener, app).await.unwrap();
+            });
+        }
+
+        let policy = module_policy_allowing_urls(&[&allowed_url]);
+        let result = fetch_module_response(
+            &NetworkModuleLoader::build_client(),
+            Some(&policy),
+            &ModuleSpecifier::parse(&allowed_url).unwrap(),
+            &NativeIoBudget::default(),
+        )
+        .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("policy-denied redirect unexpectedly loaded"),
+        };
+
+        assert!(
+            error.to_string().contains(&denied_url),
+            "denial should identify the redirect target: {error}"
+        );
+        assert_eq!(
+            denied_hits.load(Ordering::SeqCst),
+            0,
+            "policy-denied redirect target must not be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_allowed_redirect_preserves_final_module_url() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::response::Redirect;
+        use axum::routing::get;
+
+        async fn redirect_handler(State(target): State<String>) -> Redirect {
+            Redirect::temporary(&target)
+        }
+        async fn module_handler() -> &'static str {
+            "export default 42;"
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let initial_url = format!("http://{address}/start");
+        let target_url = format!("http://{address}/module.js");
+        {
+            let target = target_url.clone();
+            tokio::spawn(async move {
+                let app = Router::new()
+                    .route("/start", get(redirect_handler))
+                    .route("/module.js", get(module_handler))
+                    .with_state(target);
+                axum::serve(listener, app).await.unwrap();
+            });
+        }
+
+        let policy = module_policy_allowing_urls(&[&initial_url, &target_url]);
+        let (response, final_url, _permit) = fetch_module_response(
+            &NetworkModuleLoader::build_client(),
+            Some(&policy),
+            &ModuleSpecifier::parse(&initial_url).unwrap(),
+            &NativeIoBudget::default(),
+        )
+        .await
+        .expect("both redirect hops are policy-allowed");
+
+        assert_eq!(final_url.as_str(), target_url);
+        assert_eq!(response.text().await.unwrap(), "export default 42;");
+    }
+
+    #[tokio::test]
+    async fn not_modified_with_location_keeps_the_original_response() {
+        let app = axum::Router::new().route("/cached", axum::routing::get(|| async {
+            (StatusCode::NOT_MODIFIED, [(LOCATION, "/another")])
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = ModuleSpecifier::parse(&format!("http://{}/cached", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (response, final_url, _permit) = fetch_module_response(
+            &NetworkModuleLoader::build_client(), None, &url, &NativeIoBudget::default(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(final_url, url);
+    }
+
+    #[test]
+    fn redirect_resolution_rejects_unsafe_schemes_and_downgrades() {
+        let https_url = ModuleSpecifier::parse("https://allowed.example/module.js").unwrap();
+        let downgrade = resolve_module_redirect(&https_url, "http://allowed.example/module.js")
+            .unwrap_err();
+        assert!(downgrade.to_string().contains("HTTPS downgrade"));
+
+        let alternate_scheme =
+            resolve_module_redirect(&https_url, "file:///internal/module.js").unwrap_err();
+        assert!(alternate_scheme.to_string().contains("only https/http"));
+
+        let http_url = ModuleSpecifier::parse("http://localhost/pkg/start.js").unwrap();
+        let relative = resolve_module_redirect(&http_url, "../module.js").unwrap();
+        assert_eq!(relative.as_str(), "http://localhost/module.js");
+    }
+
+    #[test]
+    fn module_specifier_type_preserves_package_policy_semantics() {
+        let npm = ModuleSpecifier::parse("https://esm.sh/lodash-es@4.17.21").unwrap();
+        let jsr = ModuleSpecifier::parse("https://esm.sh/jsr/@std/path@1.0.0").unwrap();
+        let cdn_redirect =
+            ModuleSpecifier::parse("https://cdn.esm.sh/v1/lodash-es.js").unwrap();
+
+        assert_eq!(module_specifier_type(&npm), "npm");
+        assert_eq!(module_specifier_type(&jsr), "jsr");
+        assert_eq!(module_specifier_type(&cdn_redirect), "url");
+        for url in ["http://esm.sh/pkg", "https://esm.sh:8443/jsr/pkg", "https://user@esm.sh/pkg"] {
+            assert_eq!(module_specifier_type(&ModuleSpecifier::parse(url).unwrap()), "url");
+        }
+    }
 
     #[test]
     fn package_main_falls_back_to_package_index() {

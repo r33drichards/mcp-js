@@ -8,6 +8,7 @@
 // 3. Invalid/forged tokens are rejected
 //
 // Prerequisites:
+//   Set MCP_CLIENT_SECRET and KC_BOOTSTRAP_ADMIN_PASSWORD as described in the authentication guide.
 //   docker compose -f docker-compose.secure-sessions.yml up --build -d
 //   Wait for Keycloak to be healthy (~30s)
 //
@@ -26,7 +27,10 @@ import { ClientCredentialsProvider } from "./oauth-client-credentials-provider.t
 const KEYCLOAK_URL = Deno.env.get("KEYCLOAK_URL") ?? "http://localhost:8080";
 const MCP_URL = Deno.env.get("MCP_SERVER_URL") ?? "http://localhost:3000";
 const CLIENT_ID = "mcp-client";
-const CLIENT_SECRET = "mcp-client-secret";
+const CLIENT_SECRET = Deno.env.get("MCP_CLIENT_SECRET") ?? "";
+if (!CLIENT_SECRET) {
+  throw new Error("Set MCP_CLIENT_SECRET to the value used for the Keycloak realm import");
+}
 const REALM = "mcp";
 const TOKEN_URL = `${KEYCLOAK_URL}/realms/${REALM}/protocol/openid-connect/token`;
 

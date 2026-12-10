@@ -96,6 +96,11 @@ pub struct RuntimeBootstrap {
 }
 
 impl RuntimeBootstrap {
+    pub fn with_worker_stdio(mut self) -> Self {
+        self.engine = self.engine.with_worker_stdio();
+        self
+    }
+
     pub fn with_execution_worker(
         mut self,
         worker: crate::engine::execution_worker::ExecutionWorkerConfig,
@@ -249,13 +254,7 @@ impl RuntimeBootstrap {
             "data.mcp.fs_snapshot.allow",
             CAPS_GATE_ONLY,
         )?;
-        let mcp_tools_hooks = build_op_hooks(
-            policies.mcp_tools,
-            "mcp_tools",
-            "mcp/tools",
-            "data.mcp.tools.allow",
-            CAPS_FULL,
-        )?;
+        let mcp_tools_hooks = build_mcp_tools_hooks(policies.mcp_tools)?;
         let subprocess_hooks = build_op_hooks(
             policies.subprocess,
             "subprocess",
@@ -412,6 +411,25 @@ impl RuntimeBootstrap {
     }
 }
 
+/// Guest upstream tools must have a gate that can authorize the call before dispatch.
+fn build_mcp_tools_hooks(
+    config: Option<OperationPolicies>,
+) -> Result<Option<Arc<crate::engine::hooks::HookChain>>, RuntimeError> {
+    let hooks = build_op_hooks(
+        config,
+        "mcp_tools",
+        "mcp/tools",
+        "data.mcp.tools.allow",
+        crate::engine::hooks::HookCaps { input_mutation: true, post: true },
+    )?;
+    if hooks.as_ref().is_some_and(|chain| !chain.has_pre_authorizer()) {
+        return Err(RuntimeError::InvalidConfig {
+            message: "mcp_tools configuration must declare policies, pre hooks, or an authorizing stack layer".to_owned(),
+        });
+    }
+    Ok(hooks)
+}
+
 /// Build a hook chain (pre hooks → policies-as-final-pre-hook → post hooks,
 /// or a layered stack) for one operation from its parsed config.
 fn build_op_hooks(
@@ -454,6 +472,19 @@ pub fn fetch_header_rule(
     static_headers: Option<HashMap<String, String>>,
     oauth: Option<OAuthClientCredentialsConfig>,
 ) -> Result<HeaderRule, RuntimeError> {
+    fetch_header_rule_for_origin(host, None, None, methods, static_headers, oauth)
+}
+
+/// Build a validated fetch header rule bound to an explicit origin. Missing
+/// origin fields use the secure HTTPS default.
+pub fn fetch_header_rule_for_origin(
+    host: String,
+    scheme: Option<String>,
+    port: Option<u16>,
+    methods: Vec<String>,
+    static_headers: Option<HashMap<String, String>>,
+    oauth: Option<OAuthClientCredentialsConfig>,
+) -> Result<HeaderRule, RuntimeError> {
     let result = match (static_headers, oauth) {
         (Some(_), Some(_)) => {
             return Err(RuntimeError::InvalidConfig {
@@ -474,9 +505,11 @@ pub fn fetch_header_rule(
         }
         (None, Some(oauth)) => HeaderRule::oauth_client_credentials(host, methods, oauth),
     };
-    result.map_err(|error| RuntimeError::InvalidConfig {
-        message: format!("invalid fetch header rule: {error}"),
-    })
+    result
+        .and_then(|rule| rule.with_origin(scheme.unwrap_or_else(|| "https".to_string()), port))
+        .map_err(|error| RuntimeError::InvalidConfig {
+            message: format!("invalid fetch header rule: {error}"),
+        })
 }
 
 fn validate_wasm_module_name(name: &str) -> Result<(), RuntimeError> {
@@ -1057,5 +1090,35 @@ mod tests {
         let mut fs = config(data_dir.path());
         fs.fs_store = StoreKind::S3;
         assert!(build_storage_engine(fs, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_requires_pre_dispatch_authority() {
+        assert!(build_mcp_tools_hooks(None).unwrap().is_none());
+        for config in [
+            r#"{}"#,
+            r#"{"post":[{"url":"https://policy.example/mcp/post"}]}"#,
+            r#"{"stack":["@execute"]}"#,
+        ] {
+            let config = serde_json::from_str(config).unwrap();
+            assert!(build_mcp_tools_hooks(Some(config)).is_err());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let executor = dir.path().join("executor.js");
+        std::fs::write(&executor, "function handle(input) { return {}; }").unwrap();
+        let virtual_only = serde_json::from_value(serde_json::json!({
+            "stack": [{"execute": {"url": format!("file://{}", executor.display())}}]
+        })).unwrap();
+        assert!(build_mcp_tools_hooks(Some(virtual_only)).is_err());
+
+        for config in [
+            r#"{"pre":[{"url":"https://policy.example/mcp/pre"}]}"#,
+            r#"{"policies":[{"url":"https://policy.example/mcp"}]}"#,
+            r#"{"stack":[{"url":"https://policy.example/mcp/layer"},"@execute"]}"#,
+        ] {
+            let config = serde_json::from_str(config).unwrap();
+            assert!(build_mcp_tools_hooks(Some(config)).unwrap().is_some());
+        }
     }
 }

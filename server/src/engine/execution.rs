@@ -10,7 +10,7 @@ use dashmap::DashMap;
 use deno_core::v8;
 use mcp_metadata_store::{MetadataStore, RuntimeStore, RuntimeTree};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::artifacts::ArtifactMeta;
 
@@ -90,6 +90,11 @@ pub struct ConsoleOutputPage {
 
 // ── ExecutionRegistry ────────────────────────────────────────────────────
 
+/// Maximum number of execution records and console trees retained at once.
+/// Admission evicts the oldest stopped terminal execution before accepting
+/// another record; running work is never selected for eviction.
+pub const MAX_RETAINED_EXECUTIONS: usize = 1_024;
+
 #[derive(Clone)]
 pub struct ExecutionRegistry {
     executions: Arc<DashMap<ExecutionId, ExecutionRecord>>,
@@ -98,6 +103,8 @@ pub struct ExecutionRegistry {
     payloads: Option<RuntimeStore>,
     artifact_payloads: Option<RuntimeStore>,
     persistence_errors: Arc<DashMap<String, String>>,
+    retention_lock: Arc<Mutex<()>>,
+    retention_limit: usize,
 }
 
 impl ExecutionRegistry {
@@ -116,6 +123,8 @@ impl ExecutionRegistry {
             payloads: Some(payloads),
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
+            retention_lock: Arc::new(Mutex::new(())),
+            retention_limit: MAX_RETAINED_EXECUTIONS,
         })
     }
 
@@ -132,6 +141,8 @@ impl ExecutionRegistry {
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
+            retention_lock: Arc::new(Mutex::new(())),
+            retention_limit: MAX_RETAINED_EXECUTIONS,
         })
     }
 
@@ -151,6 +162,8 @@ impl ExecutionRegistry {
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
+            retention_lock: Arc::new(Mutex::new(())),
+            retention_limit: MAX_RETAINED_EXECUTIONS,
         })
     }
 
@@ -162,7 +175,15 @@ impl ExecutionRegistry {
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
+            retention_lock: Arc::new(Mutex::new(())),
+            retention_limit: MAX_RETAINED_EXECUTIONS,
         }
+    }
+
+    #[cfg(test)]
+    fn with_retention_limit(mut self, limit: usize) -> Self {
+        self.retention_limit = limit;
+        self
     }
 
     pub fn with_blobs(
@@ -246,8 +267,118 @@ impl ExecutionRegistry {
         Ok(())
     }
 
+    /// Return every retained execution id, its start time, and whether it is
+    /// safe to evict. Local console trees left by a prior process are stale;
+    /// durable records are eligible only after reaching a terminal state.
+    fn retained_executions(&self) -> Result<Vec<(String, String, bool)>, String> {
+        if self.remote.is_some() {
+            let mut retained = Vec::new();
+            for row in self.tree("execution_records")?.iter() {
+                let (key, value) = row?;
+                let info: ExecutionInfo =
+                    serde_json::from_slice(&value).map_err(|e| e.to_string())?;
+                let id = String::from_utf8(key).map_err(|e| e.to_string())?;
+                let locally_active = self
+                    .executions
+                    .get(&id)
+                    .is_some_and(|record| !record.stopped);
+                retained.push((
+                    id,
+                    info.started_at,
+                    info.status != "running" && !locally_active,
+                ));
+            }
+            return Ok(retained);
+        }
+
+        let db = self.db.as_ref().ok_or("execution store unavailable")?;
+        db.tree_names()
+            .into_iter()
+            .filter_map(|name| {
+                name.strip_prefix(b"ex:").map(|id| {
+                    let id = String::from_utf8(id.to_vec()).map_err(|e| e.to_string())?;
+                    let (started_at, evictable) = self.executions.get(&id).map_or_else(
+                        || (String::new(), true),
+                        |record| {
+                            (
+                                record.started_at.clone(),
+                                record.stopped
+                                    && !matches!(record.status, ExecutionStatus::Running),
+                            )
+                        },
+                    );
+                    Ok((id, started_at, evictable))
+                })
+            })
+            .collect()
+    }
+
+    fn evict_execution(&self, id: &str) -> Result<(), String> {
+        let tree_name = format!("ex:{id}");
+        let tree = self.tree(&tree_name)?;
+        let keys = tree
+            .iter()
+            .map(|row| row.map(|(key, _)| key))
+            .collect::<Result<Vec<_>, _>>()?;
+        for key in keys {
+            tree.remove(key)?;
+        }
+        if self.remote.is_some() {
+            self.tree("execution_records")?.remove(id)?;
+        }
+        if let Some(db) = &self.db {
+            db.drop_tree(tree_name.as_bytes())
+                .map_err(|e| format!("failed to remove retained execution tree: {e}"))?;
+            let refs_tree = format!("runtime_refs:v1:{}", hex::encode(tree_name.as_bytes()));
+            db.drop_tree(refs_tree.as_bytes())
+                .map_err(|e| format!("failed to remove retained execution index: {e}"))?;
+        }
+        self.executions.remove(id);
+        self.persistence_errors.remove(id);
+        if let Err(error) = Self::collect_runtime_objects(
+            &[self],
+            std::time::Duration::ZERO,
+        ) {
+            tracing::warn!(%error, "execution payload collection deferred");
+        }
+        tracing::info!(execution_id = %id, reason = "capacity", "execution evicted");
+        Ok(())
+    }
+
+    fn make_retention_room(&self) -> Result<(), String> {
+        if self.retention_limit == 0 {
+            return Err("execution retention limit must be positive".into());
+        }
+        let mut retained = self.retained_executions()?;
+        if retained.len() < self.retention_limit {
+            return Ok(());
+        }
+        retained.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
+        let needed = retained.len() + 1 - self.retention_limit;
+        let candidates = retained
+            .into_iter()
+            .filter(|(_, _, evictable)| *evictable)
+            .map(|(id, _, _)| id)
+            .collect::<Vec<_>>();
+        if candidates.len() < needed {
+            return Err(format!(
+                "execution retention capacity reached (maximum {}); no stopped terminal execution can be evicted",
+                self.retention_limit
+            ));
+        }
+        for id in candidates.into_iter().take(needed) {
+            self.evict_execution(&id)?;
+        }
+        Ok(())
+    }
+
     /// Register a new execution. Returns its backend tree for console output.
     pub fn register(&self, id: &str) -> Result<RuntimeTree, String> {
+        let _retention = self
+            .retention_lock
+            .lock()
+            .map_err(|_| "execution retention lock poisoned")?;
+        self.make_retention_room()?;
         let tree_name = format!("ex:{}", id);
         let tree = self
             .tree(&tree_name)
@@ -725,6 +856,39 @@ mod tests {
         registry.complete("running", "late completion".to_string(), None);
         assert_eq!(registry.get_status("running").as_deref(), Some("cancelled"));
         assert_eq!(registry.cancel_all(), 0);
+    }
+
+    #[test]
+    fn retention_evicts_oldest_stopped_terminal_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ExecutionRegistry::new(dir.path().to_str().unwrap())
+            .unwrap()
+            .with_retention_limit(2);
+        registry.register("oldest").unwrap();
+        registry.complete("oldest", "done".into(), None);
+        registry.mark_stopped("oldest");
+        registry.register("running").unwrap();
+
+        registry.register("newest").unwrap();
+
+        assert!(registry.get("oldest").unwrap().is_none());
+        assert_eq!(registry.get_status("running").as_deref(), Some("running"));
+        assert_eq!(registry.get_status("newest").as_deref(), Some("running"));
+        assert_eq!(registry.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn retention_never_evicts_running_executions() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ExecutionRegistry::new(dir.path().to_str().unwrap())
+            .unwrap()
+            .with_retention_limit(2);
+        registry.register("one").unwrap();
+        registry.register("two").unwrap();
+
+        assert!(registry.register("rejected").err().unwrap().contains("capacity"));
+        assert_eq!(registry.list().unwrap().len(), 2);
+        assert_eq!(registry.cancel_all(), 2);
     }
 }
 
