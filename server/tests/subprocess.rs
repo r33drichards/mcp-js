@@ -108,9 +108,18 @@ fn child_process_fork_relays_node_ipc() {
     let victim = child.with_extension("victim");
     std::fs::write(&victim, "keep").unwrap();
     let victim_path = serde_json::to_string(victim.to_str().unwrap()).unwrap();
+    // Nix may place node outside the default executable search path. Resolve
+    // the test executable in the harness without passing its PATH to the child.
+    let node = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .expect("the IPC integration test requires Node.js");
+    assert!(node.status.success(), "could not resolve the Node.js executable");
+    let node_path = String::from_utf8(node.stdout).unwrap();
+    let node_path = serde_json::to_string(node_path.trim_end()).unwrap();
     let code = format!(
         r#"
-        globalThis.__NODE_TEST_EXEC_PATH__ = 'node';
+        globalThis.__NODE_TEST_EXEC_PATH__ = {node_path};
         const {{ fork }} = await import('node:child_process');
         const {{ once }} = await import('node:events');
         const child = fork({child_path});
