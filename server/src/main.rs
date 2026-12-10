@@ -40,6 +40,9 @@ fn main() -> Result<()> {
         .init();
 
     let mut cli = cli::parse();
+    if cli.allow_insecure_loopback_jwks && cli.jwks_url.is_none() {
+        anyhow::bail!("--allow-insecure-loopback-jwks requires --jwks-url");
+    }
     let worker_headers = match worker_environment.as_ref() {
         Some(environment) => configure_execution_worker(&mut cli, environment)?,
         None => None,
@@ -113,6 +116,7 @@ fn configure_execution_worker(
     cli.session_fork_from = None;
     cli.session_id = environment.session.clone();
     cli.jwks_url = None;
+    cli.allow_insecure_loopback_jwks = false;
     cli.print_openapi = false;
     cli.max_concurrent_executions = 1;
 
@@ -551,7 +555,7 @@ async fn async_main(
     };
     let runtime_builder = runtime_builder.with_feature_config(feature_config)?;
     let runtime_builder = if execution_worker {
-        runtime_builder
+        runtime_builder.with_worker_stdio()
     } else {
         let command = std::env::current_exe()?
             .into_os_string()
@@ -574,9 +578,12 @@ async fn async_main(
     // ── Build session verifier (if --jwks-url) ─────────────────────────
     let session_verifier: Option<Arc<SessionVerifier>> = if let Some(ref jwks_url) = cli.jwks_url {
         tracing::info!("Fetching JWKS keys from {}", jwks_url);
-        let key_store = JwksKeyStore::new(jwks_url.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
+        let key_store = if cli.allow_insecure_loopback_jwks {
+            JwksKeyStore::new_for_loopback_development(jwks_url.clone()).await
+        } else {
+            JwksKeyStore::new(jwks_url.clone()).await
+        }
+        .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
         Some(Arc::new(SessionVerifier::new(Arc::new(key_store))))
     } else {
         None

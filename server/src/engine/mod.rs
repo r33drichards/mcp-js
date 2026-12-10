@@ -1383,6 +1383,10 @@ pub fn execute_stateless(
             validate_import_attributes_cb: Some(Box::new(validate_node_import_attributes)),
             ..Default::default()
         });
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(compression::DecompressionBudget::new(heap_memory_max_bytes));
 
         // Current-thread runtime that drives this isolate's async ops (see
         // `execute_module` / `isolate_runtime`).
@@ -1727,6 +1731,10 @@ pub fn execute_stateful(
             validate_import_attributes_cb: Some(Box::new(validate_node_import_attributes)),
             ..Default::default()
         });
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(compression::DecompressionBudget::new(heap_memory_max_bytes));
 
         // Current-thread runtime that drives this isolate's async ops (see
         // `execute_module` / `isolate_runtime`).
@@ -2038,9 +2046,7 @@ pub struct Engine {
     fs_config: Option<Arc<fs::FsConfig>>,
     /// Execution registry for async execution tracking and console output.
     execution_registry: Option<Arc<ExecutionRegistry>>,
-    /// Disposable process launcher used by the long-lived server. Embedded
-    /// callers leave this unset and retain their explicit host lifecycle.
-    execution_worker: Option<execution_worker::ExecutionWorkerConfig>,
+    execution_process: execution_worker::ExecutionProcess,
     artifact_store_override: Option<ArtifactStore>,
     host_console_bridge: Option<Arc<HostConsoleBridge>>,
     /// Module loader configuration controlling external module access and OPA auditing.
@@ -2275,7 +2281,7 @@ impl Engine {
             net_tcp_config: None,
             fs_config: None,
             execution_registry: None,
-            execution_worker: None,
+            execution_process: execution_worker::ExecutionProcess::Embedded,
             artifact_store_override: None,
             host_console_bridge: None,
             module_loader_config: Arc::new(module_loader::ModuleLoaderConfig {
@@ -2333,7 +2339,7 @@ impl Engine {
             net_tcp_config: None,
             fs_config: None,
             execution_registry: None,
-            execution_worker: None,
+            execution_process: execution_worker::ExecutionProcess::Embedded,
             artifact_store_override: None,
             host_console_bridge: None,
             module_loader_config: Arc::new(module_loader::ModuleLoaderConfig {
@@ -2454,8 +2460,17 @@ impl Engine {
         mut self,
         worker: execution_worker::ExecutionWorkerConfig,
     ) -> Self {
-        self.execution_worker = Some(worker);
+        self.execution_process = execution_worker::ExecutionProcess::Supervisor(worker);
         self
+    }
+
+    pub(crate) fn with_worker_stdio(mut self) -> Self {
+        self.execution_process = execution_worker::ExecutionProcess::Worker;
+        self
+    }
+
+    pub(crate) fn is_execution_worker(&self) -> bool {
+        matches!(self.execution_process, execution_worker::ExecutionProcess::Worker)
     }
 
     /// Seed one host-resolved label into a disposable worker's private label
@@ -2836,7 +2851,7 @@ impl Engine {
         };
 
         // For stateful mode, unwrap snapshot before spawning background task.
-        let raw_snapshot = if self.execution_worker.is_some() {
+        let raw_snapshot = if matches!(self.execution_process, execution_worker::ExecutionProcess::Supervisor(_)) {
             // The disposable worker opens the same content-addressed backend
             // and restores this execution's explicit heap handle itself.
             None
@@ -2966,7 +2981,7 @@ impl Engine {
             }
         };
 
-        if let Some(worker) = &self.execution_worker {
+        if let execution_worker::ExecutionProcess::Supervisor(worker) = &self.execution_process {
             if host_tools.is_some() || host_console_writer.is_some() {
                 registry.fail(
                     &id,

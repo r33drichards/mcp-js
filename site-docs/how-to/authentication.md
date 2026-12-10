@@ -4,7 +4,7 @@ These recipes cover enabling JWT/JWKS verification on mcp-v8 and presenting toke
 
 ## Enable JWKS verification
 
-JWKS verification is optional. It activates only when `--jwks-url` is supplied (or the `JWKS_URL` environment variable is set). The flag accepts any URL that returns a JSON Web Key Set.
+JWKS verification is optional. It activates only when `--jwks-url` is supplied (or the `JWKS_URL` environment variable is set). The endpoint must use HTTPS and return a JSON Web Key Set.
 
 **CLI flag:**
 
@@ -21,6 +21,8 @@ mcp-v8 --http-port=3000
 ```
 
 The server fetches keys from the JWKS endpoint at startup. If a token arrives with an unknown `kid`, the keys are refreshed automatically from the same URL.
+
+For local development, plain HTTP can be enabled with `--allow-insecure-loopback-jwks` (or `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true`). This exception accepts only literal loopback IPs such as `http://127.0.0.1:8080/...` and `http://[::1]:8080/...`; remote addresses and hostnames remain rejected.
 
 ## Pass a token via Authorization: Bearer
 
@@ -83,10 +85,11 @@ docker compose -f docker-compose.secure-sessions.yml up --build -d
 **Configure mcp-v8 to trust Keycloak's keys:**
 
 ```bash
-JWKS_URL=http://keycloak:8080/realms/mcp/protocol/openid-connect/certs
+JWKS_URL=http://127.0.0.1:8080/realms/mcp/protocol/openid-connect/certs
+MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true
 ```
 
-The `docker-compose.secure-sessions.yml` file sets this automatically via an environment variable inside the container.
+The `docker-compose.secure-sessions.yml` file sets both values automatically. Its mcp-v8 container shares Keycloak's network namespace, so the development-only HTTP endpoint is genuinely loopback-only.
 
 **Acquire a client-credentials token:**
 

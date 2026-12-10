@@ -28,7 +28,9 @@ use deno_error::JsErrorBox;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use super::fetch::{HeaderRule, apply_header_rules, b64_decode, b64_encode};
+use super::fetch::{
+    HeaderRule, apply_header_rules, b64_decode, b64_encode, resolve_network_target,
+};
 use super::hooks::{HookChain, PreOutcome};
 use super::opa::PolicyChain;
 
@@ -168,6 +170,24 @@ struct H2RequestPolicyInput {
 
 const CONNECT_TIMEOUT_SECS: u64 = 30;
 
+async fn connect_pinned_addresses(
+    addresses: &[std::net::SocketAddr],
+) -> std::io::Result<tokio::net::TcpStream> {
+    let mut last_error = None;
+    for address in addresses {
+        match tokio::net::TcpStream::connect(*address).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "network target resolved to no addresses",
+        )
+    }))
+}
+
 /// Async op: policy-gated HTTP/2 session connect. `url` is an
 /// `http://host[:port]` or `https://host[:port]` authority. Returns JSON
 /// `{"rid": <u32>}`.
@@ -255,7 +275,12 @@ async fn do_h2_connect(
 
     let tcp = tokio::time::timeout(
         std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS),
-        tokio::net::TcpStream::connect((host.as_str(), port)),
+        async {
+            let addresses = resolve_network_target(&host, port).await?;
+            connect_pinned_addresses(&addresses)
+                .await
+                .map_err(|e| e.to_string())
+        },
     )
     .await
     .map_err(|_| format!("http2: connect to {url_str} timed out"))?

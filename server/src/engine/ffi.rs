@@ -302,6 +302,7 @@ impl Engine {
             fs_snapshot_store: None,
             fs_labels_db: None,
             wasm_modules: None,
+            pre_run_script: None,
         })
     }
 
@@ -459,6 +460,7 @@ impl Engine {
             fs_snapshot_store: None,
             fs_labels_db: None,
             wasm_modules: None,
+            pre_run_script: None,
         })
     }
 
@@ -635,6 +637,7 @@ impl Engine {
             bootstrap
                 .with_feature_config(FeatureBootstrapConfig {
                     wasm_modules,
+                    pre_run_script: config.pre_run_script,
                     ..FeatureBootstrapConfig::default()
                 })?
                 .with_policy_config(
@@ -1350,7 +1353,8 @@ impl Engine {
             .get("wait")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if request.name == "run_js" && (host_tools.is_some() || self.session_capable() && wait) {
+        let async_surface = self.session_capable() || self.is_execution_worker();
+        if request.name == "run_js" && (host_tools.is_some() || async_surface && wait) {
             let _host_tool_guard = if let Some(channel) = host_tools.as_deref() {
                 if self.heap_enabled() || self.mcp_client_manager().is_some() {
                     return Err(RuntimeError::InvalidConfig {
@@ -1625,7 +1629,7 @@ impl Engine {
         name: &str,
         arguments: &Value,
     ) -> crate::mcp_dispatch::ToolResponse {
-        if self.session_capable() {
+        if self.session_capable() || self.is_execution_worker() {
             crate::mcp_dispatch::call_tool(self, session_id, mcp_headers, name, arguments).await
         } else if name == "run_js" {
             crate::mcp_dispatch::run_js_blocking(self, mcp_headers, arguments).await

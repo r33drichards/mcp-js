@@ -132,6 +132,14 @@ impl CrashBudget {
     }
 }
 
+/// The supervisor delegates execution. Its child serves a private stdio protocol.
+#[derive(Clone)]
+pub(super) enum ExecutionProcess {
+    Embedded,
+    Supervisor(ExecutionWorkerConfig),
+    Worker,
+}
+
 /// Launch information shared by every execution submitted to this server.
 #[derive(Clone)]
 pub struct ExecutionWorkerConfig {
@@ -246,16 +254,39 @@ impl ExecutionWorkerConfig {
             "code": code,
             "heap": heap,
             "fs": fs,
-            "wait": true,
+            "wait": false,
             "heap_memory_max_mb": heap_memory_max_mb,
             "execution_timeout_secs": execution_timeout_secs,
         });
 
-        let call = client.call_tool("run_js", request);
-        tokio::pin!(call);
-        let response = loop {
+        let disconnected = |error: String| {
+            self.record_crash(&principal);
+            format!("Execution worker terminated before returning a result: {error}")
+        };
+        let run = async {
+            let response = client
+                .call_tool("run_js", request)
+                .await
+                .map_err(&disconnected)?;
+            let submitted = tool_json(&response)?;
+            if let Some(error) = submitted.get("error").and_then(Value::as_str) {
+                return Err(error.to_string());
+            }
+            let child_id = submitted
+                .get("execution_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Execution worker response omitted execution_id".to_string())?;
+            copy_console(&client, child_id, registry, execution_id, &disconnected).await?;
+            let response = client
+                .call_tool("get_execution", json!({"execution_id": child_id}))
+                .await
+                .map_err(&disconnected)?;
+            tool_json(&response)
+        };
+        tokio::pin!(run);
+        let body = loop {
             tokio::select! {
-                result = &mut call => break result,
+                result = &mut run => break result?,
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {
                     if registry.get_status(execution_id).as_deref() != Some("running") {
                         return Ok(WorkerRun::Cancelled);
@@ -263,22 +294,6 @@ impl ExecutionWorkerConfig {
                 }
             }
         };
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                self.record_crash(&principal);
-                return Err(format!(
-                    "Execution worker terminated before returning a result: {error}"
-                ));
-            }
-        };
-        let body = tool_json(&response)?;
-        let child_id = body
-            .get("execution_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Execution worker response omitted execution_id".to_string())?;
-
-        copy_console(&client, child_id, registry, execution_id).await?;
         let artifacts = copy_artifacts(&client, &body, artifact_store, execution_id).await?;
         registry.set_artifacts(execution_id, artifacts);
 
@@ -365,6 +380,7 @@ async fn copy_console(
     child_id: &str,
     registry: &ExecutionRegistry,
     execution_id: &str,
+    disconnected: &impl Fn(String) -> String,
 ) -> Result<(), String> {
     let mut offset = 0u64;
     let mut sequence = 0u64;
@@ -378,7 +394,8 @@ async fn copy_console(
                     "byte_limit": CONSOLE_PAGE_BYTES,
                 }),
             )
-            .await?;
+            .await
+            .map_err(disconnected)?;
         let body = tool_json(&result)?;
         if let Some(error) = body.get("error").and_then(Value::as_str) {
             return Err(format!("Execution worker console copy failed: {error}"));
@@ -392,13 +409,23 @@ async fn copy_console(
             .get("next_byte_offset")
             .and_then(Value::as_u64)
             .unwrap_or(offset);
-        if body.get("has_more").and_then(Value::as_bool) != Some(true) {
-            return Ok(());
-        }
-        if next <= offset {
+        let has_more = body.get("has_more").and_then(Value::as_bool) == Some(true);
+        if next < offset || (next == offset && (has_more || !data.is_empty())) {
             return Err("Execution worker console pagination made no progress".to_string());
         }
         offset = next;
+        if !has_more {
+            let stopped = body
+                .get("worker_stopped")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    "Execution worker output omitted its completion state".to_string()
+                })?;
+            if stopped {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }
 

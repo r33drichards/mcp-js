@@ -10,6 +10,9 @@ services:
       - ./keycloak/mcp-realm.json:/opt/keycloak/data/import/mcp-realm.json:ro
     ports:
       - "8080:8080"
+      - "3000:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8080"]
       interval: 10s
@@ -28,7 +31,9 @@ services:
       context: .
       dockerfile: Dockerfile.source
     environment:
-      - JWKS_URL=http://keycloak:8080/realms/mcp/protocol/openid-connect/certs
+      - JWKS_URL=http://127.0.0.1:8080/realms/mcp/protocol/openid-connect/certs
+      - MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true
+    network_mode: "service:keycloak"
     command:
       - --http-port=3000
       - --heap-store=dir
@@ -38,10 +43,6 @@ services:
       - --fetch-header=host=host.docker.internal,header=Authorization,token_url=http://keycloak:8080/realms/mcp/protocol/openid-connect/token,client_id=mcp-client,client_secret=${MCP_CLIENT_SECRET:?set MCP_CLIENT_SECRET}
     tmpfs:
       - /data:uid=1000,gid=1000
-    ports:
-      - "3000:3000"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     depends_on:
       keycloak:
         condition: service_healthy

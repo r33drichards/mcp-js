@@ -306,25 +306,49 @@ async fn wait_for_terminal(
     .expect("execution should reach a terminal state")
 }
 
+fn worker_engine(data: &std::path::Path) -> server::engine::Engine {
+    let registry = Arc::new(
+        server::engine::execution::ExecutionRegistry::new(
+            data.join("registry").to_str().unwrap(),
+        )
+        .unwrap(),
+    );
+    server::engine::Engine::new_stateless(16 * 1024 * 1024, 30, 1)
+        .with_execution_registry(registry)
+        .with_execution_worker(server::engine::execution_worker::ExecutionWorkerConfig::new(
+            env!("CARGO_BIN_EXE_server"),
+            Vec::new(),
+            data.join("workers"),
+        ))
+}
+
+#[tokio::test]
+async fn worker_console_is_visible_before_the_execution_finishes() {
+    let data = tempfile::tempdir().unwrap();
+    let engine = worker_engine(data.path());
+    let id = engine.run_js(
+        "console.log('worker ready'); await new Promise(() => setInterval(() => {}, 1000));"
+    ).execute().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let info = engine.get_execution(id.clone()).unwrap();
+            assert_eq!(info.status, "running", "{info:?}");
+            let output = engine.get_execution_output(id.clone(), None, None, Some(0), Some(1024)).unwrap();
+            if output.data.contains("worker ready") { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the running worker must publish its output");
+    assert_eq!(engine.get_execution(id.clone()).unwrap().status, "running");
+    engine.cancel_execution(id).unwrap();
+}
+
 /// Production Engine submissions cross the disposable-process boundary. A
 /// structural V8 OOM may abort that child, but the host registry remains alive
 /// and a subsequent ordinary execution still completes.
 #[tokio::test]
 async fn fatal_oom_worker_exit_does_not_abort_server_engine() {
     let data = tempfile::tempdir().unwrap();
-    let registry = Arc::new(
-        server::engine::execution::ExecutionRegistry::new(
-            data.path().join("registry").to_str().unwrap(),
-        )
-        .unwrap(),
-    );
-    let engine = server::engine::Engine::new_stateless(16 * 1024 * 1024, 30, 1)
-        .with_execution_registry(registry)
-        .with_execution_worker(server::engine::execution_worker::ExecutionWorkerConfig::new(
-            env!("CARGO_BIN_EXE_server"),
-            Vec::new(),
-            data.path().join("workers"),
-        ));
+    let engine = worker_engine(data.path());
 
     let fatal = engine
         .run_js("new Array(1e9).fill(0)")

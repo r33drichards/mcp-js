@@ -96,6 +96,11 @@ pub struct RuntimeBootstrap {
 }
 
 impl RuntimeBootstrap {
+    pub fn with_worker_stdio(mut self) -> Self {
+        self.engine = self.engine.with_worker_stdio();
+        self
+    }
+
     pub fn with_execution_worker(
         mut self,
         worker: crate::engine::execution_worker::ExecutionWorkerConfig,

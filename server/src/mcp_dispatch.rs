@@ -134,7 +134,7 @@ pub async fn run_js(
     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
     let execution_id = match submit_run_js(runtime, session_id, mcp_headers, args, None).await {
         Ok(id) => id,
-        Err(e) if wait => return json!({"error": e}),
+        Err(e) if wait || runtime.is_execution_worker() => return json!({"error": e}),
         Err(e) => format!("error: {}", e),
     };
     if wait {
@@ -374,6 +374,11 @@ pub fn list_artifacts(runtime: &Engine) -> Value {
 
 fn get_execution_output(runtime: &Engine, args: &Value) -> Value {
     let id = string_arg(args, "execution_id").unwrap_or_default();
+    // Sample before reading the page. Once the activity guard has stopped,
+    // this page and its successors include the final persisted output.
+    let worker_stopped = runtime
+        .is_execution_worker()
+        .then(|| runtime.scheduled_execution_stopped(&id));
     let line_offset = args.get("line_offset").and_then(Value::as_u64);
     let line_limit = args.get("line_limit").and_then(Value::as_u64);
     let byte_offset = args.get("byte_offset").and_then(Value::as_u64);
@@ -382,7 +387,7 @@ fn get_execution_output(runtime: &Engine, args: &Value) -> Value {
         .get_execution(id.clone())
         .map(|info| info.status)
         .unwrap_or_else(|_| "unknown".to_string());
-    match runtime.get_execution_output(id.clone(), line_offset, line_limit, byte_offset, byte_limit)
+    let mut response = match runtime.get_execution_output(id.clone(), line_offset, line_limit, byte_offset, byte_limit)
     {
         Ok(page) => json!({
             "execution_id": id,
@@ -399,7 +404,11 @@ fn get_execution_output(runtime: &Engine, args: &Value) -> Value {
             "status": status,
         }),
         Err(e) => json!({ "error": e.message() }),
+    };
+    if let Some(stopped) = worker_stopped {
+        response["worker_stopped"] = json!(stopped);
     }
+    response
 }
 
 fn cancel_execution(runtime: &Engine, args: &Value) -> Value {
