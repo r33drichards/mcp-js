@@ -14,7 +14,7 @@ use server::engine::execution::ExecutionRegistry;
 use server::engine::fetch::FetchConfig;
 use server::engine::fs::FsConfig;
 use server::engine::hooks::{build_hook_chain, HookCaps, HookChain, HookSource, StackEntry};
-use server::engine::opa::{OperationPolicies, PolicySource};
+use server::engine::opa::{OperationPolicies, PolicyChain, PolicySource};
 use server::engine::{initialize_v8, Engine};
 
 static INIT: Once = Once::new();
@@ -577,7 +577,7 @@ allow if {{
         },
     )
     .unwrap();
-    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)));
+    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     // The virtual path resolves through the hook to the real file.
     let out = eval(
@@ -667,7 +667,7 @@ function pre(input) {
         },
     )
     .unwrap();
-    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)));
+    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     let out = eval(
         &engine,
@@ -1114,9 +1114,7 @@ async function handle(input, next) {
         .with_fetch_config(FetchConfig::new_with_hooks(Arc::new(HookChain::permissive(
             "fetch",
         ))))
-        .with_fs_config(FsConfig::new_with_hooks(Arc::new(HookChain::permissive(
-            "filesystem",
-        ))))
+        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
         .with_subprocess_config(server::engine::subprocess::SubprocessConfig::new_with_hooks(
             Arc::new(chain),
         ));
@@ -1207,7 +1205,7 @@ allow if {{
         },
     )
     .unwrap();
-    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)));
+    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     // A write outside /safe/ is rewritten into it (and the policy passes
     // because it evaluates the rewritten path).
@@ -1321,9 +1319,7 @@ function handle(input) {
         .with_fetch_config(FetchConfig::new_with_hooks(Arc::new(HookChain::permissive(
             "fetch",
         ))))
-        .with_fs_config(FsConfig::new_with_hooks(Arc::new(HookChain::permissive(
-            "filesystem",
-        ))))
+        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
         .with_subprocess_config(server::engine::subprocess::SubprocessConfig::new_with_hooks(
             Arc::new(chain),
         ));
@@ -1477,7 +1473,7 @@ function pre(input) {
         },
     )
     .unwrap();
-    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)));
+    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     let out = eval(
         &engine,
@@ -1543,7 +1539,7 @@ async function pre(input) {{
         },
     )
     .unwrap();
-    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)));
+    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     // The guest writes two files; both succeed and both are audited.
     let out = eval(

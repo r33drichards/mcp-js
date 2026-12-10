@@ -1,14 +1,17 @@
 //! Engine-level fs label operations: push (reject-and-rebase / force), reset
 //! (reflog-validated), set/list/log. These back the MCP, HTTP, and CLI surfaces.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use server::engine::execution::ExecutionRegistry;
 use server::engine::fs::FsConfig;
 use server::engine::fs_labels::LabelStore;
 use server::engine::fs_store::FsStore;
-use server::engine::opa::{EvalMode, PolicyChain};
-use server::engine::{ca_to_hex, Engine, FsPushOutcome};
+use server::engine::opa::PolicyChain;
+use server::engine::{
+    Engine, FsPushOutcome, McpRequestHeaders, ToolCallRequest, ca_to_hex,
+};
 
 fn tmp(tag: &str) -> String {
     std::env::temp_dir()
@@ -28,7 +31,7 @@ fn tmp(tag: &str) -> String {
 fn engine() -> Arc<Engine> {
     let registry = ExecutionRegistry::new(&tmp("reg")).unwrap();
     Engine::from_engine(Engine::new_stateless(32 * 1024 * 1024, 30, 2)
-        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All))))
+        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
         .with_execution_registry(Arc::new(registry))
         .with_fs_snapshots(
             Arc::new(FsStore::in_memory()),
@@ -67,7 +70,7 @@ fn engine_with_policy(rego: &str) -> Arc<Engine> {
     let registry = ExecutionRegistry::new(&tmp("reg")).unwrap();
     Engine::from_engine(
         Engine::new_stateless(32 * 1024 * 1024, 30, 2)
-            .with_fs_config(FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All))))
+            .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
             .with_execution_registry(Arc::new(registry))
             .with_fs_snapshots(
                 Arc::new(FsStore::in_memory()),
@@ -75,6 +78,26 @@ fn engine_with_policy(rego: &str) -> Arc<Engine> {
             )
             .with_fs_snapshot_policy(Arc::new(chain)),
     )
+}
+
+async fn invoke_as_tenant(
+    engine: &Engine,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let response = engine
+        .invoke_tool(ToolCallRequest {
+            name: name.to_string(),
+            arguments_json: arguments.to_string(),
+            session_id: Some("tenant-a".to_string()),
+            mcp_headers: Some(McpRequestHeaders {
+                values: HashMap::from([("tenant".to_string(), "tenant-a".to_string())]),
+            }),
+            host_tools: None,
+        })
+        .await
+        .unwrap();
+    serde_json::from_str(&response).unwrap()
 }
 
 #[tokio::test]
@@ -100,6 +123,65 @@ allow if {
     assert!(err.to_string().contains("denied by policy"), "unexpected error: {err}");
     // And the label was never created.
     assert_eq!(e.fs_resolve_label("protected".to_string()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn snapshot_discovery_filters_denied_labels_with_request_context() {
+    let public = hexid(1);
+    let private = hexid(2);
+    let rego = format!(
+        r#"
+package mcp.fs_snapshot
+default allow = false
+allow if {{ input.op == "push" }}
+allow if {{
+    input.op == "list"
+    input.session_id == "tenant-a"
+    input.mcp_headers.tenant == "tenant-a"
+    input.label == "public"
+    input.ca_id == "{public}"
+}}
+allow if {{
+    input.op == "pull"
+    input.session_id == "tenant-a"
+    input.mcp_headers.tenant == "tenant-a"
+    input.label == "public"
+    input.ca_id == "{public}"
+}}
+allow if {{
+    input.op == "log"
+    input.session_id == "tenant-a"
+    input.mcp_headers.tenant == "tenant-a"
+    input.label == "public"
+    input.reflog.to == "{public}"
+}}
+"#
+    );
+    let e = engine_with_policy(&rego);
+    e.fs_push("public".to_string(), public.clone(), None, false, None)
+        .await
+        .unwrap();
+    e.fs_push("private".to_string(), private, None, false, None)
+        .await
+        .unwrap();
+
+    let listed = invoke_as_tenant(&e, "fs_ls", serde_json::json!({})).await;
+    assert_eq!(
+        listed["labels"],
+        serde_json::json!([{ "name": "public", "ca_id": public }])
+    );
+
+    let pulled = invoke_as_tenant(&e, "fs_pull", serde_json::json!({ "label": "public" })).await;
+    assert_eq!(pulled["ca_id"], public);
+    let hidden = invoke_as_tenant(&e, "fs_pull", serde_json::json!({ "label": "private" })).await;
+    assert_eq!(hidden["error"], "unknown label: private");
+
+    let public_log =
+        invoke_as_tenant(&e, "fs_log", serde_json::json!({ "label": "public" })).await;
+    assert_eq!(public_log["log"].as_array().unwrap().len(), 1);
+    let private_log =
+        invoke_as_tenant(&e, "fs_log", serde_json::json!({ "label": "private" })).await;
+    assert_eq!(private_log["log"], serde_json::json!([]));
 }
 
 #[tokio::test]

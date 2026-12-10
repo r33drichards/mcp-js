@@ -752,9 +752,8 @@ fn js_hook_worker(
     // struct docs — trusted config code, and gating would recurse).
     let setup: Result<(), String> = rt.block_on(async {
         if has("fs") {
-            runtime.op_state().borrow_mut().put(super::fs::FsConfig::new_with_hooks(
-                Arc::new(HookChain::permissive("filesystem")),
-            ));
+            let fs = super::fs::FsConfig::new(Arc::new(PolicyChain::allow_all()))?;
+            runtime.op_state().borrow_mut().put(fs);
             super::fs::inject_fs(&mut runtime)?;
         }
         if has("fetch") {
@@ -1134,6 +1133,21 @@ impl HookChain {
     /// the output document when there is nothing to run).
     pub fn has_post(&self) -> bool {
         !self.post.is_empty()
+    }
+
+    pub(super) fn has_pre_authorizer(&self) -> bool {
+        fn authorizes(hook: &Hook) -> bool {
+            match hook {
+                Hook::Policy(chain) => chain.has_evaluators(),
+                Hook::FetchHeaderInject(_) => false,
+                Hook::Local(_) | Hook::Cedar(_) | Hook::LocalJs(_) | Hook::Remote(_) => true,
+            }
+        }
+        self.pre.iter().any(authorizes) || self.stack.iter().any(|layer| match layer {
+            Layer::Gate(hook) => authorizes(hook),
+            Layer::Js(_) => true,
+            Layer::InjectSlot | Layer::VirtualJs(_) => false,
+        })
     }
 
     /// Insert a system pre hook immediately before the trailing policy hook

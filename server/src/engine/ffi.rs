@@ -919,30 +919,14 @@ impl Engine {
 
     /// List every label and its current head CA id (hex).
     pub async fn fs_list_labels(&self) -> Result<Vec<FsLabelView>, RuntimeError> {
-        let result: Result<Vec<FsLabelView>, String> = async {
-            let labels = self.labels_or_err()?;
-            Ok(labels
-                .list()
-                .await?
-                .into_iter()
-                .map(|(name, id)| FsLabelView {
-                    name,
-                    ca_id: ca_to_hex(&id),
-                })
-                .collect())
-        }
-        .await;
-        result.map_err(operation_message)
+        self.fs_list_labels_with_context(FsSnapshotPolicyContext::default())
+            .await
     }
 
     /// Resolve a label to its current head CA id (hex), if it exists.
     pub async fn fs_resolve_label(&self, name: String) -> Result<Option<String>, RuntimeError> {
-        let result: Result<Option<String>, String> = async {
-            let labels = self.labels_or_err()?;
-            Ok(labels.resolve(&name).await?.map(|id| ca_to_hex(&id)))
-        }
-        .await;
-        result.map_err(operation_message)
+        self.fs_resolve_label_with_context(name, FsSnapshotPolicyContext::default())
+            .await
     }
 
     /// Create a label, or repoint an existing one, to a CA id. `message` is an
@@ -953,18 +937,13 @@ impl Engine {
         ca_id: String,
         message: Option<String>,
     ) -> Result<(), RuntimeError> {
-        let result: Result<(), String> = async {
-            self.check_fs_snapshot_policy("label", Some(&name), Some(&ca_id))
-                .await?;
-            let labels = self.labels_or_err()?;
-            let id = parse_ca_hex(&ca_id).ok_or_else(|| format!("invalid CA id: {ca_id}"))?;
-            match labels.resolve(&name).await? {
-                Some(_) => labels.force(&name, id, message).await,
-                None => labels.create(&name, id, message).await,
-            }
-        }
-        .await;
-        result.map_err(operation_message)
+        self.fs_set_label_with_context(
+            name,
+            ca_id,
+            message,
+            FsSnapshotPolicyContext::default(),
+        )
+        .await
     }
 
     /// The reflog for a label (hex-rendered), oldest first. When `limit` is
@@ -974,32 +953,8 @@ impl Engine {
         name: String,
         limit: Option<u64>,
     ) -> Result<Vec<FsRefLogView>, RuntimeError> {
-        let limit =
-            limit
-                .map(usize::try_from)
-                .transpose()
-                .map_err(|_| RuntimeError::Operation {
-                    message: "filesystem log limit is too large for this platform".to_string(),
-                })?;
-        let result: Result<Vec<FsRefLogView>, String> = async {
-            let labels = self.labels_or_err()?;
-            let entries = match limit {
-                Some(n) => labels.log_recent(&name, n).await?,
-                None => labels.log(&name).await?,
-            };
-            Ok(entries
-                .into_iter()
-                .map(|e| FsRefLogView {
-                    at: e.at,
-                    from: e.from.as_ref().map(ca_to_hex),
-                    to: ca_to_hex(&e.to),
-                    op: refop_str(e.op).to_string(),
-                    message: e.message,
-                })
-                .collect())
-        }
-        .await;
-        result.map_err(operation_message)
+        self.fs_label_log_with_context(name, limit, FsSnapshotPolicyContext::default())
+            .await
     }
 
     /// Advance a label to a CA id. Default is reject-and-rebase: the move only
@@ -1013,48 +968,15 @@ impl Engine {
         force: bool,
         message: Option<String>,
     ) -> Result<FsPushOutcome, RuntimeError> {
-        let result: Result<FsPushOutcome, String> = async {
-            self.check_fs_snapshot_policy("push", Some(&label), Some(&ca_id))
-                .await?;
-            let labels = self.labels_or_err()?;
-            let new = parse_ca_hex(&ca_id).ok_or_else(|| format!("invalid CA id: {ca_id}"))?;
-
-            if force {
-                labels.force(&label, new, message).await?;
-                return Ok(FsPushOutcome::Advanced {
-                    label: label.clone(),
-                    ca_id: ca_id.clone(),
-                });
-            }
-
-            let expected = match expected {
-                Some(h) => {
-                    Some(parse_ca_hex(&h).ok_or_else(|| format!("invalid expected CA id: {h}"))?)
-                }
-                None => None,
-            };
-            let current = labels.resolve(&label).await?;
-            let advanced = if current.is_none() && expected.is_none() {
-                labels.create(&label, new, message).await?;
-                true
-            } else {
-                labels.cas(&label, expected, new, message).await?
-            };
-
-            if advanced {
-                Ok(FsPushOutcome::Advanced {
-                    label: label.clone(),
-                    ca_id: ca_id.clone(),
-                })
-            } else {
-                Ok(FsPushOutcome::Rejected {
-                    label: label.clone(),
-                    current: current.as_ref().map(ca_to_hex),
-                })
-            }
-        }
-        .await;
-        result.map_err(operation_message)
+        self.fs_push_with_context(
+            label,
+            ca_id,
+            expected,
+            force,
+            message,
+            FsSnapshotPolicyContext::default(),
+        )
+        .await
     }
 
     /// Reset a label to an earlier CA id from its reflog (the rollback verb).
@@ -1067,28 +989,14 @@ impl Engine {
         allow_unlogged: bool,
         message: Option<String>,
     ) -> Result<(), RuntimeError> {
-        let result: Result<(), String> = async {
-            self.check_fs_snapshot_policy("reset", Some(&label), Some(&ca_id))
-                .await?;
-            let labels = self.labels_or_err()?;
-            let target = parse_ca_hex(&ca_id).ok_or_else(|| format!("invalid CA id: {ca_id}"))?;
-            if !allow_unlogged {
-                let in_log = labels
-                    .log(&label)
-                    .await?
-                    .iter()
-                    .any(|e| e.to == target || e.from == Some(target));
-                if !in_log {
-                    return Err(format!(
-                        "CA id {ca_id} is not in the reflog for label '{label}'; \
-                         pass allow_unlogged to reset anyway"
-                    ));
-                }
-            }
-            labels.force(&label, target, message).await
-        }
-        .await;
-        result.map_err(operation_message)
+        self.fs_reset_with_context(
+            label,
+            ca_id,
+            allow_unlogged,
+            message,
+            FsSnapshotPolicyContext::default(),
+        )
+        .await
     }
 
     /// Three-way merge two snapshots into a new one. Structural merge prunes
@@ -1101,109 +1009,14 @@ impl Engine {
         base: Option<String>,
         prefer: Prefer,
     ) -> Result<FsMergeResult, RuntimeError> {
-        let result: Result<FsMergeResult, String> = async {
-            self.check_fs_snapshot_policy("merge", None, None).await?;
-            let store = self.fs_store_or_err()?;
-
-            let load = |hex: &str| -> Result<[u8; 32], String> {
-                parse_ca_hex(hex).ok_or_else(|| format!("invalid CA id: {hex}"))
-            };
-            let base_root = match &base {
-                Some(b) => Some(load(b)?),
-                None => None,
-            };
-
-            let structural = fs_merge::merge_trees(
-                store,
-                base_root,
-                Some(load(&ours)?),
-                Some(load(&theirs)?),
-                prefer,
-            )
-            .await
-            .map_err(|e| format!("fs_merge: {e}"))?;
-            let merged_root = structural.root;
-
-            let mergers = fs_content_merge::default_mergers();
-            let mut conflict_views = Vec::new();
-            let mut resolved: Vec<(Vec<String>, Option<fs_store::Entry>)> = Vec::new();
-            for c in structural.conflicts {
-                let view = match (&c.ours, &c.theirs) {
-                    (Some(oe), Some(te)) => {
-                        let ours_b = store.read_file(oe).await.map_err(|e| {
-                            format!("fs_merge: read ours {}: {e}", c.path.display())
-                        })?;
-                        let theirs_b = store.read_file(te).await.map_err(|e| {
-                            format!("fs_merge: read theirs {}: {e}", c.path.display())
-                        })?;
-                        let base_b = match &c.base {
-                            Some(be) => Some(store.read_file(be).await.map_err(|e| {
-                                format!("fs_merge: read base {}: {e}", c.path.display())
-                            })?),
-                            None => None,
-                        };
-                        match fs_content_merge::merge_content(
-                            &mergers,
-                            base_b.as_deref(),
-                            &ours_b,
-                            &theirs_b,
-                        ) {
-                            fs_content_merge::ContentMergeResult::Clean(bytes) => {
-                                let entry = store.put_file(&bytes).await.map_err(|e| {
-                                    format!("fs_merge: store merged {}: {e}", c.path.display())
-                                })?;
-                                resolved.push((fs_tree::components_of(&c.path), Some(entry)));
-                                continue; // resolved — not a conflict
-                            }
-                            fs_content_merge::ContentMergeResult::Conflict(cc) => {
-                                FsMergeConflictView {
-                                    path: c.path.to_string_lossy().to_string(),
-                                    base: c.base.as_ref().map(entry_content_id),
-                                    ours: c.ours.as_ref().map(entry_content_id),
-                                    theirs: c.theirs.as_ref().map(entry_content_id),
-                                    kind: cc.kind.as_str().to_string(),
-                                    markers: cc.markers,
-                                    diff_ours: cc.diff_ours,
-                                    diff_theirs: cc.diff_theirs,
-                                }
-                            }
-                        }
-                    }
-                    // A modify/delete (or add on one side): no content to reconcile.
-                    _ => FsMergeConflictView {
-                        path: c.path.to_string_lossy().to_string(),
-                        base: c.base.as_ref().map(entry_content_id),
-                        ours: c.ours.as_ref().map(entry_content_id),
-                        theirs: c.theirs.as_ref().map(entry_content_id),
-                        kind: "modify/delete".to_string(),
-                        markers: None,
-                        diff_ours: None,
-                        diff_theirs: None,
-                    },
-                };
-                conflict_views.push(view);
-            }
-
-            if conflict_views.is_empty() {
-                let final_root = if resolved.is_empty() {
-                    merged_root
-                } else {
-                    store
-                        .build_root(Some(merged_root), resolved)
-                        .await
-                        .map_err(|e| format!("fs_merge: store result: {e}"))?
-                };
-                Ok(FsMergeResult::Merged {
-                    ca_id: ca_to_hex(&final_root),
-                })
-            } else {
-                Ok(FsMergeResult::Conflict {
-                    conflicts: conflict_views,
-                })
-            }
-        }
-        .await;
-        result.map_err(operation_message)
+        self.fs_merge_with_context(
+            ours,
+            theirs,
+            base,
+            prefer,
+            FsSnapshotPolicyContext::default(),
+        )
+        .await
     }
 
     pub fn list_tools(&self) -> Result<Vec<ToolDefinition>, RuntimeError> {
@@ -1335,6 +1148,359 @@ impl Drop for CloseHostToolRun<'_> {
 }
 
 impl Engine {
+    pub(crate) async fn fs_list_labels_with_context(
+        &self,
+        context: FsSnapshotPolicyContext<'_>,
+    ) -> Result<Vec<FsLabelView>, RuntimeError> {
+        let result: Result<Vec<FsLabelView>, String> = async {
+            let labels = self.labels_or_err()?;
+            let mut visible = Vec::new();
+            for (name, id) in labels.list().await? {
+                let ca_id = ca_to_hex(&id);
+                let input = FsSnapshotPolicyInput::new(
+                    "list",
+                    Some(&name),
+                    Some(&ca_id),
+                    context,
+                );
+                if self.fs_snapshot_policy_allows(&input).await? {
+                    visible.push(FsLabelView { name, ca_id });
+                }
+            }
+            Ok(visible)
+        }
+        .await;
+        result.map_err(operation_message)
+    }
+
+    pub(crate) async fn fs_resolve_label_with_context(
+        &self,
+        name: String,
+        context: FsSnapshotPolicyContext<'_>,
+    ) -> Result<Option<String>, RuntimeError> {
+        let result: Result<Option<String>, String> = async {
+            let labels = self.labels_or_err()?;
+            let ca_id = labels.resolve(&name).await?.map(|id| ca_to_hex(&id));
+            let input =
+                FsSnapshotPolicyInput::new("pull", Some(&name), ca_id.as_deref(), context);
+            if self.fs_snapshot_policy_allows(&input).await? {
+                Ok(ca_id)
+            } else {
+                // A denied label is indistinguishable from an unknown one, so
+                // resolution cannot be used as a namespace-existence oracle.
+                Ok(None)
+            }
+        }
+        .await;
+        result.map_err(operation_message)
+    }
+
+    pub(crate) async fn fs_set_label_with_context(
+        &self,
+        name: String,
+        ca_id: String,
+        message: Option<String>,
+        context: FsSnapshotPolicyContext<'_>,
+    ) -> Result<(), RuntimeError> {
+        let result: Result<(), String> = async {
+            let labels = self.labels_or_err()?;
+            let id = parse_ca_hex(&ca_id).ok_or_else(|| format!("invalid CA id: {ca_id}"))?;
+            let current = labels.resolve(&name).await?;
+            let current_ca_id = current.as_ref().map(ca_to_hex);
+            let mut input =
+                FsSnapshotPolicyInput::new("label", Some(&name), Some(&ca_id), context);
+            input.current_ca_id = current_ca_id.as_deref();
+            self.check_fs_snapshot_policy(&input).await?;
+            match current {
+                Some(_) => labels.force(&name, id, message).await,
+                None => labels.create(&name, id, message).await,
+            }
+        }
+        .await;
+        result.map_err(operation_message)
+    }
+
+    pub(crate) async fn fs_label_log_with_context(
+        &self,
+        name: String,
+        limit: Option<u64>,
+        context: FsSnapshotPolicyContext<'_>,
+    ) -> Result<Vec<FsRefLogView>, RuntimeError> {
+        let limit =
+            limit
+                .map(usize::try_from)
+                .transpose()
+                .map_err(|_| RuntimeError::Operation {
+                    message: "filesystem log limit is too large for this platform".to_string(),
+                })?;
+        let result: Result<Vec<FsRefLogView>, String> = async {
+            let labels = self.labels_or_err()?;
+            let entries = match limit {
+                Some(n) => labels.log_recent(&name, n).await?,
+                None => labels.log(&name).await?,
+            };
+            let mut visible = Vec::new();
+            for entry in entries {
+                let from = entry.from.as_ref().map(ca_to_hex);
+                let to = ca_to_hex(&entry.to);
+                let mut input =
+                    FsSnapshotPolicyInput::new("log", Some(&name), Some(&to), context);
+                input.reflog = Some(FsSnapshotReflogPolicyInput {
+                    from: from.as_deref(),
+                    to: &to,
+                });
+                if self.fs_snapshot_policy_allows(&input).await? {
+                    visible.push(FsRefLogView {
+                        at: entry.at,
+                        from,
+                        to,
+                        op: refop_str(entry.op).to_string(),
+                        message: entry.message,
+                    });
+                }
+            }
+            Ok(visible)
+        }
+        .await;
+        result.map_err(operation_message)
+    }
+
+    pub(crate) async fn fs_push_with_context(
+        &self,
+        label: String,
+        ca_id: String,
+        expected: Option<String>,
+        force: bool,
+        message: Option<String>,
+        context: FsSnapshotPolicyContext<'_>,
+    ) -> Result<FsPushOutcome, RuntimeError> {
+        let result: Result<FsPushOutcome, String> = async {
+            let labels = self.labels_or_err()?;
+            let new = parse_ca_hex(&ca_id).ok_or_else(|| format!("invalid CA id: {ca_id}"))?;
+            let expected_id = match expected.as_deref() {
+                Some(value) => Some(
+                    parse_ca_hex(value)
+                        .ok_or_else(|| format!("invalid expected CA id: {value}"))?,
+                ),
+                None => None,
+            };
+            let current = labels.resolve(&label).await?;
+            let current_ca_id = current.as_ref().map(ca_to_hex);
+            let mut input =
+                FsSnapshotPolicyInput::new("push", Some(&label), Some(&ca_id), context);
+            input.current_ca_id = current_ca_id.as_deref();
+            input.expected_ca_id = expected.as_deref();
+            input.force = Some(force);
+            self.check_fs_snapshot_policy(&input).await?;
+
+            if force {
+                labels.force(&label, new, message).await?;
+                return Ok(FsPushOutcome::Advanced {
+                    label: label.clone(),
+                    ca_id: ca_id.clone(),
+                });
+            }
+
+            let advanced = if current.is_none() && expected_id.is_none() {
+                labels.create(&label, new, message).await?;
+                true
+            } else {
+                labels.cas(&label, expected_id, new, message).await?
+            };
+
+            if advanced {
+                Ok(FsPushOutcome::Advanced {
+                    label: label.clone(),
+                    ca_id: ca_id.clone(),
+                })
+            } else {
+                Ok(FsPushOutcome::Rejected {
+                    label: label.clone(),
+                    current: current_ca_id,
+                })
+            }
+        }
+        .await;
+        result.map_err(operation_message)
+    }
+
+    pub(crate) async fn fs_reset_with_context(
+        &self,
+        label: String,
+        ca_id: String,
+        allow_unlogged: bool,
+        message: Option<String>,
+        context: FsSnapshotPolicyContext<'_>,
+    ) -> Result<(), RuntimeError> {
+        let result: Result<(), String> = async {
+            let labels = self.labels_or_err()?;
+            let target = parse_ca_hex(&ca_id).ok_or_else(|| format!("invalid CA id: {ca_id}"))?;
+            let current = labels.resolve(&label).await?;
+            let current_ca_id = current.as_ref().map(ca_to_hex);
+            let mut input =
+                FsSnapshotPolicyInput::new("reset", Some(&label), Some(&ca_id), context);
+            input.current_ca_id = current_ca_id.as_deref();
+            input.allow_unlogged = Some(allow_unlogged);
+            self.check_fs_snapshot_policy(&input).await?;
+            if !allow_unlogged {
+                let in_log = labels
+                    .log(&label)
+                    .await?
+                    .iter()
+                    .any(|e| e.to == target || e.from == Some(target));
+                if !in_log {
+                    return Err(format!(
+                        "CA id {ca_id} is not in the reflog for label '{label}'; \
+                         pass allow_unlogged to reset anyway"
+                    ));
+                }
+            }
+            labels.force(&label, target, message).await
+        }
+        .await;
+        result.map_err(operation_message)
+    }
+
+    pub(crate) async fn fs_merge_with_context(
+        &self,
+        ours: String,
+        theirs: String,
+        base: Option<String>,
+        prefer: Prefer,
+        context: FsSnapshotPolicyContext<'_>,
+    ) -> Result<FsMergeResult, RuntimeError> {
+        let result: Result<FsMergeResult, String> = async {
+            let load = |hex: &str| -> Result<[u8; 32], String> {
+                parse_ca_hex(hex).ok_or_else(|| format!("invalid CA id: {hex}"))
+            };
+            let ours_root = load(&ours)?;
+            let theirs_root = load(&theirs)?;
+            let base_root = base.as_deref().map(load).transpose()?;
+
+            // Every source must first pass the established snapshot-read
+            // authorization with its own `ca_id`. The aggregate merge check
+            // then exposes the complete validated set and merge behavior. All
+            // decisions happen before obtaining the store or reading content.
+            for ca_id in [&ours, &theirs]
+                .into_iter()
+                .chain(base.as_ref().into_iter())
+            {
+                let input = FsSnapshotPolicyInput::merge(
+                    "pull",
+                    Some(ca_id),
+                    &ours,
+                    &theirs,
+                    base.as_deref(),
+                    prefer,
+                    context,
+                );
+                self.check_fs_snapshot_policy(&input).await?;
+            }
+            let input = FsSnapshotPolicyInput::merge(
+                "merge",
+                None,
+                &ours,
+                &theirs,
+                base.as_deref(),
+                prefer,
+                context,
+            );
+            self.check_fs_snapshot_policy(&input).await?;
+            let store = self.fs_store_or_err()?;
+
+            let structural = fs_merge::merge_trees(
+                store,
+                base_root,
+                Some(ours_root),
+                Some(theirs_root),
+                prefer,
+            )
+            .await
+            .map_err(|e| format!("fs_merge: {e}"))?;
+            let merged_root = structural.root;
+
+            let mergers = fs_content_merge::default_mergers();
+            let mut conflict_views = Vec::new();
+            let mut resolved: Vec<(Vec<String>, Option<fs_store::Entry>)> = Vec::new();
+            for c in structural.conflicts {
+                let view = match (&c.ours, &c.theirs) {
+                    (Some(oe), Some(te)) => {
+                        let ours_b = store.read_file(oe).await.map_err(|e| {
+                            format!("fs_merge: read ours {}: {e}", c.path.display())
+                        })?;
+                        let theirs_b = store.read_file(te).await.map_err(|e| {
+                            format!("fs_merge: read theirs {}: {e}", c.path.display())
+                        })?;
+                        let base_b = match &c.base {
+                            Some(be) => Some(store.read_file(be).await.map_err(|e| {
+                                format!("fs_merge: read base {}: {e}", c.path.display())
+                            })?),
+                            None => None,
+                        };
+                        match fs_content_merge::merge_content(
+                            &mergers,
+                            base_b.as_deref(),
+                            &ours_b,
+                            &theirs_b,
+                        ) {
+                            fs_content_merge::ContentMergeResult::Clean(bytes) => {
+                                let entry = store.put_file(&bytes).await.map_err(|e| {
+                                    format!("fs_merge: store merged {}: {e}", c.path.display())
+                                })?;
+                                resolved.push((fs_tree::components_of(&c.path), Some(entry)));
+                                continue; // resolved — not a conflict
+                            }
+                            fs_content_merge::ContentMergeResult::Conflict(cc) => {
+                                FsMergeConflictView {
+                                    path: c.path.to_string_lossy().to_string(),
+                                    base: c.base.as_ref().map(entry_content_id),
+                                    ours: c.ours.as_ref().map(entry_content_id),
+                                    theirs: c.theirs.as_ref().map(entry_content_id),
+                                    kind: cc.kind.as_str().to_string(),
+                                    markers: cc.markers,
+                                    diff_ours: cc.diff_ours,
+                                    diff_theirs: cc.diff_theirs,
+                                }
+                            }
+                        }
+                    }
+                    // A modify/delete (or add on one side): no content to reconcile.
+                    _ => FsMergeConflictView {
+                        path: c.path.to_string_lossy().to_string(),
+                        base: c.base.as_ref().map(entry_content_id),
+                        ours: c.ours.as_ref().map(entry_content_id),
+                        theirs: c.theirs.as_ref().map(entry_content_id),
+                        kind: "modify/delete".to_string(),
+                        markers: None,
+                        diff_ours: None,
+                        diff_theirs: None,
+                    },
+                };
+                conflict_views.push(view);
+            }
+
+            if conflict_views.is_empty() {
+                let final_root = if resolved.is_empty() {
+                    merged_root
+                } else {
+                    store
+                        .build_root(Some(merged_root), resolved)
+                        .await
+                        .map_err(|e| format!("fs_merge: store result: {e}"))?
+                };
+                Ok(FsMergeResult::Merged {
+                    ca_id: ca_to_hex(&final_root),
+                })
+            } else {
+                Ok(FsMergeResult::Conflict {
+                    conflicts: conflict_views,
+                })
+            }
+        }
+        .await;
+        result.map_err(operation_message)
+    }
+
     /// Preserve artifact content blocks for Rust transports without serializing them through JSON.
     pub async fn invoke_tool_response(
         &self,
@@ -1488,9 +1654,14 @@ impl Engine {
         let _serial = self.native_fs_session_lock.lock().await;
         let latest = log.get_latest(&session).await.map_err(operation_message)?;
         let base = latest.as_ref().and_then(|entry| entry.output_fs.clone());
-        self.check_fs_snapshot_policy("pull", Some(&session), base.as_deref())
-            .await
-            .map_err(operation_message)?;
+        self.check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
+            "pull",
+            Some(&session),
+            base.as_deref(),
+            FsSnapshotPolicyContext::new(Some(&session), None),
+        ))
+        .await
+        .map_err(operation_message)?;
         let mount = match base.as_deref().and_then(parse_ca_hex) {
             Some(id) => SessionMount::pull((*store).clone(), blake3::Hash::from_bytes(id))
                 .await
@@ -1511,9 +1682,14 @@ impl Engine {
             // A no-op mutation (a mkdir on the overlay, say) folds to the same
             // root and needs no log entry.
             if base.as_deref() != Some(output_fs.as_str()) {
-                self.check_fs_snapshot_policy("push", Some(&session), Some(&output_fs))
-                    .await
-                    .map_err(operation_message)?;
+                self.check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
+                    "push",
+                    Some(&session),
+                    Some(&output_fs),
+                    FsSnapshotPolicyContext::new(Some(&session), None),
+                ))
+                .await
+                .map_err(operation_message)?;
                 let output_heap = latest.as_ref().map(|entry| entry.output_heap.clone()).unwrap_or_default();
                 log.append(
                     &session,

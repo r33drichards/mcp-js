@@ -14,7 +14,7 @@ use server::engine::fs::FsConfig;
 use server::engine::fs_labels::LabelStore;
 use server::engine::fs_mount::SessionMount;
 use server::engine::fs_store::FsStore;
-use server::engine::opa::{EvalMode, PolicyChain};
+use server::engine::opa::PolicyChain;
 use server::engine::{initialize_v8, parse_ca_hex, Engine};
 
 static INIT: Once = Once::new();
@@ -44,7 +44,7 @@ struct Harness {
 
 fn build_harness() -> Harness {
     let registry = ExecutionRegistry::new(&tmp_dir("reg")).expect("registry");
-    let fs_config = FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All)));
+    let fs_config = FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy");
     let store = Arc::new(FsStore::in_memory());
     let engine = Engine::from_engine(Engine::new_stateless(64 * 1024 * 1024, 30, 4)
         .with_fs_config(fs_config)
