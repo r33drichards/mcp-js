@@ -50,7 +50,9 @@ in {
         allow_insecure_loopback_jwks = true;
         policies.fetch.policies = [{ url = "file://${fetchPolicy}"; }];
         fetch_headers = [{
+          scheme = "http";
           host = "127.0.0.1";
+          port = 8081;
           headers."X-Upstream-Token" = "server-injected-test-value";
         }];
       };

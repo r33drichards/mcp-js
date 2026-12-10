@@ -947,7 +947,13 @@ impl Hook {
             }
             Hook::FetchHeaderInject(rules) => {
                 debug_assert_eq!(*phase, Phase::Pre);
-                let host = payload["url_parsed"]["host"].as_str().unwrap_or("");
+                let url_str = payload
+                    .get("url")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| format!("{}: credential injection requires a string URL", op))?;
+                let parsed_url = url::Url::parse(url_str)
+                    .map_err(|e| format!("{}: invalid URL during credential injection: {}", op, e))?;
+                let host = parsed_url.host_str().unwrap_or("");
                 let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 let mut headers: std::collections::HashMap<String, String> = payload
                     .get("headers")
@@ -956,12 +962,18 @@ impl Hook {
                     .transpose()
                     .map_err(|e| format!("{}: invalid headers in hook input: {}", op, e))?
                     .unwrap_or_default();
-                let injected =
-                    super::fetch::apply_header_rules_tracked(rules, host, method, &mut headers)
-                        .await
-                        .map_err(|e| {
-                            format!("{}: credential injection failed for host '{}': {}", op, host, e)
-                        })?;
+                let injected = super::fetch::apply_header_rules_tracked(
+                    rules,
+                    parsed_url.scheme(),
+                    host,
+                    parsed_url.port(),
+                    method,
+                    &mut headers,
+                )
+                .await
+                .map_err(|e| {
+                    format!("{}: credential injection failed for host '{}': {}", op, host, e)
+                })?;
                 if injected.is_empty() {
                     return Ok(Ok(current));
                 }

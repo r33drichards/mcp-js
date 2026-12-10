@@ -925,6 +925,11 @@ async function handle(input, next) {
         "x-injected-token".to_string(),
         "hunter2".to_string(),
     )
+    .unwrap()
+    .with_origin(
+        "http".to_string(),
+        url::Url::parse(&base).expect("test URL should parse").port(),
+    )
     .unwrap();
     let engine = build_engine().with_fetch_config(
         FetchConfig::new_with_hooks(Arc::new(chain)).with_header_rules(vec![rule]),
@@ -1279,6 +1284,8 @@ function pre(input) {{
         "x-injected-token".to_string(),
         "hunter2".to_string(),
     )
+    .unwrap()
+    .with_origin("http".to_string(), Some(port))
     .unwrap();
     let engine = build_engine().with_fetch_config(
         FetchConfig::new_with_hooks(Arc::new(chain)).with_header_rules(vec![rule]),

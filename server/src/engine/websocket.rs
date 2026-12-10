@@ -206,9 +206,16 @@ async fn do_ws_connect(
 
     // Handshake header injection. The JS WebSocket API cannot set headers, so
     // this map is exclusively server-side rule output; user precedence rules
-    // are moot but apply_header_rules is reused for the host/method matching.
+    // are moot but the shared rule matcher still enforces origin and method.
     let mut headers: HashMap<String, String> = HashMap::new();
-    apply_header_rules(&header_rules, &url_host, "GET", &mut headers)
+    apply_header_rules(
+        &header_rules,
+        parsed_url.scheme(),
+        &url_host,
+        parsed_url.port(),
+        "GET",
+        &mut headers,
+    )
         .await
         .map_err(|e| format!("websocket: credential injection failed for host '{url_host}': {e}"))?;
 
