@@ -20,6 +20,7 @@ use super::mcp_client::EphemeralMcpClient;
 
 const WORKER_MODE_ENV: &str = "MCP_V8_EXECUTION_WORKER";
 const WORKER_DATA_DIR_ENV: &str = "MCP_V8_EXECUTION_WORKER_DATA_DIR";
+const WORKER_IO_POOL_ENV: &str = "MCP_V8_EXECUTION_WORKER_NATIVE_IO_POOL";
 const WORKER_HEADERS_ENV: &str = "MCP_V8_EXECUTION_WORKER_HEADERS";
 const WORKER_SESSION_ENV: &str = "MCP_V8_EXECUTION_WORKER_SESSION";
 const WORKER_FS_LABEL_ENV: &str = "MCP_V8_EXECUTION_WORKER_FS_LABEL";
@@ -46,6 +47,9 @@ pub fn take_child_environment() -> Result<Option<ChildEnvironment>, String> {
     let data_dir = std::env::var_os(WORKER_DATA_DIR_ENV)
         .map(PathBuf::from)
         .ok_or_else(|| "Execution worker data directory is missing".to_string())?;
+    let io_pool = std::env::var_os(WORKER_IO_POOL_ENV)
+        .ok_or_else(|| "Execution worker native I/O pool is missing".to_string())?;
+    super::native_io::install_child_pool(PathBuf::from(io_pool))?;
     let headers = std::env::var(WORKER_HEADERS_ENV)
         .ok()
         .map(|encoded| {
@@ -69,6 +73,7 @@ pub fn take_child_environment() -> Result<Option<ChildEnvironment>, String> {
         std::env::remove_var(WORKER_MODE_ENV);
         std::env::remove_var(WORKER_DATA_DIR_ENV);
         std::env::remove_var(WORKER_HEADERS_ENV);
+        std::env::remove_var(WORKER_IO_POOL_ENV);
         std::env::remove_var(WORKER_SESSION_ENV);
         std::env::remove_var(WORKER_FS_LABEL_ENV);
     }
@@ -147,6 +152,7 @@ pub struct ExecutionWorkerConfig {
     args: Arc<Vec<String>>,
     data_root: Arc<PathBuf>,
     crashes: Arc<Mutex<CrashBudget>>,
+    io_pool: Arc<tokio::sync::OnceCell<Arc<tempfile::TempDir>>>,
 }
 
 impl ExecutionWorkerConfig {
@@ -160,6 +166,7 @@ impl ExecutionWorkerConfig {
             args: Arc::new(args),
             data_root: Arc::new(data_root.into()),
             crashes: Arc::new(Mutex::new(CrashBudget::default())),
+            io_pool: Arc::default(),
         }
     }
 
@@ -222,7 +229,18 @@ impl ExecutionWorkerConfig {
             .tempdir_in(self.data_root.as_ref())
             .map_err(|error| format!("Failed to create execution worker directory: {error}"))?;
 
+        let io_pool = self
+            .io_pool
+            .get_or_try_init(|| super::native_io::worker_io_pool(&self.data_root))
+            .await
+            .map_err(|error| {
+                format!("Failed to prepare execution worker native I/O budget: {error}")
+            })?;
         let mut env = HashMap::from([
+            (
+                WORKER_IO_POOL_ENV.to_string(),
+                path_string(io_pool.path())?,
+            ),
             (WORKER_MODE_ENV.to_string(), "1".to_string()),
             (
                 WORKER_DATA_DIR_ENV.to_string(),

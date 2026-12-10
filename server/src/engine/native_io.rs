@@ -1,6 +1,11 @@
+use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
+use tempfile::TempDir;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Maximum body returned by `fetch()` or loaded as a network module.
@@ -19,6 +24,80 @@ static GLOBAL_NATIVE_IO_BUDGET: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(GLOBAL_NATIVE_IO_BUDGET_BYTES)));
 static FALLBACK_NATIVE_IO_BUDGET: LazyLock<NativeIoBudget> = LazyLock::new(NativeIoBudget::default);
 
+const WORKER_IO_SLOTS: usize = GLOBAL_NATIVE_IO_BUDGET_BYTES / OPERATION_RESERVATION_BYTES;
+static SUPERVISOR_POOL: Mutex<Weak<TempDir>> = Mutex::new(Weak::new());
+static CHILD_POOL: OnceLock<PathBuf> = OnceLock::new();
+
+pub(super) fn install_child_pool(path: PathBuf) -> Result<(), String> {
+    CHILD_POOL
+        .set(path)
+        .map_err(|_| "Execution worker native I/O pool already set".to_string())
+}
+
+fn supervisor_pool() -> Option<Arc<TempDir>> {
+    SUPERVISOR_POOL
+        .lock()
+        .expect("native I/O pool mutex poisoned")
+        .upgrade()
+}
+
+/// All supervisor configurations in this process share the same pool. Drain
+/// existing in-process reservations before making it visible to workers so
+/// embedded executions already in flight also count toward the same limit.
+pub(super) async fn worker_io_pool(root: &Path) -> io::Result<Arc<TempDir>> {
+    if let Some(pool) = supervisor_pool() {
+        return Ok(pool);
+    }
+    let _drained = GLOBAL_NATIVE_IO_BUDGET
+        .acquire_many(GLOBAL_NATIVE_IO_BUDGET_BYTES as u32)
+        .await
+        .map_err(io::Error::other)?;
+    if let Some(pool) = supervisor_pool() {
+        return Ok(pool);
+    }
+    let pool = Arc::new(create_worker_pool(root)?);
+    *SUPERVISOR_POOL
+        .lock()
+        .expect("native I/O pool mutex poisoned") = Arc::downgrade(&pool);
+    Ok(pool)
+}
+
+fn create_worker_pool(root: &Path) -> io::Result<TempDir> {
+    let pool = tempfile::Builder::new()
+        .prefix("native-io-")
+        .tempdir_in(root)?;
+    for slot in 0..WORKER_IO_SLOTS {
+        File::create_new(pool.path().join(slot.to_string()))?;
+    }
+    Ok(pool)
+}
+
+fn try_shared_slot(pool: &Path) -> io::Result<Option<File>> {
+    for slot in 0..WORKER_IO_SLOTS {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pool.join(slot.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => continue,
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// The open file owns the lease. The OS releases it on cancellation or worker
+/// exit, including fatal exits with no Rust destructors. CPU-only work uses no slot.
+async fn shared_slot(pool: &Path) -> io::Result<File> {
+    loop {
+        if let Some(file) = try_shared_slot(pool)? {
+            return Ok(file);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Run the native future on its own Tokio task. If V8 drops the op (for
 /// example, when an execution ends), dropping the set also aborts the task
 /// and releases any pending or held memory reservation.
@@ -29,12 +108,15 @@ where
 {
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(future);
-    tasks.join_next().await.expect("one native I/O task was spawned")
+    tasks
+        .join_next()
+        .await
+        .expect("one native I/O task was spawned")
 }
 
 /// Native-output budget shared by all fetch, module, and subprocess producers
-/// in one JavaScript execution. The process-wide semaphore independently caps
-/// the same allocations across concurrent executions.
+/// in one JavaScript execution. The process semaphore and, for supervised
+/// executions, the shared slot pool enforce the aggregate memory ceiling.
 #[derive(Clone, Debug)]
 pub(crate) struct NativeIoBudget {
     execution: Arc<Semaphore>,
@@ -51,6 +133,7 @@ impl Default for NativeIoBudget {
 pub(crate) struct NativeIoPermit {
     _execution: OwnedSemaphorePermit,
     _global: OwnedSemaphorePermit,
+    _shared_slot: Option<File>,
 }
 
 impl NativeIoBudget {
@@ -81,9 +164,21 @@ impl NativeIoBudget {
             .acquire_many_owned(permits)
             .await
             .map_err(|_| format!("{operation}: global native I/O budget closed"))?;
+        let supervisor = supervisor_pool();
+        let pool = CHILD_POOL
+            .get()
+            .map(PathBuf::as_path)
+            .or_else(|| supervisor.as_ref().map(|dir| dir.path()));
+        let shared = match pool {
+            Some(path) => Some(shared_slot(path).await.map_err(|error| {
+                format!("{operation}: shared native I/O budget unavailable: {error}")
+            })?),
+            None => None,
+        };
         Ok(NativeIoPermit {
             _execution: execution,
             _global: global,
+            _shared_slot: shared,
         })
     }
 }
@@ -165,6 +260,52 @@ mod tests {
             .expect("cancelling the op must also cancel the worker")
             .unwrap_err();
         assert_eq!(budget.execution.available_permits(), expected_permits);
+    }
+
+    #[tokio::test]
+    async fn independent_workers_share_the_limit_and_release_their_slot() {
+        const CHILD_PATH: &str = "TEST_NATIVE_IO_SLOT_DIR";
+        const EXPECT_CAPACITY: &str = "TEST_NATIVE_IO_SLOT_FREE";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let path = PathBuf::from(path);
+            install_child_pool(path.clone()).unwrap();
+            let budget = NativeIoBudget::default();
+            let reservation = budget.reserve_operation("test");
+            tokio::pin!(reservation);
+            if std::env::var(EXPECT_CAPACITY).unwrap() == "true" {
+                let std::task::Poll::Ready(result) = futures::poll!(&mut reservation) else {
+                    panic!("one slot should be available");
+                };
+                let _permit = result.unwrap();
+                assert!(try_shared_slot(&path).unwrap().is_none());
+            } else {
+                assert!(futures::poll!(&mut reservation).is_pending());
+            }
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let pool = create_worker_pool(root.path()).unwrap();
+        let mut held: Vec<_> = (0..WORKER_IO_SLOTS)
+            .map(|_| try_shared_slot(pool.path()).unwrap().unwrap())
+            .collect();
+        let probe = |capacity: bool| {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "engine::native_io::tests::independent_workers_share_the_limit_and_release_their_slot"])
+                .env(CHILD_PATH, pool.path())
+                .env(EXPECT_CAPACITY, capacity.to_string())
+                .output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        };
+        probe(false);
+        held.pop();
+        probe(true);
+        assert!(try_shared_slot(pool.path()).unwrap().is_some());
     }
 
     #[test]

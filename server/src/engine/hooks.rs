@@ -144,6 +144,19 @@ pub enum PreOutcome {
     Deny(String),
 }
 
+/// Result of running pre hooks while retaining the input safe to expose to
+/// post hooks. The effective input includes native credential injection for
+/// policy evaluation and execution. With a post hook, capture the request
+/// immediately before native credential injection.
+#[derive(Debug)]
+pub(crate) enum PreOutcomeWithPostInput {
+    Allow {
+        effective: Value,
+        before_injection: Option<Value>,
+    },
+    Deny(String),
+}
+
 /// Result of running the post-hook chain.
 #[derive(Debug)]
 pub enum PostOutcome {
@@ -1380,9 +1393,36 @@ impl HookChain {
     where
         F: Fn(&mut Value) -> Result<(), String>,
     {
+        match self.run_pre_with_post_input(input, normalize).await? {
+            PreOutcomeWithPostInput::Allow { effective, .. } => {
+                Ok(PreOutcome::Allow(effective))
+            }
+            PreOutcomeWithPostInput::Deny(deny) => Ok(PreOutcome::Deny(deny)),
+        }
+    }
+
+    /// Run pre hooks and retain the normalized input from immediately before
+    /// native fetch credential injection. Policies and the executor receive
+    /// `effective`. A post hook receives the saved pre-injection value, or
+    /// the effective request when this chain performed no injection.
+    pub(crate) async fn run_pre_with_post_input<F>(
+        &self,
+        input: Value,
+        normalize: F,
+    ) -> Result<PreOutcomeWithPostInput, String>
+    where
+        F: Fn(&mut Value) -> Result<(), String>,
+    {
         let mut current = input;
+        let mut before_injection = None;
         for hook in &self.pre {
             let before_mutation = current.clone();
+            if self.has_post()
+                && matches!(hook, Hook::FetchHeaderInject(_))
+                && before_injection.is_none()
+            {
+                before_injection = Some(before_mutation.clone());
+            }
             match hook
                 .run(&Phase::Pre, &before_mutation, current, &self.op, self.input_mutation)
                 .await?
@@ -1394,15 +1434,19 @@ impl HookChain {
                         normalize(&mut current)?;
                     }
                 }
-                Err(deny) => return Ok(PreOutcome::Deny(deny)),
+                Err(deny) => return Ok(PreOutcomeWithPostInput::Deny(deny)),
             }
         }
-        Ok(PreOutcome::Allow(current))
+        Ok(PreOutcomeWithPostInput::Allow {
+            effective: current,
+            before_injection,
+        })
     }
 
-    /// Run the post-hook chain over `output`, in the context of the
-    /// (effective) operation `input`. Hooks see
-    /// `{"input": input, "output": <current output>}`.
+    /// Run the post-hook chain over `output`, in the context of the operation
+    /// `input` selected by the caller. Hooks see
+    /// `{"input": input, "output": <current output>}`. Fetch supplies its
+    /// normalized pre-injection input so native credentials remain private.
     pub async fn run_post(&self, input: &Value, output: Value) -> Result<PostOutcome, String> {
         let mut current = output;
         for hook in &self.post {

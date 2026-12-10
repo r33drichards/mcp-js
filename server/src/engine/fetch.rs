@@ -28,7 +28,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
 
 use super::fetch_auth::{OAuthClientCredentialsTokenSource, OAuthTokenSourceConfig};
-use super::hooks::{Hook, HookChain, PostOutcome, PreOutcome};
+use super::hooks::{Hook, HookChain, PostOutcome, PreOutcomeWithPostInput};
 use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, read_response_limited, run_native_io_task};
 use super::opa::PolicyChain;
 
@@ -1170,12 +1170,18 @@ async fn do_fetch(
         return Ok(output.to_string());
     }
 
-    let effective = match hooks.run_pre_with(input_value, normalize_fetch_input).await? {
-        PreOutcome::Allow(v) => {
-            super::hooks::verify_operation(&v, "fetch", "fetch")?;
-            v
+    let (effective, before_injection) = match hooks
+        .run_pre_with_post_input(input_value, normalize_fetch_input)
+        .await?
+    {
+        PreOutcomeWithPostInput::Allow {
+            effective,
+            before_injection,
+        } => {
+            super::hooks::verify_operation(&effective, "fetch", "fetch")?;
+            (effective, before_injection)
         }
-        PreOutcome::Deny(deny) => {
+        PreOutcomeWithPostInput::Deny(deny) => {
             return Err(format!(
                 "fetch {}: {} {} is not allowed",
                 deny, method, url_str
@@ -1185,12 +1191,16 @@ async fn do_fetch(
 
     // Execute the request a pre hook may have rewritten.
     let _native_io_permit = native_io_budget.reserve_operation("fetch").await?;
-    let result = execute_fetch_request(&http_client, effective.clone(), body).await?;
+    let post_hook_input = hooks.has_post()
+        .then(|| before_injection.unwrap_or_else(|| effective.clone()));
+    let result = execute_fetch_request(&http_client, effective, body).await?;
 
-    // Post hooks see {"input": <effective request>, "output": <response>} and
-    // may mutate the response (note: "body" is base64-encoded) or deny it.
-    if hooks.has_post() {
-        return match hooks.run_post(&effective, result).await? {
+    // Post hooks see the effective request as it stood before native credential
+    // injection, plus the response. The policy and HTTP executor receive the
+    // fully effective request above, but operator credentials must not cross
+    // back into configured hook payloads.
+    if let Some(post_hook_input) = post_hook_input {
+        return match hooks.run_post(&post_hook_input, result).await? {
             PostOutcome::Allow(v) => Ok(v.to_string()),
             PostOutcome::Deny(deny) => Err(format!(
                 "fetch response {}: {} {}",
