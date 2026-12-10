@@ -417,7 +417,7 @@ async fn fixed_http_rejects_forged_peers_status_disclosure_and_large_bodies() {
     let config = ClusterConfig {
         cluster_port: address.port(), advertise_addr: Some(address.to_string()), ..Default::default()
     };
-    let identity = fixed_identities(&[config.node_id.clone()])
+    let identity = fixed_identities(std::slice::from_ref(&config.node_id))
         .remove(&config.node_id)
         .unwrap();
     let n = ClusterNode::new_fixed_authenticated(
