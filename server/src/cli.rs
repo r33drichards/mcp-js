@@ -64,7 +64,9 @@ pub struct Cli {
     #[arg(long, help_heading = "Core")]
     pub print_openapi: bool,
 
-    /// JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL).
+    /// HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC
+    /// certs URL). Plain HTTP is rejected unless the endpoint is a literal
+    /// loopback IP and --allow-insecure-loopback-jwks is explicitly enabled.
     /// When set, the HTTP transports ENFORCE auth: every request to /mcp and the
     /// HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or
     /// `agent-session` header) verified against this JWKS, else it is rejected
@@ -72,6 +74,18 @@ pub struct Cli {
     /// spec route and CORS preflight (OPTIONS) are exempt.
     #[arg(long, env = "JWKS_URL", help_heading = "Core")]
     pub jwks_url: Option<String>,
+
+    /// Permit a plain-HTTP JWKS URL for local development only. The URL must
+    /// use a literal loopback IP address (127.0.0.0/8 or ::1); remote HTTP and
+    /// hostnames such as localhost remain rejected. Requires --jwks-url.
+    #[arg(
+        long,
+        env = "MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS",
+        default_value = "false",
+        requires = "jwks_url",
+        help_heading = "Core"
+    )]
+    pub allow_insecure_loopback_jwks: bool,
 
     /// Fixed session id for this process, used when no X-MCP-Session-Id header
     /// is available (i.e. the stdio transport). Keys per-session heap+fs state
@@ -1273,5 +1287,24 @@ mod dynamodb_cli_tests {
         assert_eq!(cli.dynamodb_table.as_deref(), Some("metadata"));
         assert_eq!(cli.dynamodb_namespace, "pi");
         assert!(Cli::try_parse_from(["server", "--dynamodb-table", "metadata", "--cluster-port", "4000"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod jwks_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn insecure_loopback_jwks_requires_an_endpoint() {
+        assert!(Cli::try_parse_from(["server", "--allow-insecure-loopback-jwks"]).is_err());
+        let cli = Cli::try_parse_from([
+            "server",
+            "--jwks-url",
+            "http://127.0.0.1:8080/jwks.json",
+            "--allow-insecure-loopback-jwks",
+        ])
+        .unwrap();
+        assert!(cli.allow_insecure_loopback_jwks);
     }
 }

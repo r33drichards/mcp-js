@@ -178,10 +178,20 @@ Comma-separated list of seed peer addresses. Peers can also join dynamically via
 
 ### `jwks_url`
 
-JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route and CORS preflight (OPTIONS) are exempt
+HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). Plain HTTP is rejected unless the endpoint is a literal loopback IP and --allow-insecure-loopback-jwks is explicitly enabled. When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route and CORS preflight (OPTIONS) are exempt
 
 - CLI flag: `--jwks-url`
 - Environment: `JWKS_URL`
+
+### `allow_insecure_loopback_jwks`
+
+Permit a plain-HTTP JWKS URL for local development only. The URL must use a literal loopback IP address (127.0.0.0/8 or ::1); remote HTTP and hostnames such as localhost remain rejected. Requires --jwks-url
+
+- CLI flag: `--allow-insecure-loopback-jwks`
+- Environment: `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS`
+- Default: `false`
+- Possible values: `true`, `false`
+- Type: boolean
 
 ### `session_id`
 

@@ -109,7 +109,8 @@ The `--fetch-header` / `--fetch-header-config` mechanism is entirely separate. I
 When `--jwks-url` is configured:
 
 - mcp-v8 trusts any token whose signature can be verified by a key at that JWKS endpoint.
-- The JWKS endpoint itself is fetched over plain HTTP or HTTPS; in production, the URL should point to an HTTPS endpoint to prevent key substitution.
+- The JWKS endpoint must use HTTPS. Plain HTTP is rejected unless `--allow-insecure-loopback-jwks` is set and the URL uses a literal loopback IP, which is intended only for local development.
+- JWKS redirects are not followed, non-success responses are rejected, and response bodies are limited to 1 MiB before parsing.
 - There is no issuer pinning: tokens issued by any party whose keys appear at that URL will pass signature verification.
 - Verification is an access-control gate: a request without a valid token is rejected with `401` (see [Enforcement behavior](#enforcement-behavior)).
 
