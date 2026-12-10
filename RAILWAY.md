@@ -2,9 +2,11 @@
 
 This repo ships a [`railway.json`](./railway.json) config-as-code file, so a
 Railway service pointed at this repository builds from the [`Dockerfile`](./Dockerfile)
-and health-checks `GET /api/version` with no dashboard configuration. This page
-covers the one-off deploy, plus the recipe for packaging it as a reusable
-[Railway template](https://docs.railway.com/templates/create).
+and health-checks the public `GET /api-doc/openapi.json` route with no dashboard
+configuration. The image requires JWT verification on Railway from the first startup, including
+while the service is private. This page covers the one-off deploy,
+plus the recipe for packaging it as a reusable [Railway
+template](https://docs.railway.com/templates/create).
 
 <!-- Once the template is created and published, put the real template code in
      this button link (https://railway.com/new/template/<CODE>) and mirror it in
@@ -18,6 +20,8 @@ A single service running the mcp-v8 server over Streamable HTTP:
 - **MCP endpoint** — `POST https://<your-domain>/mcp`
 - **REST sidecar** — `POST https://<your-domain>/api/exec`, plus the
   `/api/executions`, `/api/fs/...` and `/docs` routes
+- **Authenticated public access** — the Railway entrypoint requires
+  `JWKS_URL` before starting the server
 - **Durable state** — a Railway volume mounted at `/data` holds heap
   snapshots, the persistent `/work` filesystem, and the session/execution
   database, so agent state survives redeploys
@@ -29,7 +33,8 @@ A single service running the mcp-v8 server over Streamable HTTP:
   and config paths while leaving networking open
 
 Railway injects `PORT`; the Docker image folds it into `--http-port`
-automatically, so no start command is needed. The image also sets
+automatically, so no start command is needed. Its entrypoint recognizes Railway through the platform-provided
+`RAILWAY_PROJECT_ID` or `RAILWAY_PUBLIC_DOMAIN`. The image also sets
 `MCP_V8_ALLOWED_HOSTS=*`, which the variables below narrow back down to the
 service's own Railway domains.
 
@@ -46,25 +51,35 @@ service's own Railway domains.
    RAILWAY_RUN_UID=0
    MCP_V8_HEAP_STORE=dir
    MCP_V8_HEAP_DIR=/data/heaps
-   MCP_V8_FS_STORE=dir
-   MCP_V8_FS_DIR=/data/fs
+   MCP_V8_FS_STORE=none
    MCP_V8_SESSION_DB_PATH=/data/sessions
    MCP_V8_ALLOWED_HOSTS=${{RAILWAY_PUBLIC_DOMAIN}},${{RAILWAY_PRIVATE_DOMAIN}}
    MCP_V8_SANDBOX_MANIFEST={"version":"0.1.0","network":{"mode":"unrestricted"}}
+   JWKS_URL=https://<issuer-domain>/.well-known/jwks.json
    ```
 
-4. **Enable public networking**: Settings tab → Networking → Generate Domain
-   (target port 8080, or leave it to detect `PORT`).
-5. Deploy. When the healthcheck passes, connect a client:
+   Provision the identity provider first and use its actual JWKS endpoint. The
+   server fetches this URL before it listens and exits if the key set is not
+   reachable or usable. Configure a nonempty filesystem policy before enabling
+   persistent guest files with `MCP_V8_FS_STORE=dir` and `MCP_V8_FS_DIR=/data/fs`.
+4. Deploy while the service is private. The healthcheck confirms the server and
+   JWKS verifier initialized successfully without exposing an execution route.
+5. **Enable public networking only after auth is configured**: Settings tab →
+   Networking → Generate Domain (target port 8080, or leave it to detect
+   `PORT`). The running server already requires signed tokens.
+6. Mint a JWT from the configured issuer, then connect a client:
 
    ```bash
-   claude mcp add --transport http js https://<your-domain>/mcp
+   TOKEN=<jwt-from-your-issuer>
+   claude mcp add --transport http js https://<your-domain>/mcp \
+     --header "Authorization: Bearer ${TOKEN}"
    ```
 
    or exercise the REST sidecar directly:
 
    ```bash
    curl -X POST https://<your-domain>/api/exec \
+     -H "Authorization: Bearer ${TOKEN}" \
      -H 'Content-Type: application/javascript' \
      --data-binary 'console.log([1,2,3].map(x => x * 2))'
    ```
@@ -79,14 +94,18 @@ workspace's **Templates** page, click **New Template**, then:
    (append `/tree/<branch>` to pin a branch; default is `main`).
 2. **Variables tab** — add the variables from the table below, with
    descriptions so deployers know what each one does.
-3. **Settings tab** — enable **Public Networking** (HTTP). The healthcheck
-   path and restart policy come from `railway.json`, so they don't need to be
-   set here; setting the healthcheck to `/api/version` anyway is harmless.
+3. **Settings tab** — leave **Public Networking** disabled. The healthcheck path
+   and restart policy come from `railway.json`, so they don't need to be set
+   here.
 4. **Right-click the service → Attach Volume**, mount path `/data`.
 5. **Create Template**, then optionally
    [publish it](https://docs.railway.com/templates/publish-and-share) to the
    marketplace and drop the resulting template code into the deploy button at
    the top of this file and in the README.
+
+The deployed service is private by default. A deployer who needs a public
+endpoint must set `JWKS_URL` and then generate a domain; the image independently
+enforces that ordering at startup.
 
 ### Template variables
 
@@ -95,12 +114,13 @@ workspace's **Templates** page, click **New Template**, then:
 | `RAILWAY_RUN_UID` | `0` | Railway mounts volumes owned by `root`; the image runs as a non-root user, so without this the server cannot write to `/data`. |
 | `MCP_V8_HEAP_STORE` | `dir` | Persist V8 heap snapshots (stateful mode) instead of the default no-persistence mode. |
 | `MCP_V8_HEAP_DIR` | `/data/heaps` | Keep heap snapshots on the volume. |
-| `MCP_V8_FS_STORE` | `dir` | Persist the content-addressed `/work` filesystem. |
+| `MCP_V8_FS_STORE` | `none` | To persist guest files, configure a nonempty filesystem policy and select `dir`. |
 | `MCP_V8_FS_DIR` | `/data/fs` | Keep `/work` snapshots on the volume. |
 | `MCP_V8_SESSION_DB_PATH` | `/data/sessions` | Session log + async-execution registry on the volume (default is `/tmp`, which is wiped on redeploy). |
 | `MCP_V8_ALLOWED_HOSTS` | `${{RAILWAY_PUBLIC_DOMAIN}},${{RAILWAY_PRIVATE_DOMAIN}}` | Narrows the image's `*` Host allowlist to the domains Railway actually serves, restoring DNS-rebinding protection on `/mcp`. |
 | `MCP_V8_SANDBOX_MANIFEST` | `{"version":"0.1.0","network":{"mode":"unrestricted"}}` | Confines the whole server process with the kernel-enforced [OS sandbox](https://r33drichards.github.io/mcp-js/how-to/os-sandbox/) (Landlock): filesystem access is limited to the server's own storage/config paths — the `/data` directories are granted automatically — while networking stays open so features that dial out (`JWKS_URL`, `fetch()` policies, S3 stores) keep working. |
-| `JWKS_URL` | *(optional, empty)* | Set to an OIDC JWKS endpoint (e.g. Keycloak certs URL) to require JWT bearer auth. Leave unset for an open server. |
+| `JWKS_URL` | *(no default)* | Required for Railway service startup. Set it to an OIDC JWKS endpoint (for example, a Keycloak certs URL) so `/mcp` and `/api/*` require a valid bearer token. |
+| `MCP_V8_RAILWAY_ALLOW_UNAUTHENTICATED` | *(no default)* | Emergency acknowledgement for a disposable public experiment. The only accepted value is `I_ACKNOWLEDGE_THIS_PUBLIC_SERVICE_RUNS_UNTRUSTED_CODE`; never set it on a reusable template. |
 
 Notes:
 
@@ -125,14 +145,12 @@ Notes:
   isolate-level sandboxing. For further in-process lockdown, the optional
   `MCP_V8_HARDEN_*` [hardening flags](https://r33drichards.github.io/mcp-js/reference/cli-flags/)
   are also available.
-- **The default template is unauthenticated.** Scripts run in a sandboxed V8
-  isolate with network/filesystem/subprocess access denied by default — and
-  with the manifest above, a kernel-enforced filesystem lockdown underneath
-  it — but anyone with the URL can still burn CPU. For
-  anything beyond experiments, set `JWKS_URL`, front the service with an auth
-  proxy, or skip the public domain and use
-  [private networking](https://docs.railway.com/networking/private-networking)
-  only.
+- **Authenticated startup.** Railway deployments require `JWKS_URL` before
+  listening, including private services that may gain a public route later. A disposable public experiment can use
+  the exact acknowledgement value in the table, but this deliberately cannot
+  be enabled by an empty or truthy default. Prefer [private
+  networking](https://docs.railway.com/networking/private-networking) whenever
+  Internet access is unnecessary.
 
 ### Marketplace overview copy
 
@@ -153,11 +171,13 @@ Ready-to-paste overview for the publish form, following Railway's
 > Streamable HTTP endpoint at `/mcp` and a REST sidecar at `/api/exec`. This
 > template installs the latest server release binary with Docker, attaches a volume at
 > `/data` for heap snapshots, the persistent `/work` filesystem, and the
-> session database, and health-checks `/api/version`. Railway injects `PORT`
-> automatically; host-header protection is scoped to the service's Railway
-> domains. The template deploys sandboxed by default: a kernel-enforced
-> (Landlock) OS sandbox restricts the process's filesystem access to its
-> own storage paths. Optional JWT auth is one `JWKS_URL` variable away.
+> session database, and health-checks the public OpenAPI route. Railway injects
+> `PORT` automatically; host-header protection is scoped to the service's
+> Railway domains. Railway deployments require a configured JWKS endpoint from
+> the first startup. The template deploys
+> sandboxed by default: a kernel-enforced (Landlock) OS sandbox restricts the
+> process's filesystem access to its own storage paths. JWT auth protects every
+> public execution route.
 >
 > ## Common Use Cases
 >
