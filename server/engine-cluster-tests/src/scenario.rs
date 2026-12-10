@@ -24,7 +24,7 @@ use server::engine::fs_labels::CaId;
 #[cfg(feature = "real-sled")]
 use server::engine::fs_labels::RefLogEntry;
 use server::engine::fs_labels::LabelStore;
-use server::engine::opa::{EvalMode, PolicyChain};
+use server::engine::opa::PolicyChain;
 use server::engine::parse_ca_hex;
 use std::{cell::RefCell, collections::BTreeMap, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::watch, task::JoinSet};
@@ -456,7 +456,7 @@ fn now_ms(start: tokio::time::Instant) -> u64 {
 fn engine_with_cluster(node: Arc<ClusterNode>, path: &std::path::Path) -> (Arc<Engine>, Arc<FsStore>) {
     let registry = ExecutionRegistry::new(path.to_str().expect("registry path is UTF-8"))
         .expect("registry");
-    let fs_config = FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All)));
+    let fs_config = FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy");
     let store = Arc::new(FsStore::in_memory());
     let labels = LabelStore::in_memory().with_cluster(node);
     let engine = Engine::from_engine(
@@ -486,7 +486,7 @@ pub fn engine_with_cluster_host(
     let (worker_storage, pump) = HostBlobStorage::bridge(storage);
     let pump = tokio::spawn(pump);
     let store = Arc::new(FsStore::new(Arc::new(worker_storage)));
-    let fs_config = FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All)));
+    let fs_config = FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy");
     let engine = Engine::from_engine(
         Engine::new_stateless(64 * 1024 * 1024, 30, 4)
             .with_fs_config(fs_config)

@@ -752,9 +752,8 @@ fn js_hook_worker(
     // struct docs — trusted config code, and gating would recurse).
     let setup: Result<(), String> = rt.block_on(async {
         if has("fs") {
-            runtime.op_state().borrow_mut().put(super::fs::FsConfig::new_with_hooks(
-                Arc::new(HookChain::permissive("filesystem")),
-            ));
+            let fs = super::fs::FsConfig::new(Arc::new(PolicyChain::allow_all()))?;
+            runtime.op_state().borrow_mut().put(fs);
             super::fs::inject_fs(&mut runtime)?;
         }
         if has("fetch") {

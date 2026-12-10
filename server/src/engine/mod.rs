@@ -526,6 +526,107 @@ pub struct FsMergeConflictView {
     pub diff_theirs: Option<String>,
 }
 
+/// Request identity available to fs-snapshot policies. MCP transports provide
+/// both fields; native callers may omit them while still being subject to the
+/// object-level policy checks.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FsSnapshotPolicyContext<'a> {
+    session_id: Option<&'a str>,
+    mcp_headers: Option<&'a Value>,
+}
+
+impl<'a> FsSnapshotPolicyContext<'a> {
+    pub(crate) fn new(session_id: Option<&'a str>, mcp_headers: Option<&'a Value>) -> Self {
+        Self {
+            session_id,
+            mcp_headers,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct FsSnapshotMergePolicyInput<'a> {
+    ours: &'a str,
+    theirs: &'a str,
+    base: Option<&'a str>,
+    prefer: &'static str,
+}
+
+#[derive(Serialize)]
+struct FsSnapshotReflogPolicyInput<'a> {
+    from: Option<&'a str>,
+    to: &'a str,
+}
+
+#[derive(Serialize)]
+struct FsSnapshotPolicyInput<'a> {
+    op: &'a str,
+    label: Option<&'a str>,
+    ca_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_headers: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_ca_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_ca_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    force: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_unlogged: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge: Option<FsSnapshotMergePolicyInput<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reflog: Option<FsSnapshotReflogPolicyInput<'a>>,
+}
+
+impl<'a> FsSnapshotPolicyInput<'a> {
+    fn new(
+        op: &'a str,
+        label: Option<&'a str>,
+        ca_id: Option<&'a str>,
+        context: FsSnapshotPolicyContext<'a>,
+    ) -> Self {
+        Self {
+            op,
+            label,
+            ca_id,
+            session_id: context.session_id,
+            mcp_headers: context.mcp_headers,
+            current_ca_id: None,
+            expected_ca_id: None,
+            force: None,
+            allow_unlogged: None,
+            merge: None,
+            reflog: None,
+        }
+    }
+
+    fn merge(
+        op: &'a str,
+        ca_id: Option<&'a str>,
+        ours: &'a str,
+        theirs: &'a str,
+        base: Option<&'a str>,
+        prefer: Prefer,
+        context: FsSnapshotPolicyContext<'a>,
+    ) -> Self {
+        let mut input = Self::new(op, None, ca_id, context);
+        input.merge = Some(FsSnapshotMergePolicyInput {
+            ours,
+            theirs,
+            base,
+            prefer: match prefer {
+                Prefer::None => "none",
+                Prefer::Ours => "ours",
+                Prefer::Theirs => "theirs",
+            },
+        });
+        input
+    }
+}
+
 /// A stable content id for a manifest entry: blake3 of its canonical encoding.
 /// Lets a caller tell whether two sides' versions of a path differ.
 fn entry_content_id(e: &fs_store::Entry) -> String {
@@ -2078,8 +2179,8 @@ pub struct Engine {
     fs_store: Option<Arc<fs_store::FsStore>>,
     /// Mutable label → manifest pointer store with reflog.
     label_store: Option<Arc<fs_labels::LabelStore>>,
-    /// Hook chain gating fs snapshot pointer moves (pull/push/reset/label).
-    /// Gate-only: pre hooks may deny a move but not mutate it.
+    /// Hook chain gating fs snapshot reads, discovery, merges, and pointer
+    /// moves. Gate-only: pre hooks may deny an operation but not mutate it.
     fs_snapshot_hooks: Option<Arc<hooks::HookChain>>,
     /// Per-mitigation sandbox hardening. Default is all-off (unhardened); each
     /// mitigation is opt-in via the `--harden-*` CLI flags.
@@ -2609,15 +2710,15 @@ impl Engine {
         self
     }
 
-    /// Gate fs snapshot pointer moves (pull/push/reset/label) behind a hook
-    /// chain (pre hooks + policy; gate-only).
+    /// Gate fs snapshot reads, discovery, merges, and pointer moves behind a
+    /// hook chain (pre hooks + policy; gate-only).
     pub fn with_fs_snapshot_hooks(mut self, hooks: Arc<hooks::HookChain>) -> Self {
         self.fs_snapshot_hooks = Some(hooks);
         self
     }
 
-    /// Gate fs snapshot pointer moves behind a bare policy chain, wrapped as
-    /// the sole pre hook.
+    /// Gate fs snapshot operations behind a bare policy chain, wrapped as the
+    /// sole pre hook.
     pub fn with_fs_snapshot_policy(self, chain: Arc<opa::PolicyChain>) -> Self {
         self.with_fs_snapshot_hooks(Arc::new(hooks::HookChain::from_policy(
             "fs_snapshot",
@@ -2626,33 +2727,42 @@ impl Engine {
     }
 
     /// Evaluate the fs-snapshot hook chain for an operation, if one is set.
-    /// Input: `{ "op": ..., "label": ..., "ca_id": ... }`.
-    async fn check_fs_snapshot_policy(
+    /// A false decision is distinct from an evaluator failure so discovery
+    /// operations can omit denied records without exposing their identifiers.
+    async fn fs_snapshot_policy_allows(
         &self,
-        op: &str,
-        label: Option<&str>,
-        ca_id: Option<&str>,
-    ) -> Result<(), String> {
+        input: &FsSnapshotPolicyInput<'_>,
+    ) -> Result<bool, String> {
         let Some(chain) = &self.fs_snapshot_hooks else {
-            return Ok(());
+            return Ok(true);
         };
-        let input = serde_json::json!({ "op": op, "label": label, "ca_id": ca_id });
+        let input = serde_json::to_value(input)
+            .map_err(|error| format!("fs_snapshot policy input error: {error}"))?;
         if chain.has_stack() {
             return chain
                 .run_stack_gate(input, |_| Ok(()))
                 .await
-                .map(|_| ())
-                .map_err(|e| format!("fs_snapshot: {e}"));
+                .map(|_| true)
+                .map_err(|error| format!("fs_snapshot: {error}"));
         }
         match chain
             .run_pre(input)
             .await
-            .map_err(|e| format!("fs_snapshot hook chain error: {e}"))?
+            .map_err(|error| format!("fs_snapshot hook chain error: {error}"))?
         {
-            hooks::PreOutcome::Allow(_) => Ok(()),
-            hooks::PreOutcome::Deny(deny) => Err(format!(
-                "fs_snapshot {op} {deny} (label={label:?}, ca_id={ca_id:?})"
-            )),
+            hooks::PreOutcome::Allow(_) => Ok(true),
+            hooks::PreOutcome::Deny(_) => Ok(false),
+        }
+    }
+
+    async fn check_fs_snapshot_policy(
+        &self,
+        input: &FsSnapshotPolicyInput<'_>,
+    ) -> Result<(), String> {
+        if self.fs_snapshot_policy_allows(input).await? {
+            Ok(())
+        } else {
+            Err(format!("fs_snapshot {} denied by policy", input.op))
         }
     }
 
@@ -2674,14 +2784,13 @@ impl Engine {
     async fn build_fs_mount(
         &self,
         fs: &Option<String>,
+        context: FsSnapshotPolicyContext<'_>,
     ) -> Result<Option<fs::FsMountHandle>, String> {
         let Some(handle) = fs.as_ref().filter(|s| !s.is_empty()) else {
             return Ok(self.fs_store.as_ref().map(|store| {
                 fs::FsMountHandle::new(fs_mount::SessionMount::empty((**store).clone()))
             }));
         };
-        self.check_fs_snapshot_policy("pull", Some(handle), None)
-            .await?;
         let store = self
             .fs_store
             .as_ref()
@@ -2690,6 +2799,13 @@ impl Engine {
         // A 64-char hex string is treated as a detached CA id; anything else is
         // a label resolved to its current head.
         let mount = if let Some(id) = parse_ca_hex(handle) {
+            self.check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
+                "pull",
+                None,
+                Some(handle),
+                context,
+            ))
+            .await?;
             let hash = blake3::Hash::from_bytes(id);
             fs_mount::SessionMount::pull((**store).clone(), hash)
                 .await
@@ -2701,6 +2817,14 @@ impl Engine {
                 .ok_or_else(|| "fs labels are not configured on this server".to_string())?;
             match labels.resolve(handle).await? {
                 Some(id) => {
+                    let ca_id = ca_to_hex(&id);
+                    self.check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
+                        "pull",
+                        Some(handle),
+                        Some(&ca_id),
+                        context,
+                    ))
+                    .await?;
                     let hash = blake3::Hash::from_bytes(id);
                     fs_mount::SessionMount::pull((**store).clone(), hash)
                         .await
@@ -2708,7 +2832,16 @@ impl Engine {
                 }
                 // Unknown label → start from an empty overlay so the first push
                 // can create it.
-                None => fs_mount::SessionMount::empty((**store).clone()),
+                None => {
+                    self.check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
+                        "pull",
+                        Some(handle),
+                        None,
+                        context,
+                    ))
+                    .await?;
+                    fs_mount::SessionMount::empty((**store).clone())
+                }
             }
         };
 
@@ -2996,30 +3129,92 @@ impl Engine {
                 return;
             }
 
+            let fs_policy_context =
+                FsSnapshotPolicyContext::new(session.as_deref(), mcp_headers.as_ref());
+
             // Labels are mutable host metadata and worker metadata is
             // intentionally private. Carry an existing label's immutable CA id
             // so the child can seed its private label store while retaining the
             // original label in policy inputs. An unknown label keeps its
             // existing empty-overlay semantics.
             let (worker_fs, worker_fs_label) = match fs.as_deref() {
-                Some(handle) if parse_ca_hex(handle).is_none() => {
+                Some(handle) if parse_ca_hex(handle).is_some() => {
+                    if let Err(error) = self
+                        .check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
+                            "pull",
+                            None,
+                            Some(handle),
+                            fs_policy_context,
+                        ))
+                        .await
+                    {
+                        registry.fail(&id, error);
+                        drop(permit);
+                        return;
+                    }
+                    (fs.clone(), None)
+                }
+                Some(handle) => {
                     match &self.label_store {
                         Some(labels) => match labels.resolve(handle).await {
-                            Ok(Some(id)) => (
-                                fs.clone(),
-                                Some((handle.to_string(), ca_to_hex(&id))),
-                            ),
-                            Ok(None) => (fs.clone(), None),
+                            Ok(Some(resolved)) => {
+                                let ca_id = ca_to_hex(&resolved);
+                                if let Err(error) = self
+                                    .check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
+                                        "pull",
+                                        Some(handle),
+                                        Some(&ca_id),
+                                        fs_policy_context,
+                                    ))
+                                    .await
+                                {
+                                    registry.fail(&id, error);
+                                    drop(permit);
+                                    return;
+                                }
+                                (fs.clone(), Some((handle.to_string(), ca_id)))
+                            }
+                            Ok(None) => {
+                                if let Err(error) = self
+                                    .check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
+                                        "pull",
+                                        Some(handle),
+                                        None,
+                                        fs_policy_context,
+                                    ))
+                                    .await
+                                {
+                                    registry.fail(&id, error);
+                                    drop(permit);
+                                    return;
+                                }
+                                (fs.clone(), None)
+                            }
                             Err(error) => {
                                 registry.fail(&id, error);
                                 drop(permit);
                                 return;
                             }
                         },
-                        None => (fs.clone(), None),
+                        None => {
+                            if let Err(error) = self
+                                .check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
+                                    "pull",
+                                    Some(handle),
+                                    None,
+                                    fs_policy_context,
+                                ))
+                                .await
+                            {
+                                registry.fail(&id, error);
+                                drop(permit);
+                                return;
+                            }
+                            (fs.clone(), None)
+                        }
                     }
                 }
-                _ => (fs.clone(), None),
+                None => (None, None),
             };
             let artifact_store = self.artifact_store();
             // Preserve stateful execution ordering even though workers have
@@ -3104,7 +3299,13 @@ impl Engine {
         }
 
         // Resolve and attach the fs overlay mount (independent of the heap).
-        let fs_mount = match self.build_fs_mount(&fs).await {
+        let fs_mount = match self
+            .build_fs_mount(
+                &fs,
+                FsSnapshotPolicyContext::new(session.as_deref(), mcp_headers.as_ref()),
+            )
+            .await
+        {
             Ok(m) => m,
             Err(e) => {
                 registry.fail(&id, e);
@@ -3588,7 +3789,13 @@ mod execution_activity_tests {
 
         assert!(engine.fs_config.is_some());
         for handle in [None, Some(String::new())] {
-            assert!(engine.build_fs_mount(&handle).await.unwrap().is_some());
+            assert!(
+                engine
+                    .build_fs_mount(&handle, FsSnapshotPolicyContext::default())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
         }
         engine.shutdown().await;
     }

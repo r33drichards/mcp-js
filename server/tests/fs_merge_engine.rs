@@ -1,6 +1,7 @@
 //! Engine-level fs_merge: 3-way merge through the store, returning either a new
 //! snapshot CA id or a structured conflict list.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use server::engine::execution::ExecutionRegistry;
@@ -9,8 +10,12 @@ use server::engine::fs_labels::LabelStore;
 use server::engine::fs_merge::Prefer;
 use server::engine::fs_mount::SessionMount;
 use server::engine::fs_store::FsStore;
-use server::engine::opa::{EvalMode, PolicyChain};
-use server::engine::{ca_to_hex, parse_ca_hex, Engine, FsMergeResult};
+use server::engine::opa::{
+    EvalMode, OperationPolicies, PolicyChain, PolicySource, build_policy_chain,
+};
+use server::engine::{
+    Engine, FsMergeResult, McpRequestHeaders, ToolCallRequest, ca_to_hex, parse_ca_hex,
+};
 
 fn tmp(tag: &str) -> String {
     std::env::temp_dir()
@@ -35,10 +40,72 @@ struct H {
 fn harness() -> H {
     let store = Arc::new(FsStore::in_memory());
     let engine = Engine::new_stateless(32 * 1024 * 1024, 30, 2)
-        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All))))
+        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
         .with_execution_registry(Arc::new(ExecutionRegistry::new(&tmp("reg")).unwrap()))
         .with_fs_snapshots(store.clone(), Arc::new(LabelStore::in_memory()));
     H { engine: Engine::from_engine(engine), store }
+}
+
+fn harness_with_policy(rego: &str) -> H {
+    let policy_dir = std::env::temp_dir().join(format!(
+        "mcp-fsmrg-policy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    let policy_path = policy_dir.join("snapshot.rego");
+    std::fs::write(&policy_path, rego).unwrap();
+    let policies = OperationPolicies {
+        mode: EvalMode::All,
+        policies: vec![PolicySource {
+            url: format!("file://{}", policy_path.display()),
+            policy_path: None,
+            rule: None,
+        }],
+        ..Default::default()
+    };
+    let chain =
+        build_policy_chain(&policies, "mcp/fs_snapshot", "data.mcp.fs_snapshot.allow").unwrap();
+    let store = Arc::new(FsStore::in_memory());
+    let engine = Engine::new_stateless(32 * 1024 * 1024, 30, 2)
+        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
+        .with_execution_registry(Arc::new(ExecutionRegistry::new(&tmp("reg-policy")).unwrap()))
+        .with_fs_snapshots(store.clone(), Arc::new(LabelStore::in_memory()))
+        .with_fs_snapshot_policy(Arc::new(chain));
+    H {
+        engine: Engine::from_engine(engine),
+        store,
+    }
+}
+
+async fn invoke_merge(
+    engine: &Engine,
+    ours: &str,
+    theirs: &str,
+    base: &str,
+) -> serde_json::Value {
+    let response = engine
+        .invoke_tool(ToolCallRequest {
+            name: "fs_merge".to_string(),
+            arguments_json: serde_json::json!({
+                "ours": ours,
+                "theirs": theirs,
+                "base": base,
+                "prefer": "theirs",
+            })
+            .to_string(),
+            session_id: Some("tenant-a".to_string()),
+            mcp_headers: Some(McpRequestHeaders {
+                values: HashMap::from([("tenant".to_string(), "tenant-a".to_string())]),
+            }),
+            host_tools: None,
+        })
+        .await
+        .unwrap();
+    serde_json::from_str(&response).unwrap()
 }
 
 /// Build a snapshot from `(path, bytes)` and return its CA id (hex).
@@ -78,6 +145,44 @@ async fn three_way_merge_combines_non_overlapping_changes() {
     };
     assert_eq!(read_file(&h.store, &merged, "a").await, b"a1");
     assert_eq!(read_file(&h.store, &merged, "b").await, b"b1");
+}
+
+#[tokio::test]
+async fn merge_policy_authorizes_complete_operand_set_before_content_access() {
+    let rego = r#"
+package mcp.fs_snapshot
+default allow = false
+allow if {
+    input.op == "pull"
+    input.session_id == "tenant-a"
+    input.mcp_headers.tenant == "tenant-a"
+    input.ca_id == input.merge.ours
+}
+allow if {
+    input.op == "merge"
+    input.session_id == "tenant-a"
+    input.mcp_headers.tenant == "tenant-a"
+    input.merge.ours == input.merge.theirs
+    input.merge.base == input.merge.ours
+    input.merge.prefer == "theirs"
+}
+"#;
+    let h = harness_with_policy(rego);
+    let permitted = snap(&h.store, &[("notes.txt", b"permitted")]).await;
+    let denied = snap(&h.store, &[("notes.txt", b"secret")]).await;
+
+    let rejected = invoke_merge(&h.engine, &permitted, &denied, &permitted).await;
+    assert!(
+        rejected["error"]
+            .as_str()
+            .unwrap()
+            .contains("denied by policy")
+    );
+    assert!(rejected.get("conflicts").is_none());
+
+    let allowed = invoke_merge(&h.engine, &permitted, &permitted, &permitted).await;
+    assert_eq!(allowed["status"], "merged");
+    assert_eq!(allowed["ca_id"], permitted);
 }
 
 #[tokio::test]
