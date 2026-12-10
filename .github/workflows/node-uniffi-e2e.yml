@@ -89,40 +89,26 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: ./.github/actions/use-nix-cache
-      - name: Restore native library build cache
+      - name: Restore glibc SDK build cache
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/git
             ~/.cargo/registry
-            target/python-uniffi
-          key: python-uniffi-v8-146-81a3711c-shared-v4-${{ runner.os }}-${{ hashFiles('flake.lock', 'mcp-v8-uniffi-python/cargo-config.toml') }}
-          restore-keys: |
-            python-uniffi-v8-146-shared-v3-${{ runner.os }}-
+            target/node-sdk-gnu
+          key: node-sdk-gnu-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'flake.nix', 'flake.lock', 'shell.nix') }}
       - name: Restore Node generator build cache
         uses: actions/cache@v4
         with:
           path: target/node-bindgen
           key: node-uniffi-bindgen-v1-${{ runner.os }}-${{ hashFiles('node/patches/**', 'node/scripts/build-bindgen.sh', 'flake.lock') }}
-      - name: Build the real native engine shared library
+      - name: Build the native engine against the pinned glibc V8 archive
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/node-sdk-gnu
         run: |
-          nix develop --command bash -c '
-            unset RUSTY_V8_ARCHIVE
-            export V8_FROM_SOURCE=1
-            export GN_ARGS="v8_monolithic=true v8_monolithic_for_shared_library=true"
-            export CARGO_TARGET_DIR="$PWD/target/python-uniffi"
-            cargo build -p mcp-v8-uniffi-python --release \
-              --config mcp-v8-uniffi-python/cargo-config.toml
+          nix develop --command bash -euc '
+            test -s "$RUSTY_V8_ARCHIVE"
+            cargo build --locked --release -p mcp-v8-uniffi-python
           '
-      - name: Save source-V8 build cache before later package checks
-        if: success()
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/git
-            ~/.cargo/registry
-            target/python-uniffi
-          key: python-uniffi-v8-146-81a3711c-shared-v4-${{ runner.os }}-${{ hashFiles('flake.lock', 'mcp-v8-uniffi-python/cargo-config.toml') }}
       - name: Build pinned UniFFI TypeScript generator
         run: nix develop --command bash node/scripts/build-bindgen.sh
       - name: Install locked Node runtime and test dependencies
@@ -132,7 +118,7 @@ jobs:
       - name: Generate bindings from the real shared library
         run: |
           nix develop --command bash node/scripts/generate.sh \
-            target/python-uniffi/release/libmcp_v8_uniffi.so
+            target/node-sdk-gnu/release/libmcp_v8_uniffi.so
       - name: Build the native npm tarball as a Nix derivation
         run: |
           stage="$(mktemp -d)"
