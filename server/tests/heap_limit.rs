@@ -306,31 +306,69 @@ async fn wait_for_terminal(
     .expect("execution should reach a terminal state")
 }
 
-/// Production Engine submissions cross the disposable-process boundary. A
-/// structural V8 OOM may abort that child, but the host registry remains alive
-/// and a subsequent ordinary execution still completes.
-#[tokio::test]
-async fn fatal_oom_worker_exit_does_not_abort_server_engine() {
-    let data = tempfile::tempdir().unwrap();
+fn worker_engine(data: &std::path::Path) -> server::engine::Engine {
     let registry = Arc::new(
         server::engine::execution::ExecutionRegistry::new(
-            data.path().join("registry").to_str().unwrap(),
+            data.join("registry").to_str().unwrap(),
         )
         .unwrap(),
     );
-    let engine = server::engine::Engine::new_stateless(16 * 1024 * 1024, 30, 1)
+    server::engine::Engine::new_stateless(16 * 1024 * 1024, 30, 1)
         .with_execution_registry(registry)
         .with_execution_worker(server::engine::execution_worker::ExecutionWorkerConfig::new(
             env!("CARGO_BIN_EXE_server"),
             Vec::new(),
-            data.path().join("workers"),
-        ));
+            data.join("workers"),
+        ))
+}
 
-    let fatal = engine
-        .run_js("new Array(1e9).fill(0)")
-        .execute()
-        .await
-        .unwrap();
+async fn start_worker_and_wait_for_output(engine: &server::engine::Engine) -> String {
+    // The console publishes full pages during execution and flushes the tail on exit.
+    let page_size = server::engine::console::BLOB_PAGE_SIZE;
+    let id = engine.run_js(format!(
+        "console.log('worker ready'.padEnd({page_size}, ' ')); await new Promise(() => setInterval(() => {{}}, 1000));"
+    )).execute().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let info = engine.get_execution(id.clone()).unwrap();
+            assert_eq!(info.status, "running", "{info:?}");
+            let output = engine.get_execution_output(id.clone(), None, None, Some(0), Some(1024)).unwrap();
+            if output.data.contains("worker ready") { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the running worker must publish its output");
+    id
+}
+
+#[tokio::test]
+async fn worker_console_is_visible_before_the_execution_finishes() {
+    let data = tempfile::tempdir().unwrap();
+    let engine = worker_engine(data.path());
+    let id = start_worker_and_wait_for_output(&engine).await;
+    assert_eq!(engine.get_execution(id.clone()).unwrap().status, "running");
+    engine.cancel_execution(id).unwrap();
+}
+
+/// Exercise an abrupt child exit independently of how V8 handles a particular
+/// allocation. A later execution still uses a fresh real worker.
+#[tokio::test]
+async fn worker_exit_does_not_abort_server_engine() {
+    let data = tempfile::tempdir().unwrap();
+    let stop = data.path().join("stop-first-worker");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/stop_execution_worker.py");
+    let worker = server::engine::execution_worker::ExecutionWorkerConfig::new(
+        if cfg!(windows) { "python" } else { "python3" },
+        vec![
+            fixture.to_str().unwrap().to_owned(),
+            stop.to_str().unwrap().to_owned(),
+            env!("CARGO_BIN_EXE_server").to_owned(),
+        ],
+        data.path().join("workers"),
+    );
+    let engine = worker_engine(data.path()).with_execution_worker(worker);
+    let fatal = start_worker_and_wait_for_output(&engine).await;
+    std::fs::write(stop, b"stop").unwrap();
     let fatal = wait_for_terminal(&engine, fatal).await;
     assert_eq!(fatal.status, "failed");
     assert!(

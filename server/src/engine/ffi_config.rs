@@ -117,7 +117,9 @@ pub struct EngineConfig {
     pub wasm_modules: Option<Vec<WasmModuleFile>>,
     /// Artifact storage override. Unset inherits the runtime blob backend.
     pub artifact_store: Option<ArtifactStoreBackend>,
-    /// Optional logical retention budget for keyed artifacts, independent of
-    /// the selected backend. A zero-byte payload is charged one byte.
+    /// Logical retention budget for keyed artifacts, independent of the
+    /// selected backend. Defaults to 256 MiB; a zero-byte payload costs one byte.
     pub artifact_max_total_bytes: Option<u64>,
+    /// Inline JavaScript or TypeScript to run in the isolate before each execution.
+    pub pre_run_script: Option<String>,
 }

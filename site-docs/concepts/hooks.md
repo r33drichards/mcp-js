@@ -68,7 +68,7 @@ Rego, JavaScript, and remote hooks can return these results:
 
 Abstention is what makes partial hooks compose: a hook only speaks when its condition matches, and silence costs nothing. Denials surface in the guest as thrown errors carrying the reason — `denied by pre hook (credentials in query string)` — and the first denial short-circuits the rest of the chain.
 
-Pre hooks receive the same input document the operation's policies see (for fetch: `{url, method, headers, url_parsed}`; for filesystem: `{operation, path, destination, …}`). Post hooks receive `{"input": <effective input>, "output": <operation output>}` — Rego reads `input.input`/`input.output`; JS gets them as two arguments.
+Pre hooks receive the operation's input document. For fetch it contains `{url, method, headers, url_parsed}`. For filesystem operations it contains `{operation, path, destination, …}`. Post hooks receive the input and the operation output. Rego reads `input.input` and `input.output`. JS gets two arguments. For fetch, the post hook's input includes pre-hook rewrites and caller-supplied headers as they stood before native credential injection.
 
 The same rewrite in Rego and JavaScript:
 
@@ -173,7 +173,7 @@ Operations with derived input fields keep them consistent through mutation: fetc
 
 The `operation` discriminator is likewise pinned: the executor performs the operation it was invoked for regardless of the JSON field, so a hook that rewrites `operation` (say `writeFile` → `readFile`) could only make the policy evaluate something other than what will run. Such a mutation fails the operation closed.
 
-Credential injection is itself a hook: fetch's `--fetch-header` rules (static and OAuth) run as a native pre hook inserted after every configured pre hook and before the policy. The position does the security work — injection keys off the *effective* request, so a hook rewrite can never carry a credential to a destination its rule doesn't match; the policy validates the headers that will actually be sent; and user hooks never see operator credentials at all (a capability-bearing hook cannot exfiltrate a token it never receives). It is the first built-in boundary behavior realized as a chain member rather than a special case.
+Fetch's native `--fetch-header` hook injects static or OAuth credentials after configured pre hooks finish rewriting the request. It matches the final origin. The policy evaluates the headers that the executor will receive. A configured post hook sees the caller's original value for an overwritten header, and an operator-only header is absent from its input.
 
 ## Policies are hooks
 
@@ -210,7 +210,7 @@ Because every sandbox effect crosses through exactly one operation seam, the hoo
 }
 ```
 
-A stack replaces `pre`/`post` (mutually exclusive) with one explicit, ordered list. Built-ins are addressable: `"@inject"` places header injection, `"@policy"` places the `policies` chain (auto-appended before `@execute` when policies are configured but not placed), and `"@execute"` is the real executor — required, and last, because the executor is the innermost layer and nothing can run "after" it.
+A stack replaces `pre`/`post` (mutually exclusive) with one explicit, ordered list. Built-ins are addressable: `"@inject"` places header injection, `"@policy"` places the `policies` chain (auto-appended before `@execute` when policies are configured but not placed), and `"@execute"` is the real executor — required, and last, because the executor is the innermost layer and nothing can run "after" it. Injection and policy are non-orderable final gates: all configured layers must precede them, `"@inject"` must precede `"@policy"` when both are present, and unsafe arrangements fail at startup.
 
 ### The layer contract
 
@@ -233,8 +233,8 @@ A rejected `next` (an inner deny, a failed request) is an ordinary exception the
 
 ### Guarantees
 
-- **Every descent is re-checked.** `normalize` re-derives computed fields (`url_parsed`) and the `operation` discriminator is pinned on every `next` — a retry cannot slip a different operation past the layers below, and `@policy` gates *each* input that reaches it, including retries.
-- **Credentials stay inside.** With `"@inject"` placed after user layers, a layer never sees operator credentials, and injection keys off exactly the input the layer passed down.
+- **Every descent is re-checked.** `normalize` re-derives computed fields (`url_parsed`) and the `operation` discriminator is pinned on every `next` — a retry cannot slip a different operation past the final policy, which gates each input immediately before execution.
+- **Credential recipients.** Configured middleware runs before `"@inject"`. The final policy and executor receive the injected headers. A virtual fetch executor occupies that same position, so use one you trust with the configured credentials.
 - **Timeout is per layer call**, terminating runaway script and abandoning hung descents (fail closed).
 - **One worker per file.** Calls through one JS file are serialized on its warm isolate; the same file may appear only once per stack (a nested self-call would deadlock — enforced at startup).
 

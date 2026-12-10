@@ -10,7 +10,10 @@ for (const method of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'exe
   childProcess[method] = () => { throw new Error('Unexpected subprocess'); };
 }
 syncBuiltinESMExports();
-const { Engine, EngineConfigBuilder, ExecutionLimitsBuilder, ToolCallRequestBuilder, createToolRuntime } = await import('@wholelottahoopla/mcp-js-node');
+const {
+  Engine, EngineConfigBuilder, ExecutionLimitsBuilder, RuntimeError,
+  ToolCallRequestBuilder, ToolRuntimeBuilder, createToolRuntime,
+} = await import('@wholelottahoopla/mcp-js-node');
 const engine = Engine.createStateless(64n, 5n);
 try {
   const result = JSON.parse(engine.callTool('run_js', JSON.stringify({ code: 'console.log(await Promise.resolve(6 * 7))' }), undefined, undefined));
@@ -33,25 +36,25 @@ try {
     description: 'Echo a message',
     inputSchema: { type: 'object', properties: { message: { type: 'string' } } },
   };
-  const bind = prefix => createToolRuntime(engine, {
-    server: 'host',
-    tools: {
-      echo: {
-        ...definition,
-        async run(args) {
-          await Promise.resolve();
-          return prefix + args.message;
-        },
-      },
+  const builder = new ToolRuntimeBuilder(engine);
+  assert.throws(
+    () => builder.build(),
+    error => RuntimeError.InvalidConfig.instanceOf(error) && /server must be nonempty/.test(error.inner.message),
+  );
+  const base = builder.server('host');
+  const echo = prefix => ({
+    ...definition,
+    async run(args) {
+      await Promise.resolve();
+      return prefix + args.message;
     },
   });
-  assert.deepEqual(createToolRuntime(engine, {
-    server: 'host',
-    stubs: false,
-    tools: { echo: { ...definition, run: args => args } },
-  }).listTools(), []);
-  const first = bind('first: ');
-  const second = bind('second: ');
+  const firstBuilder = base.registerTool('echo', echo('first: '));
+  assert.deepEqual(base.build().listTools(), []);
+  assert.deepEqual(firstBuilder.stubs(false).build().listTools(), []);
+  assert.throws(() => firstBuilder.registerTool('echo', echo('duplicate: ')), /nonempty and unique/);
+  const first = firstBuilder.build();
+  const second = base.registerTool('echo', echo('second: ')).build();
   assert.deepEqual(first.listTools()[0].inputSchema, definition.inputSchema);
   assert.equal(first.listTools()[0].name, 'runjs__host__echo');
   assert.match(first.listTools()[0].description, /invoke via run_js/);
@@ -73,14 +76,10 @@ try {
 
   // The packaged SDK exposes the native override without changing other runtimes.
   const payloadTools = { echo: { ...definition, run: ({ message }) => message ?? 'x'.repeat(270_000) } };
-  const defaultPayload = createToolRuntime(engine, { server: 'host', tools: payloadTools });
-  const largePayload = createToolRuntime(engine, {
-    server: 'host',
-    tools: payloadTools,
-    maxPayloadBytes: 300_000,
-  });
+  const defaultPayload = base.tools(payloadTools).build();
+  const largePayload = base.tools(payloadTools).maxPayloadBytes(300_000).build();
   assert.throws(
-    () => createToolRuntime(engine, { server: 'host', tools: payloadTools, maxPayloadBytes: 0 }),
+    () => base.tools(payloadTools).maxPayloadBytes(0).build(),
     /maxPayloadBytes must be an integer/,
   );
   const largeArguments = `
@@ -102,12 +101,10 @@ try {
     assert.equal(allowed.status, 'completed', JSON.stringify(allowed));
     assert.equal(allowed.output.trim(), '270000');
   }
-  const hanging = createToolRuntime(engine, {
-    server: 'host',
-    tools: { echo: { ...definition, run: () => new Promise(() => {}) } },
-  });
+  const hanging = base.registerTool('echo', { ...definition, run: () => new Promise(() => {}) }).build();
   const timedOut = await hanging.runJs(code);
   assert.equal(timedOut.status, 'timed_out');
+  // Keep exercising the deprecated factory through the installed package.
   const rejecting = createToolRuntime(engine, {
     server: 'host',
     tools: { echo: { ...definition, run: () => Promise.reject(Object.create(null)) } },
@@ -133,28 +130,23 @@ try {
       return engine.invokeTool(request);
     },
   };
-  const starting = createToolRuntime(deferredEngine, {
-    server: 'host',
-    tools: { echo: { ...definition, run: () => assert.fail('aborted tool must not run') } },
-  });
+  const starting = new ToolRuntimeBuilder(deferredEngine)
+    .server('host')
+    .registerTool('echo', { ...definition, run: () => assert.fail('aborted tool must not run') })
+    .build();
   const reason = new Error('cancelled before native startup');
   const pending = starting.runJs(code, startupAbort.signal);
   startupAbort.abort(reason);
   await assert.rejects(pending, error => error === reason);
 
   const controller = new AbortController();
-  const cancelled = createToolRuntime(engine, {
-    server: 'host',
-    tools: {
-      echo: {
-        ...definition,
-        run() {
-          controller.abort();
-          return null;
-        },
-      },
+  const cancelled = base.registerTool('echo', {
+    ...definition,
+    run() {
+      controller.abort();
+      return null;
     },
-  });
+  }).build();
   await assert.rejects(cancelled.runJs(code, controller.signal), { name: 'AbortError' });
 
 } finally {
@@ -195,21 +187,19 @@ allow if {
   const hookedEngine = Engine.create(config);
   try {
     let calls = 0;
-    const runtime = createToolRuntime(hookedEngine, {
-      server: 'host',
-      stubPrefix: 'discover__',
-      tools: {
-        echo: {
-          description: 'Echo a message',
-          inputSchema: { type: 'object' },
-          run(args) {
-            calls++;
-            assert.equal(args.rewritten, true);
-            return args.message;
-          },
+    const runtime = new ToolRuntimeBuilder(hookedEngine)
+      .server('host')
+      .stubPrefix('discover__')
+      .registerTool('echo', {
+        description: 'Echo a message',
+        inputSchema: { type: 'object' },
+        run(args) {
+          calls++;
+          assert.equal(args.rewritten, true);
+          return args.message;
         },
-      },
-    });
+      })
+      .build();
     assert.equal(runtime.listTools()[0].name, 'discover__host__echo');
     const success = await runtime.runJs('console.log((await mcp.callTool("host", "echo", { message: "allowed" })).content[0].text)');
     assert.equal(success.status, 'completed', JSON.stringify(success));

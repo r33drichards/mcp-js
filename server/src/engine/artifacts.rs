@@ -30,6 +30,13 @@ use serde::Serialize;
 /// images (Claude caps images at ~5 MB) while still bounding stored payloads.
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default aggregate logical retention budget for the ordinary engine store.
+/// Operators embedding the engine may select a different positive budget.
+pub const DEFAULT_ARTIFACT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum keyed artifacts retained by the ordinary and embedded stores.
+pub const DEFAULT_ARTIFACT_MAX_ENTRIES: usize = 4_096;
+
 /// Maximum artifact key length in bytes.
 pub const MAX_KEY_BYTES: usize = 256;
 
@@ -176,8 +183,10 @@ struct LruEntry {
 
 struct ArtifactLru {
     limit: u64,
+    max_entries: usize,
     used: u64,
     rank: u64,
+    worker_seed_rank: Option<u64>,
     entries: HashMap<String, LruEntry>,
     oldest: BTreeMap<u64, String>,
     refs: HashMap<String, usize>,
@@ -186,6 +195,7 @@ struct ArtifactLru {
     memory: Option<Arc<super::heap_storage::MemoryHeapStorage>>,
     events: VecDeque<ArtifactEviction>,
     dropped_events: u64,
+    gc_pending: bool,
 }
 
 impl ArtifactLru {
@@ -230,8 +240,9 @@ impl ArtifactLru {
         &mut self,
         tree: &mcp_metadata_store::RuntimeTree,
         mut on_eviction: impl FnMut(&ArtifactEviction),
-    ) -> Result<(), String> {
-        while self.used > self.limit {
+    ) -> Result<usize, String> {
+        let mut evicted = 0usize;
+        while self.used > self.limit || self.entries.len() > self.max_entries {
             let (_, key) = self
                 .oldest
                 .first_key_value()
@@ -251,8 +262,9 @@ impl ArtifactLru {
                 self.dropped_events = self.dropped_events.saturating_add(1);
             }
             self.events.push_back(event);
+            evicted += 1;
         }
-        Ok(())
+        Ok(evicted)
     }
 }
 
@@ -274,8 +286,10 @@ impl ArtifactStore {
         Self { tree, lru: None }
     }
 
-    /// Wrap an artifact index with opt-in logical LRU retention. All users of
-    /// the index must share this handle; it is not a distributed budget.
+    /// Wrap an artifact index with logical LRU retention. The byte budget is
+    /// caller-selected and the entry-count budget is always enforced. All
+    /// users of the index in this process must share this handle; independently
+    /// constructed handles do not form a distributed budget.
     pub(crate) fn with_lru(
         mut self,
         max_bytes: u64,
@@ -297,14 +311,17 @@ impl ArtifactStore {
         items.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
         let mut state = ArtifactLru {
             limit: max_bytes,
+            max_entries: DEFAULT_ARTIFACT_MAX_ENTRIES,
             used: 0,
             rank: 0,
+            worker_seed_rank: None,
             entries: HashMap::new(),
             oldest: BTreeMap::new(),
             refs: HashMap::new(),
             memory,
             events: VecDeque::new(),
             dropped_events: 0,
+            gc_pending: false,
         };
         let latest = items.last().and_then(|item| item.0).unwrap_or(0);
         for (_, _, key, size, object) in items {
@@ -312,9 +329,23 @@ impl ArtifactStore {
             state.record(&key, size, rank, object.map(|r| r.key()));
         }
         state.rank = state.rank.max(latest);
-        state.trim(&self.tree, ArtifactEviction::log)?;
+        let evicted = state.trim(&self.tree, ArtifactEviction::log)?;
+        if evicted > 0 && self.tree.has_objects() {
+            state.gc_pending = !self.collect_unreferenced_payloads();
+        }
         self.lru = Some(Arc::new(Mutex::new(state)));
         Ok(self)
+    }
+
+    fn collect_unreferenced_payloads(&self) -> bool {
+        if let Err(error) = self
+            .tree
+            .collect_runtime_objects(std::time::Duration::ZERO)
+        {
+            tracing::warn!(%error, "artifact payload collection deferred");
+            return false;
+        }
+        true
     }
 
     pub(crate) fn take_evictions(&self) -> Result<ArtifactEvictions, String> {
@@ -326,6 +357,19 @@ impl ArtifactStore {
             events: state.events.drain(..).collect(),
             dropped_events: std::mem::take(&mut state.dropped_events),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retention_limit_for_test(&self) -> Result<Option<u64>, String> {
+        self.lru
+            .as_ref()
+            .map(|state| {
+                state
+                    .lock()
+                    .map(|state| state.limit)
+                    .map_err(|_| "artifact LRU lock poisoned".to_string())
+            })
+            .transpose()
     }
 
     /// Validate and store an artifact, overwriting any previous value under
@@ -368,7 +412,7 @@ impl ArtifactStore {
         } else {
             None
         };
-        let _lease = self.tree.read_lease()?;
+        let lease = self.tree.read_lease()?;
         let payload = if self.tree.has_objects() {
             Some(
                 self.tree
@@ -389,9 +433,22 @@ impl ArtifactStore {
         self.tree
             .insert_object_metadata(key.as_bytes(), value, payload)
             .map_err(|error| format!("artifact: failed to store '{key}': {error}"))?;
+        drop(lease);
+        let mut collect = false;
         if let (Some(lru), Some(rank)) = (lru.as_mut(), access_rank) {
+            let replaced = lru.entries.get(key).is_some_and(|old| old.object != object);
             lru.record(key, size, rank, object);
+            // A partial trim can retire some metadata before a later removal fails.
+            let over_budget = lru.used > lru.limit || lru.entries.len() > lru.max_entries;
+            lru.gc_pending |= replaced || over_budget;
             lru.trim(&self.tree, on_eviction)?;
+            collect = std::mem::take(&mut lru.gc_pending);
+        }
+        drop(lru);
+        if collect && self.tree.has_objects() && !self.collect_unreferenced_payloads() {
+            if let Some(lru) = &self.lru {
+                lru.lock().map_err(|_| "artifact LRU lock poisoned")?.gc_pending = true;
+            }
         }
 
         Ok(ArtifactMeta {
@@ -405,6 +462,15 @@ impl ArtifactStore {
 
     /// Fetch an artifact by key. `Ok(None)` when the key doesn't exist.
     pub fn get(&self, key: &str) -> Result<Option<Artifact>, String> {
+        self.read_with_recency(key, |_| true)
+    }
+
+    /// Private worker copies must preserve the parent's eviction order.
+    pub(super) fn read_with_recency(
+        &self,
+        key: &str,
+        promote: impl FnOnce(&ArtifactMeta) -> bool,
+    ) -> Result<Option<Artifact>, String> {
         let mut lru = self
             .lru
             .as_ref()
@@ -428,7 +494,7 @@ impl ArtifactStore {
             Some(reference) => self.tree.get_object(reference.clone())?,
             None => value[payload_start..].to_vec(),
         };
-        if let Some(lru) = lru.as_mut() {
+        if let Some(lru) = lru.as_mut().filter(|_| promote(&meta)) {
             let rank = lru.reserve_rank()?;
             header.access_rank = Some(rank);
             header.payload = None;
@@ -439,6 +505,35 @@ impl ArtifactStore {
             lru.record(key, meta.size_bytes, rank, object);
         }
         Ok(Some(Artifact { meta, bytes }))
+    }
+
+    pub(super) fn worker_seed_keys(&self) -> Result<Vec<String>, String> {
+        if let Some(lru) = &self.lru {
+            let state = lru.lock().map_err(|_| "artifact LRU lock poisoned")?;
+            return Ok(state.oldest.values().cloned().collect());
+        }
+        Ok(self.list()?.into_iter().map(|meta| meta.key).collect())
+    }
+
+    pub(crate) fn mark_worker_seeded(&self) -> Result<(), String> {
+        if let Some(lru) = &self.lru {
+            let mut state = lru.lock().map_err(|_| "artifact LRU lock poisoned")?;
+            state.worker_seed_rank = Some(state.rank);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn worker_accessed_keys(&self) -> Result<Vec<String>, String> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let Some(lru) = &self.lru else {
+            return Ok(Vec::new());
+        };
+        let state = lru.lock().map_err(|_| "artifact LRU lock poisoned")?;
+        let Some(rank) = state.worker_seed_rank else {
+            return Ok(Vec::new());
+        };
+        Ok(state.oldest.range((Excluded(rank), Unbounded))
+            .map(|(_, key)| key.clone()).collect())
     }
 
     /// List metadata for all stored artifacts, sorted by key.
@@ -791,6 +886,9 @@ fn op_artifact_write(
     let meta = result.map_err(JsErrorBox::generic)?;
     let mut emitted = artifact_state.emitted.lock().unwrap();
     emitted.retain(|m| m.key != meta.key);
+    if emitted.len() == DEFAULT_ARTIFACT_MAX_ENTRIES {
+        emitted.remove(0);
+    }
     emitted.push(meta);
     Ok(())
 }
@@ -946,6 +1044,26 @@ mod tests {
     }
 
     #[test]
+    fn worker_snapshot_preserves_recency_and_tracks_guest_reads() {
+        let store = temp_store().with_lru(2, None).unwrap();
+        for key in ["z", "a"] {
+            store.put(key, "text/plain", b"x", None).unwrap();
+        }
+        assert_eq!(store.worker_seed_keys().unwrap(), ["z", "a"]);
+        for key in store.worker_seed_keys().unwrap() {
+            store.read_with_recency(&key, |_| false).unwrap();
+        }
+        store.mark_worker_seeded().unwrap();
+        assert!(store.worker_accessed_keys().unwrap().is_empty());
+        assert_eq!(store.worker_seed_keys().unwrap(), ["z", "a"]);
+        store.get("z").unwrap();
+        assert_eq!(store.worker_accessed_keys().unwrap(), ["z"]);
+        store.put("b", "text/plain", b"y", None).unwrap();
+        assert!(store.get("a").unwrap().is_none());
+        assert_eq!(store.worker_seed_keys().unwrap(), ["z", "b"]);
+    }
+
+    #[test]
     fn lru_reads_refresh_recency_and_reports_a_bounded_event_stream() {
         let store = temp_store().with_lru(2, None).unwrap();
         for key in ["a", "b"] {
@@ -989,6 +1107,25 @@ mod tests {
     }
 
     #[test]
+    fn lru_caps_zero_byte_artifact_count() {
+        let store = temp_store().with_lru(u64::MAX, None).unwrap();
+        for index in 0..=DEFAULT_ARTIFACT_MAX_ENTRIES {
+            store
+                .put(&format!("artifact-{index}"), "text/plain", b"", None)
+                .unwrap();
+        }
+
+        assert_eq!(store.list().unwrap().len(), DEFAULT_ARTIFACT_MAX_ENTRIES);
+        assert!(store.get("artifact-0").unwrap().is_none());
+        assert!(
+            store
+                .get(&format!("artifact-{DEFAULT_ARTIFACT_MAX_ENTRIES}"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn lru_preserves_file_backed_recency_across_reopens_and_rejects_oversize() {
         use super::super::execution::ExecutionRegistry;
         let tmp = tempfile::tempdir().unwrap();
@@ -1028,6 +1165,27 @@ mod tests {
             store.put("d", "text/plain", b"d", None).unwrap();
             assert_eq!(store.list().unwrap().len(), 3);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lru_collects_payload_orphaned_by_overwrite() {
+        use super::super::execution::ExecutionRegistry;
+        use mcp_metadata_store::content::{ObjectKind, ObjectRef};
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = ExecutionRegistry::new(tmp.path().to_str().unwrap()).unwrap();
+        let store = ArtifactStore::new(registry.artifacts_tree().unwrap())
+            .with_lru(1024, None)
+            .unwrap();
+        let old = ObjectRef::identify(ObjectKind::Artifact, b"old").key();
+        let new = ObjectRef::identify(ObjectKind::Artifact, b"new").key();
+        store.put("result", "text/plain", b"old", None).unwrap();
+        store.put("result", "text/plain", b"new", None).unwrap();
+
+        let blobs = tmp.path().join("runtime-blobs");
+        assert!(!blobs.join(old).exists());
+        assert!(blobs.join(new).exists());
+        assert_eq!(store.get("result").unwrap().unwrap().bytes, b"new");
     }
 
     #[tokio::test]

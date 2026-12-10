@@ -74,7 +74,7 @@ mcp-v8 --http-port=8080 --policies-json='{"fetch":{"policies":[]}}'
 ## Inject a static auth header
 
 Use `--fetch-header` to attach a fixed header value to every request targeting
-a specific host. The header is injected by the server before the policy
+a specific origin. The header is injected by the server before the policy
 evaluates, so JS code never sees or supplies the credential.
 
 ```bash
@@ -82,6 +82,12 @@ mcp-v8 --http-port=8080 \
   --policies-json=/path/to/policies.json \
   --fetch-header "host=api.example.com,header=Authorization,value=Bearer my-token"
 ```
+
+Rules default to `scheme=https` and port `443`. The scheme, host, and effective
+port must all match before a credential is injected. To target another origin,
+set it explicitly, for example
+`scheme=http,host=127.0.0.1,port=8080`; this never authorizes HTTPS or another
+port on the same host.
 
 Restrict injection to specific HTTP methods with `methods=` (semicolon-separated):
 
@@ -148,6 +154,10 @@ mcp-v8 --http-port=8080 \
 The file must be a JSON array of rule objects. Each rule has:
 
 - `host` (string, required) — exact hostname or `*.suffix` wildcard.
+- `scheme` (string, optional) — `http`, `https`, `ws`, or `wss`; defaults to
+  `https`.
+- `port` (integer, optional) — effective destination port; defaults to the
+  standard port for the selected scheme.
 - `methods` (array of strings, optional) — restrict to these HTTP methods;
   omit or use `[]` to match all methods.
 - Exactly one of:

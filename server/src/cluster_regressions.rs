@@ -1,5 +1,58 @@
 use super::*;
+use ring::rand::SystemRandom;
 use std::sync::atomic::Ordering;
+
+fn fixed_identities(node_ids: &[String]) -> HashMap<String, FixedPeerIdentity> {
+    let random = SystemRandom::new();
+    let material = node_ids
+        .iter()
+        .map(|node_id| {
+            let private_key = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
+            let key_pair = Ed25519KeyPair::from_pkcs8(private_key.as_ref()).unwrap();
+            (
+                node_id.clone(),
+                private_key.as_ref().to_vec(),
+                key_pair.public_key().as_ref().to_vec(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let public_keys = material
+        .iter()
+        .map(|(node_id, _, public_key)| (node_id.clone(), public_key.clone()))
+        .collect::<HashMap<_, _>>();
+    material
+        .into_iter()
+        .map(|(node_id, signing_key_pkcs8, _)| {
+            (
+                node_id,
+                FixedPeerIdentity {
+                    signing_key_pkcs8,
+                    public_keys: public_keys.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+async fn test_election_proof(
+    nodes: &[Arc<ClusterNode>],
+    leader: usize,
+    term: u64,
+) -> Vec<VoteProof> {
+    let state = nodes[leader].state.read().await;
+    let request = RequestVoteRequest {
+        term,
+        candidate_id: nodes[leader].config.node_id.clone(),
+        last_log_index: state.last_log_index(),
+        last_log_term: state.last_log_term(),
+        signature: None,
+    };
+    drop(state);
+    nodes
+        .iter()
+        .filter_map(|node| node.sign_vote_proof(&request))
+        .collect()
+}
 
 fn node() -> Arc<ClusterNode> {
     ClusterNode::new(
@@ -32,6 +85,9 @@ fn append(
         leader_commit: commit,
         peer_addrs: None,
         learner_addrs: None,
+        election_proof: vec![],
+        commit_proof: vec![],
+        signature: None,
     }
 }
 #[tokio::test]
@@ -116,6 +172,7 @@ async fn stale_leadership_reply_cannot_supply_quorum() {
         AppendEntriesResponse {
             term: 1,
             success: true,
+            proof: None,
         },
     )
     .await;
@@ -128,6 +185,7 @@ async fn stale_leadership_reply_cannot_supply_quorum() {
         AppendEntriesResponse {
             term: 3,
             success: false,
+            proof: None,
         },
     )
     .await;
@@ -140,6 +198,7 @@ async fn stale_leadership_reply_cannot_supply_quorum() {
         AppendEntriesResponse {
             term: 3,
             success: true,
+            proof: None,
         },
     )
     .await;
@@ -234,7 +293,8 @@ async fn fixed_voters_are_durable_and_only_learners_may_churn() {
             term: 2,
             candidate_id: "unknown".into(),
             last_log_index: 0,
-            last_log_term: 0
+            last_log_term: 0,
+            signature: None,
         })
         .await
         .vote_granted
@@ -336,9 +396,10 @@ async fn extreme_terms_never_mutate_durable_state_or_wrap_elections() {
     let n = node();
     assert!(!n.handle_request_vote(RequestVoteRequest {
         term: u64::MAX, candidate_id: "node1".into(), last_log_index: 0, last_log_term: 0,
+        signature: None,
     }).await.vote_granted);
     assert!(!n.handle_append_entries(append(u64::MAX, 0, 0, vec![], 0)).await.success);
-    n.accept_append_response("peer", 0, 0, 0, AppendEntriesResponse { term: u64::MAX, success: true }).await;
+    n.accept_append_response("peer", 0, 0, 0, AppendEntriesResponse { term: u64::MAX, success: true, proof: None }).await;
     assert_eq!(n.state.read().await.current_term, 0);
     assert!(n.db.get("raft_meta").unwrap().is_none());
     n.state.write().await.current_term = u64::MAX;
@@ -353,9 +414,18 @@ async fn fixed_http_rejects_forged_peers_status_disclosure_and_large_bodies() {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     drop(socket);
-    let n = ClusterNode::new_fixed_authenticated(ClusterConfig {
+    let config = ClusterConfig {
         cluster_port: address.port(), advertise_addr: Some(address.to_string()), ..Default::default()
-    }, sled::Config::new().temporary(true).open().unwrap(), "cluster-test-only".into()).unwrap();
+    };
+    let identity = fixed_identities(std::slice::from_ref(&config.node_id))
+        .remove(&config.node_id)
+        .unwrap();
+    let n = ClusterNode::new_fixed_authenticated(
+        config,
+        sled::Config::new().temporary(true).open().unwrap(),
+        "cluster-test-only".into(),
+        identity,
+    ).unwrap();
     let serving = n.clone();
     let server = tokio::spawn(async move { start_cluster_server(serving).await.unwrap() });
     let client = reqwest::Client::new();
@@ -385,6 +455,143 @@ async fn fixed_http_rejects_forged_peers_status_disclosure_and_large_bodies() {
 }
 
 #[tokio::test]
+async fn fixed_peer_identity_and_commit_proofs_require_distinct_quorums() {
+    let node_ids = ["n0".to_string(), "n1".to_string(), "n2".to_string()];
+    let addresses = [
+        "127.0.0.1:4500".to_string(),
+        "127.0.0.1:4501".to_string(),
+        "127.0.0.1:4502".to_string(),
+    ];
+    let mut identities = fixed_identities(&node_ids);
+    let nodes = (0..3)
+        .map(|i| {
+            let peers = addresses
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, address)| address.clone())
+                .collect();
+            let peer_addrs = node_ids
+                .iter()
+                .zip(addresses.iter())
+                .filter(|(node_id, _)| node_id.as_str() != node_ids[i].as_str())
+                .map(|(node_id, address)| (node_id.clone(), address.clone()))
+                .collect();
+            ClusterNode::new_fixed_authenticated(
+                ClusterConfig {
+                    node_id: node_ids[i].clone(),
+                    peers,
+                    peer_addrs,
+                    advertise_addr: Some(addresses[i].clone()),
+                    ..Default::default()
+                },
+                sled::Config::new().temporary(true).open().unwrap(),
+                "shared-route-bearer".into(),
+                identities.remove(&node_ids[i]).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let peer_addrs = node_ids
+        .iter()
+        .cloned()
+        .zip(addresses.iter().cloned())
+        .collect::<HashMap<_, _>>();
+
+    let votes_for = |candidate_id: &str| {
+        let request = RequestVoteRequest {
+            term: 1,
+            candidate_id: candidate_id.into(),
+            last_log_index: 0,
+            last_log_term: 0,
+            signature: None,
+        };
+        nodes[0..2]
+            .iter()
+            .map(|node| node.sign_vote_proof(&request).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let mut impersonated = AppendEntriesRequest {
+        term: 1,
+        leader_id: "n1".into(),
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: vec![entry(1, 1, "forged")],
+        leader_commit: 0,
+        peer_addrs: Some(peer_addrs.clone()),
+        learner_addrs: Some(vec![]),
+        election_proof: votes_for("n1"),
+        commit_proof: vec![],
+        signature: None,
+    };
+    impersonated.signature = Some(
+        nodes[0]
+            .fixed_auth
+            .as_ref()
+            .unwrap()
+            .sign(&impersonated.signing_bytes()),
+    );
+    assert!(!nodes[2].handle_append_entries(impersonated).await.success);
+    assert!(nodes[2].state.read().await.log.is_empty());
+
+    let replicated = entry(1, 1, "quorum-committed");
+    let digest = ClusterNode::log_digest(std::slice::from_ref(&replicated), 1).unwrap();
+    let minority_proof = nodes[0]
+        .sign_replication_proof(1, "n0", 1, digest.clone())
+        .unwrap();
+    let mut append = AppendEntriesRequest {
+        term: 1,
+        leader_id: "n0".into(),
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: vec![replicated],
+        leader_commit: 1,
+        peer_addrs: Some(peer_addrs),
+        learner_addrs: Some(vec![]),
+        election_proof: votes_for("n0"),
+        commit_proof: vec![minority_proof],
+        signature: None,
+    };
+    append.signature = Some(
+        nodes[0]
+            .fixed_auth
+            .as_ref()
+            .unwrap()
+            .sign(&append.signing_bytes()),
+    );
+    assert!(!nodes[2].handle_append_entries(append.clone()).await.success);
+    assert_eq!(nodes[2].state.read().await.commit_index, 0);
+    assert_eq!(nodes[2].get("claim").await.unwrap(), None);
+
+    append.commit_proof.push(append.commit_proof[0].clone());
+    append.signature = Some(
+        nodes[0]
+            .fixed_auth
+            .as_ref()
+            .unwrap()
+            .sign(&append.signing_bytes()),
+    );
+    assert!(!nodes[2].handle_append_entries(append.clone()).await.success);
+    assert_eq!(nodes[2].state.read().await.commit_index, 0);
+
+    append.commit_proof.truncate(1);
+    append.commit_proof.push(
+        nodes[1]
+            .sign_replication_proof(1, "n0", 1, digest)
+            .unwrap(),
+    );
+    append.signature = Some(
+        nodes[0]
+            .fixed_auth
+            .as_ref()
+            .unwrap()
+            .sign(&append.signing_bytes()),
+    );
+    assert!(nodes[2].handle_append_entries(append).await.success);
+    assert_eq!(nodes[2].get("claim").await.unwrap().as_deref(), Some("quorum-committed"));
+}
+
+#[tokio::test]
 async fn unauthenticated_fixed_node_cannot_start_networking_or_elections() {
     let n = ClusterNode::new_fixed(ClusterConfig::default(), sled::Config::new().temporary(true).open().unwrap()).unwrap();
     n.start().await;
@@ -401,19 +608,24 @@ async fn lagging_follower_catches_up_in_bounded_authenticated_batches() {
     let sockets: Vec<_> = (0..2).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
     let addresses: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
     drop(sockets);
+    let mut identities = fixed_identities(&["n0".into(), "n1".into()]);
     let nodes: Vec<_> = (0..2).map(|i| {
+        let node_id = format!("n{i}");
         ClusterNode::new_fixed_authenticated(ClusterConfig {
-            node_id: format!("n{i}"), cluster_port: addresses[i].port(),
+            node_id: node_id.clone(), cluster_port: addresses[i].port(),
             advertise_addr: Some(addresses[i].to_string()),
             peers: vec![addresses[1-i].to_string()],
             peer_addrs: HashMap::from([(format!("n{}",1-i), addresses[1-i].to_string())]),
             ..Default::default()
-        }, sled::Config::new().temporary(true).open().unwrap(), "batch-test-only".into()).unwrap()
+        }, sled::Config::new().temporary(true).open().unwrap(), "batch-test-only".into(),
+        identities.remove(&node_id).unwrap()).unwrap()
     }).collect();
     let leader = &nodes[0];
+    let election_proof = test_election_proof(&nodes, 0, 1).await;
     {
         let mut state = leader.state.write().await;
         state.current_term = 1; state.role = Role::Leader;
+        state.election_proof = election_proof;
         leader.persist_meta(&state).unwrap();
         for index in 1..=100 {
             let record = entry(index, 1, &format!("value-{index}"));
@@ -429,11 +641,18 @@ async fn lagging_follower_catches_up_in_bounded_authenticated_batches() {
     for _ in 0..20 {
         let before = nodes[1].state.read().await.log.len();
         leader.send_append_entries_to_peer(&addresses[1].to_string()).await;
+        leader.update_commit_index().await;
         let after = nodes[1].state.read().await.log.len();
         assert!(after - before <= MAX_APPEND_ENTRIES);
         if after == 100 { break; }
     }
     assert_eq!(nodes[1].state.read().await.log.len(), 100);
+    // The response for the final catch-up batch gives the leader the second
+    // voter receipt needed to build the commit certificate. Send one more
+    // heartbeat to transfer that newly formed certificate to the follower.
+    leader
+        .send_append_entries_to_peer(&addresses[1].to_string())
+        .await;
     assert_eq!(nodes[1].get("claim").await.unwrap().as_deref(), Some("value-100"));
     nodes[1].shutdown(); server.abort();
 }
@@ -511,9 +730,11 @@ async fn delayed_voter_cluster_with_gate(delay: Duration, gate: Option<Arc<RpcRe
         listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
     let addresses: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap().to_string()).collect();
+    let mut identities = fixed_identities(&["n0".into(), "n1".into(), "n2".into()]);
     let nodes: Vec<_> = (0..3).map(|i| {
+        let node_id = format!("n{i}");
         ClusterNode::new_fixed_authenticated(ClusterConfig {
-            node_id: format!("n{i}"),
+            node_id: node_id.clone(),
             advertise_addr: Some(addresses[i].clone()),
             peers: addresses.iter().enumerate().filter(|(j, _)| *j != i)
                 .map(|(_, address)| address.clone()).collect(),
@@ -523,7 +744,8 @@ async fn delayed_voter_cluster_with_gate(delay: Duration, gate: Option<Arc<RpcRe
             election_timeout_min: Duration::from_millis(300),
             election_timeout_max: Duration::from_millis(500),
             ..Default::default()
-        }, sled::Config::new().temporary(true).open().unwrap(), "slow-voter-test-only".into()).unwrap()
+        }, sled::Config::new().temporary(true).open().unwrap(), "slow-voter-test-only".into(),
+        identities.remove(&node_id).unwrap()).unwrap()
     }).collect();
     // Put the stalled voter first to also expose ordered JoinHandle awaiting.
     nodes[0].state.write().await.peers = vec![addresses[2].clone(), addresses[1].clone()];
@@ -551,11 +773,13 @@ async fn healthy_majority_elects_without_waiting_for_stalled_voter() {
 async fn healthy_majority_keeps_heartbeats_and_commits_with_stalled_voter() {
     let (nodes, servers) = delayed_voter_cluster(Duration::from_secs(60)).await;
     let leader = &nodes[0];
+    let election_proof = test_election_proof(&nodes, 0, 1).await;
     {
         let mut state = leader.state.write().await;
         state.role = Role::Leader;
         state.current_term = 1;
         state.leader_id = Some("n0".into());
+        state.election_proof = election_proof;
         leader.persist_meta(&state).unwrap();
     }
     let heartbeat = tokio::spawn(leader.clone().run_heartbeat());
@@ -588,11 +812,13 @@ async fn healthy_majority_keeps_heartbeats_and_commits_with_stalled_voter() {
 async fn delayed_voter_still_catches_up_without_restarting_its_rpc_every_tick() {
     let (nodes, servers) = delayed_voter_cluster(Duration::from_millis(700)).await;
     let leader = &nodes[0];
+    let election_proof = test_election_proof(&nodes, 0, 1).await;
     {
         let mut state = leader.state.write().await;
         state.role = Role::Leader;
         state.current_term = 1;
         state.leader_id = Some("n0".into());
+        state.election_proof = election_proof;
         leader.persist_meta(&state).unwrap();
         let record = entry(1, 1, "delayed-durable-receipt");
         leader.persist_log_entry(&record).unwrap();
@@ -695,10 +921,12 @@ async fn no_progress_commit_checks_do_not_consume_proposal_wait_budget() {
 async fn new_leadership_term_cancels_old_in_flight_replication_slots() {
     let (nodes, servers) = delayed_voter_cluster(Duration::from_secs(60)).await;
     let leader = &nodes[0];
+    let election_proof = test_election_proof(&nodes, 0, 1).await;
     {
         let mut state = leader.state.write().await;
         state.role = Role::Leader;
         state.current_term = 1;
+        state.election_proof = election_proof;
         leader.persist_meta(&state).unwrap();
     }
     let heartbeat = tokio::spawn(leader.clone().run_heartbeat());
@@ -708,9 +936,11 @@ async fn new_leadership_term_cancels_old_in_flight_replication_slots() {
         }
     }).await.unwrap();
     // Model winning a later term while the old term's slow RPC is outstanding.
+    let election_proof = test_election_proof(&nodes, 0, 2).await;
     {
         let mut state = leader.state.write().await;
         state.current_term = 2;
+        state.election_proof = election_proof;
         state.match_index.clear();
         state.next_index.clear();
         leader.persist_meta(&state).unwrap();
@@ -731,10 +961,12 @@ async fn replication_reply_and_heartbeat_tick_do_not_deadlock_on_state_lock() {
     let gate = Arc::new(RpcReplyGate::default());
     let (nodes, _servers) = delayed_voter_cluster_with_gate(Duration::ZERO, Some(gate.clone())).await;
     let leader = &nodes[0];
+    let election_proof = test_election_proof(&nodes, 0, 1).await;
     {
         let mut state = leader.state.write().await;
         state.role = Role::Leader;
         state.current_term = 1;
+        state.election_proof = election_proof;
         leader.persist_meta(&state).unwrap();
     }
     let heartbeat = tokio::spawn(leader.clone().run_heartbeat());
@@ -810,6 +1042,7 @@ async fn http_peer_rpc_results(status: u16, body: &'static str) -> [bool; 6] {
                 candidate_id: "candidate".into(),
                 last_log_index: 0,
                 last_log_term: 0,
+                signature: None,
             },
         )
         .await
@@ -917,7 +1150,7 @@ async fn majority_of_old_term_entry_waits_for_current_term_commit() {
         state.match_index.insert("peer-a".into(), 0);
         state.match_index.insert("peer-b".into(), 0);
     }
-    n.accept_append_response("peer-a", 2, 0, 1, AppendEntriesResponse { term: 2, success: true }).await;
+    n.accept_append_response("peer-a", 2, 0, 1, AppendEntriesResponse { term: 2, success: true, proof: None }).await;
     n.update_commit_index().await;
     assert_eq!(n.state.read().await.commit_index, 0,
         "self plus peer-a is a majority, but the entry belongs to term 1");
@@ -930,7 +1163,7 @@ async fn majority_of_old_term_entry_waits_for_current_term_commit() {
     assert_eq!(n.state.read().await.log[1].term, 2);
     n.update_commit_index().await;
     assert_eq!(n.state.read().await.commit_index, 0, "no quorum for current term yet");
-    n.accept_append_response("peer-a", 2, 1, 2, AppendEntriesResponse { term: 2, success: true }).await;
+    n.accept_append_response("peer-a", 2, 1, 2, AppendEntriesResponse { term: 2, success: true, proof: None }).await;
     n.update_commit_index().await;
     tokio::time::timeout(Duration::from_secs(1), proposal).await.unwrap().unwrap().unwrap();
     assert_eq!(n.state.read().await.commit_index, 2);
