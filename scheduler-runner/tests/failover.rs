@@ -6,7 +6,7 @@ use mcp_js_scheduler_runner::{
 };
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 // A reported leader can lose its term while restarted peers catch up. Only a
 // committed acquisition establishes the owner used by the assertions below.
@@ -308,7 +308,7 @@ fn authenticated_nodes(
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let public_keys = material
+    let public_keys: HashMap<_, _> = material
         .iter()
         .map(|(node_id, _, public_key)| (node_id.clone(), public_key.clone()))
         .collect();

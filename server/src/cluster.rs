@@ -863,7 +863,9 @@ impl ClusterNode {
         if unique_keys.len() != identity.public_keys.len() {
             return Err("cluster voter public keys must be unique".into());
         }
-        let signing_key = Ed25519KeyPair::from_pkcs8(&identity.signing_key_pkcs8)
+        // PKCS#8 v1 can omit the public key. Verify the derived key against
+        // this voter's configured public key for both v1 and v2 documents.
+        let signing_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&identity.signing_key_pkcs8)
             .map_err(|_| "invalid Ed25519 cluster signing key")?;
         if signing_key.public_key().as_ref()
             != identity.public_keys[&node.config.node_id].as_slice()
