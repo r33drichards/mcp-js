@@ -1110,6 +1110,21 @@ impl HookChain {
         !self.post.is_empty()
     }
 
+    pub(crate) fn has_pre_authorizer(&self) -> bool {
+        fn authorizes(hook: &Hook) -> bool {
+            match hook {
+                Hook::Policy(chain) => chain.has_evaluators(),
+                Hook::FetchHeaderInject(_) => false,
+                Hook::Local(_) | Hook::Cedar(_) | Hook::LocalJs(_) | Hook::Remote(_) => true,
+            }
+        }
+        self.pre.iter().any(authorizes) || self.stack.iter().any(|layer| match layer {
+            Layer::Gate(hook) => authorizes(hook),
+            Layer::Js(_) => true,
+            Layer::InjectSlot | Layer::VirtualJs(_) => false,
+        })
+    }
+
     /// Insert a system pre hook immediately before the trailing policy hook
     /// (or at the end when no policy is configured). This is how built-in
     /// boundary behavior — fetch credential injection — takes its place in

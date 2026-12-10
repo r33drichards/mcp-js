@@ -266,6 +266,10 @@ impl PolicyChain {
         Self { evaluators, mode }
     }
 
+    pub(super) fn has_evaluators(&self) -> bool {
+        !self.evaluators.is_empty()
+    }
+
     /// Evaluate the policy chain. Returns `Ok(true)` if the chain allows.
     /// An empty chain is permissive (returns `true`).
     pub async fn evaluate(&self, input: &serde_json::Value) -> Result<bool, String> {

@@ -249,23 +249,7 @@ impl RuntimeBootstrap {
             "data.mcp.fs_snapshot.allow",
             CAPS_GATE_ONLY,
         )?;
-        let mcp_tools = policies.mcp_tools;
-        if mcp_tools
-            .as_ref()
-            .is_some_and(|config| !mcp_tools_has_pre_dispatch_authority(config))
-        {
-            return Err(RuntimeError::InvalidConfig {
-                message: "mcp_tools configuration must declare policies, pre hooks, or an authorizing stack layer"
-                    .to_string(),
-            });
-        }
-        let mcp_tools_hooks = build_op_hooks(
-            mcp_tools,
-            "mcp_tools",
-            "mcp/tools",
-            "data.mcp.tools.allow",
-            CAPS_FULL,
-        )?;
+        let mcp_tools_hooks = build_mcp_tools_hooks(policies.mcp_tools)?;
         let subprocess_hooks = build_op_hooks(
             policies.subprocess,
             "subprocess",
@@ -422,14 +406,23 @@ impl RuntimeBootstrap {
     }
 }
 
-/// Post hooks observe results after an upstream side effect may already have
-/// happened, so they cannot by themselves authorize guest MCP tool calls.
-fn mcp_tools_has_pre_dispatch_authority(config: &OperationPolicies) -> bool {
-    !config.policies.is_empty()
-        || !config.pre.is_empty()
-        || config.stack.iter().any(|entry| {
-            !matches!(entry, crate::engine::hooks::StackEntry::Builtin(name) if name == "@execute")
-        })
+/// Guest upstream tools must have a gate that can authorize the call before dispatch.
+fn build_mcp_tools_hooks(
+    config: Option<OperationPolicies>,
+) -> Result<Option<Arc<crate::engine::hooks::HookChain>>, RuntimeError> {
+    let hooks = build_op_hooks(
+        config,
+        "mcp_tools",
+        "mcp/tools",
+        "data.mcp.tools.allow",
+        crate::engine::hooks::HookCaps { input_mutation: true, post: true },
+    )?;
+    if hooks.as_ref().is_some_and(|chain| !chain.has_pre_authorizer()) {
+        return Err(RuntimeError::InvalidConfig {
+            message: "mcp_tools configuration must declare policies, pre hooks, or an authorizing stack layer".to_owned(),
+        });
+    }
+    Ok(hooks)
 }
 
 /// Build a hook chain (pre hooks → policies-as-final-pre-hook → post hooks,
@@ -1079,38 +1072,33 @@ mod tests {
         assert!(build_storage_engine(fs, None).await.is_err());
     }
 
-    #[test]
-    fn mcp_tools_requires_pre_dispatch_authority() {
-        assert!(!mcp_tools_has_pre_dispatch_authority(
-            &OperationPolicies::default()
-        ));
-
-        let post_only: OperationPolicies = serde_json::from_str(
+    #[tokio::test]
+    async fn mcp_tools_requires_pre_dispatch_authority() {
+        assert!(build_mcp_tools_hooks(None).unwrap().is_none());
+        for config in [
+            r#"{}"#,
             r#"{"post":[{"url":"https://policy.example/mcp/post"}]}"#,
-        )
-        .unwrap();
-        assert!(!mcp_tools_has_pre_dispatch_authority(&post_only));
+            r#"{"stack":["@execute"]}"#,
+        ] {
+            let config = serde_json::from_str(config).unwrap();
+            assert!(build_mcp_tools_hooks(Some(config)).is_err());
+        }
 
-        let executor_only: OperationPolicies =
-            serde_json::from_str(r#"{"stack":["@execute"]}"#).unwrap();
-        assert!(!mcp_tools_has_pre_dispatch_authority(&executor_only));
+        let dir = tempfile::tempdir().unwrap();
+        let executor = dir.path().join("executor.js");
+        std::fs::write(&executor, "function handle(input) { return {}; }").unwrap();
+        let virtual_only = serde_json::from_value(serde_json::json!({
+            "stack": [{"execute": {"url": format!("file://{}", executor.display())}}]
+        })).unwrap();
+        assert!(build_mcp_tools_hooks(Some(virtual_only)).is_err());
 
-        let pre_hook: OperationPolicies = serde_json::from_str(
+        for config in [
             r#"{"pre":[{"url":"https://policy.example/mcp/pre"}]}"#,
-        )
-        .unwrap();
-        assert!(mcp_tools_has_pre_dispatch_authority(&pre_hook));
-
-        let policy: OperationPolicies = serde_json::from_str(
             r#"{"policies":[{"url":"https://policy.example/mcp"}]}"#,
-        )
-        .unwrap();
-        assert!(mcp_tools_has_pre_dispatch_authority(&policy));
-
-        let layered: OperationPolicies = serde_json::from_str(
             r#"{"stack":[{"url":"https://policy.example/mcp/layer"},"@execute"]}"#,
-        )
-        .unwrap();
-        assert!(mcp_tools_has_pre_dispatch_authority(&layered));
+        ] {
+            let config = serde_json::from_str(config).unwrap();
+            assert!(build_mcp_tools_hooks(Some(config)).unwrap().is_some());
+        }
     }
 }
