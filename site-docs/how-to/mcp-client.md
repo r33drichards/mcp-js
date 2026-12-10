@@ -159,12 +159,12 @@ allow if {
 }
 ```
 
-Pass it via `--policies-json`:
+Save the policy as `mcp-tools.rego` and pass its file URL with `--policies-json`.
 
 ```bash
 mcp-v8 \
   --mcp-server github=stdio:npx:-y:@modelcontextprotocol/server-github \
-  --policies-json '{"mcp_tools": {"policies": [{"inline": "package mcp.tools\ndefault allow := false\nallow if { input.tool in {\"list_issues\",\"get_issue\"} }"}]}}'
+  --policies-json "$(jq -cn --arg url "file://$PWD/mcp-tools.rego" '{mcp_tools:{policies:[{url:$url}]}}')"
 ```
 
 See the [policies concepts page](../concepts/policies.md) for the full policy configuration format.
