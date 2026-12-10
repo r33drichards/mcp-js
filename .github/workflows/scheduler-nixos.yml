@@ -11,6 +11,13 @@ on:
       - 'tests/nixos/scheduler/**'
       - 'flake.*'
       - '.github/workflows/scheduler-nixos.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scheduler-runner/**'
+      - 'tests/nixos/scheduler*'
+      - 'tests/nixos/scheduler/**'
+      - '.github/workflows/scheduler-nixos.yml'
   workflow_dispatch:
 
 permissions:

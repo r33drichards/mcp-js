@@ -18,6 +18,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Check Railway startup policy
+        run: sh tests/railway-entrypoint.sh
+
       - uses: ./.github/actions/setup-nix-shell
 
       # cargo test builds the server binary and all test targets itself.

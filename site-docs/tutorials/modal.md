@@ -216,7 +216,9 @@ sandbox that an agent elsewhere can call. The fastest start is the one-click
 [**Deploy on Railway** template](https://railway.com/deploy/mcp-js), which
 provisions the server with a volume and the standard variables; the
 [`RAILWAY.md` guide](https://github.com/r33drichards/mcp-js/blob/main/RAILWAY.md)
-in the repo documents every variable. Then apply two Modal-specific changes.
+in the repo documents every variable. The image requires the `JWKS_URL` configured later in this tutorial
+before the first Railway startup. Then apply two
+Modal-specific changes.
 
 First, the policy file has no place on an ephemeral container, so write it from
 the **start command** (Settings → Deploy → Custom Start Command) before the
@@ -230,17 +232,17 @@ default allow = false
 allow if { input.operation == \"connect\"; endswith(input.url_parsed.host, \".modal.com\") }
 allow if { input.operation == \"request\"; endswith(input.authority, \".modal.com\") }
 " > /tmp/http2.rego
-exec mcp-v8'
+exec mcp-v8-entrypoint'
 ```
 
 Second, set the Modal variables alongside the standard ones — and note
 `MCP_V8_HEAP_STORE=none` (WebAssembly), which replaces the `dir` value the base
-guide uses; keep `MCP_V8_FS_STORE=dir` for per-session filesystem state:
+guide uses. This example only configures an HTTP/2 policy, so guest filesystem
+snapshots are disabled. Set a nonempty filesystem policy before enabling them.
 
 ```env
 MCP_V8_HEAP_STORE=none
-MCP_V8_FS_STORE=dir
-MCP_V8_FS_DIR=/data/fs
+MCP_V8_FS_STORE=none
 MCP_V8_ALLOW_EXTERNAL_MODULES=true
 MCP_V8_POLICIES_JSON={"http2":{"policies":[{"url":"file:///tmp/http2.rego"}]}}
 MCP_V8_FETCH_HEADER_CONFIG=[{"host":"*.modal.com","headers":{"x-modal-token-id":"ak-...","x-modal-token-secret":"as-..."}}]
@@ -249,12 +251,13 @@ MCP_V8_ALLOWED_HOSTS=${{RAILWAY_PUBLIC_DOMAIN}},${{RAILWAY_PRIVATE_DOMAIN}}
 
 Keep both domains in `MCP_V8_ALLOWED_HOSTS`: the public one for external agents,
 the private one so other Railway services can reach it over the internal
-network. **Generate the public domain first** (Settings → Networking → target
-port `8080`) — until it exists, `${{RAILWAY_PUBLIC_DOMAIN}}` expands empty and
-mcp-v8 falls back to loopback-only, 403-ing every request; redeploy after
-generating it if you set the variable first. The server is then reachable at
-`https://<your-domain>/mcp`, and your Modal token lives only in a Railway
-variable — never in the JavaScript an agent submits.
+network. Generate the public domain (Settings → Networking → target port
+`8080`) so `${{RAILWAY_PUBLIC_DOMAIN}}` resolves, but expect the mcp-js service
+to stop with an authentication error for now. Its `mcp-v8-entrypoint` guard
+requires `JWKS_URL` before starting the server.
+Continue through the identity-provider steps below, set `JWKS_URL`, and redeploy;
+only then is `https://<your-domain>/mcp` reachable. Your Modal token lives only
+in a Railway variable — never in the JavaScript an agent submits.
 
 ## Provision an identity provider (Keycloak on Railway)
 
@@ -266,10 +269,11 @@ realm — `keycloak/mcp-realm.json`, realm `mcp` with a confidential client
 wiring an IdP by hand.
 
 Add a second Railway service for Keycloak. The realm is **declarative**:
-importing it on every boot recreates the client and its secret identically, so
-Keycloak's dev mode (ephemeral H2 storage) is enough here — a redeploy re-imports
-the same realm, and while its **signing keys rotate on each redeploy** (so tokens
-must be re-minted after one), the client id and secret stay stable.
+importing it on every boot recreates the client with the secret supplied by the
+`MCP_CLIENT_SECRET` environment variable. Keycloak's dev mode (ephemeral H2
+storage) is enough here — a redeploy re-imports the same realm, and while its
+**signing keys rotate on each redeploy** (so tokens must be re-minted after one),
+the client id and Railway-managed secret stay stable.
 
 The official Keycloak image has `curl` and package managers **removed**, so you
 can't fetch the realm from a start command. Instead deploy from a tiny
@@ -281,12 +285,15 @@ FROM quay.io/keycloak/keycloak:26.4
 ADD --chmod=444 \
   https://raw.githubusercontent.com/r33drichards/mcp-js/main/keycloak/mcp-realm.json \
   /opt/keycloak/data/import/mcp-realm.json
-CMD ["start-dev", "--import-realm", "--http-port=8080"]
+ENTRYPOINT ["/bin/sh", "-ec"]
+CMD ["test -n \"${MCP_CLIENT_SECRET:-}\" || { echo 'MCP_CLIENT_SECRET must be set' >&2; exit 1; }; exec /opt/keycloak/bin/kc.sh start-dev --import-realm --http-port=8080"]
 ```
 
 Put that Dockerfile in a repo (or a subdirectory) and point the Railway service
-at it. Set these variables so Keycloak trusts Railway's TLS-terminating proxy and
-can bootstrap an admin user:
+at it. Before the first deployment, generate a client secret locally with
+`openssl rand -hex 32`, then set these variables so Keycloak trusts Railway's
+TLS-terminating proxy, can bootstrap an admin user, and imports the realm with
+your unique credential:
 
 ```env
 KC_PROXY_HEADERS=xforwarded
@@ -294,18 +301,22 @@ KC_HTTP_ENABLED=true
 KC_HOSTNAME_STRICT=false
 KC_BOOTSTRAP_ADMIN_USERNAME=admin
 KC_BOOTSTRAP_ADMIN_PASSWORD=<pick-a-strong-password>
+MCP_CLIENT_SECRET=<paste-the-openssl-output>
 ```
 
-Generate a public domain for the service (target port `8080`). Keycloak is now
-serving the realm's JWKS at
+Keep the same generated value in a password manager for minting tokens; do not
+put it in the Dockerfile or commit it to the deployment repository.
+
+The container refuses to start if `MCP_CLIENT_SECRET` is absent. Only after the
+service starts successfully, generate a public domain (target port `8080`).
+Keycloak is now serving the realm's JWKS at
 `https://<keycloak-domain>/realms/mcp/protocol/openid-connect/certs`.
 
-> **Not production-hardened as written.** Dev mode stores nothing durably and
-> the client secret is public in the repo. For real use, run Keycloak in
-> production mode against a Postgres database (Railway provisions one in a
-> click), rotate `mcp-client`'s secret, and lengthen or shorten the access-token
-> lifespan to taste. The declarative realm is the starting point, not the final
-> config.
+> **Not production-hardened as written.** Dev mode stores nothing durably. For
+> real use, run Keycloak in production mode against a Postgres database (Railway
+> provisions one in a click), establish a credential-rotation process, and
+> lengthen or shorten the access-token lifespan to taste. The declarative realm
+> is the starting point, not the final config.
 
 ## Require auth on the sandbox and connect Claude Code
 
@@ -324,18 +335,19 @@ JWKS_URL=https://<keycloak-domain>/realms/mcp/protocol/openid-connect/certs
 
 With that set, mcp-v8 **enforces** auth: every request to `/mcp` *and* the HTTP
 API (`/api/exec`, `/api/fs/*`) must carry a valid `Authorization: Bearer <jwt>`,
-or it is rejected with `401`. (Without `JWKS_URL` the server requires no token —
-so don't expose it publicly until this is set.) Mint a token with the
-client-credentials grant — no browser, no user, just the client id and secret
-from the realm:
+or it is rejected with `401`. With the verifier configured, the Railway
+entrypoint starts the service. Read your generated client secret into a shell
+variable to mint a token for this realm.
 
 ```bash
+read -rsp 'MCP client secret: ' MCP_CLIENT_SECRET && echo
 TOKEN=$(curl -s \
   -X POST https://<keycloak-domain>/realms/mcp/protocol/openid-connect/token \
   -d grant_type=client_credentials \
   -d client_id=mcp-client \
-  -d client_secret=mcp-client-secret \
+  --data-urlencode "client_secret=${MCP_CLIENT_SECRET}" \
   | jq -r .access_token)
+unset MCP_CLIENT_SECRET
 ```
 
 Register the deployment with Claude Code, passing that token as a header (see

@@ -35,6 +35,12 @@ mcp-v8 --http-port 8080 \
   --pre-run-script "console.log('execution starting')"
 ```
 
+## Use an embedded engine
+
+The [native JavaScript SDK](native-javascript-sdk.md) accepts the pre-run source
+through `EngineConfigBuilder.preRunScript(source)`. Configure it when you create
+the engine, then pass each guest script directly to `runJs`.
+
 ## Scripts are ES modules
 
 Both scripts run as ES modules, so `import` (including `node:` built-ins and —

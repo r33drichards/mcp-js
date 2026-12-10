@@ -1197,6 +1197,7 @@ name = "scheduler-raft-audit"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures",
  "hex",
  "http-body-util",
@@ -1205,8 +1206,10 @@ dependencies = [
  "mcp-metadata-store",
  "rand 0.8.8",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
+ "sha2",
  "sled",
  "subtle",
  "tempfile",

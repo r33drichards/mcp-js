@@ -133,9 +133,14 @@ pub async fn run_js(
     args: &Value,
 ) -> Value {
     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    if runtime.is_execution_worker() {
+        if let Err(error) = runtime.artifact_store().and_then(|store| store.mark_worker_seeded()) {
+            return json!({ "error": error });
+        }
+    }
     let execution_id = match submit_run_js(runtime, session_id, mcp_headers, args, None).await {
         Ok(id) => id,
-        Err(e) if wait => return json!({"error": e}),
+        Err(e) if wait || runtime.is_execution_worker() => return json!({"error": e}),
         Err(e) => format!("error: {}", e),
     };
     if wait {
@@ -285,7 +290,7 @@ pub async fn run_js_blocking(
 
 fn get_execution(runtime: &Engine, args: &Value) -> Value {
     let id = string_arg(args, "execution_id").unwrap_or_default();
-    match runtime.get_execution(id) {
+    let mut response = match runtime.get_execution(id) {
         Ok(info) => json!({
             "execution_id": info.id,
             "status": info.status,
@@ -297,8 +302,15 @@ fn get_execution(runtime: &Engine, args: &Value) -> Value {
             "completed_at": info.completed_at,
             "artifacts": info.artifacts,
         }),
-        Err(e) => json!({ "error": e.message() }),
+        Err(e) => return json!({ "error": e.message() }),
+    };
+    if runtime.is_execution_worker() {
+        match runtime.artifact_store().and_then(|store| store.worker_accessed_keys()) {
+            Ok(keys) => response["worker_artifact_accesses"] = json!(keys),
+            Err(error) => return json!({ "error": error }),
+        }
     }
+    response
 }
 
 /// Fetch an artifact by key; the payload is returned as an extra content
@@ -375,6 +387,11 @@ pub fn list_artifacts(runtime: &Engine) -> Value {
 
 fn get_execution_output(runtime: &Engine, args: &Value) -> Value {
     let id = string_arg(args, "execution_id").unwrap_or_default();
+    // Sample before reading the page. Once the activity guard has stopped,
+    // this page and its successors include the final persisted output.
+    let worker_stopped = runtime
+        .is_execution_worker()
+        .then(|| runtime.scheduled_execution_stopped(&id));
     let line_offset = args.get("line_offset").and_then(Value::as_u64);
     let line_limit = args.get("line_limit").and_then(Value::as_u64);
     let byte_offset = args.get("byte_offset").and_then(Value::as_u64);
@@ -383,7 +400,7 @@ fn get_execution_output(runtime: &Engine, args: &Value) -> Value {
         .get_execution(id.clone())
         .map(|info| info.status)
         .unwrap_or_else(|_| "unknown".to_string());
-    match runtime.get_execution_output(id.clone(), line_offset, line_limit, byte_offset, byte_limit)
+    let mut response = match runtime.get_execution_output(id.clone(), line_offset, line_limit, byte_offset, byte_limit)
     {
         Ok(page) => json!({
             "execution_id": id,
@@ -400,7 +417,11 @@ fn get_execution_output(runtime: &Engine, args: &Value) -> Value {
             "status": status,
         }),
         Err(e) => json!({ "error": e.message() }),
+    };
+    if let Some(stopped) = worker_stopped {
+        response["worker_stopped"] = json!(stopped);
     }
+    response
 }
 
 fn cancel_execution(runtime: &Engine, args: &Value) -> Value {
