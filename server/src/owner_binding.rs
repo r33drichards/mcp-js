@@ -226,6 +226,18 @@ impl OwnerStorage {
                     {
                         return Ok(true);
                     }
+                    // Allow a legacy unprotected cluster to acquire its first JWT owner.
+                    if self.is_authenticated()
+                        && node
+                            .cas_or_forward(
+                                MARKER.into(),
+                                Some("unprotected".into()),
+                                expected.clone(),
+                            )
+                            .await?
+                    {
+                        return Ok(true);
+                    }
                     // A follower's local read can be stale. Confirm the same binding at quorum.
                     node.cas_or_forward(MARKER.into(), Some(expected.clone()), expected.clone())
                         .await
@@ -303,6 +315,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         });
+        OwnerStorage::default().bind_cluster(&node).await.unwrap();
         let alice = OwnerStorage::for_principal("idp", "alice");
         alice.bind_cluster(&node).await.unwrap();
         assert!(
