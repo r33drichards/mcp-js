@@ -77,6 +77,8 @@ The repo already includes a ready-made secure-session compose stack in [docker-c
 Start the environment:
 
 ```bash
+export MCP_CLIENT_SECRET="$(openssl rand -hex 32)"
+export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
 docker compose -f docker-compose.secure-sessions.yml up --build -d
 ```
 

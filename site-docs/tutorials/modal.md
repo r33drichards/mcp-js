@@ -266,10 +266,11 @@ realm — `keycloak/mcp-realm.json`, realm `mcp` with a confidential client
 wiring an IdP by hand.
 
 Add a second Railway service for Keycloak. The realm is **declarative**:
-importing it on every boot recreates the client and its secret identically, so
-Keycloak's dev mode (ephemeral H2 storage) is enough here — a redeploy re-imports
-the same realm, and while its **signing keys rotate on each redeploy** (so tokens
-must be re-minted after one), the client id and secret stay stable.
+importing it on every boot recreates the client with the secret supplied by the
+`MCP_CLIENT_SECRET` environment variable. Keycloak's dev mode (ephemeral H2
+storage) is enough here — a redeploy re-imports the same realm, and while its
+**signing keys rotate on each redeploy** (so tokens must be re-minted after one),
+the client id and Railway-managed secret stay stable.
 
 The official Keycloak image has `curl` and package managers **removed**, so you
 can't fetch the realm from a start command. Instead deploy from a tiny
@@ -281,12 +282,15 @@ FROM quay.io/keycloak/keycloak:26.4
 ADD --chmod=444 \
   https://raw.githubusercontent.com/r33drichards/mcp-js/main/keycloak/mcp-realm.json \
   /opt/keycloak/data/import/mcp-realm.json
-CMD ["start-dev", "--import-realm", "--http-port=8080"]
+ENTRYPOINT ["/bin/sh", "-ec"]
+CMD ["test -n \"${MCP_CLIENT_SECRET:-}\" || { echo 'MCP_CLIENT_SECRET must be set' >&2; exit 1; }; exec /opt/keycloak/bin/kc.sh start-dev --import-realm --http-port=8080"]
 ```
 
 Put that Dockerfile in a repo (or a subdirectory) and point the Railway service
-at it. Set these variables so Keycloak trusts Railway's TLS-terminating proxy and
-can bootstrap an admin user:
+at it. Before the first deployment, generate a client secret locally with
+`openssl rand -hex 32`, then set these variables so Keycloak trusts Railway's
+TLS-terminating proxy, can bootstrap an admin user, and imports the realm with
+your unique credential:
 
 ```env
 KC_PROXY_HEADERS=xforwarded
@@ -294,18 +298,22 @@ KC_HTTP_ENABLED=true
 KC_HOSTNAME_STRICT=false
 KC_BOOTSTRAP_ADMIN_USERNAME=admin
 KC_BOOTSTRAP_ADMIN_PASSWORD=<pick-a-strong-password>
+MCP_CLIENT_SECRET=<paste-the-openssl-output>
 ```
 
-Generate a public domain for the service (target port `8080`). Keycloak is now
-serving the realm's JWKS at
+Keep the same generated value in a password manager for minting tokens; do not
+put it in the Dockerfile or commit it to the deployment repository.
+
+The container refuses to start if `MCP_CLIENT_SECRET` is absent. Only after the
+service starts successfully, generate a public domain (target port `8080`).
+Keycloak is now serving the realm's JWKS at
 `https://<keycloak-domain>/realms/mcp/protocol/openid-connect/certs`.
 
-> **Not production-hardened as written.** Dev mode stores nothing durably and
-> the client secret is public in the repo. For real use, run Keycloak in
-> production mode against a Postgres database (Railway provisions one in a
-> click), rotate `mcp-client`'s secret, and lengthen or shorten the access-token
-> lifespan to taste. The declarative realm is the starting point, not the final
-> config.
+> **Not production-hardened as written.** Dev mode stores nothing durably. For
+> real use, run Keycloak in production mode against a Postgres database (Railway
+> provisions one in a click), establish a credential-rotation process, and
+> lengthen or shorten the access-token lifespan to taste. The declarative realm
+> is the starting point, not the final config.
 
 ## Require auth on the sandbox and connect Claude Code
 
@@ -325,17 +333,18 @@ JWKS_URL=https://<keycloak-domain>/realms/mcp/protocol/openid-connect/certs
 With that set, mcp-v8 **enforces** auth: every request to `/mcp` *and* the HTTP
 API (`/api/exec`, `/api/fs/*`) must carry a valid `Authorization: Bearer <jwt>`,
 or it is rejected with `401`. (Without `JWKS_URL` the server requires no token —
-so don't expose it publicly until this is set.) Mint a token with the
-client-credentials grant — no browser, no user, just the client id and secret
-from the realm:
+so don't expose it publicly until this is set.) Read the generated secret into a
+temporary shell variable, then mint a token with the client-credentials grant:
 
 ```bash
+read -rsp 'MCP client secret: ' MCP_CLIENT_SECRET && echo
 TOKEN=$(curl -s \
   -X POST https://<keycloak-domain>/realms/mcp/protocol/openid-connect/token \
   -d grant_type=client_credentials \
   -d client_id=mcp-client \
-  -d client_secret=mcp-client-secret \
+  --data-urlencode "client_secret=${MCP_CLIENT_SECRET}" \
   | jq -r .access_token)
+unset MCP_CLIENT_SECRET
 ```
 
 Register the deployment with Claude Code, passing that token as a header (see
