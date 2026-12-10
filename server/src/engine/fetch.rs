@@ -27,6 +27,7 @@ use serde::Serialize;
 
 use super::fetch_auth::{OAuthClientCredentialsTokenSource, OAuthTokenSourceConfig};
 use super::hooks::{Hook, HookChain, PostOutcome, PreOutcome};
+use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, read_response_limited, run_native_io_task};
 use super::opa::PolicyChain;
 
 // ── Configuration ────────────────────────────────────────────────────────
@@ -462,23 +463,40 @@ async fn op_fetch(
     #[string] body: String,
 ) -> Result<String, JsErrorBox> {
     // Clone config from OpState before any .await (Rc is !Send).
-    let (hooks, http_client) = {
+    let (hooks, http_client, native_io_budget) = {
         let state = state.borrow();
         let config = state.try_borrow::<FetchConfig>()
             .ok_or_else(|| JsErrorBox::generic("fetch: internal error — no fetch config available"))?;
-        (config.hooks.clone(), config.http_client.clone())
+        let native_io_budget = state
+            .try_borrow::<NativeIoBudget>()
+            .cloned()
+            .unwrap_or_else(NativeIoBudget::fallback);
+        (
+            config.hooks.clone(),
+            config.http_client.clone(),
+            native_io_budget,
+        )
     };
 
     // Convert empty string (from JS null body) to None.
     let body = if body.is_empty() { None } else { Some(body) };
 
     // Spawn on a separate tokio task so deno_core's op driver only sees a
-    // simple JoinHandle future. Without this, the deeply nested async state
+    // simple task join future. Without this, the deeply nested async state
     // machine from PolicyChain → PolicyEvaluatorKind → reqwest triggers a
     // RefCell re-entrancy panic in deno_core's FuturesUnorderedDriver on
     // some Rust toolchains (observed with stable, not nightly).
-    tokio::spawn(async move {
-        do_fetch(url, method, headers_json, body, hooks, http_client).await
+    run_native_io_task(async move {
+        do_fetch(
+            url,
+            method,
+            headers_json,
+            body,
+            hooks,
+            http_client,
+            native_io_budget,
+        )
+        .await
     })
     .await
     .map_err(|e| JsErrorBox::generic(format!("fetch task join error: {}", e)))?
@@ -824,12 +842,11 @@ async fn execute_fetch_request(
         })
         .collect();
 
-    // Read the response body as raw bytes and hand it back base64-encoded, so
-    // binary responses (git smart-HTTP, images, …) survive the op boundary.
-    let resp_bytes = resp
-        .bytes()
+    // Stream the response under a hard byte ceiling before base64 and JSON
+    // create additional copies. Binary responses still survive unchanged.
+    let resp_bytes = read_response_limited(resp, MAX_NETWORK_BODY_BYTES, "response body")
         .await
-        .map_err(|e| format!("fetch: failed to read response body: {}", e))?;
+        .map_err(|error| format!("fetch: {error}"))?;
     let resp_body = b64_encode(&resp_bytes);
 
     Ok(serde_json::json!({
@@ -852,6 +869,7 @@ async fn do_fetch(
     body: Option<String>,
     hooks: Arc<HookChain>,
     http_client: reqwest::Client,
+    native_io_budget: NativeIoBudget,
 ) -> Result<String, String> {
     let headers: HashMap<String, String> = serde_json::from_str(&headers_json)
         .map_err(|e| format!("fetch: invalid headers JSON: {}", e))?;
@@ -891,6 +909,7 @@ async fn do_fetch(
     // rewrite the request, short-circuit with a synthetic response, retry,
     // or transform the response on the way back out.
     if hooks.has_stack() {
+        let _native_io_permit = native_io_budget.reserve_operation("fetch").await?;
         let client = http_client.clone();
         let body = body.clone();
         let executor: super::hooks::StackExecutor =
@@ -922,6 +941,7 @@ async fn do_fetch(
     };
 
     // Execute the request a pre hook may have rewritten.
+    let _native_io_permit = native_io_budget.reserve_operation("fetch").await?;
     let result = execute_fetch_request(&http_client, effective.clone(), body).await?;
 
     // Post hooks see {"input": <effective request>, "output": <response>} and
@@ -1535,6 +1555,7 @@ allow if {{
             None,
             policy_chain,
             reqwest::Client::new(),
+            NativeIoBudget::default(),
         )
         .await
         .expect("fetch should succeed when policy sees injected auth");
@@ -1583,6 +1604,7 @@ allow if {{
                 vec![oauth_rule_for_host("example.com", token_server.token_url())],
             ),
             reqwest::Client::new(),
+            NativeIoBudget::default(),
         )
         .await
         .expect_err("dynamic auth failure should bubble up");
@@ -1653,6 +1675,7 @@ allow if {{
             Some(super::b64_encode(body.as_bytes())),
             wrap(Arc::new(PolicyChain::new(vec![], EvalMode::All))),
             reqwest::Client::new(),
+            NativeIoBudget::default(),
         )
         .await
         .expect("multipart fetch should succeed");
@@ -1726,6 +1749,7 @@ allow if {{
             None,
             policy,
             reqwest::Client::new(),
+            NativeIoBudget::default(),
         )
         .await
         .expect_err("a policy-denied host must be rejected");
@@ -1801,6 +1825,7 @@ allow if {{
             policy,
             // Production client — does not auto-follow redirects.
             super::build_fetch_http_client(),
+            NativeIoBudget::default(),
         )
         .await
         .expect("fetching the allowed host should succeed; the redirect is returned unfollowed");
