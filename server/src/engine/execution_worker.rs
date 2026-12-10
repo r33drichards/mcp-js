@@ -224,9 +224,7 @@ impl ExecutionWorkerConfig {
                 self.data_root.display()
             )
         })?;
-        let data_dir = tempfile::Builder::new()
-            .prefix("worker-")
-            .tempdir_in(self.data_root.as_ref())
+        let data_dir = private_worker_dir(&self.data_root, "worker-")
             .map_err(|error| format!("Failed to create execution worker directory: {error}"))?;
 
         let io_pool = self
@@ -384,6 +382,17 @@ async fn seed_artifacts(
         seeded.insert(key, artifact.meta.created_at);
     }
     Ok(seeded)
+}
+
+pub(super) fn private_worker_dir(root: &Path, prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(root)
 }
 
 fn path_string(path: &Path) -> Result<String, String> {

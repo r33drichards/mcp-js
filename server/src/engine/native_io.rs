@@ -63,9 +63,7 @@ pub(super) async fn worker_io_pool(root: &Path) -> io::Result<Arc<TempDir>> {
 }
 
 fn create_worker_pool(root: &Path) -> io::Result<TempDir> {
-    let pool = tempfile::Builder::new()
-        .prefix("native-io-")
-        .tempdir_in(root)?;
+    let pool = super::execution_worker::private_worker_dir(root, "native-io-")?;
     for slot in 0..WORKER_IO_SLOTS {
         File::create_new(pool.path().join(slot.to_string()))?;
     }
@@ -286,6 +284,14 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let pool = create_worker_pool(root.path()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                pool.path().metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
         let mut held: Vec<_> = (0..WORKER_IO_SLOTS)
             .map(|_| try_shared_slot(pool.path()).unwrap().unwrap())
             .collect();
