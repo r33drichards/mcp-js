@@ -746,27 +746,46 @@ impl RequestSecurityPolicy {
     }
 }
 
-fn authority_matches_allowed_host(authority: &axum::http::uri::Authority, allowed: &str) -> bool {
-    // Bare hostnames and the configured bare IPv6 loopback address match any
-    // listener port. An allowed authority containing a port must match it.
-    if allowed.eq_ignore_ascii_case(authority.host()) {
-        return true;
+fn host_and_port(authority: &axum::http::uri::Authority) -> Option<(&str, Option<u16>)> {
+    // HTTP Host and :authority contain only a host and an optional numeric port.
+    let host = authority.host();
+    let suffix = authority.as_str().strip_prefix(host)?;
+    if host.is_empty() {
+        return None;
     }
+    let port = if suffix.is_empty() {
+        None
+    } else {
+        let raw = suffix.strip_prefix(':')?;
+        if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        Some(raw.parse().ok()?)
+    };
+    Some((host, port))
+}
 
-    let Ok(allowed_authority) = allowed.parse::<axum::http::uri::Authority>() else {
+fn bracketed_ipv6(host: &str) -> Option<std::net::Ipv6Addr> {
+    host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
+}
+
+fn authority_matches_allowed_host(authority: &axum::http::uri::Authority, allowed: &str) -> bool {
+    let Some((host, port)) = host_and_port(authority) else {
         return false;
     };
-    if !allowed_authority
-        .host()
-        .eq_ignore_ascii_case(authority.host())
-    {
+    // CLI defaults use a bare IPv6 address. HTTP brackets the same address.
+    if let Ok(address) = allowed.parse::<std::net::Ipv6Addr>() {
+        return bracketed_ipv6(host) == Some(address);
+    }
+    let Ok(rule) = allowed.parse::<axum::http::uri::Authority>() else {
         return false;
-    }
-
-    match allowed_authority.port_u16() {
-        Some(port) => authority.port_u16() == Some(port),
-        None => allowed_authority.port().is_none(),
-    }
+    };
+    let Some((allowed_host, allowed_port)) = host_and_port(&rule) else {
+        return false;
+    };
+    let host_matches = host.eq_ignore_ascii_case(allowed_host)
+        || bracketed_ipv6(host).is_some_and(|address| bracketed_ipv6(allowed_host) == Some(address));
+    host_matches && allowed_port.is_none_or(|expected| port == Some(expected))
 }
 
 fn request_host_is_allowed(request: &axum::extract::Request, allowed_hosts: &[String]) -> bool {
@@ -1073,6 +1092,21 @@ mod request_security_tests {
             StatusCode::NO_CONTENT
         );
         assert_eq!(ipv6_calls.load(Ordering::SeqCst), 1);
+
+        let (ipv6_port_app, _) = guarded_app(&["[::1]:7443"], &[]);
+        assert_eq!(
+            send(&ipv6_port_app, "/api/exec", Some("[0:0:0:0:0:0:0:1]:7443"), None).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(&ipv6_port_app, "/api/exec", Some("[::1]:7444"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        let (bare_host_app, _) = guarded_app(&["localhost"], &[]);
+        for invalid in ["user@localhost", "localhost:", "localhost:abc", "localhost:65536"] {
+            assert_eq!(send(&bare_host_app, "/api/exec", Some(invalid), None).await,
+                StatusCode::FORBIDDEN, "{invalid}");
+        }
     }
 
     #[tokio::test]
