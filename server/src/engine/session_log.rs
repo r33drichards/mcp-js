@@ -281,8 +281,7 @@ impl SessionLog {
         })
     }
 
-    fn existing_cluster_retention(&self, session: &str) -> Result<SessionRetention, String> {
-        let cluster = self.cluster_node.as_ref().ok_or("cluster unavailable")?;
+    fn existing_cluster_retention(cluster: &ClusterNode, session: &str) -> Result<SessionRetention, String> {
         let prefix = Self::entry_prefix_for_session(session);
         let rows = Self::cluster_session_rows(cluster, session)?;
         let mut bytes = 0u64;
@@ -304,168 +303,103 @@ impl SessionLog {
         })
     }
 
-    async fn local_retention_slot(&self, session: &str) -> Result<Vec<u8>, String> {
-        let first = Self::first_slot(session, self.limits.sessions);
-        for offset in 0..self.limits.sessions {
-            let key = Self::local_slot_key((first + offset) % self.limits.sessions).to_vec();
-            match self.db.get(LOCAL_RETENTION_TREE, &key).await? {
-                Some(serialized) => {
-                    let retention: SessionRetention =
-                        serde_json::from_slice(&serialized).map_err(|e| e.to_string())?;
-                    if retention.session == session {
-                        return Ok(key);
-                    }
-                }
-                None => {
-                    let retention = self.existing_local_retention(session).await?;
-                    let claimed = self
-                        .db
-                        .compare_and_swap(
-                            Write::new(
-                                LOCAL_RETENTION_TREE,
-                                key.clone(),
-                                serde_json::to_vec(&retention).map_err(|e| e.to_string())?,
-                            ),
-                            None,
-                            vec![],
-                        )
-                        .await?;
-                    if claimed {
-                        return Ok(key);
-                    }
-                }
-            }
-        }
-        Err(format!(
-            "session quota exceeded (maximum {} sessions)",
-            self.limits.sessions
-        ))
+    fn retention_slots(&self, session: &str) -> impl Iterator<Item = usize> {
+        let slots = self.limits.sessions;
+        let first = Self::first_slot(session, slots);
+        (0..slots).map(move |offset| (first + offset) % slots)
     }
 
-    async fn cluster_retention_slot(&self, session: &str) -> Result<String, String> {
-        let cluster = self.cluster_node.as_ref().ok_or("cluster unavailable")?;
-        let first = Self::first_slot(session, self.limits.sessions);
-        for offset in 0..self.limits.sessions {
-            let key = Self::cluster_slot_key((first + offset) % self.limits.sessions);
-            loop {
-                match cluster.get(&key).await? {
-                    Some(serialized) => {
-                        let retention: SessionRetention =
-                            serde_json::from_str(&serialized).map_err(|e| e.to_string())?;
-                        if retention.session == session {
-                            return Ok(key);
-                        }
-                        break;
-                    }
-                    None => {
-                        let retention = self.existing_cluster_retention(session)?;
-                        let claimed = cluster
-                            .cas_or_forward(
-                                key.clone(),
-                                None,
-                                serde_json::to_string(&retention).map_err(|e| e.to_string())?,
-                            )
-                            .await?;
-                        if claimed {
-                            return Ok(key);
-                        }
-                        // A concurrent claimant won on the leader. Wait until
-                        // this node's committed view identifies the owner.
-                        tokio::task::yield_now().await;
-                    }
-                }
-            }
-        }
-        Err(format!(
-            "session quota exceeded (maximum {} sessions)",
-            self.limits.sessions
-        ))
-    }
-
-    // --------------------------------------------------------------------
-    // Public API – all async to accommodate cluster round-trips.
-    // --------------------------------------------------------------------
-
-    /// Append a log entry to the given session. Returns the sequence number.
+    /// Append the entry and its quota record in one conditional write. A
+    /// concurrent writer retries the same slot until its owner is known.
     pub async fn append(&self, session: &str, entry: SessionLogEntry) -> Result<u64, String> {
         Self::validate_session(session)?;
-        if let Some(ref cluster) = self.cluster_node {
-            let value = serde_json::to_string(&entry)
-                .map_err(|e| format!("Failed to serialize entry: {}", e))?;
-            let slot = self.cluster_retention_slot(session).await?;
+        let value = serde_json::to_string(&entry)
+            .map_err(|e| format!("Failed to serialize entry: {e}"))?;
+        let sequence = if let Some(cluster) = &self.cluster_node {
+            self.append_cluster(cluster, session, &value).await?
+        } else {
+            self.append_local(session, value.as_bytes()).await?
+        };
+        sequence.ok_or_else(|| {
+            format!("session quota exceeded (maximum {} sessions)", self.limits.sessions)
+        })
+    }
+
+    async fn append_local(&self, session: &str, value: &[u8]) -> Result<Option<u64>, String> {
+        for slot in self.retention_slots(session) {
+            let key = Self::local_slot_key(slot);
             loop {
-                let Some(serialized) = cluster.get(&slot).await? else {
-                    // A forwarded slot claim may be committed on the leader
-                    // before this follower applies it locally.
-                    tokio::task::yield_now().await;
-                    continue;
+                let previous = self.db.get(LOCAL_RETENTION_TREE, &key).await?;
+                let current: SessionRetention = match previous.as_deref() {
+                    Some(bytes) => serde_json::from_slice(bytes).map_err(|e| e.to_string())?,
+                    None => self.existing_local_retention(session).await?,
                 };
-                let current: SessionRetention =
-                    serde_json::from_str(&serialized).map_err(|e| e.to_string())?;
                 if current.session != session {
-                    return Err("session retention slot changed owner".into());
+                    break;
                 }
                 let updated = current.reserve(value.len(), self.limits)?;
                 let sequence = updated.last_sequence;
-                let entry_key = format!(
-                    "{}{:020}",
-                    Self::entry_prefix_for_session(session),
-                    sequence
-                );
-                let applied = cluster
-                    .cas_with_or_forward(
-                        slot.clone(),
-                        Some(serialized),
-                        serde_json::to_string(&updated).map_err(|e| e.to_string())?,
-                        vec![
-                            (Self::make_session_key(session), "1".into()),
-                            (entry_key, value.clone()),
-                        ],
+                let applied = self
+                    .db
+                    .compare_and_swap(
+                        Write::new(
+                            LOCAL_RETENTION_TREE,
+                            key.to_vec(),
+                            serde_json::to_vec(&updated).map_err(|e| e.to_string())?,
+                        ),
+                        previous,
+                        vec![Write::new(session, sequence.to_be_bytes().to_vec(), value.to_vec())],
                     )
                     .await?;
                 if applied {
-                    return Ok(sequence);
+                    return Ok(Some(sequence));
                 }
                 tokio::task::yield_now().await;
             }
         }
+        Ok(None)
+    }
 
-        let value = serde_json::to_vec(&entry).map_err(|e| e.to_string())?;
-        let slot = self.local_retention_slot(session).await?;
-        loop {
-            let serialized = self
-                .db
-                .get(LOCAL_RETENTION_TREE, &slot)
-                .await?
-                .ok_or("session retention slot disappeared")?;
-            let current: SessionRetention =
-                serde_json::from_slice(&serialized).map_err(|e| e.to_string())?;
-            if current.session != session {
-                return Err("session retention slot changed owner".into());
+    async fn append_cluster(
+        &self,
+        cluster: &ClusterNode,
+        session: &str,
+        value: &str,
+    ) -> Result<Option<u64>, String> {
+        for slot in self.retention_slots(session) {
+            let key = Self::cluster_slot_key(slot);
+            loop {
+                let previous = cluster.get(&key).await?;
+                let current: SessionRetention = match previous.as_deref() {
+                    Some(json) => serde_json::from_str(json).map_err(|e| e.to_string())?,
+                    None => Self::existing_cluster_retention(cluster, session)?,
+                };
+                if current.session != session {
+                    break;
+                }
+                let updated = current.reserve(value.len(), self.limits)?;
+                let sequence = updated.last_sequence;
+                let entry_key = format!("{}{sequence:020}", Self::entry_prefix_for_session(session));
+                let applied = cluster
+                    .cas_with_or_forward(
+                        key.clone(),
+                        previous,
+                        serde_json::to_string(&updated).map_err(|e| e.to_string())?,
+                        vec![
+                            (Self::make_session_key(session), "1".into()),
+                            (entry_key, value.to_owned()),
+                        ],
+                    )
+                    .await?;
+                if applied {
+                    return Ok(Some(sequence));
+                }
+                // The leader may have committed a competing write before this
+                // follower has applied it. Re-read the same slot on retry.
+                tokio::task::yield_now().await;
             }
-            let updated = current.reserve(value.len(), self.limits)?;
-            let sequence = updated.last_sequence;
-            let applied = self
-                .db
-                .compare_and_swap(
-                    Write::new(
-                        LOCAL_RETENTION_TREE,
-                        slot.clone(),
-                        serde_json::to_vec(&updated).map_err(|e| e.to_string())?,
-                    ),
-                    Some(serialized),
-                    vec![Write::new(
-                        session,
-                        sequence.to_be_bytes().to_vec(),
-                        value.clone(),
-                    )],
-                )
-                .await?;
-            if applied {
-                return Ok(sequence);
-            }
-            tokio::task::yield_now().await;
         }
+        Ok(None)
     }
 
     /// List all session names.
@@ -653,8 +587,9 @@ mod fork_tests {
             data.insert(key.as_bytes(), serde_json::to_vec(&entry(session, None)).unwrap()).unwrap();
         }
         let (log, _d) = log();
-        let log = log.with_cluster(ClusterNode::new(Default::default(), db));
-        assert_eq!(log.existing_cluster_retention("team").unwrap().entries, 1);
+        let cluster = ClusterNode::new(Default::default(), db);
+        assert_eq!(SessionLog::existing_cluster_retention(&cluster, "team").unwrap().entries, 1);
+        let log = log.with_cluster(cluster);
         assert_eq!(log.list_entries("team").await.unwrap().len(), 1);
         assert_eq!(log.get_latest("team").await.unwrap().unwrap().output_heap, "team");
     }
@@ -678,6 +613,44 @@ mod fork_tests {
         assert_eq!(log.list_entries(name).await.unwrap().len(), 2);
         assert_eq!(log.get_latest(name).await.unwrap().unwrap().output_heap, "new");
         assert!(log.list_sessions().await.unwrap().iter().any(|n| n == name));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_appends_share_one_quota_record() {
+        let (log, _dir) = log();
+        let log = log.with_retention_limits(2, 8, 16_384);
+        let gate = Arc::new(tokio::sync::Barrier::new(8));
+        let mut writers = tokio::task::JoinSet::new();
+        for index in 0..8 {
+            let log = log.clone();
+            let gate = gate.clone();
+            writers.spawn(async move {
+                gate.wait().await;
+                log.append("shared", entry(&index.to_string(), None)).await
+            });
+        }
+        let mut sequences = Vec::new();
+        while let Some(result) = writers.join_next().await {
+            sequences.push(result.unwrap().unwrap());
+        }
+        sequences.sort_unstable();
+        assert_eq!(sequences, (0..8).collect::<Vec<_>>());
+        assert_eq!(log.list_entries("shared").await.unwrap().len(), 8);
+        assert_eq!(log.append("another", entry("first", None)).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn rejected_first_append_preserves_session_capacity() {
+        let first = entry("heap", None);
+        let first_bytes = serde_json::to_vec(&first).unwrap().len() as u64;
+        let (log, _dir) = log();
+        let log = log.with_retention_limits(1, 1, first_bytes);
+        assert!(
+            log.append("oversize", entry("longer heap value", None))
+                .await.unwrap_err().contains("byte quota")
+        );
+        assert!(log.list_sessions().await.unwrap().is_empty());
+        assert_eq!(log.append("kept", first).await.unwrap(), 0);
     }
 
     #[tokio::test]
