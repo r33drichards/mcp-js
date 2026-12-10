@@ -32,6 +32,7 @@ fn append(index: u64) -> AppendEntriesRequest {
             value: format!("value-{index}"), extra: vec![],
         }],
         leader_commit: index, peer_addrs: None, learner_addrs: None,
+        election_proof: vec![], commit_proof: vec![], signature: None,
     }
 }
 

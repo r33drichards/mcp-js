@@ -35,6 +35,9 @@ fn main() -> Result<()> {
         .init();
 
     let cli = cli::parse();
+    if cli.allow_insecure_loopback_jwks && cli.jwks_url.is_none() {
+        anyhow::bail!("--allow-insecure-loopback-jwks requires --jwks-url");
+    }
     if server::scheduled_worker::configured() && cli.heap_store != StoreKind::None {
         anyhow::bail!("scheduled-only worker requires --heap-store none: cancelling SnapshotCreator executions is unsupported");
     }
@@ -476,9 +479,12 @@ async fn async_main(cli: Cli) -> Result<()> {
     // ── Build session verifier (if --jwks-url) ─────────────────────────
     let session_verifier: Option<Arc<SessionVerifier>> = if let Some(ref jwks_url) = cli.jwks_url {
         tracing::info!("Fetching JWKS keys from {}", jwks_url);
-        let key_store = JwksKeyStore::new(jwks_url.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
+        let key_store = if cli.allow_insecure_loopback_jwks {
+            JwksKeyStore::new_for_loopback_development(jwks_url.clone()).await
+        } else {
+            JwksKeyStore::new(jwks_url.clone()).await
+        }
+        .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
         Some(Arc::new(SessionVerifier::new(Arc::new(key_store))))
     } else {
         None
@@ -1649,8 +1655,8 @@ mod tests {
         let rules = load_fetch_header_rules(&[], &Some(json.to_string()))
             .expect("JSON origin should parse");
 
-        assert_eq!(rules[0].scheme, "https");
-        assert_eq!(rules[0].port, 8443);
+        assert_eq!(rules[0].scheme(), "https");
+        assert_eq!(rules[0].port(), 8443);
     }
 
     #[test]

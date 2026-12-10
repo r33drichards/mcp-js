@@ -146,13 +146,13 @@ pub enum PreOutcome {
 
 /// Result of running pre hooks while retaining the input safe to expose to
 /// post hooks. The effective input includes native credential injection for
-/// policy evaluation and execution; `post_hook_input` is captured immediately
-/// before that trusted boundary.
+/// policy evaluation and execution. With a post hook, capture the request
+/// immediately before native credential injection.
 #[derive(Debug)]
 pub(crate) enum PreOutcomeWithPostInput {
     Allow {
         effective: Value,
-        post_hook_input: Value,
+        before_injection: Option<Value>,
     },
     Deny(String),
 }
@@ -1403,8 +1403,8 @@ impl HookChain {
 
     /// Run pre hooks and retain the normalized input from immediately before
     /// native fetch credential injection. Policies and the executor receive
-    /// `effective`, while configured post hooks must receive `post_hook_input`
-    /// so operator credentials never cross back into user hook payloads.
+    /// `effective`. A post hook receives the saved pre-injection value, or
+    /// the effective request when this chain performed no injection.
     pub(crate) async fn run_pre_with_post_input<F>(
         &self,
         input: Value,
@@ -1414,11 +1414,14 @@ impl HookChain {
         F: Fn(&mut Value) -> Result<(), String>,
     {
         let mut current = input;
-        let mut post_hook_input = None;
+        let mut before_injection = None;
         for hook in &self.pre {
             let before_mutation = current.clone();
-            if matches!(hook, Hook::FetchHeaderInject(_)) && post_hook_input.is_none() {
-                post_hook_input = Some(before_mutation.clone());
+            if self.has_post()
+                && matches!(hook, Hook::FetchHeaderInject(_))
+                && before_injection.is_none()
+            {
+                before_injection = Some(before_mutation.clone());
             }
             match hook
                 .run(&Phase::Pre, &before_mutation, current, &self.op, self.input_mutation)
@@ -1434,10 +1437,9 @@ impl HookChain {
                 Err(deny) => return Ok(PreOutcomeWithPostInput::Deny(deny)),
             }
         }
-        let post_hook_input = post_hook_input.unwrap_or_else(|| current.clone());
         Ok(PreOutcomeWithPostInput::Allow {
             effective: current,
-            post_hook_input,
+            before_injection,
         })
     }
 

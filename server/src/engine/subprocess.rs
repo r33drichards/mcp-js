@@ -21,19 +21,22 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
 use serde::Serialize;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::hooks::{HookChain, PostOutcome, PreOutcome};
+use super::native_io::{MAX_SUBPROCESS_STREAM_BYTES, NativeIoBudget, run_native_io_task};
 use super::opa::PolicyChain;
 
 // ── Configuration ────────────────────────────────────────────────────────
+
+const DEFAULT_SUBPROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Configuration for subprocess execution. Stored in deno_core's `OpState`.
 #[derive(Clone, Debug)]
@@ -47,7 +50,7 @@ impl SubprocessConfig {
     pub fn new_with_hooks(hooks: Arc<HookChain>) -> Self {
         Self {
             hooks,
-            timeout: None,
+            timeout: Some(DEFAULT_SUBPROCESS_TIMEOUT),
         }
     }
 
@@ -62,21 +65,22 @@ impl SubprocessConfig {
     }
 }
 
+fn configured_timeout(timeout: Option<std::time::Duration>) -> std::time::Duration {
+    timeout.unwrap_or(DEFAULT_SUBPROCESS_TIMEOUT)
+}
+
 async fn await_with_timeout<T>(
     label: &str,
     command: &str,
-    timeout: Option<std::time::Duration>,
+    timeout: std::time::Duration,
     task: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
-    match timeout {
-        Some(limit) => tokio::time::timeout(limit, task).await.map_err(|_| {
-            format!(
-                "{label}: '{command}' timed out after {} seconds",
-                limit.as_secs()
-            )
-        })?,
-        None => task.await,
-    }
+    tokio::time::timeout(timeout, task).await.map_err(|_| {
+        format!(
+            "{label}: '{command}' timed out after {} seconds",
+            timeout.as_secs()
+        )
+    })?
 }
 
 // ── Policy input ─────────────────────────────────────────────────────────
@@ -111,16 +115,16 @@ async fn op_subprocess_output(
     #[string] args_json: String,
     #[string] options_json: String,
 ) -> Result<String, JsErrorBox> {
-    let hooks = extract_hooks(&state)?;
-    let timeout = state.borrow().borrow::<SubprocessConfig>().timeout;
+    let (hooks, timeout, native_io_budget) = extract_runtime_config(&state)?;
 
-    tokio::spawn(async move {
+    run_native_io_task(async move {
         let display = command.clone();
         await_with_timeout("subprocess", &display, timeout, async move {
             let args: Vec<String> = serde_json::from_str(&args_json)
                 .map_err(|e| format!("subprocess: invalid args JSON: {}", e))?;
             let options: SubprocessOptions = serde_json::from_str(&options_json)
                 .map_err(|e| format!("subprocess: invalid options JSON: {}", e))?;
+            let _native_io_permit = native_io_budget.reserve_operation("subprocess").await?;
 
             if hooks.has_stack() {
                 return run_stack_mode(&hooks, "command_output", &command, &args, &options).await;
@@ -147,11 +151,16 @@ fn op_subprocess_output_sync(
     #[string] args_json: String,
     #[string] options_json: String,
 ) -> Result<String, JsErrorBox> {
-    let config = state.try_borrow::<SubprocessConfig>().ok_or_else(|| {
-        JsErrorBox::generic("subprocess: internal error — no subprocess config available")
-    })?;
-    let hooks = config.hooks.clone();
-    let timeout = config.timeout;
+    let (hooks, timeout) = {
+        let config = state.try_borrow::<SubprocessConfig>().ok_or_else(|| {
+            JsErrorBox::generic("subprocess: internal error — no subprocess config available")
+        })?;
+        (config.hooks.clone(), configured_timeout(config.timeout))
+    };
+    let native_io_budget = state
+        .try_borrow::<NativeIoBudget>()
+        .cloned()
+        .unwrap_or_else(NativeIoBudget::fallback);
     let args: Vec<String> = serde_json::from_str(&args_json)
         .map_err(|e| JsErrorBox::generic(format!("subprocess: invalid args JSON: {e}")))?;
     let options: SubprocessOptions = serde_json::from_str(&options_json)
@@ -167,6 +176,7 @@ fn op_subprocess_output_sync(
             &display,
             timeout,
             async move {
+                let _native_io_permit = native_io_budget.reserve_operation("subprocess").await?;
                 if hooks.has_stack() {
                     return run_stack_mode(&hooks, "command_output", &command, &args, &options)
                         .await;
@@ -193,14 +203,16 @@ async fn op_subprocess_exec(
     #[string] command: String,
     #[string] options_json: String,
 ) -> Result<String, JsErrorBox> {
-    let hooks = extract_hooks(&state)?;
-    let timeout = state.borrow().borrow::<SubprocessConfig>().timeout;
+    let (hooks, timeout, native_io_budget) = extract_runtime_config(&state)?;
 
-    tokio::spawn(async move {
+    run_native_io_task(async move {
         let display = command.clone();
         await_with_timeout("subprocess", &display, timeout, async move {
             let options: SubprocessOptions = serde_json::from_str(&options_json)
                 .map_err(|e| format!("subprocess.exec: invalid options JSON: {}", e))?;
+            let _native_io_permit = native_io_budget
+                .reserve_operation("subprocess.exec")
+                .await?;
 
             // For exec(), the command is run via shell. We pass it as a single
             // string to the shell, so args in the policy input is the full command.
@@ -443,12 +455,22 @@ struct SubprocessOptions {
     stdin: Option<Vec<u8>>,
 }
 
-fn extract_hooks(state: &Rc<RefCell<OpState>>) -> Result<Arc<HookChain>, JsErrorBox> {
+fn extract_runtime_config(
+    state: &Rc<RefCell<OpState>>,
+) -> Result<(Arc<HookChain>, std::time::Duration, NativeIoBudget), JsErrorBox> {
     let state = state.borrow();
     let config = state.try_borrow::<SubprocessConfig>().ok_or_else(|| {
         JsErrorBox::generic("subprocess: internal error — no subprocess config available")
     })?;
-    Ok(config.hooks.clone())
+    let native_io_budget = state
+        .try_borrow::<NativeIoBudget>()
+        .cloned()
+        .unwrap_or_else(NativeIoBudget::fallback);
+    Ok((
+        config.hooks.clone(),
+        configured_timeout(config.timeout),
+        native_io_budget,
+    ))
 }
 
 /// The execution fields a pre hook may have mutated, extracted back out of
@@ -466,6 +488,100 @@ struct EffectiveSubprocess {
     env: Option<HashMap<String, String>>,
 }
 
+struct CollectedOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+async fn read_stream_limited<R>(
+    mut reader: R,
+    stream: &str,
+    limit: usize,
+) -> Result<Vec<u8>, String>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut output = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|error| format!("subprocess: failed to read {stream}: {error}"))?;
+        if read == 0 {
+            return Ok(output);
+        }
+        if read > limit.saturating_sub(output.len()) {
+            return Err(format!("subprocess: {stream} exceeds {limit}-byte limit"));
+        }
+        output.extend_from_slice(&chunk[..read]);
+    }
+}
+
+async fn collect_output_limited(
+    mut command: tokio::process::Command,
+    input: Option<Vec<u8>>,
+    command_name: &str,
+) -> Result<CollectedOutput, String> {
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("subprocess: failed to execute '{command_name}': {error}"))?;
+    let stdin = child.stdin.take();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "subprocess: failed to capture stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "subprocess: failed to capture stderr".to_string())?;
+
+    let write_stdin = async move {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            stdin
+                .write_all(&input)
+                .await
+                .map_err(|error| format!("subprocess: failed to write stdin: {error}"))?;
+        }
+        Ok::<(), String>(())
+    };
+    let wait = async {
+        child
+            .wait()
+            .await
+            .map_err(|error| format!("subprocess: failed to wait: {error}"))
+    };
+
+    let collected = tokio::try_join!(
+        write_stdin,
+        read_stream_limited(stdout, "stdout", MAX_SUBPROCESS_STREAM_BYTES),
+        read_stream_limited(stderr, "stderr", MAX_SUBPROCESS_STREAM_BYTES),
+        wait,
+    );
+
+    match collected {
+        Ok(((), stdout, stderr, status)) => Ok(CollectedOutput {
+            status,
+            stdout,
+            stderr,
+        }),
+        Err(error) => {
+            // An oversized or failed pipe must not leave a producer running.
+            // kill() also waits for termination, so the child is reaped here.
+            let _ = child.kill().await;
+            Err(error)
+        }
+    }
+}
+
 /// The real subprocess executor: run the effective command and produce the
 /// result document `{code, stdout, stderr, success}` (stdout/stderr base64).
 /// In layered-stack mode this is the innermost layer and may run more than
@@ -480,6 +596,9 @@ async fn execute_subprocess_effective(
     let mut cmd = tokio::process::Command::new(&eff.command);
     cmd.args(&eff.args);
     cmd.kill_on_drop(true);
+    // `eff.env` is the complete child environment. Do not inherit ambient
+    // server variables that the policy could not inspect.
+    cmd.env_clear();
     if let Some(ref cwd) = eff.cwd {
         cmd.current_dir(cwd);
     }
@@ -487,28 +606,7 @@ async fn execute_subprocess_effective(
         cmd.envs(env);
     }
 
-    let output = if let Some(input) = eff.stdin {
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("subprocess: failed to execute '{}': {}", eff.command, e))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&input)
-                .await
-                .map_err(|e| format!("subprocess: failed to write stdin: {e}"))?;
-        }
-        child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("subprocess: failed to wait: {e}"))?
-    } else {
-        cmd.output()
-            .await
-            .map_err(|e| format!("subprocess: failed to execute '{}': {}", eff.command, e))?
-    };
+    let output = collect_output_limited(cmd, eff.stdin, &eff.command).await?;
 
     let mut result = match encoding {
         // exec: honor the caller's encoding and echo it for the JS wrapper.
@@ -697,6 +795,19 @@ mod tests {
     }
 
     #[test]
+    fn subprocess_config_has_mandatory_default_timeout() {
+        let config =
+            SubprocessConfig::new_with_hooks(Arc::new(HookChain::permissive("subprocess")));
+        assert_eq!(config.timeout, Some(DEFAULT_SUBPROCESS_TIMEOUT));
+        assert_eq!(configured_timeout(None), DEFAULT_SUBPROCESS_TIMEOUT);
+        let override_timeout = std::time::Duration::from_secs(5);
+        assert_eq!(
+            configured_timeout(config.with_timeout(override_timeout).timeout),
+            override_timeout
+        );
+    }
+
+    #[test]
     fn test_subprocess_policy_input_with_env() {
         let mut env = HashMap::new();
         env.insert("PATH".to_string(), "/usr/bin".to_string());
@@ -721,6 +832,22 @@ mod tests {
         assert_eq!(base64_encode(b"ab"), "YWI=");
         assert_eq!(base64_encode(b"abc"), "YWJj");
         assert_eq!(base64_encode(b"Hello, World!"), "SGVsbG8sIFdvcmxkIQ==");
+    }
+
+    #[tokio::test]
+    async fn bounded_reader_preserves_allowed_output() {
+        let output = read_stream_limited(&b"abcdefgh"[..], "stdout", 8)
+            .await
+            .unwrap();
+        assert_eq!(output, b"abcdefgh");
+    }
+
+    #[tokio::test]
+    async fn bounded_reader_rejects_oversized_output() {
+        let error = read_stream_limited(&b"abcdefghi"[..], "stderr", 8)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "subprocess: stderr exceeds 8-byte limit");
     }
 
     #[test]

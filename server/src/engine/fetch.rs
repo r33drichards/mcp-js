@@ -17,16 +17,19 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Result;
 use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
 
 use super::fetch_auth::{OAuthClientCredentialsTokenSource, OAuthTokenSourceConfig};
 use super::hooks::{Hook, HookChain, PostOutcome, PreOutcomeWithPostInput};
+use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, read_response_limited, run_native_io_task};
 use super::opa::PolicyChain;
 
 // ── Configuration ────────────────────────────────────────────────────────
@@ -36,7 +39,9 @@ use super::opa::PolicyChain;
 #[derive(Clone, Debug)]
 pub struct FetchConfig {
     pub hooks: Arc<HookChain>,
-    pub http_client: reqwest::Client,
+    // Private so callers cannot replace the client and bypass the resolver
+    // that enforces the guest-network boundary.
+    http_client: reqwest::Client,
     pub header_rules: Vec<HeaderRule>,
 }
 
@@ -286,6 +291,21 @@ fn effective_port(scheme: &str, port: Option<u16>) -> Option<u16> {
     port.or_else(|| default_port_for_scheme(&scheme.to_ascii_lowercase()))
 }
 
+/// Check the HTTP routing authority against the origin used for credential matching.
+pub(super) fn authority_matches_origin(
+    authority: &str,
+    scheme: &str,
+    host: &str,
+    port: Option<u16>,
+) -> bool {
+    let Some(default_port) = default_port_for_scheme(scheme) else {
+        return false;
+    };
+    let port = port.unwrap_or(default_port);
+    (port == default_port && authority.eq_ignore_ascii_case(host))
+        || authority.eq_ignore_ascii_case(&format!("{host}:{port}"))
+}
+
 fn require_non_empty(field: &str, value: String) -> Result<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -344,6 +364,24 @@ fn normalize_oauth_config(config: OAuthClientCredentialsConfig) -> Result<OAuthC
 }
 
 fn build_fetch_http_client() -> reqwest::Client {
+    build_http_client()
+        // A proxy would resolve the request hostname outside this process and
+        // bypass PolicyDnsResolver's address validation and pinning.
+        .no_proxy()
+        .dns_resolver(Arc::new(PolicyDnsResolver))
+        .build()
+        .expect("Failed to create fetch HTTP client")
+}
+
+fn build_credential_http_client() -> reqwest::Client {
+    // OAuth token endpoints are trusted operator configuration rather than a
+    // guest-selected destination. Keep their existing resolver/proxy behavior.
+    build_http_client()
+        .build()
+        .expect("Failed to create credential HTTP client")
+}
+
+fn build_http_client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         // Never auto-follow redirects: a 3xx is returned to the caller unfollowed
@@ -352,8 +390,6 @@ fn build_fetch_http_client() -> reqwest::Client {
         // destinations below the policy layer, letting an allowed host redirect
         // to a policy-denied one and return its body.
         .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("Failed to create fetch HTTP client")
 }
 
 fn build_dynamic_auth_source(
@@ -363,7 +399,7 @@ fn build_dynamic_auth_source(
         HeaderInjection::Static { .. } => None,
         HeaderInjection::OAuthClientCredentials(config) => Some(Arc::new(
             OAuthClientCredentialsTokenSource::new(
-                build_fetch_http_client(),
+                build_credential_http_client(),
                 OAuthTokenSourceConfig {
                     header: config.header_name.clone(),
                     token_url: config.token_url.clone(),
@@ -433,6 +469,11 @@ pub async fn apply_header_rules_tracked(
     method: &str,
     headers: &mut HashMap<String, String>,
 ) -> Result<Vec<InjectedHeader>, String> {
+    if headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("host") && !authority_matches_origin(value, scheme, host, port)
+    }) {
+        return Ok(Vec::new());
+    }
     let mut injected = Vec::new();
     for (rule_idx, rule) in rules.iter().enumerate() {
         if !rule.matches(scheme, host, port, method) {
@@ -487,6 +528,149 @@ pub async fn apply_header_rules_tracked(
     Ok(injected)
 }
 
+// ── Network target validation ───────────────────────────────────────────
+
+/// Reqwest resolver used for guest-selected fetch destinations. DNS is
+/// resolved once here; every answer is validated before the exact returned
+/// socket addresses are handed to reqwest's connector.
+#[derive(Debug)]
+struct PolicyDnsResolver;
+
+impl Resolve for PolicyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addresses = resolve_network_target(&host, 0).await.map_err(|message| {
+                let error: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, message),
+                );
+                error
+            })?;
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Resolve a hostname into the only socket addresses a caller may connect to.
+///
+/// Private/special-use IP literals remain available because the policy sees
+/// that literal as the requested host and can explicitly authorize it. The
+/// same applies to reserved local aliases used by the bundled policy. Ordinary
+/// DNS names, however, may resolve only to public unicast addresses; rejecting
+/// the complete answer set avoids resolver fallback to a prohibited address.
+pub(crate) async fn resolve_network_target(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Some(ip) = parse_ip_literal(host) {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("failed to resolve network target '{host}': {e}"))?
+        .collect();
+    validate_resolved_addresses(host, addresses)
+}
+
+fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse()
+        .ok()
+}
+
+fn validate_resolved_addresses(
+    host: &str,
+    addresses: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, String> {
+    if addresses.is_empty() {
+        return Err(format!("network target '{host}' resolved to no addresses"));
+    }
+
+    let host_without_dot = host.trim_end_matches('.');
+    let is_localhost = host_without_dot.eq_ignore_ascii_case("localhost")
+        || host_without_dot.to_ascii_lowercase().ends_with(".localhost");
+    let is_docker_host = host_without_dot.eq_ignore_ascii_case("host.docker.internal");
+    for address in &addresses {
+        let ip = address.ip();
+        let allowed = if is_localhost {
+            ip.is_loopback()
+        } else {
+            is_docker_host || is_public_unicast(ip)
+        };
+        if !allowed {
+            return Err(format!(
+                "network target '{host}' resolved to prohibited address {ip}"
+            ));
+        }
+    }
+
+    // Preserve resolver preference while ensuring reqwest/h2 never receives a
+    // second representation of the same socket target.
+    let mut unique = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        if !unique.contains(&address) {
+            unique.push(address);
+        }
+    }
+    Ok(unique)
+}
+
+fn is_public_unicast(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => is_public_ipv4(address),
+        IpAddr::V6(address) => is_public_ipv6(address),
+    }
+}
+
+fn is_public_ipv4(address: Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224)
+}
+
+fn is_public_ipv6(address: Ipv6Addr) -> bool {
+    if let Some(address) = address.to_ipv4_mapped() {
+        return is_public_ipv4(address);
+    }
+
+    let segments = address.segments();
+
+    // DNS64's well-known prefix represents an IPv4 destination. Classify the
+    // embedded address instead of rejecting legitimate public NAT64 traffic.
+    if segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return is_public_ipv4(Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        ));
+    }
+
+    // Public IPv6 unicast is allocated from 2000::/3. Exclude special-use
+    // ranges inside it, including transition mechanisms that can encode a
+    // prohibited IPv4 destination.
+    (segments[0] & 0xe000) == 0x2000
+        && !(segments[0] == 0x2001 && segments[1] <= 0x01ff)
+        && !(segments[0] == 0x2001 && segments[1] == 0x0db8)
+        && segments[0] != 0x2002
+        && !(segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
+}
+
 // ── OPA policy input ─────────────────────────────────────────────────────
 
 #[derive(Serialize)]
@@ -522,23 +706,40 @@ async fn op_fetch(
     #[string] body: String,
 ) -> Result<String, JsErrorBox> {
     // Clone config from OpState before any .await (Rc is !Send).
-    let (hooks, http_client) = {
+    let (hooks, http_client, native_io_budget) = {
         let state = state.borrow();
         let config = state.try_borrow::<FetchConfig>()
             .ok_or_else(|| JsErrorBox::generic("fetch: internal error — no fetch config available"))?;
-        (config.hooks.clone(), config.http_client.clone())
+        let native_io_budget = state
+            .try_borrow::<NativeIoBudget>()
+            .cloned()
+            .unwrap_or_else(NativeIoBudget::fallback);
+        (
+            config.hooks.clone(),
+            config.http_client.clone(),
+            native_io_budget,
+        )
     };
 
     // Convert empty string (from JS null body) to None.
     let body = if body.is_empty() { None } else { Some(body) };
 
     // Spawn on a separate tokio task so deno_core's op driver only sees a
-    // simple JoinHandle future. Without this, the deeply nested async state
+    // simple task join future. Without this, the deeply nested async state
     // machine from PolicyChain → PolicyEvaluatorKind → reqwest triggers a
     // RefCell re-entrancy panic in deno_core's FuturesUnorderedDriver on
     // some Rust toolchains (observed with stable, not nightly).
-    tokio::spawn(async move {
-        do_fetch(url, method, headers_json, body, hooks, http_client).await
+    run_native_io_task(async move {
+        do_fetch(
+            url,
+            method,
+            headers_json,
+            body,
+            hooks,
+            http_client,
+            native_io_budget,
+        )
+        .await
     })
     .await
     .map_err(|e| JsErrorBox::generic(format!("fetch task join error: {}", e)))?
@@ -884,12 +1085,11 @@ async fn execute_fetch_request(
         })
         .collect();
 
-    // Read the response body as raw bytes and hand it back base64-encoded, so
-    // binary responses (git smart-HTTP, images, …) survive the op boundary.
-    let resp_bytes = resp
-        .bytes()
+    // Stream the response under a hard byte ceiling before base64 and JSON
+    // create additional copies. Binary responses still survive unchanged.
+    let resp_bytes = read_response_limited(resp, MAX_NETWORK_BODY_BYTES, "response body")
         .await
-        .map_err(|e| format!("fetch: failed to read response body: {}", e))?;
+        .map_err(|error| format!("fetch: {error}"))?;
     let resp_body = b64_encode(&resp_bytes);
 
     Ok(serde_json::json!({
@@ -912,6 +1112,7 @@ async fn do_fetch(
     body: Option<String>,
     hooks: Arc<HookChain>,
     http_client: reqwest::Client,
+    native_io_budget: NativeIoBudget,
 ) -> Result<String, String> {
     let headers: HashMap<String, String> = serde_json::from_str(&headers_json)
         .map_err(|e| format!("fetch: invalid headers JSON: {}", e))?;
@@ -951,6 +1152,7 @@ async fn do_fetch(
     // rewrite the request, short-circuit with a synthetic response, retry,
     // or transform the response on the way back out.
     if hooks.has_stack() {
+        let _native_io_permit = native_io_budget.reserve_operation("fetch").await?;
         let client = http_client.clone();
         let body = body.clone();
         let executor: super::hooks::StackExecutor =
@@ -968,16 +1170,16 @@ async fn do_fetch(
         return Ok(output.to_string());
     }
 
-    let (effective, post_hook_input) = match hooks
+    let (effective, before_injection) = match hooks
         .run_pre_with_post_input(input_value, normalize_fetch_input)
         .await?
     {
         PreOutcomeWithPostInput::Allow {
             effective,
-            post_hook_input,
+            before_injection,
         } => {
             super::hooks::verify_operation(&effective, "fetch", "fetch")?;
-            (effective, post_hook_input)
+            (effective, before_injection)
         }
         PreOutcomeWithPostInput::Deny(deny) => {
             return Err(format!(
@@ -988,13 +1190,16 @@ async fn do_fetch(
     };
 
     // Execute the request a pre hook may have rewritten.
-    let result = execute_fetch_request(&http_client, effective.clone(), body).await?;
+    let _native_io_permit = native_io_budget.reserve_operation("fetch").await?;
+    let post_hook_input = hooks.has_post()
+        .then(|| before_injection.unwrap_or_else(|| effective.clone()));
+    let result = execute_fetch_request(&http_client, effective, body).await?;
 
     // Post hooks see the effective request as it stood before native credential
     // injection, plus the response. The policy and HTTP executor receive the
     // fully effective request above, but operator credentials must not cross
     // back into configured hook payloads.
-    if hooks.has_post() {
+    if let Some(post_hook_input) = post_hook_input {
         return match hooks.run_post(&post_hook_input, result).await? {
             PostOutcome::Allow(v) => Ok(v.to_string()),
             PostOutcome::Deny(deny) => Err(format!(
@@ -1022,6 +1227,16 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::engine::opa::{EvalMode, LocalPolicyEvaluator, PolicyEvaluatorKind};
+
+    #[test]
+    fn authority_matches_the_origin_with_its_effective_port() {
+        assert!(authority_matches_origin("API.Example", "https", "api.example", None));
+        assert!(authority_matches_origin("api.example:443", "https", "api.example", None));
+        assert!(authority_matches_origin("[::1]:8443", "https", "[::1]", Some(8443)));
+        assert!(!authority_matches_origin("api.example", "https", "api.example", Some(8443)));
+        assert!(!authority_matches_origin("api.example:80", "https", "api.example", None));
+        assert!(!authority_matches_origin("other.example", "https", "api.example", None));
+    }
 
     fn rule_matches_url(rule: &HeaderRule, url: &str, method: &str) -> bool {
         let parsed = url::Url::parse(url).expect("test URL should parse");
@@ -1499,6 +1714,73 @@ allow if {{
         assert!(error.to_string().contains("unsupported scheme"));
     }
 
+    #[test]
+    fn test_dns_answers_reject_non_public_and_mixed_targets() {
+        for address in [
+            "127.0.0.1:80",
+            "10.0.0.1:80",
+            "169.254.169.254:80",
+            "224.0.0.1:80",
+            "[::1]:80",
+            "[fc00::1]:80",
+            "[fe80::1]:80",
+            "[::ffff:127.0.0.1]:80",
+            "[64:ff9b::7f00:1]:80",
+        ] {
+            let error = validate_resolved_addresses(
+                "allowed.example",
+                vec![address.parse().expect("test address should parse")],
+            )
+            .expect_err("a DNS name must not resolve to a non-public address");
+            assert!(error.contains("prohibited address"), "unexpected error: {error}");
+        }
+
+        let error = validate_resolved_addresses(
+            "allowed.example",
+            vec![
+                "93.184.216.34:443".parse().unwrap(),
+                "10.0.0.1:443".parse().unwrap(),
+            ],
+        )
+        .expect_err("one private fallback must reject the complete DNS answer set");
+        assert!(error.contains("10.0.0.1"));
+    }
+
+    #[test]
+    fn test_dns_answers_preserve_public_and_explicit_local_targets() {
+        let public = vec![
+            "93.184.216.34:443".parse().unwrap(),
+            "[2606:2800:220:1:248:1893:25c8:1946]:443"
+                .parse()
+                .unwrap(),
+        ];
+        assert_eq!(
+            validate_resolved_addresses("allowed.example", public.clone()).unwrap(),
+            public
+        );
+
+        let loopback = vec!["127.0.0.1:4010".parse().unwrap()];
+        assert_eq!(
+            validate_resolved_addresses("host.docker.internal", loopback.clone()).unwrap(),
+            loopback
+        );
+        assert!(validate_resolved_addresses("service.localhost", loopback).is_ok());
+        let other = vec!["192.0.2.1:4010".parse().unwrap()];
+        assert!(validate_resolved_addresses("service.LOCALHOST.", other).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_ip_literal_is_pinned_without_dns_classification() {
+        assert_eq!(
+            resolve_network_target("127.0.0.1", 4010).await.unwrap(),
+            vec!["127.0.0.1:4010".parse().unwrap()]
+        );
+        assert_eq!(
+            resolve_network_target("[::1]", 4010).await.unwrap(),
+            vec!["[::1]:4010".parse().unwrap()]
+        );
+    }
+
     #[tokio::test]
     async fn test_apply_header_rules_injects_when_absent() {
         let rules = vec![HeaderRule::new(
@@ -1582,6 +1864,12 @@ allow if {{
             .await
             .expect("method mismatch should not fail");
         assert!(headers.is_empty());
+
+        headers.insert("Host".into(), "other.example".into());
+        apply_header_rules(&rules, "https", "example.com", None, "POST", &mut headers)
+            .await
+            .expect("a request with a different routing authority remains uncredentialed");
+        assert!(!headers.contains_key("authorization"));
     }
 
     #[tokio::test]
@@ -1675,6 +1963,7 @@ allow if {{
             None,
             policy_chain,
             reqwest::Client::new(),
+            NativeIoBudget::default(),
         )
         .await
         .expect("fetch should succeed when policy sees injected auth");
@@ -1725,6 +2014,7 @@ allow if {{
                     .expect("explicit HTTP origin should be valid")],
             ),
             reqwest::Client::new(),
+            NativeIoBudget::default(),
         )
         .await
         .expect_err("dynamic auth failure should bubble up");
@@ -1795,6 +2085,7 @@ allow if {{
             Some(super::b64_encode(body.as_bytes())),
             wrap(Arc::new(PolicyChain::new(vec![], EvalMode::All))),
             reqwest::Client::new(),
+            NativeIoBudget::default(),
         )
         .await
         .expect("multipart fetch should succeed");
@@ -1868,6 +2159,7 @@ allow if {{
             None,
             policy,
             reqwest::Client::new(),
+            NativeIoBudget::default(),
         )
         .await
         .expect_err("a policy-denied host must be rejected");
@@ -1943,6 +2235,7 @@ allow if {{
             policy,
             // Production client — does not auto-follow redirects.
             super::build_fetch_http_client(),
+            NativeIoBudget::default(),
         )
         .await
         .expect("fetching the allowed host should succeed; the redirect is returned unfollowed");

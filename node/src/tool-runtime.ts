@@ -24,6 +24,56 @@ export interface ToolRuntimeResult {
   execution_id?: string;
 }
 
+/** Configure host tools for an engine. Each setter returns a new builder. */
+export class ToolRuntimeBuilder {
+  readonly #engine: EngineLike;
+  #config: ToolRuntimeConfig = { server: "", tools: {} };
+
+  constructor(engine: EngineLike) {
+    this.#engine = engine;
+  }
+
+  #with(changes: Partial<ToolRuntimeConfig>): ToolRuntimeBuilder {
+    const builder = new ToolRuntimeBuilder(this.#engine);
+    builder.#config = { ...this.#config, ...changes };
+    return builder;
+  }
+
+  server(name: string): ToolRuntimeBuilder {
+    return this.#with({ server: name });
+  }
+
+  /** Replace the current tool registry. */
+  tools(tools: ToolRuntimeConfig["tools"]): ToolRuntimeBuilder {
+    return this.#with({ tools: { ...tools } });
+  }
+
+  registerTool(name: string, tool: HostTool): ToolRuntimeBuilder {
+    if (!name || Object.hasOwn(this.#config.tools, name)) {
+      throw new Error(`Host tool name must be nonempty and unique: ${name}`);
+    }
+    return this.#with({ tools: { ...this.#config.tools, [name]: tool } });
+  }
+
+  stubs(enabled: boolean): ToolRuntimeBuilder {
+    return this.#with({ stubs: enabled });
+  }
+
+  stubPrefix(prefix: string): ToolRuntimeBuilder {
+    return this.#with({ stubPrefix: prefix });
+  }
+
+  /** Set the per-message UTF-8 limit for host tools. Default: 256 KiB. */
+  maxPayloadBytes(bytes: number): ToolRuntimeBuilder {
+    return this.#with({ maxPayloadBytes: bytes });
+  }
+
+  /** Validate and bind the registry. Each execution gets a separate channel. */
+  build() {
+    return bindToolRuntime(this.#engine, this.#config);
+  }
+}
+
 function formatToolError(error: unknown): string {
   try {
     const message = error instanceof Error ? error.message : error;
@@ -33,8 +83,12 @@ function formatToolError(error: unknown): string {
   }
 }
 
-/** Bind a host's tool authority once and allocate a separate channel for each execution. */
+/** @deprecated Use {@link ToolRuntimeBuilder} and call `build()` instead. */
 export function createToolRuntime(engine: EngineLike, config: ToolRuntimeConfig) {
+  return bindToolRuntime(engine, config);
+}
+
+function bindToolRuntime(engine: EngineLike, config: ToolRuntimeConfig) {
   const { server, maxPayloadBytes } = config;
   if (maxPayloadBytes !== undefined &&
       (!Number.isInteger(maxPayloadBytes) || maxPayloadBytes < 1 || maxPayloadBytes > 0xffffffff)) {
