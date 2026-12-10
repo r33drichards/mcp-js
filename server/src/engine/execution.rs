@@ -149,9 +149,6 @@ impl ExecutionRegistry {
 
     /// Append one WAL console page on the owning host, never from a V8 worker.
     pub fn write_console_page(&self, id: &str, seq: u64, bytes: &[u8]) -> Result<(), String> {
-        if let Some(store) = &self.console_quota {
-            store.reserve_console_bytes(bytes.len() as u64)?;
-        }
         let tree = self.tree(&format!("ex:{}", id))?;
         tree.insert(seq.to_be_bytes(), bytes)
             .map_err(|e| format!("Failed to write console page: {}", e))?;
@@ -237,13 +234,15 @@ impl ExecutionRegistry {
         if let Some(store) = &self.remote {
             return Ok(store.tree(name));
         }
-        let tree = RuntimeTree::from(
-            self.db
-                .as_ref()
-                .ok_or("execution store unavailable")?
-                .open_tree(name)
-                .map_err(|e| e.to_string())?,
-        );
+        let tree = self.db
+            .as_ref()
+            .ok_or("execution store unavailable")?
+            .open_tree(name)
+            .map_err(|e| e.to_string())?;
+        if let Some(quota) = self.console_quota.as_ref().filter(|_| name.starts_with("ex:")) {
+            return Ok(RuntimeTree::LocalConsole { tree, quota: quota.clone() });
+        }
+        let tree = RuntimeTree::from(tree);
         Ok(match &self.payloads {
             Some(store) if name == "artifacts" || name.starts_with("ex:") => {
                 tree.with_payload_store(store.clone())

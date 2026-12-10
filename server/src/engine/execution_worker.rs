@@ -368,6 +368,7 @@ async fn copy_console(
 ) -> Result<(), String> {
     let mut offset = 0u64;
     let mut sequence = 0u64;
+    let mut quota_full = false;
     loop {
         let result = client
             .call_tool(
@@ -384,9 +385,14 @@ async fn copy_console(
             return Err(format!("Execution worker console copy failed: {error}"));
         }
         let data = body.get("data").and_then(Value::as_str).unwrap_or_default();
-        if !data.is_empty() {
-            registry.write_console_page(execution_id, sequence, data.as_bytes())?;
-            sequence += 1;
+        if !quota_full && !data.is_empty() {
+            match registry.write_console_page(execution_id, sequence, data.as_bytes()) {
+                Ok(()) => sequence += 1,
+                Err(error) if error.contains(
+                    mcp_metadata_store::runtime_tree::RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR,
+                ) => quota_full = true,
+                Err(error) => return Err(error),
+            }
         }
         let next = body
             .get("next_byte_offset")

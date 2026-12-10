@@ -14,7 +14,14 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 pub const MAX_RETAINED_CONSOLE_BYTES: u64 = 256 * 1024 * 1024;
 pub const RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR: &str = "retained console output quota exceeded";
 const CONSOLE_QUOTA_TREE: &str = "__runtime_console_quota:v1";
+const CONSOLE_RESERVATIONS: &str = "__runtime_console_reservations:v1";
 const CONSOLE_QUOTA_KEY: &[u8] = b"retained_bytes";
+
+#[derive(Clone, Copy)]
+enum LegacyConsoleRows {
+    Raw,
+    Enveloped,
+}
 
 #[derive(Clone)]
 pub struct RuntimeStore {
@@ -150,17 +157,24 @@ impl RuntimeStore {
             .call(move |backend| async move { backend.get(&name).await })
     }
 
-    pub fn reserve_console_bytes(&self, bytes: u64) -> Result<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
+    fn account_console_write(
+        &self,
+        bytes: u64,
+        legacy: LegacyConsoleRows,
+        page: Write,
+    ) -> Result<()> {
         self.metadata.call(move |db| async move {
             for _ in 0..32 {
                 let previous = db.get(CONSOLE_QUOTA_TREE, CONSOLE_QUOTA_KEY).await?;
                 let retained = match previous.as_deref() {
                     Some(encoded) => decode_console_quota(encoded)?,
-                    None => retained_console_bytes(db.as_ref()).await?,
+                    None => retained_console_bytes(db.as_ref(), legacy).await?,
                 };
+                // A retry after an uncertain acknowledgement must not consume
+                // the allowance twice. The quota row serializes appends.
+                if db.get(&page.tree, &page.key).await?.as_ref() == Some(&page.value) {
+                    return db.flush();
+                }
                 let next = retained
                     .checked_add(bytes)
                     .ok_or(RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR)?;
@@ -191,7 +205,7 @@ impl RuntimeStore {
                             next.to_be_bytes(),
                         ),
                         previous,
-                        vec![],
+                        vec![page.clone()],
                     )
                     .await?
                 {
@@ -211,7 +225,7 @@ fn decode_console_quota(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(encoded))
 }
 
-async fn retained_console_bytes(store: &dyn MetadataStore) -> Result<u64> {
+async fn retained_console_bytes(store: &dyn MetadataStore, legacy: LegacyConsoleRows) -> Result<u64> {
     let mut retained = 0u64;
     for name in store.tree_names().await? {
         if let Some(encoded_name) = name.strip_prefix("runtime_refs:v1:") {
@@ -241,12 +255,13 @@ async fn retained_console_bytes(store: &dyn MetadataStore) -> Result<u64> {
             }
         } else if name.starts_with("ex:") {
             for (_, encoded) in store.scan(&name, b"", false, None).await? {
-                let bytes = match encoded.first() {
-                    Some(0) if encoded.len() == 1 => 0,
-                    Some(1) => encoded.len().saturating_sub(1) as u64,
+                let bytes = match (legacy, encoded.first()) {
+                    (LegacyConsoleRows::Raw, _) => encoded.len() as u64,
+                    (_, Some(0)) if encoded.len() == 1 => 0,
+                    (_, Some(1)) => encoded.len().saturating_sub(1) as u64,
                     // Legacy blob references do not carry their byte length, so
                     // fail closed rather than granting a fresh retained quota.
-                    Some(2) => MAX_RETAINED_CONSOLE_BYTES,
+                    (_, Some(2)) => MAX_RETAINED_CONSOLE_BYTES,
                     _ => encoded.len() as u64,
                 };
                 retained = retained
@@ -271,6 +286,10 @@ fn validate_legacy_reference(name: &str) -> Result<()> {
 #[derive(Clone)]
 pub enum RuntimeTree {
     Local(sled::Tree),
+    LocalConsole {
+        tree: sled::Tree,
+        quota: RuntimeStore,
+    },
     Remote {
         store: RuntimeStore,
         name: String,
@@ -365,7 +384,7 @@ impl RuntimePage {
 impl RuntimeTree {
     fn name(&self) -> Vec<u8> {
         match self {
-            Self::Local(t) => t.name().to_vec(),
+            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t.name().to_vec(),
             Self::Remote { name, .. } => name.as_bytes().to_vec(),
             Self::Payload { metadata, .. } => metadata.name(),
         }
@@ -405,14 +424,14 @@ impl RuntimeTree {
     }
     fn flush(&self) -> Result<()> {
         match self {
-            Self::Local(t) => t.flush().map(|_| ()).map_err(|e| e.to_string()),
+            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t.flush().map(|_| ()).map_err(|e| e.to_string()),
             Self::Remote { store, .. } => store.metadata.call(|db| async move { db.flush() }),
             Self::Payload { index, .. } => index.flush(),
         }
     }
     fn value(&self, key: &[u8]) -> Result<Option<Value>> {
         match self {
-            Self::Local(t) => t
+            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t
                 .get(key)
                 .map(|v| v.map(|v| Value::Inline(v.to_vec())))
                 .map_err(|e| e.to_string()),
@@ -529,9 +548,21 @@ impl RuntimeTree {
         let bytes = value.as_ref().to_vec();
         match self {
             Self::Local(t) => t.insert(key, bytes).map(|_| ()).map_err(|e| e.to_string()),
+            Self::LocalConsole { tree, quota } => {
+                let name = std::str::from_utf8(&tree.name()).map_err(|e| e.to_string())?.to_owned();
+                quota.account_console_write(
+                    bytes.len() as u64,
+                    LegacyConsoleRows::Raw,
+                    Write::new(&name, key, bytes),
+                )
+            }
             Self::Remote { store, name } => {
                 if name.starts_with("ex:") {
-                    store.reserve_console_bytes(bytes.len() as u64)?;
+                    return store.account_console_write(
+                        bytes.len() as u64,
+                        LegacyConsoleRows::Enveloped,
+                        Write::new(name, key, inline(&bytes)),
+                    );
                 }
                 let name = name.clone();
                 store.metadata.call(move |db| async move {
@@ -542,10 +573,25 @@ impl RuntimeTree {
                 index,
                 store,
                 kind,
-                ..
+                metadata,
             } => {
                 if *kind == ObjectKind::ConsolePage {
-                    store.reserve_console_bytes(bytes.len() as u64)?;
+                    let legacy = match metadata.as_ref() {
+                        Self::Local(_) | Self::LocalConsole { .. } => LegacyConsoleRows::Raw,
+                        _ => LegacyConsoleRows::Enveloped,
+                    };
+                    // An external object write can return an uncertain acknowledgement.
+                    // Retain its reservation and reuse it when the same page is retried.
+                    let tree_name = metadata.name();
+                    let mut reservation = (tree_name.len() as u64).to_be_bytes().to_vec();
+                    reservation.extend(tree_name);
+                    reservation.extend(&key);
+                    let reference = ObjectRef::identify(*kind, &bytes);
+                    store.account_console_write(
+                        reference.size_bytes,
+                        legacy,
+                        Write::new(CONSOLE_RESERVATIONS, reservation, reference.encode()),
+                    )?;
                 }
                 let record = self.encoded_object(bytes)?;
                 index.insert(key, record)?;
@@ -557,7 +603,7 @@ impl RuntimeTree {
         let _lease = self.read_lease()?;
         let key = key.as_ref().to_vec();
         match self {
-            Self::Local(t) => t.remove(key).map(|_| ()).map_err(|e| e.to_string()),
+            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t.remove(key).map(|_| ()).map_err(|e| e.to_string()),
             Self::Remote { store, name } => {
                 let name = name.clone();
                 store
@@ -579,7 +625,7 @@ impl RuntimeTree {
         let _lease = self.read_lease()?;
         let key = key.as_ref().to_vec();
         let applied = match self {
-            Self::Local(t) => t
+            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t
                 .compare_and_swap(key, old, new)
                 .map(|r| r.is_ok())
                 .map_err(|e| e.to_string())?,
@@ -630,7 +676,7 @@ impl RuntimeTree {
     }
     fn entries(&self) -> Result<Vec<(Vec<u8>, Value)>> {
         match self {
-            Self::Local(t) => t
+            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t
                 .iter()
                 .map(|r| {
                     r.map(|(k, v)| (k.to_vec(), Value::Inline(v.to_vec())))
