@@ -674,7 +674,26 @@ fn authenticated_node(
     config: ClusterConfig,
     db: sled::Db,
 ) -> std::result::Result<Arc<ClusterNode>, String> {
-    ClusterNode::new_fixed_authenticated(config, db, std::env::var("PATH").unwrap())
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let private_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "generate test cluster key")?;
+    let key_pair =
+        Ed25519KeyPair::from_pkcs8(private_key.as_ref()).map_err(|_| "parse test cluster key")?;
+    let public_keys = std::collections::HashMap::from([(
+        config.node_id.clone(),
+        key_pair.public_key().as_ref().to_vec(),
+    )]);
+    ClusterNode::new_fixed_authenticated(
+        config,
+        db,
+        std::env::var("PATH").unwrap(),
+        FixedPeerIdentity {
+            signing_key_pkcs8: private_key.as_ref().to_vec(),
+            public_keys,
+        },
+    )
 }
 
 #[tokio::test(start_paused = true)]

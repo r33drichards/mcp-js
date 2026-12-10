@@ -1,8 +1,9 @@
 name: Apalis replicated runner
 on:
-  push:
+  push: &main_runner_changes
     branches: [main]
     paths: ['scheduler-runner/**', 'scheduler-core/**', 'server/src/cluster*', 'server/src/scheduled*', 'server/src/api.rs', 'server/src/main.rs', 'server/src/engine/**', 'server/Cargo.*', 'Cargo.*', '.github/actions/**', '.github/workflows/scheduler-runner.yml']
+  pull_request: *main_runner_changes
 permissions:
   contents: read
 jobs:
