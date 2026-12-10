@@ -225,6 +225,8 @@ impl LocalPolicyEvaluator {
 pub enum PolicyEvaluatorKind {
     Remote(RemotePolicyEvaluator),
     Local(LocalPolicyEvaluator),
+    /// The caller explicitly granted all operations on this capability.
+    AllowAll,
 }
 
 impl PolicyEvaluatorKind {
@@ -232,6 +234,7 @@ impl PolicyEvaluatorKind {
         match self {
             Self::Remote(e) => e.evaluate_policy(input).await,
             Self::Local(e) => e.evaluate_policy(input),
+            Self::AllowAll => Ok(true),
         }
     }
 }
@@ -264,6 +267,15 @@ pub struct PolicyChain {
 impl PolicyChain {
     pub fn new(evaluators: Vec<PolicyEvaluatorKind>, mode: EvalMode) -> Self {
         Self { evaluators, mode }
+    }
+
+    /// An explicit unconditional policy for trusted callers granting a capability.
+    pub fn allow_all() -> Self {
+        Self::new(vec![PolicyEvaluatorKind::AllowAll], EvalMode::All)
+    }
+
+    pub(super) fn has_evaluators(&self) -> bool {
+        !self.evaluators.is_empty()
     }
 
     /// Evaluate the policy chain. Returns `Ok(true)` if the chain allows.
@@ -353,8 +365,9 @@ pub struct OperationPolicies {
     /// operation's executor, mutually exclusive with `pre`/`post`. Entries
     /// are hook sources or the built-ins `"@inject"`, `"@policy"` (places
     /// the `policies` chain), and `"@execute"` (the real executor; required,
-    /// last). JS sources in a stack use the layered contract
-    /// `handle(input, next)`. Currently supported for `fetch` only.
+    /// last). Injection and policy are final gates, in that order; configured
+    /// layers may not follow them. JS sources in a stack use the layered
+    /// contract `handle(input, next)`. Currently supported for `fetch` only.
     #[serde(default)]
     pub stack: Vec<super::hooks::StackEntry>,
 }

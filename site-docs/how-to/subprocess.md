@@ -150,12 +150,12 @@ new TextDecoder().decode(stdout).trim();  // "/var"
 
 ```js
 const { stdout } = await child_process.exec("printenv MY_VAR", {
-  env: { MY_VAR: "hello" },
+  env: { MY_VAR: "hello", PATH: "/usr/bin:/bin" },
 });
 // stdout: "hello\n"
 ```
 
-The environment provided replaces additional variables; the process inherits the server's environment unless you override it.
+The `env` object is the subprocess's complete environment.  The server's environment is not inherited, so host credentials and other ambient variables are unavailable to the child.  Include every variable the command needs, such as `PATH` when it or a descendant must locate executables.  The policy receives the same map before execution.
 
 ## Use a remote OPA server
 

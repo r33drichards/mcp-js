@@ -125,8 +125,17 @@ JSON; native API failures reject the Promise (or throw from `callTool`).
 
 ## Bind host tools to guest JavaScript
 
-`createToolRuntime(engine, config)` binds a named registry of host tool schemas
-and handlers.
+Pass the engine to `ToolRuntimeBuilder`, set the guest server name with
+`.server(name)`, and register each host tool with `.registerTool(name, tool)`.
+Use `.tools(registry)` to set a complete registry of schemas and handlers.
+Set any discovery or payload options before calling `.build()` to validate and
+bind the runtime. Each setter returns a new builder, so you can derive different
+runtimes from a shared configuration.
+
+`createToolRuntime(engine, config)` is deprecated. To migrate an existing
+registry, start with `new ToolRuntimeBuilder(engine).server(config.server).tools(config.tools)`,
+apply any optional settings with the matching setters, and call `.build()`.
+
 Reuse the wrapper for calls that share the same permissions. For an app with
 request-specific tools, create one wrapper per request. Each run has its own
 request channel and can make up to 32 host tool calls. Internally,
@@ -138,29 +147,27 @@ second argument to `runJs` to cancel the execution. Validate arguments and
 enforce permissions in the handler.
 
 ```js
-import { Engine, createToolRuntime } from '@wholelottahoopla/mcp-js-node';
+import { Engine, ToolRuntimeBuilder } from '@wholelottahoopla/mcp-js-node';
 
 const engine = Engine.createStateless(64n, 5n);
 try {
-  const runtime = createToolRuntime(engine, {
-    server: "host",
-    tools: {
-      echo: {
-        description: "Echo a message",
-        inputSchema: {
-          type: "object",
-          properties: { message: { type: "string" } },
-          required: ["message"],
-        },
-        run({ message }) {
-          if (typeof message !== "string") {
-            throw new Error("Expected a message string");
-          }
-          return { message };
-        },
+  const runtime = new ToolRuntimeBuilder(engine)
+    .server("host")
+    .registerTool("echo", {
+      description: "Echo a message",
+      inputSchema: {
+        type: "object",
+        properties: { message: { type: "string" } },
+        required: ["message"],
       },
-    },
-  });
+      run({ message }) {
+        if (typeof message !== "string") {
+          throw new Error("Expected a message string");
+        }
+        return { message };
+      },
+    })
+    .build();
 
   // Advertise these discovery stubs alongside your model's run_js tool.
   console.log(runtime.listTools());
@@ -176,13 +183,12 @@ try {
 ```
 
 Guest code can also discover tools with `mcp.listTools("host")`. The stub
-definitions use the server's stub format and default `runjs__` prefix. Set
-`stubs: false` to hide them, or set `stubPrefix` to change the prefix.
+definitions use the server's stub format and default `runjs__` prefix. Call
+`.stubs(false)` to hide them, or call `.stubPrefix(prefix)` to change the prefix.
 `runtime.stubInstructions(name, args)` returns the server-style redirect for a
 direct call to a known stub. The wrapper runs on engines without heap snapshots or upstream MCP.
 Serialized host-tool arguments and responses are limited to 256 KiB each by
-default. Set `maxPayloadBytes` on `createToolRuntime` (for example,
-`maxPayloadBytes: 8 * 1024 * 1024`) to override that limit in UTF-8 bytes.
+default. Use `.maxPayloadBytes(8 * 1024 * 1024)` to set an 8 MiB limit in UTF-8 bytes.
 Keep the limit as low as the application's data allows. The override does not
 change the 32-call budget, artifact limits, or engine memory limits.
 
@@ -214,7 +220,7 @@ the engine uses its existing runtime blob backend.
 
 ```ts
 import {
-  ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, createToolRuntime,
+  ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, ToolRuntimeBuilder,
 } from "@wholelottahoopla/mcp-js-node";
 
 async function imageForModel(png: ArrayBuffer) {
@@ -224,20 +230,18 @@ async function imageForModel(png: ArrayBuffer) {
     .build();
   const engine = Engine.create(config);
   try {
-    const runtime = createToolRuntime(engine, {
-      server: "images",
-      stubs: false,
-      tools: {
-        chart: {
-          description: "Return the artifact key for the chart",
-          inputSchema: { type: "object" },
-          async run() {
-            const { key } = await engine.writeArtifact("chart", "image/png", png);
-            return { key };
-          },
+    const runtime = new ToolRuntimeBuilder(engine)
+      .server("images")
+      .stubs(false)
+      .registerTool("chart", {
+        description: "Return the artifact key for the chart",
+        inputSchema: { type: "object" },
+        async run() {
+          const { key } = await engine.writeArtifact("chart", "image/png", png);
+          return { key };
         },
-      },
-    });
+      })
+      .build();
     const result = await runtime.runJs(`
       const reply = await mcp.callTool("images", "chart", {});
       console.log(JSON.parse(reply.content[0].text).key);
