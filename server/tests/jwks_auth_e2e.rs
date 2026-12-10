@@ -104,7 +104,13 @@ impl HttpServer {
         let data = tempfile::tempdir()?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
         command
-            .args(["--http-port", &port.to_string(), "--jwks-url", jwks_url])
+            .args([
+                "--http-port",
+                &port.to_string(),
+                "--jwks-url",
+                jwks_url,
+                "--allow-insecure-loopback-jwks",
+            ])
             .env("MCP_V8_HTTP_FUNCTIONS_DIR", data.path().join("functions"))
             .args(["--heap-store", "none", "--session-db-path"])
             .arg(data.path().join("sessions"))

@@ -47,6 +47,7 @@ in {
         execution_timeout = 3;
         session_db_path = "/var/lib/mcp-js/sessions";
         jwks_url = "http://127.0.0.1:8081/jwks.json";
+        allow_insecure_loopback_jwks = true;
         policies.fetch.policies = [{ url = "file://${fetchPolicy}"; }];
         fetch_headers = [{
           host = "127.0.0.1";

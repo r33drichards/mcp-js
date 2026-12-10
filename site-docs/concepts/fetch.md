@@ -29,6 +29,13 @@ server performs the actual HTTP request. The evaluation sequence is:
    `allow = true`, the request proceeds. If any evaluator returns `false`, the
    request is rejected and JS receives an error.
 
+The fetch and HTTP/2 clients connect to addresses returned by a single DNS
+lookup. All addresses for an ordinary hostname must be public. A name under
+`localhost` must resolve to loopback. The local Compose example uses
+`host.docker.internal` for the Docker host. A policy can also allow a literal
+IP address. Guest fetch requests use a direct connection so a proxy cannot
+resolve the name a second time.
+
 The policy entry point is `data.mcp.fetch.allow`. The policy input is a JSON
 object with these fields:
 

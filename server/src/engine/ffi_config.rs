@@ -120,4 +120,6 @@ pub struct EngineConfig {
     /// Logical retention budget for keyed artifacts, independent of the
     /// selected backend. Defaults to 256 MiB; a zero-byte payload costs one byte.
     pub artifact_max_total_bytes: Option<u64>,
+    /// Inline JavaScript or TypeScript to run in the isolate before each execution.
+    pub pre_run_script: Option<String>,
 }

@@ -198,6 +198,15 @@ impl SessionLog {
         format!("{}{}:", SL_ENTRY_PREFIX, session)
     }
 
+    fn cluster_session_rows(cluster: &ClusterNode, session: &str) -> Result<Vec<(String, String)>, String> {
+        let prefix = Self::entry_prefix_for_session(session);
+        let mut rows = cluster.scan_prefix(&prefix)?;
+        // Session names can contain colons. The suffix for an entry owned by
+        // this session is its sequence number, with no further separator.
+        rows.retain(|(key, _)| !key[prefix.len()..].contains(':'));
+        Ok(rows)
+    }
+
     fn validate_session(session: &str) -> Result<(), String> {
         if session.is_empty() {
             return Err("session name must not be empty".into());
@@ -275,7 +284,7 @@ impl SessionLog {
     fn existing_cluster_retention(&self, session: &str) -> Result<SessionRetention, String> {
         let cluster = self.cluster_node.as_ref().ok_or("cluster unavailable")?;
         let prefix = Self::entry_prefix_for_session(session);
-        let rows = cluster.scan_prefix(&prefix)?;
+        let rows = Self::cluster_session_rows(cluster, session)?;
         let mut bytes = 0u64;
         let mut last_sequence = 0u64;
         for (key, value) in &rows {
@@ -485,8 +494,7 @@ impl SessionLog {
         session: &str,
     ) -> Result<Vec<SessionSnapshotView>, String> {
         if let Some(ref cluster) = self.cluster_node {
-            let prefix = Self::entry_prefix_for_session(session);
-            let pairs = cluster.scan_prefix(&prefix)?;
+            let pairs = Self::cluster_session_rows(cluster, session)?;
             let mut results = Vec::new();
             for (idx, (_key, val)) in pairs.into_iter().enumerate() {
                 let entry: SessionLogEntry = serde_json::from_str(&val)
@@ -506,8 +514,7 @@ impl SessionLog {
     /// Get the latest entry for a session, if any.
     pub async fn get_latest(&self, session: &str) -> Result<Option<SessionLogEntry>, String> {
         if let Some(ref cluster) = self.cluster_node {
-            let prefix = Self::entry_prefix_for_session(session);
-            let pairs = cluster.scan_prefix(&prefix)?;
+            let pairs = Self::cluster_session_rows(cluster, session)?;
             return match pairs.last() {
                 Some((_key, val)) => {
                     let entry: SessionLogEntry = serde_json::from_str(val)
@@ -635,6 +642,21 @@ mod fork_tests {
         let outcome = log.fork("nope", "child").await.unwrap();
         assert_eq!(outcome, ForkOutcome::SourceEmpty);
         assert!(log.get_latest("child").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cluster_retention_counts_only_the_named_sessions_history() {
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let data = db.open_tree("data").unwrap();
+        for session in ["team", "team:build"] {
+            let key = format!("{}{:020}", SessionLog::entry_prefix_for_session(session), 1_u64);
+            data.insert(key.as_bytes(), serde_json::to_vec(&entry(session, None)).unwrap()).unwrap();
+        }
+        let (log, _d) = log();
+        let log = log.with_cluster(ClusterNode::new(Default::default(), db));
+        assert_eq!(log.existing_cluster_retention("team").unwrap().entries, 1);
+        assert_eq!(log.list_entries("team").await.unwrap().len(), 1);
+        assert_eq!(log.get_latest("team").await.unwrap().unwrap().output_heap, "team");
     }
 
     #[tokio::test]

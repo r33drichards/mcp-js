@@ -302,6 +302,7 @@ impl Engine {
             fs_snapshot_store: None,
             fs_labels_db: None,
             wasm_modules: None,
+            pre_run_script: None,
         })
     }
 
@@ -459,6 +460,7 @@ impl Engine {
             fs_snapshot_store: None,
             fs_labels_db: None,
             wasm_modules: None,
+            pre_run_script: None,
         })
     }
 
@@ -637,6 +639,7 @@ impl Engine {
             bootstrap
                 .with_feature_config(FeatureBootstrapConfig {
                     wasm_modules,
+                    pre_run_script: config.pre_run_script,
                     ..FeatureBootstrapConfig::default()
                 })?
                 .with_policy_config(

@@ -467,6 +467,7 @@ through `mcp.callTool()` and `mcp.listTools()`. Configure it with
       "scope": ["tools.read", "tools.call"],
       "client_id": "optional-registered-client-id",
       "client_secret": "optional-client-secret",
+      "authorization_server": "https://login.example.com",
       "redirect_port": 48123,
       "token_cache": "/home/alice/.cache/mcp-js/oauth-protected.json"
     }
@@ -474,11 +475,14 @@ through `mcp.callTool()` and `mcp.listTools()`. Configure it with
 ]
 ```
 
-`type` must be `oauth_browser`. Every other `auth` property is optional:
+`type` must be `oauth_browser`. Every other `auth` property is optional unless
+noted otherwise:
 
 - `scope` is an array of requested OAuth scopes.
 - `client_id` and `client_secret` select a pre-registered client. Omitting
   `client_id` uses OAuth dynamic client registration.
+- `authorization_server` pins discovery to an exact issuer. It is required when
+  `client_secret` is set; the discovered token endpoint must share its origin.
 - `redirect_port` requests a specific loopback callback port. Omit it to use an
   available ephemeral port. The redirect URI is always
   `http://localhost:<port>/callback`.
@@ -490,8 +494,11 @@ Protected-resource, authorization, token, and dynamic-registration endpoints
 require HTTPS unless they are loopback endpoints. This permits local OAuth test
 servers while refusing plaintext remote authorization infrastructure.
 
-The server discovers OAuth metadata before connecting. If a matching cache can
-provide an access token, it connects without showing a browser. OAuth
+The server discovers OAuth metadata before connecting. A configured
+`authorization_server` is contacted directly instead of trusting the protected
+resource to select it, and its metadata must name the configured issuer. If a
+matching cache can provide an access token, it connects without showing a
+browser. OAuth
 credentials are resolved on each initial connection or reconnect. Expired
 access tokens are refreshed with the cached refresh token during that
 resolution when possible; browser authorization runs only if no usable cached
@@ -930,6 +937,8 @@ The same precedence rule applies to dynamic OAuth injection: if user code sets `
 For a quick local smoke test, `docker-compose.secure-sessions.yml` starts mcp-js with a dynamic `--fetch-header` rule pointed at this repo's local Keycloak realm, and the helper verifies bearer injection and token reuse:
 
 ```bash
+export MCP_CLIENT_SECRET="$(openssl rand -hex 32)"
+export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
 docker compose -f docker-compose.secure-sessions.yml up --build -d
 deno run -A scripts/test-keycloak-fetch-injection.ts
 docker compose -f docker-compose.secure-sessions.yml down -v
