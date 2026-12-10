@@ -69,7 +69,8 @@ Do not put both on the same rule.
 
 The repo already includes a ready-made secure-session compose stack in [docker-compose.secure-sessions.yml](../docker-compose.secure-sessions.yml). It now configures `mcp-js` with:
 
-- `JWKS_URL=http://keycloak:8080/realms/mcp/protocol/openid-connect/certs`
+- `JWKS_URL=http://127.0.0.1:8080/realms/mcp/protocol/openid-connect/certs`
+- `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true` for the shared local network namespace
 - `JWKS_ISSUER=http://localhost:8080/realms/mcp`
 - `JWKS_AUDIENCE=mcp-client`
 - `JWKS_ALGORITHM=RS256`

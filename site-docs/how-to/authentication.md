@@ -92,16 +92,14 @@ docker compose -f docker-compose.secure-sessions.yml up --build -d
 **Configure mcp-v8 to trust Keycloak's keys:**
 
 ```bash
-JWKS_URL=http://keycloak:8080/realms/mcp/protocol/openid-connect/certs
+JWKS_URL=http://127.0.0.1:8080/realms/mcp/protocol/openid-connect/certs
+MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true
 JWKS_ISSUER=http://localhost:8080/realms/mcp
 JWKS_AUDIENCE=mcp-client
 JWKS_ALGORITHM=RS256
 ```
 
-Add these values to the mcp-v8 service environment. In Keycloak, add an
-`oidc-audience-mapper` for `mcp-client` so access tokens contain
-`aud: mcp-client`; tokens acquired through the host URL use the configured
-`localhost` issuer.
+The Compose example sets these values and shares Keycloak's network namespace for loopback access. Its realm mapper adds `mcp-client` to the access token's audience, and Keycloak advertises the configured `localhost` issuer.
 
 **Acquire a client-credentials token:**
 
