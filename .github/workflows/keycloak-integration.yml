@@ -4,6 +4,21 @@ on:
   push:
     branches: [main]
     paths:
+      - .github/workflows/keycloak-integration.yml
+      - Dockerfile.source
+      - docker-compose.secure-sessions.yml
+      - keycloak/**
+      - scripts/test-keycloak-sessions.ts
+      - scripts/oauth-client-credentials-provider.ts
+      - server/src/session.rs
+      - server/src/mcp.rs
+      - server/src/main.rs
+      - policies/**
+
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/keycloak-integration.yml
       - Dockerfile.source
       - docker-compose.secure-sessions.yml
       - keycloak/**
@@ -15,6 +30,9 @@ on:
       - policies/**
 
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   keycloak-integration:
@@ -31,32 +49,29 @@ jobs:
         with:
           deno-version: v2.x
 
+      - name: Generate credentials for this test run
+        shell: bash
+        run: |
+          for name in MCP_CLIENT_SECRET KC_BOOTSTRAP_ADMIN_PASSWORD; do
+            value="$(openssl rand -hex 32)"
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+
       - name: Start services
         run: docker compose -f docker-compose.secure-sessions.yml up --build -d
 
-      - name: Wait for Keycloak to be healthy
-        run: |
-          echo "Waiting for Keycloak..."
-          for i in $(seq 1 60); do
-            if docker compose -f docker-compose.secure-sessions.yml ps keycloak | grep -q healthy; then
-              echo "Keycloak is healthy."
-              break
-            fi
-            sleep 5
-          done
+      - name: Wait for the Keycloak realm
+        run: >-
+          curl --fail --silent --show-error --output /dev/null
+          --retry 60 --retry-delay 2 --retry-all-errors --retry-max-time 120 --max-time 5
+          http://127.0.0.1:8080/realms/mcp/protocol/openid-connect/certs
 
-      - name: Wait for mcp-js to be ready
-        run: |
-          echo "Waiting for mcp-js..."
-          for i in $(seq 1 30); do
-            if curl -sf -o /dev/null -X POST http://localhost:3000/api/exec \
-                 -H "Content-Type: application/json" \
-                 -d '{"code":"1"}' 2>/dev/null; then
-              echo "mcp-js is ready."
-              break
-            fi
-            sleep 2
-          done
+      - name: Wait for the mcp-js API
+        run: >-
+          curl --fail --silent --show-error --output /dev/null
+          --retry 30 --retry-delay 2 --retry-all-errors --retry-max-time 60 --max-time 5
+          http://127.0.0.1:3000/api-doc/openapi.json
 
       - name: Run keycloak session tests
         run: deno run -A scripts/test-keycloak-sessions.ts

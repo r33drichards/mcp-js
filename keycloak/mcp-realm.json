@@ -15,7 +15,7 @@
       "clientId": "mcp-client",
       "enabled": true,
       "clientAuthenticatorType": "client-secret",
-      "secret": "mcp-client-secret",
+      "secret": "${MCP_CLIENT_SECRET}",
       "serviceAccountsEnabled": true,
       "directAccessGrantsEnabled": false,
       "publicClient": false,
