@@ -99,6 +99,16 @@ impl MetadataStore for DynamoDbStore {
             .map_err(|e| format!("DynamoDB put: {e:?}"))?;
         Ok(())
     }
+    async fn delete(&self, tree: &str, key: &[u8]) -> Result<()> {
+        self.client
+            .delete_item()
+            .table_name(&self.table)
+            .set_key(Some(self.keys(tree, key)))
+            .send()
+            .await
+            .map_err(|e| format!("DynamoDB delete: {e:?}"))?;
+        Ok(())
+    }
     async fn scan(
         &self,
         tree: &str,
