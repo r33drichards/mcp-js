@@ -199,6 +199,7 @@ use tokio::sync::{mpsc, oneshot};
 
 enum HostBlobRequest {
     Put(String, Vec<u8>, oneshot::Sender<Result<(), String>>),
+    PutImmutable(String, Vec<u8>, oneshot::Sender<Result<(), String>>),
     Get(String, oneshot::Sender<Result<Vec<u8>, String>>),
     GetBounded(String, usize, oneshot::Sender<Result<Vec<u8>, String>>),
     List(oneshot::Sender<Result<Vec<String>, String>>),
@@ -225,6 +226,9 @@ impl HostBlobStorage {
                 match request {
                     HostBlobRequest::Put(name, data, reply) => {
                         let _ = reply.send(storage.put(&name, &data).await);
+                    }
+                    HostBlobRequest::PutImmutable(name, data, reply) => {
+                        let _ = reply.send(storage.put_immutable(&name, &data).await);
                     }
                     HostBlobRequest::Get(name, reply) => {
                         let _ = reply.send(storage.get(&name).await);
@@ -263,6 +267,13 @@ impl HostBlobStorage {
 
 #[async_trait]
 impl HeapStorage for HostBlobStorage {
+    async fn put_immutable(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        self.call(|reply| {
+            HostBlobRequest::PutImmutable(name.to_owned(), data.to_vec(), reply)
+        })
+        .await
+    }
+
     async fn put(&self, name: &str, data: &[u8]) -> Result<(), String> {
         self.call(|reply| HostBlobRequest::Put(name.to_owned(), data.to_vec(), reply))
             .await
@@ -305,6 +316,37 @@ impl SledHeapStorage {
 
 #[async_trait]
 impl HeapStorage for SledHeapStorage {
+    async fn put_immutable(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        loop {
+            match self
+                .blobs
+                .get(name.as_bytes())
+                .map_err(|e| e.to_string())?
+            {
+                Some(existing) if existing.as_ref() == data => {
+                    self.db.flush().map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
+                Some(_) => return Err("immutable object conflict".into()),
+                None => match self
+                    .blobs
+                    .compare_and_swap(
+                        name.as_bytes(),
+                        None as Option<&[u8]>,
+                        Some(data),
+                    )
+                    .map_err(|e| e.to_string())?
+                {
+                    Ok(()) => {
+                        self.db.flush().map_err(|e| e.to_string())?;
+                        return Ok(());
+                    }
+                    Err(_) => continue,
+                },
+            }
+        }
+    }
+
     async fn put(&self, name: &str, data: &[u8]) -> Result<(), String> {
         self.blobs
             .insert(name.as_bytes(), data)

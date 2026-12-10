@@ -60,7 +60,9 @@ fn single_byte_edit_changes_few_chunks() {
     );
 }
 
-use server::engine::fs_store::{Content, Entry, FsStore, Manifest};
+use server::engine::fs_store::{chunk_key, Content, Entry, FsStore, Manifest};
+use server::engine::fs_tree::{tree_key, TreeChild, TreeNode};
+use server::engine::heap_storage::{HeapStorage, MemoryHeapStorage};
 use std::collections::BTreeMap;
 
 #[tokio::test]
@@ -131,6 +133,68 @@ async fn tiny_file_is_inline_entry() {
     assert!(matches!(entry.content, Content::Inline(_)));
 }
 
+#[tokio::test]
+async fn tree_read_rejects_substituted_bytes_before_caching() {
+    let blobs = MemoryHeapStorage::new();
+    let store = FsStore::new(std::sync::Arc::new(blobs.clone()));
+    let expected = TreeNode::default();
+    let expected_bytes = bincode::serialize(&expected).unwrap();
+    let id = *blake3::hash(&expected_bytes).as_bytes();
+    let substituted = TreeNode {
+        children: BTreeMap::from([(
+            "substituted".into(),
+            TreeChild {
+                file: None,
+                dir: Some([7; 32]),
+            },
+        )]),
+    };
+    blobs
+        .put(&tree_key(&id), &bincode::serialize(&substituted).unwrap())
+        .await
+        .unwrap();
+
+    let error = store.get_node(&id).await.unwrap_err();
+    assert!(error.to_string().contains("content id mismatch"));
+
+    blobs.put(&tree_key(&id), &expected_bytes).await.unwrap();
+    assert_eq!(store.get_node(&id).await.unwrap().as_ref(), &expected);
+}
+
+#[tokio::test]
+async fn chunk_read_verifies_plaintext_hash_and_file_size() {
+    let blobs = MemoryHeapStorage::new();
+    let store = FsStore::new(std::sync::Arc::new(blobs.clone()));
+    let expected = b"expected chunk bytes";
+    let hash = *blake3::hash(expected).as_bytes();
+    let entry = Entry {
+        mode: 0o644,
+        size: expected.len() as u64,
+        content: Content::Chunks(vec![hash]),
+        symlink: None,
+    };
+    blobs
+        .put(&chunk_key(&hash), &maybe_compress(b"substituted bytes"))
+        .await
+        .unwrap();
+
+    let error = store.read_file(&entry).await.unwrap_err();
+    assert!(error.to_string().contains("content id mismatch"));
+
+    blobs
+        .put(&chunk_key(&hash), &maybe_compress(expected))
+        .await
+        .unwrap();
+    assert_eq!(store.read_file(&entry).await.unwrap(), expected);
+
+    let wrong_size = Entry {
+        size: entry.size + 1,
+        ..entry
+    };
+    let error = store.read_file(&wrong_size).await.unwrap_err();
+    assert!(error.to_string().contains("chunk data size mismatch"));
+}
+
 #[derive(Clone, Default)]
 struct PrefetchProbe {
     storage: server::engine::heap_storage::MemoryHeapStorage,
@@ -144,6 +208,13 @@ struct PrefetchProbe {
 
 #[async_trait::async_trait]
 impl server::engine::heap_storage::HeapStorage for PrefetchProbe {
+    async fn put_immutable(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        if self.fail_put.as_deref() == Some(name) {
+            return Err("primary rejected write".into());
+        }
+        self.storage.put_immutable(name, data).await
+    }
+
     async fn put(&self, name: &str, data: &[u8]) -> Result<(), String> {
         if self.fail_put.as_deref() == Some(name) {
             return Err("primary rejected write".into());
