@@ -325,6 +325,16 @@ impl RuntimeTree {
             _ => Ok(Arc::new(())),
         }
     }
+    /// Collect content-addressed payloads no longer referenced by any runtime
+    /// index in this metadata scope. Raw inline trees have nothing to collect.
+    pub fn collect_runtime_objects(&self, minimum_age: Duration) -> Result<usize> {
+        match self {
+            Self::Payload { store, .. } => {
+                RuntimeStore::collect_runtime_objects(std::slice::from_ref(store), minimum_age)
+            }
+            _ => Ok(0),
+        }
+    }
     pub fn get_with_object(
         &self,
         key: impl AsRef<[u8]>,
@@ -434,10 +444,13 @@ impl RuntimeTree {
                 let name = name.clone();
                 store
                     .metadata
-                    .call(move |db| async move { db.put(Write::new(&name, key, vec![0])).await })
+                    .call(move |db| async move { db.delete(&name, &key).await })
             }
-            Self::Payload { index, .. } => {
-                index.insert(key, vec![0])?;
+            Self::Payload {
+                metadata, index, ..
+            } => {
+                metadata.remove(&key)?;
+                index.remove(&key)?;
                 index.flush()
             }
         }

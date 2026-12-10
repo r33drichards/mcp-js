@@ -469,12 +469,14 @@ impl Engine {
     /// when unset. The engine owns a Tokio runtime for foreign callers.
     #[uniffi::constructor]
     pub fn create(config: EngineConfig) -> Result<Arc<Self>, RuntimeError> {
-        let artifact_budget = config.artifact_max_total_bytes;
-        if artifact_budget == Some(0) {
+        if config.artifact_max_total_bytes == Some(0) {
             return Err(RuntimeError::InvalidConfig {
                 message: "artifact_max_total_bytes must be positive".into(),
             });
         }
+        let artifact_budget = config
+            .artifact_max_total_bytes
+            .unwrap_or(super::artifacts::DEFAULT_ARTIFACT_MAX_TOTAL_BYTES);
         let memory = match config.artifact_store {
             None => None,
             Some(ArtifactStoreBackend::Memory) => Some(Arc::new(heap_storage::MemoryHeapStorage::new())),
@@ -689,12 +691,18 @@ impl Engine {
                 message: "new embedded engine unexpectedly shared".into(),
             })?;
         engine_mut._ephemeral_data_dir = ephemeral.map(Arc::new);
-        if let Some(budget) = artifact_budget {
-            let store = engine_mut.artifact_store()
-                .and_then(|store| store.with_lru(budget, memory))
-                .map_err(|message| RuntimeError::Initialization { message })?;
-            engine_mut.artifact_store_override = Some(store);
-        }
+        let registry = engine_mut
+            .execution_registry
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Initialization {
+                message: "execution registry is unavailable".into(),
+            })?;
+        let store = registry
+            .artifacts_tree()
+            .map(ArtifactStore::new)
+            .and_then(|store| store.with_lru(artifact_budget, memory))
+            .map_err(|message| RuntimeError::Initialization { message })?;
+        engine_mut.artifact_store_override = Some(store);
         Ok(engine)
     }
 
