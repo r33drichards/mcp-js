@@ -18,11 +18,11 @@ use deno_core::ResolutionKind;
 use deno_core::resolve_import;
 use deno_error::{AdditionalProperties, JsErrorBox, JsErrorClass, PropertyValue};
 use futures::FutureExt;
-use reqwest::header::LOCATION;
+use reqwest::{StatusCode, header::LOCATION};
 use serde::Serialize;
 
 use super::hooks::{HookChain, PreOutcome};
-use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, read_response_limited};
+use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, NativeIoPermit, read_response_limited};
 
 /// Per-request timeout for module fetches. Limits how long a single HTTP
 /// request (DNS + connect + transfer) can take. Prevents hanging on
@@ -214,13 +214,12 @@ struct ModuleUrlParsed {
 }
 
 fn module_specifier_type(url: &ModuleSpecifier) -> &'static str {
-    if url.host_str() == Some("esm.sh") && url.path().starts_with("/jsr/") {
-        "jsr"
-    } else if url.host_str() == Some("esm.sh") {
-        "npm"
-    } else {
-        "url"
+    if url.scheme() != "https" || url.host_str() != Some("esm.sh") || url.port().is_some()
+        || !url.username().is_empty() || url.password().is_some()
+    {
+        return "url";
     }
+    if url.path().starts_with("/jsr/") { "jsr" } else { "npm" }
 }
 
 async fn authorize_module_url(
@@ -294,7 +293,8 @@ async fn fetch_module_response(
     client: &reqwest::Client,
     hooks: Option<&HookChain>,
     initial_url: &ModuleSpecifier,
-) -> Result<(reqwest::Response, ModuleSpecifier), JsErrorBox> {
+    budget: &NativeIoBudget,
+) -> Result<(reqwest::Response, ModuleSpecifier, NativeIoPermit), JsErrorBox> {
     let mut current_url = initial_url.clone();
     let mut redirects = 0;
     let deadline = tokio::time::Instant::now() + MODULE_FETCH_TIMEOUT;
@@ -302,6 +302,9 @@ async fn fetch_module_response(
     loop {
         // Authorize the normalized destination immediately before every send.
         authorize_module_url(hooks, &current_url).await?;
+        // A policy hook may need native I/O of its own. Reserve only for this
+        // authorized hop and keep the final permit through body consumption.
+        let permit = budget.reserve_operation("module loader").await.map_err(JsErrorBox::generic)?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(JsErrorBox::generic(format!(
@@ -317,11 +320,15 @@ async fn fetch_module_response(
                 JsErrorBox::generic(format!("Failed to fetch module '{current_url}': {error}"))
             })?;
 
-        if !response.status().is_redirection() {
-            return Ok((response, current_url));
+        if !matches!(
+            response.status(),
+            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+        ) {
+            return Ok((response, current_url, permit));
         }
         let Some(location) = response.headers().get(LOCATION) else {
-            return Ok((response, current_url));
+            return Ok((response, current_url, permit));
         };
         let location = location.to_str().map_err(|_| {
             JsErrorBox::generic(format!(
@@ -1390,12 +1397,8 @@ impl ModuleLoader for NetworkModuleLoader {
                 }
             }
 
-            let _native_io_permit = native_io_budget
-                .reserve_operation("module loader")
-                .await
-                .map_err(JsErrorBox::generic)?;
-            let (resp, final_url) =
-                fetch_module_response(&client, hooks.as_deref(), &specifier).await?;
+            let (resp, final_url, _native_io_permit) =
+                fetch_module_response(&client, hooks.as_deref(), &specifier, &native_io_budget).await?;
 
             if !resp.status().is_success() {
                 return Err(JsErrorBox::generic(format!(
@@ -1542,6 +1545,7 @@ mod tests {
             &NetworkModuleLoader::build_client(),
             Some(&policy),
             &ModuleSpecifier::parse(&allowed_url).unwrap(),
+            &NativeIoBudget::default(),
         )
         .await;
         let error = match result {
@@ -1592,16 +1596,32 @@ mod tests {
         }
 
         let policy = module_policy_allowing_urls(&[&initial_url, &target_url]);
-        let (response, final_url) = fetch_module_response(
+        let (response, final_url, _permit) = fetch_module_response(
             &NetworkModuleLoader::build_client(),
             Some(&policy),
             &ModuleSpecifier::parse(&initial_url).unwrap(),
+            &NativeIoBudget::default(),
         )
         .await
         .expect("both redirect hops are policy-allowed");
 
         assert_eq!(final_url.as_str(), target_url);
         assert_eq!(response.text().await.unwrap(), "export default 42;");
+    }
+
+    #[tokio::test]
+    async fn not_modified_with_location_keeps_the_original_response() {
+        let app = axum::Router::new().route("/cached", axum::routing::get(|| async {
+            (StatusCode::NOT_MODIFIED, [(LOCATION, "/another")])
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = ModuleSpecifier::parse(&format!("http://{}/cached", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (response, final_url, _permit) = fetch_module_response(
+            &NetworkModuleLoader::build_client(), None, &url, &NativeIoBudget::default(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(final_url, url);
     }
 
     #[test]
@@ -1630,6 +1650,9 @@ mod tests {
         assert_eq!(module_specifier_type(&npm), "npm");
         assert_eq!(module_specifier_type(&jsr), "jsr");
         assert_eq!(module_specifier_type(&cdn_redirect), "url");
+        for url in ["http://esm.sh/pkg", "https://esm.sh:8443/jsr/pkg", "https://user@esm.sh/pkg"] {
+            assert_eq!(module_specifier_type(&ModuleSpecifier::parse(url).unwrap()), "url");
+        }
     }
 
     #[test]

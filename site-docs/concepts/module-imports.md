@@ -100,8 +100,8 @@ The policy receives an `input` document with the following shape:
 
 `specifier_type` is derived from the resolved URL:
 
-- `"npm"` — resolved URL uses the exact `esm.sh` host (excluding `/jsr/` paths)
-- `"jsr"` — resolved URL uses the exact `esm.sh` host and a `/jsr/` path
+- `"npm"` — resolved URL uses the `https://esm.sh` origin without URL credentials (excluding `/jsr/` paths)
+- `"jsr"` — resolved URL uses that same origin and a `/jsr/` path
 - `"url"` — any other HTTP/HTTPS URL
 
 For a redirect, both `specifier` and `resolved_url` contain that hop's normalized destination. The policy entrypoint is `data.mcp.modules.allow`. A `false` or undefined result blocks loading before the destination is contacted; the execution receives a module import denial error.
