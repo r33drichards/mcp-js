@@ -186,6 +186,7 @@ struct ArtifactLru {
     max_entries: usize,
     used: u64,
     rank: u64,
+    worker_seed_rank: Option<u64>,
     entries: HashMap<String, LruEntry>,
     oldest: BTreeMap<u64, String>,
     refs: HashMap<String, usize>,
@@ -313,6 +314,7 @@ impl ArtifactStore {
             max_entries: DEFAULT_ARTIFACT_MAX_ENTRIES,
             used: 0,
             rank: 0,
+            worker_seed_rank: None,
             entries: HashMap::new(),
             oldest: BTreeMap::new(),
             refs: HashMap::new(),
@@ -460,6 +462,15 @@ impl ArtifactStore {
 
     /// Fetch an artifact by key. `Ok(None)` when the key doesn't exist.
     pub fn get(&self, key: &str) -> Result<Option<Artifact>, String> {
+        self.read_with_recency(key, |_| true)
+    }
+
+    /// Private worker copies must preserve the parent's eviction order.
+    pub(super) fn read_with_recency(
+        &self,
+        key: &str,
+        promote: impl FnOnce(&ArtifactMeta) -> bool,
+    ) -> Result<Option<Artifact>, String> {
         let mut lru = self
             .lru
             .as_ref()
@@ -483,7 +494,7 @@ impl ArtifactStore {
             Some(reference) => self.tree.get_object(reference.clone())?,
             None => value[payload_start..].to_vec(),
         };
-        if let Some(lru) = lru.as_mut() {
+        if let Some(lru) = lru.as_mut().filter(|_| promote(&meta)) {
             let rank = lru.reserve_rank()?;
             header.access_rank = Some(rank);
             header.payload = None;
@@ -494,6 +505,35 @@ impl ArtifactStore {
             lru.record(key, meta.size_bytes, rank, object);
         }
         Ok(Some(Artifact { meta, bytes }))
+    }
+
+    pub(super) fn worker_seed_keys(&self) -> Result<Vec<String>, String> {
+        if let Some(lru) = &self.lru {
+            let state = lru.lock().map_err(|_| "artifact LRU lock poisoned")?;
+            return Ok(state.oldest.values().cloned().collect());
+        }
+        Ok(self.list()?.into_iter().map(|meta| meta.key).collect())
+    }
+
+    pub(crate) fn mark_worker_seeded(&self) -> Result<(), String> {
+        if let Some(lru) = &self.lru {
+            let mut state = lru.lock().map_err(|_| "artifact LRU lock poisoned")?;
+            state.worker_seed_rank = Some(state.rank);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn worker_accessed_keys(&self) -> Result<Vec<String>, String> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let Some(lru) = &self.lru else {
+            return Ok(Vec::new());
+        };
+        let state = lru.lock().map_err(|_| "artifact LRU lock poisoned")?;
+        let Some(rank) = state.worker_seed_rank else {
+            return Ok(Vec::new());
+        };
+        Ok(state.oldest.range((Excluded(rank), Unbounded))
+            .map(|(_, key)| key.clone()).collect())
     }
 
     /// List metadata for all stored artifacts, sorted by key.
@@ -1001,6 +1041,26 @@ mod tests {
             stderr.get(0_u64.to_be_bytes()).unwrap().unwrap().as_ref(),
             b"artifact evicted: key=\"old\\nkey\" size_bytes=42 reason=capacity\n",
         );
+    }
+
+    #[test]
+    fn worker_snapshot_preserves_recency_and_tracks_guest_reads() {
+        let store = temp_store().with_lru(2, None).unwrap();
+        for key in ["z", "a"] {
+            store.put(key, "text/plain", b"x", None).unwrap();
+        }
+        assert_eq!(store.worker_seed_keys().unwrap(), ["z", "a"]);
+        for key in store.worker_seed_keys().unwrap() {
+            store.read_with_recency(&key, |_| false).unwrap();
+        }
+        store.mark_worker_seeded().unwrap();
+        assert!(store.worker_accessed_keys().unwrap().is_empty());
+        assert_eq!(store.worker_seed_keys().unwrap(), ["z", "a"]);
+        store.get("z").unwrap();
+        assert_eq!(store.worker_accessed_keys().unwrap(), ["z"]);
+        store.put("b", "text/plain", b"y", None).unwrap();
+        assert!(store.get("a").unwrap().is_none());
+        assert_eq!(store.worker_seed_keys().unwrap(), ["z", "b"]);
     }
 
     #[test]

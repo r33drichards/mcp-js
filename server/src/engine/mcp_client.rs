@@ -187,6 +187,57 @@ struct ConnectedMcpServer {
     _keep_alive: tokio::task::AbortHandle,
 }
 
+/// A single-use MCP connection used for disposable execution workers.
+///
+/// Unlike [`McpClientManager`], this client never probes, reconnects, or
+/// retries a failed call. A worker disappearing while it executes guest code
+/// is a terminal result for that execution; replaying the same request in a
+/// fresh process would turn a fatal guest payload into a restart loop.
+pub(crate) struct EphemeralMcpClient {
+    peer: Peer<RoleClient>,
+    keep_alive: tokio::task::AbortHandle,
+}
+
+impl EphemeralMcpClient {
+    pub(crate) async fn connect_stdio(
+        command: String,
+        args: Vec<String>,
+        env: HashMap<String, String>,
+    ) -> Result<Self, String> {
+        let connected = connect_one(&McpServerConfig {
+            name: "execution-worker".to_string(),
+            transport: McpServerTransport::Stdio { command, args, env },
+            auth: None,
+        })
+        .await?;
+        Ok(Self {
+            peer: connected.peer,
+            keep_alive: connected._keep_alive,
+        })
+    }
+
+    pub(crate) async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<CallToolResult, String> {
+        let mut request = CallToolRequestParams::new(name.to_string());
+        request.arguments = arguments.as_object().cloned();
+        self.peer
+            .call_tool(request)
+            .await
+            .map_err(|error| format!("execution worker call failed: {error}"))
+    }
+}
+
+impl Drop for EphemeralMcpClient {
+    fn drop(&mut self) {
+        // Dropping the peer closes its stdio pipes; aborting the owner task
+        // makes that happen promptly on timeout or cancellation as well.
+        self.keep_alive.abort();
+    }
+}
+
 /// The live connection for one downstream server. Swapped wholesale by
 /// `reconnect` when the server goes unhealthy (e.g. the downstream restarted),
 /// so an established connection can self-heal without restarting MCPJS.

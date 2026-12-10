@@ -52,6 +52,13 @@ use std::path::{Path, PathBuf};
 /// Must match the fallback in `main.rs`.
 pub const DEFAULT_HEAP_DIR: &str = "/tmp/mcp-v8-heaps";
 
+/// Disposable worker metadata stays beside, rather than inside, the primary
+/// sled directory so aborted children cannot leave unknown entries in a live
+/// database directory.
+pub fn execution_worker_dir(cli: &Cli) -> PathBuf {
+    PathBuf::from(format!("{}-execution-workers", cli.session_db_path))
+}
+
 /// The server-baseline layer: everything the process needs to function,
 /// derived from the CLI configuration and composed underneath the
 /// user-supplied manifest.
@@ -78,6 +85,7 @@ impl SandboxPlan {
         // The session db is unconditional (session log, heap tags, execution
         // registry, cluster db all live under it).
         plan.write_dirs.insert(PathBuf::from(&cli.session_db_path));
+        plan.write_dirs.insert(execution_worker_dir(cli));
         if cli.heap_store == StoreKind::Dir {
             let dir = cli.heap_dir.clone().unwrap_or_else(|| DEFAULT_HEAP_DIR.to_string());
             plan.write_dirs.insert(PathBuf::from(dir));
@@ -396,6 +404,13 @@ pub fn apply(cli: &Cli) -> Result<()> {
     // nono, so composing on top of the manifest cannot narrow it.
     let plan = SandboxPlan::from_cli(cli);
 
+    // Every guest execution re-execs this binary as a disposable worker after
+    // confinement. Grant only the current executable, not its containing
+    // workspace, so process isolation composes with the filesystem allow-list.
+    let current_exe = std::env::current_exe()
+        .context("--sandbox-manifest: failed to resolve the server executable")?;
+    caps = grant(caps, &current_exe, AccessMode::Read)?;
+
     // Storage directories must exist to be granted (kernel rules attach to
     // real inodes); the server would create them later anyway.
     for dir in &plan.write_dirs {
@@ -528,7 +543,11 @@ mod tests {
         let cli = parse(&[]);
         let plan = SandboxPlan::from_cli(&cli);
         assert!(plan.write_dirs.contains(Path::new("/tmp/mcp-v8-sessions")));
-        assert_eq!(plan.write_dirs.len(), 1);
+        assert!(
+            plan.write_dirs
+                .contains(Path::new("/tmp/mcp-v8-sessions-execution-workers"))
+        );
+        assert_eq!(plan.write_dirs.len(), 2);
         assert!(plan.read_paths.is_empty());
         assert!(plan.bind_ports.is_empty());
     }

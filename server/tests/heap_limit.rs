@@ -3,7 +3,8 @@
 /// These tests verify that the heap_limits parameter correctly constrains
 /// V8 isolate memory usage, preventing unbounded heap growth.
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
+use std::time::Duration;
 use server::engine::ExecutionConfig;
 
 static INIT: Once = Once::new();
@@ -286,4 +287,117 @@ fn test_extreme_oom_1mb_heap_subprocess_stateless() {
 #[test]
 fn test_extreme_oom_1mb_heap_subprocess_stateful() {
     run_extreme_oom_subprocess("stateful");
+}
+
+async fn wait_for_terminal(
+    engine: &server::engine::Engine,
+    execution_id: String,
+) -> server::engine::execution::ExecutionInfo {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let info = engine.get_execution(execution_id.clone()).unwrap();
+            if !matches!(info.status.as_str(), "pending" | "running") {
+                return info;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("execution should reach a terminal state")
+}
+
+fn worker_engine(data: &std::path::Path) -> server::engine::Engine {
+    let registry = Arc::new(
+        server::engine::execution::ExecutionRegistry::new(
+            data.join("registry").to_str().unwrap(),
+        )
+        .unwrap(),
+    );
+    server::engine::Engine::new_stateless(16 * 1024 * 1024, 30, 1)
+        .with_execution_registry(registry)
+        .with_execution_worker(server::engine::execution_worker::ExecutionWorkerConfig::new(
+            env!("CARGO_BIN_EXE_server"),
+            Vec::new(),
+            data.join("workers"),
+        ))
+}
+
+async fn start_worker_and_wait_for_output(engine: &server::engine::Engine) -> String {
+    // The console publishes full pages during execution and flushes the tail on exit.
+    let page_size = server::engine::console::BLOB_PAGE_SIZE;
+    let id = engine.run_js(format!(
+        "console.log('worker ready'.padEnd({page_size}, ' ')); await new Promise(() => setInterval(() => {{}}, 1000));"
+    )).execute().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let info = engine.get_execution(id.clone()).unwrap();
+            assert_eq!(info.status, "running", "{info:?}");
+            let output = engine.get_execution_output(id.clone(), None, None, Some(0), Some(1024)).unwrap();
+            if output.data.contains("worker ready") { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the running worker must publish its output");
+    id
+}
+
+#[tokio::test]
+async fn worker_console_is_visible_before_the_execution_finishes() {
+    let data = tempfile::tempdir().unwrap();
+    let engine = worker_engine(data.path());
+    let id = start_worker_and_wait_for_output(&engine).await;
+    assert_eq!(engine.get_execution(id.clone()).unwrap().status, "running");
+    engine.cancel_execution(id).unwrap();
+}
+
+/// Exercise an abrupt child exit independently of how V8 handles a particular
+/// allocation. A later execution still uses a fresh real worker.
+#[tokio::test]
+async fn worker_exit_does_not_abort_server_engine() {
+    let data = tempfile::tempdir().unwrap();
+    let stop = data.path().join("stop-first-worker");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/stop_execution_worker.py");
+    let worker = server::engine::execution_worker::ExecutionWorkerConfig::new(
+        if cfg!(windows) { "python" } else { "python3" },
+        vec![
+            fixture.to_str().unwrap().to_owned(),
+            stop.to_str().unwrap().to_owned(),
+            env!("CARGO_BIN_EXE_server").to_owned(),
+        ],
+        data.path().join("workers"),
+    );
+    let engine = worker_engine(data.path()).with_execution_worker(worker);
+    let fatal = start_worker_and_wait_for_output(&engine).await;
+    std::fs::write(stop, b"stop").unwrap();
+    let fatal = wait_for_terminal(&engine, fatal).await;
+    assert_eq!(fatal.status, "failed");
+    assert!(
+        fatal
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Execution worker terminated")),
+        "fatal worker exit should become an execution failure: {fatal:?}"
+    );
+
+    engine
+        .put_artifact("worker-input", "text/plain", b"preserved")
+        .unwrap();
+    let ordinary = engine
+        .run_js(
+            r#"
+            const input = artifact.get("worker-input");
+            if (new TextDecoder().decode(input.bytes) !== "preserved") throw new Error("artifact input");
+            artifact("worker-output", "text/plain", "copied");
+            1 + 1;
+            "#,
+        )
+        .execute()
+        .await
+        .unwrap();
+    let ordinary = wait_for_terminal(&engine, ordinary).await;
+    assert_eq!(ordinary.status, "completed", "{ordinary:?}");
+    assert_eq!(
+        engine.get_artifact("worker-output").unwrap().bytes,
+        b"copied"
+    );
 }
