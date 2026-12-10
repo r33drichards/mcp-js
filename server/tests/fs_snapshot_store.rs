@@ -1,4 +1,6 @@
-use server::engine::fs_chunker::{chunk_bytes, Chunked, SMALL_FILE_MAX};
+use server::engine::fs_chunker::{
+    Chunked, MAX, SMALL_FILE_MAX, chunk_bytes, decompress, maybe_compress,
+};
 
 /// Deterministic high-entropy bytes (xorshift64) so FastCDC finds real content
 /// boundaries — a periodic pattern would only ever hit the MAX-size cap.
@@ -164,6 +166,26 @@ impl server::engine::heap_storage::HeapStorage for PrefetchProbe {
         self.active.fetch_sub(1, SeqCst);
         self.storage.get(name).await
     }
+
+    async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let data = self.get(name).await?;
+        if data.len() > max_bytes {
+            return Err("probe object exceeds requested size limit".into());
+        }
+        Ok(data)
+    }
+}
+
+fn test_chunk(value: u8) -> ([u8; 32], Vec<u8>) {
+    let bytes = [value];
+    (*blake3::hash(&bytes).as_bytes(), maybe_compress(&bytes))
+}
+
+async fn put_test_chunk(probe: &PrefetchProbe, value: u8) -> [u8; 32] {
+    use server::engine::{fs_store::chunk_key, heap_storage::HeapStorage};
+    let (hash, stored) = test_chunk(value);
+    probe.put(&chunk_key(&hash), &stored).await.unwrap();
+    hash
 }
 
 async fn chunk_manifest(store: &FsStore, hashes: Vec<[u8; 32]>) -> [u8; 32] {
@@ -189,15 +211,16 @@ async fn prefetch_keeps_a_batch_hit_resident_when_a_delayed_miss_arrives() {
         fs_store::chunk_key,
         heap_storage::{HeapStorage, WriteThroughCacheHeapStorage},
     };
-    let a = chunk_key(&[1; 32]);
-    let b = chunk_key(&[2; 32]);
     let primary = PrefetchProbe::default();
-    primary.put(&a, b"a").await.unwrap();
+    let ah = put_test_chunk(&primary, 1).await;
+    let bh = test_chunk(2).0;
+    let a = chunk_key(&ah);
+    let b = chunk_key(&bh);
     let dir = tempfile::tempdir().unwrap();
-    let cache = WriteThroughCacheHeapStorage::with_capacity_bytes(primary, dir.path(), 2);
+    let cache = WriteThroughCacheHeapStorage::with_capacity_bytes(primary, dir.path(), 4);
     let store = FsStore::new(std::sync::Arc::new(cache.clone()));
-    let root = chunk_manifest(&store, vec![[1; 32], [2; 32]]).await;
-    cache.put(&b, b"b").await.unwrap();
+    let root = chunk_manifest(&store, vec![ah, bh]).await;
+    cache.put(&b, &test_chunk(2).1).await.unwrap();
     cache.put("unrelated", b"x").await.unwrap();
 
     store.prefetch(root).await.unwrap();
@@ -209,15 +232,15 @@ async fn prefetch_keeps_a_batch_hit_resident_when_a_delayed_miss_arrives() {
 
 #[tokio::test]
 async fn concurrent_cold_prefetches_share_the_io_limit() {
-    use server::engine::{fs_store::chunk_key, heap_storage::HeapStorage};
     use std::sync::atomic::Ordering::SeqCst;
     let probe = PrefetchProbe::default();
     let store = FsStore::new(std::sync::Arc::new(probe.clone()));
+    let mut hashes = Vec::new();
     for value in 0..80 {
-        probe.put(&chunk_key(&[value; 32]), b"x").await.unwrap();
+        hashes.push(put_test_chunk(&probe, value).await);
     }
-    let first = chunk_manifest(&store, (0..40).map(|value| [value; 32]).collect()).await;
-    let second = chunk_manifest(&store, (40..80).map(|value| [value; 32]).collect()).await;
+    let first = chunk_manifest(&store, hashes[..40].to_vec()).await;
+    let second = chunk_manifest(&store, hashes[40..].to_vec()).await;
     let clone = store.clone();
     let (a, b) = tokio::join!(store.prefetch(first), clone.prefetch(second));
     a.unwrap();
@@ -228,17 +251,17 @@ async fn concurrent_cold_prefetches_share_the_io_limit() {
 #[tokio::test]
 async fn prefetch_reports_a_missing_chunk_without_waiting_for_an_unrelated_read() {
     use server::engine::fs_store::chunk_key;
+    let hashes: Vec<_> = (1..=40).map(|value| test_chunk(value).0).collect();
     let probe = PrefetchProbe {
-        slow: Some(chunk_key(&[1; 32])),
-        fail: Some(chunk_key(&[2; 32])),
+        slow: Some(chunk_key(&hashes[0])),
+        fail: Some(chunk_key(&hashes[1])),
         ..Default::default()
     };
-    use server::engine::heap_storage::HeapStorage;
     for value in 3..=40 {
-        probe.put(&chunk_key(&[value; 32]), b"x").await.unwrap();
+        put_test_chunk(&probe, value).await;
     }
     let store = FsStore::new(std::sync::Arc::new(probe));
-    let root = chunk_manifest(&store, (1..=40).map(|value| [value; 32]).collect()).await;
+    let root = chunk_manifest(&store, hashes).await;
     let error = tokio::time::timeout(std::time::Duration::from_secs(2), store.prefetch(root))
         .await
         .unwrap()
@@ -248,15 +271,15 @@ async fn prefetch_reports_a_missing_chunk_without_waiting_for_an_unrelated_read(
 
 #[tokio::test]
 async fn prefetch_deduplicates_repeated_chunks_without_flushing_the_batch() {
-    use server::engine::{fs_store::chunk_key, heap_storage::HeapStorage};
+    use server::engine::fs_store::chunk_key;
     use std::sync::atomic::Ordering::SeqCst;
     let probe = PrefetchProbe::default();
-    let a = chunk_key(&[1; 32]);
-    let b = chunk_key(&[2; 32]);
-    probe.put(&a, b"a").await.unwrap();
-    probe.put(&b, b"b").await.unwrap();
+    let ah = put_test_chunk(&probe, 1).await;
+    let bh = put_test_chunk(&probe, 2).await;
+    let a = chunk_key(&ah);
+    let b = chunk_key(&bh);
     let store = FsStore::new(std::sync::Arc::new(probe.clone()));
-    let root = chunk_manifest(&store, vec![[1; 32], [1; 32], [1; 32], [2; 32]]).await;
+    let root = chunk_manifest(&store, vec![ah, ah, ah, bh]).await;
 
     store.prefetch(root).await.unwrap();
 
@@ -271,10 +294,11 @@ async fn cold_prefetch_processes_ready_directory_chunks_while_a_sibling_is_slow(
     use server::engine::{fs_store::chunk_key, fs_tree::tree_key};
     let probe = PrefetchProbe::default();
     let writer = FsStore::new(std::sync::Arc::new(probe.clone()));
+    let missing_hash = test_chunk(1).0;
     let missing = Entry {
         mode: 0o644,
         size: 1,
-        content: Content::Chunks(vec![[1; 32]]),
+        content: Content::Chunks(vec![missing_hash]),
         symlink: None,
     };
     let inline = writer.put_file(b"inline").await.unwrap();
@@ -283,7 +307,7 @@ async fn cold_prefetch_processes_ready_directory_chunks_while_a_sibling_is_slow(
     let slow = writer.get_node(&root).await.unwrap().children["a"].dir.unwrap();
     let probe = PrefetchProbe {
         slow: Some(tree_key(&slow)),
-        fail: Some(chunk_key(&[1; 32])),
+        fail: Some(chunk_key(&missing_hash)),
         ..probe
     };
     let calls = probe.calls.clone();
@@ -308,4 +332,132 @@ async fn rejected_primary_write_does_not_evict_a_resident_blob() {
     assert_eq!(cache.put("rejected", b"y").await.unwrap_err(), "primary rejected write");
     assert!(cache.contains("resident").await.unwrap());
     assert!(!cache.contains("rejected").await.unwrap());
+}
+
+#[tokio::test]
+async fn malicious_tree_objects_are_rejected_before_decode() {
+    use server::engine::{
+        fs_tree::{TreeNode, tree_key},
+        heap_storage::{HeapStorage, MAX_FS_TREE_BLOB_BYTES, MemoryHeapStorage},
+    };
+    use std::sync::Arc;
+
+    let oversized_backend = Arc::new(MemoryHeapStorage::new());
+    let oversized_id = [3; 32];
+    oversized_backend
+        .put(
+            &tree_key(&oversized_id),
+            &vec![0; MAX_FS_TREE_BLOB_BYTES + 1],
+        )
+        .await
+        .unwrap();
+    let oversized = FsStore::new(oversized_backend);
+    assert!(
+        oversized
+            .get_node(&oversized_id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("size limit")
+    );
+
+    let digest_backend = Arc::new(MemoryHeapStorage::new());
+    let digest_id = [4; 32];
+    digest_backend
+        .put(
+            &tree_key(&digest_id),
+            &bincode::serialize(&TreeNode::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let digest = FsStore::new(digest_backend);
+    assert!(
+        digest
+            .get_node(&digest_id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("content id mismatch")
+    );
+}
+
+#[tokio::test]
+async fn tree_decoder_rejects_unbounded_collection_length() {
+    use server::engine::{
+        fs_tree::tree_key,
+        heap_storage::{HeapStorage, MemoryHeapStorage},
+    };
+    use std::sync::Arc;
+
+    let encoded = u64::MAX.to_le_bytes();
+    let id = *blake3::hash(&encoded).as_bytes();
+    let backend = Arc::new(MemoryHeapStorage::new());
+    backend.put(&tree_key(&id), &encoded).await.unwrap();
+    let store = FsStore::new(backend);
+    assert!(store.get_node(&id).await.is_err());
+}
+
+#[test]
+fn compressed_chunk_output_is_bounded() {
+    let stored = maybe_compress(&vec![0; MAX as usize + 1]);
+    assert!(decompress(&stored).is_err());
+}
+
+#[tokio::test]
+async fn chunk_reads_verify_digest_and_declared_file_size() {
+    use server::engine::heap_storage::{HeapStorage, MemoryHeapStorage};
+    use std::sync::Arc;
+
+    let backend = Arc::new(MemoryHeapStorage::new());
+    let store = FsStore::new(backend.clone());
+    let payload = b"validated chunk";
+    let hash = *blake3::hash(payload).as_bytes();
+    backend
+        .put(
+            &server::engine::fs_store::chunk_key(&hash),
+            &maybe_compress(payload),
+        )
+        .await
+        .unwrap();
+    let entry = Entry {
+        mode: 0o644,
+        size: payload.len() as u64,
+        content: Content::Chunks(vec![hash]),
+        symlink: None,
+    };
+    assert_eq!(store.read_file(&entry).await.unwrap(), payload);
+
+    let wrong_size = Entry {
+        size: entry.size + 1,
+        ..entry.clone()
+    };
+    assert!(
+        store
+            .read_file(&wrong_size)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("size mismatch")
+    );
+
+    let wrong_hash = [9; 32];
+    backend
+        .put(
+            &server::engine::fs_store::chunk_key(&wrong_hash),
+            &maybe_compress(payload),
+        )
+        .await
+        .unwrap();
+    let wrong_digest = Entry {
+        content: Content::Chunks(vec![wrong_hash]),
+        ..entry
+    };
+    assert!(
+        store
+            .read_file(&wrong_digest)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("content id mismatch")
+    );
 }

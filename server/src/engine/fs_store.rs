@@ -15,20 +15,41 @@
 //! materialises a whole `Manifest`; it walks the tree lazily so a multi-TB
 //! snapshot costs O(touched paths), not O(total).
 
-use crate::engine::fs_chunker::{chunk_refs, decompress_into, maybe_compress, SMALL_FILE_MAX, MAX};
-use crate::engine::fs_tree::{components_of, path_of, tree_key, TreeChild, TreeNode};
-use crate::engine::heap_storage::{HeapStorage, MemoryHeapStorage};
+use crate::engine::fs_chunker::{MAX, SMALL_FILE_MAX, chunk_refs, decompress, maybe_compress};
+use crate::engine::fs_tree::{TreeChild, TreeNode, components_of, path_of, tree_key};
+use crate::engine::heap_storage::{
+    HeapStorage, MAX_FS_CHUNK_BLOB_BYTES, MAX_FS_TREE_BLOB_BYTES, MemoryHeapStorage,
+};
+use bincode::Options;
 use blake3::Hash;
 use mcp_metadata_store::blob::BlobStaging;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Blob-name prefix keeps chunk blobs from colliding with heap blobs in the
 /// shared backend and lets GC recognise what it is scanning.
 const CHUNK_PREFIX: &str = "fschunk:";
+
+// Snapshot readers return whole files, so stored metadata must not select an
+// unbounded host allocation. The ceiling retains the documented multi-GB file
+// use case while making every read and prefetch finite.
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_MATERIALIZED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const FILE_READ_LIMIT: usize = 4;
+const MAX_CHUNKS_PER_FILE: usize = 32 * 1024;
+const MAX_TREE_CHILDREN: usize = 16 * 1024;
+const MAX_NAME_BYTES: usize = 255;
+const MAX_SYMLINK_BYTES: usize = 4096;
+const MAX_SNAPSHOT_DEPTH: usize = 1024;
+const MAX_SNAPSHOT_NODES: usize = 16 * 1024;
+const MAX_SNAPSHOT_ENTRIES: usize = 100 * 1024;
+const MAX_PREFETCH_CHUNKS: usize = 32 * 1024;
+const MAX_PREFETCH_BYTES: u64 = MAX_FILE_BYTES;
+const MAX_PREFETCH_TREE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_NODE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn chunk_key(hash: &[u8; 32]) -> String {
     format!("{CHUNK_PREFIX}{}", hex(hash))
@@ -66,35 +87,129 @@ pub struct Manifest {
     pub entries: BTreeMap<PathBuf, Entry>,
 }
 
+fn validate_entry(entry: &Entry) -> anyhow::Result<()> {
+    if entry.size > MAX_FILE_BYTES {
+        anyhow::bail!("corrupt filesystem entry: file size exceeds limit");
+    }
+    if let Some(target) = &entry.symlink {
+        if target.as_os_str().as_encoded_bytes().len() > MAX_SYMLINK_BYTES {
+            anyhow::bail!("corrupt filesystem entry: symlink target exceeds limit");
+        }
+    }
+    match &entry.content {
+        Content::Inline(bytes) => {
+            if bytes.len() > SMALL_FILE_MAX {
+                anyhow::bail!("corrupt filesystem entry: inline content exceeds limit");
+            }
+            if entry.size != bytes.len() as u64 {
+                anyhow::bail!("corrupt filesystem entry: inline size mismatch");
+            }
+        }
+        Content::Chunks(hashes) => {
+            if hashes.is_empty() {
+                anyhow::bail!("corrupt filesystem entry: chunk list is empty");
+            }
+            if hashes.len() > MAX_CHUNKS_PER_FILE {
+                anyhow::bail!("corrupt filesystem entry: chunk count exceeds limit");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_component(name: &str) -> anyhow::Result<()> {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+        anyhow::bail!("corrupt tree node: invalid child name length");
+    }
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(Component::Normal(component)) if component.to_str() == Some(name))
+        || components.next().is_some()
+    {
+        anyhow::bail!("corrupt tree node: child name is not one path component");
+    }
+    Ok(())
+}
+
+fn validate_node(node: &TreeNode) -> anyhow::Result<usize> {
+    if node.children.len() > MAX_TREE_CHILDREN {
+        anyhow::bail!("corrupt tree node: child count exceeds limit");
+    }
+    // Account conservatively before serialization so producer-controlled maps,
+    // inline bytes, and hash lists cannot create a second oversized allocation.
+    let mut represented_bytes = node
+        .children
+        .len()
+        .checked_mul(128)
+        .ok_or_else(|| anyhow::anyhow!("tree node size overflow"))?;
+    for (name, child) in &node.children {
+        validate_component(name)?;
+        represented_bytes = represented_bytes
+            .checked_add(name.len())
+            .ok_or_else(|| anyhow::anyhow!("tree node size overflow"))?;
+        if child.is_empty() {
+            anyhow::bail!("corrupt tree node: empty child");
+        }
+        if let Some(entry) = &child.file {
+            validate_entry(entry)?;
+            let content_bytes = match &entry.content {
+                Content::Inline(bytes) => bytes.len(),
+                Content::Chunks(hashes) => hashes
+                    .len()
+                    .checked_mul(std::mem::size_of::<[u8; 32]>())
+                    .ok_or_else(|| anyhow::anyhow!("tree node size overflow"))?,
+            };
+            represented_bytes = represented_bytes
+                .checked_add(content_bytes)
+                .ok_or_else(|| anyhow::anyhow!("tree node size overflow"))?;
+            if let Some(target) = &entry.symlink {
+                represented_bytes = represented_bytes
+                    .checked_add(target.as_os_str().as_encoded_bytes().len())
+                    .ok_or_else(|| anyhow::anyhow!("tree node size overflow"))?;
+            }
+        }
+        if represented_bytes > MAX_FS_TREE_BLOB_BYTES {
+            anyhow::bail!("tree node contents exceed size limit");
+        }
+    }
+    Ok(represented_bytes)
+}
+
 /// Bounded FIFO cache of decoded tree nodes, shared across clones of an
 /// `FsStore`. Bounds the resident node set so walking (or building over) a huge
 /// tree never pins the whole thing in memory.
 struct NodeCache {
-    map: HashMap<[u8; 32], Arc<TreeNode>>,
+    map: HashMap<[u8; 32], (Arc<TreeNode>, usize)>,
     order: VecDeque<[u8; 32]>,
     cap: usize,
+    bytes: usize,
+    max_bytes: usize,
 }
 
 impl NodeCache {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, max_bytes: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
             cap,
+            bytes: 0,
+            max_bytes,
         }
     }
 
-    fn get(&self, id: &[u8; 32]) -> Option<Arc<TreeNode>> {
+    fn get(&self, id: &[u8; 32]) -> Option<(Arc<TreeNode>, usize)> {
         self.map.get(id).cloned()
     }
 
-    fn put(&mut self, id: [u8; 32], node: Arc<TreeNode>) {
-        if self.map.insert(id, node).is_none() {
+    fn put(&mut self, id: [u8; 32], node: Arc<TreeNode>, resident_len: usize) {
+        if self.map.insert(id, (node, resident_len)).is_none() {
+            self.bytes = self.bytes.saturating_add(resident_len);
             self.order.push_back(id);
-            while self.order.len() > self.cap {
+            while self.order.len() > self.cap || self.bytes > self.max_bytes {
                 if let Some(old) = self.order.pop_front() {
                     if old != id {
-                        self.map.remove(&old);
+                        if let Some((_, old_len)) = self.map.remove(&old) {
+                            self.bytes = self.bytes.saturating_sub(old_len);
+                        }
                     }
                 }
             }
@@ -110,6 +225,7 @@ pub struct FsStore {
     nodes: Arc<Mutex<NodeCache>>,
     prefetch_io: Arc<tokio::sync::Semaphore>,
     lookahead_io: Arc<tokio::sync::Semaphore>,
+    file_read_io: Arc<tokio::sync::Semaphore>,
 }
 
 impl FsStore {
@@ -117,12 +233,15 @@ impl FsStore {
     pub fn new(blobs: Arc<dyn HeapStorage>) -> Self {
         Self {
             blobs,
-            nodes: Arc::new(Mutex::new(NodeCache::new(8192))),
+            nodes: Arc::new(Mutex::new(NodeCache::new(8192, MAX_NODE_CACHE_BYTES))),
             // Shared across mounts. At most 32 maximum-size chunk payloads
             // (128 MiB before backend copies) can be fetched at once.
             prefetch_io: Arc::new(tokio::sync::Semaphore::new(PREFETCH_IO_LIMIT)),
             // Leave capacity for required reads while siblings are pending.
             lookahead_io: Arc::new(tokio::sync::Semaphore::new(PREFETCH_IO_LIMIT / 2)),
+            // Whole-file reads return a Vec. Bound their combined host-memory
+            // exposure independently of chunk prefetch concurrency.
+            file_read_io: Arc::new(tokio::sync::Semaphore::new(FILE_READ_LIMIT)),
         }
     }
 
@@ -159,22 +278,57 @@ impl FsStore {
     }
 
     pub async fn read_file(&self, entry: &Entry) -> anyhow::Result<Vec<u8>> {
+        let _permit = self
+            .file_read_io
+            .acquire()
+            .await
+            .expect("file read budget stays open");
+        validate_entry(entry)?;
+        if entry.size > MAX_MATERIALIZED_FILE_BYTES {
+            anyhow::bail!("filesystem file exceeds materialized read limit");
+        }
         match &entry.content {
             Content::Inline(b) => Ok(b.clone()),
             Content::Chunks(hashes) => {
-                let mut out = Vec::with_capacity(entry.size as usize);
+                let expected = usize::try_from(entry.size).map_err(|_| {
+                    anyhow::anyhow!("corrupt filesystem entry: file size is unsupported")
+                })?;
+                let mut out = Vec::new();
                 for h in hashes {
-                    let key = chunk_key(h);
-                    let stored = self
-                        .blobs
-                        .get(&key)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("get chunk: {e}"))?;
-                    decompress_into(&stored, &mut out)?;
+                    let chunk = self.load_chunk(h).await?;
+                    let next = out.len().checked_add(chunk.len()).ok_or_else(|| {
+                        anyhow::anyhow!("corrupt filesystem entry: file size overflow")
+                    })?;
+                    if next > expected {
+                        anyhow::bail!("corrupt filesystem entry: chunk data exceeds declared size");
+                    }
+                    out.try_reserve(chunk.len())
+                        .map_err(|_| anyhow::anyhow!("filesystem file allocation failed"))?;
+                    out.extend_from_slice(&chunk);
+                }
+                if out.len() != expected {
+                    anyhow::bail!("corrupt filesystem entry: chunk data size mismatch");
                 }
                 Ok(out)
             }
         }
+    }
+
+    async fn load_chunk(&self, hash: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
+        let key = chunk_key(hash);
+        let stored = self
+            .blobs
+            .get_bounded(&key, MAX_FS_CHUNK_BLOB_BYTES)
+            .await
+            .map_err(|e| anyhow::anyhow!("get chunk: {e}"))?;
+        let bytes = decompress(&stored)?;
+        if bytes.is_empty() {
+            anyhow::bail!("corrupt chunk blob: empty chunk");
+        }
+        if blake3::hash(&bytes).as_bytes() != hash {
+            anyhow::bail!("corrupt chunk blob: content id mismatch");
+        }
+        Ok(bytes)
     }
 
     /// Warm the node-local blob cache with every tree node and file chunk
@@ -183,32 +337,58 @@ impl FsStore {
     /// executes: deno_core ops run on the isolate's own current-thread runtime
     /// and cannot await remote I/O from another runtime, so a lazy in-op fetch
     /// from S3 would deadlock. Pre-staging every reachable blob locally makes
-    /// the in-op reads pure local-cache hits. Already-local blobs are skipped
-    /// cheaply via `HeapStorage::contains`.
+    /// the in-op reads pure local-cache hits. Every cold fetch uses the bounded
+    /// object-read contract before it is admitted to that cache.
     pub async fn prefetch(&self, root: [u8; 32]) -> anyhow::Result<()> {
         use futures::stream::{FuturesUnordered, StreamExt};
 
         const LOOKAHEAD: usize = 128;
-        let mut stack = vec![root];
+        let mut stack = vec![(root, 0usize)];
         let mut ready = HashMap::new();
         let mut scheduled = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut chunk_sizes = HashMap::new();
+        let mut entry_count = 0usize;
+        let mut declared_file_bytes = 0u64;
+        let mut prefetched_bytes = 0u64;
+        let mut prefetched_tree_bytes = 0u64;
         let mut pending = FuturesUnordered::new();
         let mut pins = self.blobs.prefetch_staging();
 
-        while let Some(id) = stack.pop() {
+        while let Some((id, depth)) = stack.pop() {
+            if depth > MAX_SNAPSHOT_DEPTH {
+                anyhow::bail!("filesystem snapshot exceeds depth limit");
+            }
+            if !visited.insert(id) {
+                continue;
+            }
+            if visited.len() > MAX_SNAPSHOT_NODES {
+                anyhow::bail!("filesystem snapshot exceeds node limit");
+            }
+
             // Queue the current directory first. Speculative reads keep
             // running during chunk staging, independently of traversal.
-            for key in std::iter::once(id).chain(stack.iter().rev().take(LOOKAHEAD - 1).copied()) {
+            for key in std::iter::once(id)
+                .chain(stack.iter().rev().take(LOOKAHEAD - 1).map(|(key, _)| *key))
+            {
                 let speculative = key != id;
                 if speculative && scheduled.len() + ready.len() >= LOOKAHEAD {
                     break;
                 }
-                if ready.contains_key(&key) || !scheduled.insert(key) {
+                if (speculative && visited.contains(&key))
+                    || ready.contains_key(&key)
+                    || !scheduled.insert(key)
+                {
                     continue;
                 }
                 pending.push(async move {
                     let _lookahead = if speculative {
-                        Some(self.lookahead_io.acquire().await.expect("lookahead budget stays open"))
+                        Some(
+                            self.lookahead_io
+                                .acquire()
+                                .await
+                                .expect("lookahead budget stays open"),
+                        )
                     } else {
                         None
                     };
@@ -216,7 +396,7 @@ impl FsStore {
                 });
             }
 
-            let node = loop {
+            let (node, resident_len) = loop {
                 if let Some(node) = ready.remove(&id) {
                     break node;
                 }
@@ -225,7 +405,31 @@ impl FsStore {
                 ready.insert(key, node);
             };
 
-            let chunks = self.prefetch_chunks(&node, &mut pins);
+            prefetched_tree_bytes = prefetched_tree_bytes
+                .checked_add(resident_len as u64)
+                .ok_or_else(|| anyhow::anyhow!("filesystem snapshot tree size overflow"))?;
+            if prefetched_tree_bytes > MAX_PREFETCH_TREE_BYTES {
+                anyhow::bail!("filesystem snapshot exceeds tree byte limit");
+            }
+            for child in node.children.values() {
+                if let Some(entry) = &child.file {
+                    entry_count = entry_count.checked_add(1).ok_or_else(|| {
+                        anyhow::anyhow!("filesystem snapshot entry count overflow")
+                    })?;
+                    if entry_count > MAX_SNAPSHOT_ENTRIES {
+                        anyhow::bail!("filesystem snapshot exceeds entry limit");
+                    }
+                    declared_file_bytes = declared_file_bytes
+                        .checked_add(entry.size)
+                        .ok_or_else(|| anyhow::anyhow!("filesystem snapshot file size overflow"))?;
+                    if declared_file_bytes > MAX_PREFETCH_BYTES {
+                        anyhow::bail!("filesystem snapshot exceeds file byte limit");
+                    }
+                }
+            }
+
+            let chunks =
+                self.prefetch_chunks(&node, &mut pins, &mut chunk_sizes, &mut prefetched_bytes);
             tokio::pin!(chunks);
             loop {
                 tokio::select! {
@@ -240,66 +444,106 @@ impl FsStore {
                     }
                 }
             }
-            stack.extend(node.children.values().filter_map(|child| child.dir));
+            let child_depth = depth
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("filesystem snapshot depth overflow"))?;
+            stack.extend(
+                node.children
+                    .values()
+                    .filter_map(|child| child.dir.map(|dir| (dir, child_depth))),
+            );
         }
         Ok(())
     }
 
-    async fn prefetch_chunks(&self, node: &TreeNode, pins: &mut Option<Box<dyn BlobStaging + '_>>) -> anyhow::Result<()> {
+    async fn prefetch_chunks(
+        &self,
+        node: &TreeNode,
+        pins: &mut Option<Box<dyn BlobStaging + '_>>,
+        chunk_sizes: &mut HashMap<[u8; 32], usize>,
+        prefetched_bytes: &mut u64,
+    ) -> anyhow::Result<()> {
         const PARALLEL_CHUNKS: usize = 96;
-        let mut active = Vec::new();
         for child in node.children.values() {
             if let Some(entry) = &child.file {
                 if let Content::Chunks(hashes) = &entry.content {
+                    let mut active = Vec::new();
                     for hash in hashes {
-                        if active.contains(&hash) {
+                        if chunk_sizes.contains_key(hash) || active.contains(hash) {
                             continue;
                         }
+                        if chunk_sizes.len() + active.len() >= MAX_PREFETCH_CHUNKS {
+                            anyhow::bail!("filesystem snapshot exceeds chunk limit");
+                        }
                         if active.len() == PARALLEL_CHUNKS {
-                            self.warm_batch(&active, pins).await?;
+                            self.warm_batch(&active, pins, chunk_sizes, prefetched_bytes)
+                                .await?;
                             active.clear();
                         }
-                        active.push(hash);
+                        active.push(*hash);
+                    }
+                    if !active.is_empty() {
+                        self.warm_batch(&active, pins, chunk_sizes, prefetched_bytes)
+                            .await?;
+                    }
+                    let actual = hashes.iter().try_fold(0u64, |total, hash| {
+                        total
+                                .checked_add(
+                                    *chunk_sizes.get(hash).expect("chunk was validated") as u64
+                                )
+                                .ok_or_else(|| anyhow::anyhow!("filesystem file size overflow"))
+                    })?;
+                    if actual != entry.size {
+                        anyhow::bail!("corrupt filesystem entry: chunk data size mismatch");
                     }
                 }
             }
         }
-        if !active.is_empty() {
-            self.warm_batch(&active, pins).await?;
-        }
         Ok(())
     }
 
-    async fn prefetch_node(&self, id: &[u8; 32]) -> anyhow::Result<Arc<TreeNode>> {
+    async fn prefetch_node(&self, id: &[u8; 32]) -> anyhow::Result<(Arc<TreeNode>, usize)> {
         let _permit = self
             .prefetch_io
             .acquire()
             .await
             .expect("prefetch budget stays open");
-        self.get_node(id).await
+        self.get_node_with_size(id).await
     }
 
-    async fn warm_batch(&self, hashes: &[&[u8; 32]], pins: &mut Option<Box<dyn BlobStaging + '_>>) -> anyhow::Result<()> {
+    async fn warm_batch(
+        &self,
+        hashes: &[[u8; 32]],
+        pins: &mut Option<Box<dyn BlobStaging + '_>>,
+        chunk_sizes: &mut HashMap<[u8; 32], usize>,
+        prefetched_bytes: &mut u64,
+    ) -> anyhow::Result<()> {
         use futures::stream::{FuturesUnordered, TryStreamExt};
 
         let keys: Vec<_> = hashes.iter().map(|hash| chunk_key(hash)).collect();
         if let Some(pins) = pins.as_deref_mut() {
             pins.reserve(&keys);
         }
-        let pins = pins.as_deref();
-        let mut pending: FuturesUnordered<_> = keys.iter().map(|key| async move {
-            let _permit = self
-                .prefetch_io
-                .acquire()
-                .await
-                .expect("prefetch budget stays open");
-            let result = match pins {
-                Some(staging) => staging.warm(key).await,
-                None => self.blobs.warm(key).await,
-            };
-            result.map_err(|e| anyhow::anyhow!("warm chunk: {e}"))
-        }).collect();
-        while pending.try_next().await?.is_some() {}
+        let mut pending: FuturesUnordered<_> = hashes
+            .iter()
+            .map(|hash| async move {
+                let _permit = self
+                    .prefetch_io
+                    .acquire()
+                    .await
+                    .expect("prefetch budget stays open");
+                self.load_chunk(hash).await.map(|bytes| (*hash, bytes.len()))
+            })
+            .collect();
+        while let Some((hash, size)) = pending.try_next().await? {
+            *prefetched_bytes = prefetched_bytes
+                .checked_add(size as u64)
+                .ok_or_else(|| anyhow::anyhow!("filesystem snapshot chunk size overflow"))?;
+            if *prefetched_bytes > MAX_PREFETCH_BYTES {
+                anyhow::bail!("filesystem snapshot exceeds prefetched byte limit");
+            }
+            chunk_sizes.insert(hash, size);
+        }
         Ok(())
     }
 
@@ -307,29 +551,53 @@ impl FsStore {
 
     /// Fetch and decode a tree node, consulting the shared node cache first.
     pub async fn get_node(&self, id: &[u8; 32]) -> anyhow::Result<Arc<TreeNode>> {
+        self.get_node_with_size(id).await.map(|(node, _)| node)
+    }
+
+    async fn get_node_with_size(&self, id: &[u8; 32]) -> anyhow::Result<(Arc<TreeNode>, usize)> {
         if let Some(n) = self.nodes.lock().unwrap().get(id) {
             return Ok(n);
         }
         let bytes = self
             .blobs
-            .get(&tree_key(id))
+            .get_bounded(&tree_key(id), MAX_FS_TREE_BLOB_BYTES)
             .await
             .map_err(|e| anyhow::anyhow!("get tree node: {e}"))?;
-        let node: TreeNode = bincode::deserialize(&bytes)?;
+        if blake3::hash(&bytes).as_bytes() != id {
+            anyhow::bail!("corrupt tree node: content id mismatch");
+        }
+        let node: TreeNode = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_FS_TREE_BLOB_BYTES as u64)
+            .reject_trailing_bytes()
+            .deserialize(&bytes)?;
+        let represented_len = validate_node(&node)?;
         let arc = Arc::new(node);
-        self.nodes.lock().unwrap().put(*id, arc.clone());
-        Ok(arc)
+        let resident_len = bytes.len().max(represented_len);
+        self.nodes
+            .lock()
+            .unwrap()
+            .put(*id, arc.clone(), resident_len);
+        Ok((arc, resident_len))
     }
 
     /// Encode and persist a tree node (idempotent); returns its content id.
     pub async fn put_node(&self, node: &TreeNode) -> anyhow::Result<[u8; 32]> {
+        let represented_len = validate_node(node)?;
         let bytes = bincode::serialize(node)?;
+        if bytes.len() > MAX_FS_TREE_BLOB_BYTES {
+            anyhow::bail!("tree node encoding exceeds size limit");
+        }
         let id = *blake3::hash(&bytes).as_bytes();
         self.blobs
             .put(&tree_key(&id), &bytes)
             .await
             .map_err(|e| anyhow::anyhow!("put tree node: {e}"))?;
-        self.nodes.lock().unwrap().put(id, Arc::new(node.clone()));
+        self.nodes.lock().unwrap().put(
+            id,
+            Arc::new(node.clone()),
+            bytes.len().max(represented_len),
+        );
         Ok(id)
     }
 
@@ -341,6 +609,9 @@ impl FsStore {
         comps: &[String],
     ) -> anyhow::Result<Option<TreeChild>> {
         let Some(root) = root else { return Ok(None) };
+        if comps.len() > MAX_SNAPSHOT_DEPTH {
+            anyhow::bail!("filesystem path exceeds snapshot depth limit");
+        }
         if comps.is_empty() {
             return Ok(Some(TreeChild {
                 file: None,
@@ -395,20 +666,47 @@ impl FsStore {
         root: Option<[u8; 32]>,
         comps: &[String],
     ) -> anyhow::Result<Vec<Vec<String>>> {
+        if comps.len() > MAX_SNAPSHOT_DEPTH {
+            anyhow::bail!("filesystem path exceeds snapshot depth limit");
+        }
         let Some(start) = self.dir_node_at(root, comps).await? else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        let mut stack: Vec<(Vec<String>, Arc<TreeNode>)> = vec![(comps.to_vec(), start)];
-        while let Some((prefix, node)) = stack.pop() {
+        let mut nodes = 0usize;
+        let mut tree_bytes = 0u64;
+        let start_len = validate_node(&start)?;
+        let mut stack: Vec<(Vec<String>, Arc<TreeNode>, usize, usize)> =
+            vec![(comps.to_vec(), start, comps.len(), start_len)];
+        while let Some((prefix, node, depth, resident_len)) = stack.pop() {
+            nodes += 1;
+            if nodes > MAX_SNAPSHOT_NODES {
+                anyhow::bail!("filesystem snapshot exceeds node limit");
+            }
+            tree_bytes = tree_bytes
+                .checked_add(resident_len as u64)
+                .ok_or_else(|| anyhow::anyhow!("filesystem snapshot tree size overflow"))?;
+            if tree_bytes > MAX_PREFETCH_TREE_BYTES {
+                anyhow::bail!("filesystem snapshot exceeds tree byte limit");
+            }
             for (name, child) in &node.children {
                 let mut p = prefix.clone();
                 p.push(name.clone());
                 if child.file.is_some() {
+                    if out.len() >= MAX_SNAPSHOT_ENTRIES {
+                        anyhow::bail!("filesystem snapshot exceeds entry limit");
+                    }
                     out.push(p.clone());
                 }
                 if let Some(d) = child.dir {
-                    stack.push((p, self.get_node(&d).await?));
+                    let child_depth = depth
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("filesystem snapshot depth overflow"))?;
+                    if child_depth > MAX_SNAPSHOT_DEPTH {
+                        anyhow::bail!("filesystem snapshot exceeds depth limit");
+                    }
+                    let (node, resident_len) = self.get_node_with_size(&d).await?;
+                    stack.push((p, node, child_depth, resident_len));
                 }
             }
         }
@@ -476,6 +774,20 @@ impl FsStore {
         base_id: Option<[u8; 32]>,
         changes: Vec<(Vec<String>, Option<Entry>)>,
     ) -> anyhow::Result<[u8; 32]> {
+        if changes.len() > MAX_SNAPSHOT_ENTRIES {
+            anyhow::bail!("filesystem snapshot exceeds entry limit");
+        }
+        for (comps, entry) in &changes {
+            if comps.len() > MAX_SNAPSHOT_DEPTH {
+                anyhow::bail!("filesystem path exceeds snapshot depth limit");
+            }
+            for component in comps {
+                validate_component(component)?;
+            }
+            if let Some(entry) = entry {
+                validate_entry(entry)?;
+            }
+        }
         match self.build_node(base_id, changes).await? {
             Some(h) => Ok(h),
             None => self.put_node(&TreeNode::default()).await,
@@ -499,18 +811,41 @@ impl FsStore {
     /// is absent (a never-materialised id), matching the old behaviour.
     pub async fn get_manifest(&self, id: &Hash) -> anyhow::Result<Manifest> {
         let root = *id.as_bytes();
-        let node = self.get_node(&root).await?;
+        let (node, resident_len) = self.get_node_with_size(&root).await?;
         let mut entries = BTreeMap::new();
-        let mut stack: Vec<(Vec<String>, Arc<TreeNode>)> = vec![(Vec::new(), node)];
-        while let Some((prefix, node)) = stack.pop() {
+        let mut nodes = 0usize;
+        let mut tree_bytes = 0u64;
+        let mut stack: Vec<(Vec<String>, Arc<TreeNode>, usize, usize)> =
+            vec![(Vec::new(), node, 0, resident_len)];
+        while let Some((prefix, node, depth, resident_len)) = stack.pop() {
+            nodes += 1;
+            if nodes > MAX_SNAPSHOT_NODES {
+                anyhow::bail!("filesystem snapshot exceeds node limit");
+            }
+            tree_bytes = tree_bytes
+                .checked_add(resident_len as u64)
+                .ok_or_else(|| anyhow::anyhow!("filesystem snapshot tree size overflow"))?;
+            if tree_bytes > MAX_PREFETCH_TREE_BYTES {
+                anyhow::bail!("filesystem snapshot exceeds tree byte limit");
+            }
             for (name, child) in &node.children {
                 let mut p = prefix.clone();
                 p.push(name.clone());
                 if let Some(e) = &child.file {
+                    if entries.len() >= MAX_SNAPSHOT_ENTRIES {
+                        anyhow::bail!("filesystem snapshot exceeds entry limit");
+                    }
                     entries.insert(path_of(&p), e.clone());
                 }
                 if let Some(d) = child.dir {
-                    stack.push((p, self.get_node(&d).await?));
+                    let child_depth = depth
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("filesystem snapshot depth overflow"))?;
+                    if child_depth > MAX_SNAPSHOT_DEPTH {
+                        anyhow::bail!("filesystem snapshot exceeds depth limit");
+                    }
+                    let (node, resident_len) = self.get_node_with_size(&d).await?;
+                    stack.push((p, node, child_depth, resident_len));
                 }
             }
         }
@@ -566,7 +901,13 @@ impl FileWriter {
     /// Append `data`; once enough is buffered, flush the complete chunks and keep
     /// a bounded carry.
     pub async fn feed(&mut self, data: &[u8]) -> anyhow::Result<()> {
-        self.total += data.len() as u64;
+        self.total = self
+            .total
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| anyhow::anyhow!("filesystem file size overflow"))?;
+        if self.total > MAX_FILE_BYTES {
+            anyhow::bail!("filesystem file exceeds size limit");
+        }
         self.buf.extend_from_slice(data);
         if self.buf.len() > FLUSH_THRESHOLD {
             self.chunked = true;

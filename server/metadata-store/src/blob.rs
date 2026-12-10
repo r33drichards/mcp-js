@@ -17,6 +17,13 @@ pub trait BlobStorage: Send + Sync + 'static {
     async fn put(&self, name: &str, data: &[u8]) -> Result<(), String>;
     async fn get(&self, name: &str) -> Result<Vec<u8>, String>;
 
+    /// Read at most `max_bytes`, rejecting the object before a larger body is
+    /// materialized. The default fails closed so consumers of hostile storage
+    /// cannot accidentally fall back to the unbounded `get` contract.
+    async fn get_bounded(&self, _name: &str, _max_bytes: usize) -> Result<Vec<u8>, String> {
+        Err("bounded blob reads are unsupported by this backend".into())
+    }
+
     /// Optional cooperative maintenance for managed local runtime objects.
     fn runtime_gc_identity(&self) -> Option<Vec<u8>> {
         None

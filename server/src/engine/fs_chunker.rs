@@ -7,6 +7,7 @@
 
 use blake3::Hash;
 use fastcdc::v2020::FastCDC;
+use std::io::Read;
 
 /// Files at or below this size are stored whole (and inlined into the manifest).
 pub const SMALL_FILE_MAX: usize = 64 * 1024;
@@ -96,12 +97,26 @@ pub fn decompress(stored: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 pub(super) fn decompress_into(stored: &[u8], out: &mut Vec<u8>) -> anyhow::Result<()> {
-    match stored.split_first() {
-        Some((&TAG_RAW, rest)) => out.extend_from_slice(rest),
+    let decoded = match stored.split_first() {
+        Some((&TAG_RAW, rest)) if rest.len() <= MAX as usize => rest.to_vec(),
+        Some((&TAG_RAW, _)) => anyhow::bail!("corrupt chunk blob: raw chunk exceeds size limit"),
         Some((&TAG_ZSTD, rest)) => {
-            zstd::stream::copy_decode(rest, out).map_err(|e| anyhow::anyhow!("zstd decode: {e}"))?;
+            // Read one byte beyond the producer's maximum so an oversized frame
+            // is rejected instead of silently truncating it at the boundary.
+            let decoder = zstd::stream::read::Decoder::new(rest)
+                .map_err(|e| anyhow::anyhow!("zstd decode: {e}"))?;
+            let mut decoded = Vec::new();
+            decoder
+                .take(MAX as u64 + 1)
+                .read_to_end(&mut decoded)
+                .map_err(|e| anyhow::anyhow!("zstd decode: {e}"))?;
+            if decoded.len() > MAX as usize {
+                anyhow::bail!("corrupt chunk blob: decompressed chunk exceeds size limit");
+            }
+            decoded
         }
         _ => anyhow::bail!("corrupt chunk blob: missing compression tag"),
-    }
+    };
+    out.extend_from_slice(&decoded);
     Ok(())
 }
