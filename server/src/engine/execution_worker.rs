@@ -198,7 +198,7 @@ impl ExecutionWorkerConfig {
         &self,
         registry: &ExecutionRegistry,
         execution_id: &str,
-        artifact_store: Option<&ArtifactStore>,
+        artifact_store: Result<&ArtifactStore, &str>,
         code: String,
         heap: Option<String>,
         fs: Option<String>,
@@ -249,7 +249,7 @@ impl ExecutionWorkerConfig {
             env,
         )
         .await?;
-        let mut seeded_artifacts = seed_artifacts(&client, artifact_store).await?;
+        let mut seeded_artifacts = seed_artifacts(&client, artifact_store.ok()).await?;
         let request = json!({
             "code": code,
             "heap": heap,
@@ -299,7 +299,7 @@ impl ExecutionWorkerConfig {
                 }
             }
         };
-        if let Some(store) = artifact_store {
+        if let Ok(store) = artifact_store {
             // Output writes update the parent's recency when copied below.
             for meta in body["artifacts"].as_array().into_iter().flatten() {
                 if let Some(key) = meta["key"].as_str() {
@@ -454,7 +454,7 @@ async fn copy_console(
 async fn copy_artifacts(
     client: &EphemeralMcpClient,
     body: &Value,
-    artifact_store: Option<&ArtifactStore>,
+    artifact_store: Result<&ArtifactStore, &str>,
     execution_id: &str,
 ) -> Result<Vec<ArtifactMeta>, String> {
     let metas: Vec<ArtifactMeta> = serde_json::from_value(
@@ -466,8 +466,8 @@ async fn copy_artifacts(
     if metas.is_empty() {
         return Ok(Vec::new());
     }
-    let store = artifact_store.ok_or_else(|| {
-        "Execution worker emitted artifacts but the host store is unavailable".to_string()
+    let store = artifact_store.map_err(|error| {
+        format!("Execution worker could not store its artifacts: {error}")
     })?;
     let mut stored = Vec::with_capacity(metas.len());
     for meta in metas {

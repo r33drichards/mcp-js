@@ -3021,7 +3021,7 @@ impl Engine {
                 }
                 _ => (fs.clone(), None),
             };
-            let artifact_store = self.artifact_store().ok();
+            let artifact_store = self.artifact_store();
             // Preserve stateful execution ordering even though workers have
             // independent V8 globals; callers have historically observed one
             // snapshot-creator execution at a time.
@@ -3036,7 +3036,7 @@ impl Engine {
                 worker.execute(
                     &registry,
                     &id,
-                    artifact_store.as_ref(),
+                    artifact_store.as_ref().map_err(String::as_str),
                     code.clone(),
                     heap.clone(),
                     worker_fs,
