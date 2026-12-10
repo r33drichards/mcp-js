@@ -368,6 +368,7 @@ fn browser_oauth_config(server: &MockOAuthMcpServer, cache_path: &Path) -> McpSe
             scope: Some(vec!["tools.read".to_string()]),
             client_id: None,
             client_secret: None,
+            authorization_server: None,
             redirect_port: Some(0),
             token_cache: Some(cache_path.display().to_string()),
         }),

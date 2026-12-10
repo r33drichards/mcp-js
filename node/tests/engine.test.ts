@@ -59,9 +59,33 @@ test("Node executes JavaScript through the native UniFFI engine", async () => {
   }
 });
 
+test("a configured pre-run script makes a TypeScript helper available to each run", async () => {
+  const { Engine, EngineConfigBuilder, ExecutionLimitsBuilder, createToolRuntime } =
+    await import("../generated/index");
+  const limits = new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build();
+  const engine = Engine.create(
+    new EngineConfigBuilder()
+      .limits(limits)
+      .preRunScript("globalThis.double = (value: number) => value * 2;")
+      .build(),
+  );
+  try {
+    const runtime = createToolRuntime(engine, { server: "test", stubs: false, tools: {} });
+    const first = await runtime.runJs("console.log(globalThis.double(21));");
+    assert.equal(first.status, "completed", first.error);
+    assert.equal(first.output?.trim(), "42");
+
+    const second = await runtime.runJs("console.log(globalThis.double(6));");
+    assert.equal(second.status, "completed", second.error);
+    assert.equal(second.output?.trim(), "12");
+  } finally {
+    engine.dispose();
+  }
+});
+
 test("builder-configured memory artifacts round-trip PNG bytes and isolate engines", async () => {
   const {
-    ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, RuntimeError, createToolRuntime,
+    ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, RuntimeError, ToolRuntimeBuilder,
   } = await import("../generated/index");
   const config = new EngineConfigBuilder()
     .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
@@ -73,20 +97,18 @@ test("builder-configured memory artifacts round-trip PNG bytes and isolate engin
   ));
   const engine = Engine.create(config);
   try {
-    const runtime = createToolRuntime(engine, {
-      server: "test",
-      stubs: false,
-      tools: {
-        png: {
-          description: "Store a PNG on the host",
-          inputSchema: { type: "object" },
-          async run() {
-            await engine.writeArtifact("host-image", "image/png", png.buffer);
-            return { key: "host-image" };
-          },
+    const runtime = new ToolRuntimeBuilder(engine)
+      .server("test")
+      .stubs(false)
+      .registerTool("png", {
+        description: "Store a PNG on the host",
+        inputSchema: { type: "object" },
+        async run() {
+          await engine.writeArtifact("host-image", "image/png", png.buffer);
+          return { key: "host-image" };
         },
-      },
-    });
+      })
+      .build();
     const result = await runtime.runJs(`
       const result = await mcp.callTool("test", "png", {});
       console.log(JSON.parse(result.content[0].text).key);
@@ -128,7 +150,7 @@ test("builder-configured memory artifacts round-trip PNG bytes and isolate engin
 });
 
 test("artifact retention is backend-independent and reports evictions", async () => {
-  const { ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, createToolRuntime } =
+  const { ArtifactStoreBackend, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, ToolRuntimeBuilder } =
     await import("../generated/index");
   const limits = new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build();
   for (const backend of [undefined, ArtifactStoreBackend.Memory]) {
@@ -136,7 +158,7 @@ test("artifact retention is backend-independent and reports evictions", async ()
     if (backend !== undefined) builder.artifactStore(backend);
     const engine = Engine.create(builder.build());
     try {
-      const runtime = createToolRuntime(engine, { server: "test", stubs: false, tools: {} });
+      const runtime = new ToolRuntimeBuilder(engine).server("test").stubs(false).build();
       await engine.writeArtifact("a", "text/plain", Uint8Array.of(1, 2).buffer);
       await engine.writeArtifact("b", "text/plain", Uint8Array.from(Buffer.from("secret")).buffer);
       const result = await runtime.runJs(`

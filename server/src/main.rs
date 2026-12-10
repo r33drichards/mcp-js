@@ -40,6 +40,9 @@ fn main() -> Result<()> {
         .init();
 
     let mut cli = cli::parse();
+    if cli.allow_insecure_loopback_jwks && cli.jwks_url.is_none() {
+        anyhow::bail!("--allow-insecure-loopback-jwks requires --jwks-url");
+    }
     let worker_headers = match worker_environment.as_ref() {
         Some(environment) => configure_execution_worker(&mut cli, environment)?,
         None => None,
@@ -113,6 +116,7 @@ fn configure_execution_worker(
     cli.session_fork_from = None;
     cli.session_id = environment.session.clone();
     cli.jwks_url = None;
+    cli.allow_insecure_loopback_jwks = false;
     cli.print_openapi = false;
     cli.max_concurrent_executions = 1;
 
@@ -558,7 +562,7 @@ async fn async_main(
     };
     let runtime_builder = runtime_builder.with_feature_config(feature_config)?;
     let runtime_builder = if execution_worker {
-        runtime_builder
+        runtime_builder.with_worker_stdio()
     } else {
         let command = std::env::current_exe()?
             .into_os_string()
@@ -581,9 +585,12 @@ async fn async_main(
     // ── Build session verifier (if --jwks-url) ─────────────────────────
     let session_verifier: Option<Arc<SessionVerifier>> = if let Some(ref jwks_url) = cli.jwks_url {
         tracing::info!("Fetching JWKS keys from {}", jwks_url);
-        let key_store = JwksKeyStore::new(jwks_url.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
+        let key_store = if cli.allow_insecure_loopback_jwks {
+            JwksKeyStore::new_for_loopback_development(jwks_url.clone()).await
+        } else {
+            JwksKeyStore::new(jwks_url.clone()).await
+        }
+        .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
         Some(Arc::new(SessionVerifier::new(Arc::new(key_store))))
     } else {
         None
@@ -1095,6 +1102,10 @@ fn validate_wasm_name(name: &str) -> Result<()> {
 struct FetchHeaderConfigRule {
     host: String,
     #[serde(default)]
+    scheme: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
     methods: Vec<String>,
     #[serde(default)]
     headers: Option<StaticHeadersConfig>,
@@ -1198,8 +1209,10 @@ impl FetchHeaderConfigRule {
                 })
             }
         };
-        server::bootstrap::fetch_header_rule(
+        server::bootstrap::fetch_header_rule_for_origin(
             self.host,
+            self.scheme,
+            self.port,
             self.methods,
             self.headers.map(|headers| headers.0),
             oauth,
@@ -1246,10 +1259,12 @@ fn load_fetch_header_rules(
 }
 
 /// Parse a `--fetch-header` CLI string into a `HeaderRule`.
-/// Format: host=<host>,header=<name>,value=<val>[,methods=GET;POST]
-/// Or:     host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[,scope=<scope>][,methods=GET;POST][,refresh_buffer_secs=30]
+/// Format: host=<host>,header=<name>,value=<val>[,scheme=https][,port=443][,methods=GET;POST]
+/// Or:     host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[,scope=<scope>][,scheme=https][,port=443][,methods=GET;POST][,refresh_buffer_secs=30]
 fn parse_fetch_header_cli(s: &str) -> Result<server::engine::fetch::HeaderRule> {
     let mut host = None;
+    let mut scheme = None;
+    let mut port = None;
     let mut methods = Vec::new();
     let mut header_name = None;
     let mut header_value = None;
@@ -1276,6 +1291,12 @@ fn parse_fetch_header_cli(s: &str) -> Result<server::engine::fetch::HeaderRule> 
         })?;
         match parsed_key {
             FetchHeaderKey::Host => host = Some(val.trim().to_string()),
+            FetchHeaderKey::Scheme => scheme = Some(val.trim().to_string()),
+            FetchHeaderKey::Port => {
+                port = Some(val.trim().parse::<u16>().map_err(|e| {
+                    anyhow::anyhow!("Invalid 'port' value '{}': {}", val.trim(), e)
+                })?)
+            }
             FetchHeaderKey::Methods => methods = val.split(';').map(|m| m.to_string()).collect(),
             FetchHeaderKey::Header => header_name = Some(val.trim().to_string()),
             FetchHeaderKey::Value => header_value = Some(val.to_string()),
@@ -1347,12 +1368,19 @@ fn parse_fetch_header_cli(s: &str) -> Result<server::engine::fetch::HeaderRule> 
             "--fetch-header must provide either 'value' for a static rule or the full dynamic oauth key set: token_url, client_id, client_secret"
         ),
     };
-    server::bootstrap::fetch_header_rule(host, methods, static_headers, oauth)
-        .map(|rule| match override_existing {
-            Some(value) => rule.with_override_existing(value),
-            None => rule,
-        })
-        .map_err(Into::into)
+    server::bootstrap::fetch_header_rule_for_origin(
+        host,
+        scheme,
+        port,
+        methods,
+        static_headers,
+        oauth,
+    )
+    .map(|rule| match override_existing {
+        Some(value) => rule.with_override_existing(value),
+        None => rule,
+    })
+    .map_err(Into::into)
 }
 
 // ── MCP server module loading ────────────────────────────────────────────
@@ -1720,8 +1748,41 @@ mod tests {
         );
         assert!(rule.dynamic_auth().is_none());
         assert_eq!(rule.methods(), &["GET".to_string(), "POST".to_string()]);
+        assert_eq!(rule.scheme(), "https");
+        assert_eq!(rule.port(), 443);
         // Static rules overwrite a caller-set header of the same name by default.
         assert!(rule.override_existing);
+    }
+
+    #[test]
+    fn parse_fetch_header_cli_supports_explicit_origin() {
+        let rule = parse_fetch_header_cli(
+            "scheme=http,host=127.0.0.1,port=8080,header=Authorization,value=Bearer fixed",
+        )
+        .expect("explicit origin should parse");
+
+        assert_eq!(rule.scheme(), "http");
+        assert_eq!(rule.port(), 8080);
+    }
+
+    #[test]
+    fn load_fetch_header_rules_json_supports_explicit_origin() {
+        let json = r#"[{"scheme":"https","host":"api.example.com","port":8443,"headers":{"Authorization":"Bearer fixed"}}]"#;
+        let rules = load_fetch_header_rules(&[], &Some(json.to_string()))
+            .expect("JSON origin should parse");
+
+        assert_eq!(rules[0].scheme(), "https");
+        assert_eq!(rules[0].port(), 8443);
+    }
+
+    #[test]
+    fn parse_fetch_header_cli_rejects_unsupported_scheme() {
+        let error = parse_fetch_header_cli(
+            "scheme=ftp,host=api.example.com,header=Authorization,value=Bearer fixed",
+        )
+        .expect_err("unsupported credential scheme should fail");
+
+        assert!(error.to_string().contains("unsupported scheme"));
     }
 
     #[test]

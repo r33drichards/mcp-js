@@ -69,7 +69,8 @@ Do not put both on the same rule.
 
 The repo already includes a ready-made secure-session compose stack in [docker-compose.secure-sessions.yml](../docker-compose.secure-sessions.yml). It now configures `mcp-js` with:
 
-- `JWKS_URL=http://keycloak:8080/realms/mcp/protocol/openid-connect/certs`
+- `JWKS_URL=http://127.0.0.1:8080/realms/mcp/protocol/openid-connect/certs`
+- `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true`, with the mcp-v8 container sharing Keycloak's network namespace so plaintext JWKS remains loopback-only
 - the same OPA-backed fetch and filesystem policy chain used by the secure-session setup
 - a dynamic fetch rule targeting `host.docker.internal`
 - host gateway mapping so the container can call a mock upstream running on your machine
@@ -77,6 +78,8 @@ The repo already includes a ready-made secure-session compose stack in [docker-c
 Start the environment:
 
 ```bash
+export MCP_CLIENT_SECRET="$(openssl rand -hex 32)"
+export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
 docker compose -f docker-compose.secure-sessions.yml up --build -d
 ```
 
