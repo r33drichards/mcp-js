@@ -51,28 +51,30 @@ releases its native handle; repeating it is safe.
 
 ## Supply host tools to guest code
 
+Use a package that exports `ToolRuntimeBuilder` for this example. The
+[v0.23.2 tutorial](../tutorials/node-package.md#3-call-a-nodejs-function-from-inside-the-engine)
+shows the deprecated factory used by that release.
+
 ```javascript
-import { Engine, createToolRuntime } from '@wholelottahoopla/mcp-js-node';
+import { Engine, ToolRuntimeBuilder } from '@wholelottahoopla/mcp-js-node';
 
 const engine = Engine.createStateless(64n, 5n);
 try {
-  const runtime = createToolRuntime(engine, {
-    server: 'host',
-    tools: {
-      echo: {
-        description: 'Echo a message',
-        inputSchema: {
-          type: 'object',
-          properties: { message: { type: 'string' } },
-          required: ['message'],
-        },
-        run({ message }) {
-          if (typeof message !== 'string') throw new Error('Expected a string');
-          return { message };
-        },
+  const runtime = new ToolRuntimeBuilder(engine)
+    .server('host')
+    .registerTool('echo', {
+      description: 'Echo a message',
+      inputSchema: {
+        type: 'object',
+        properties: { message: { type: 'string' } },
+        required: ['message'],
       },
-    },
-  });
+      run({ message }) {
+        if (typeof message !== 'string') throw new Error('Expected a string');
+        return { message };
+      },
+    })
+    .build();
   const result = await runtime.runJs(`
     const reply = await mcp.callTool('host', 'echo', { message: 'hello' });
     console.log(JSON.parse(reply.content[0].text).message);
@@ -83,11 +85,16 @@ try {
 }
 ```
 
+Set the guest server name and register tools with their schemas and handlers.
+You can also supply a complete registry with `.tools(registry)`. Call `.build()`
+to validate the configuration and get a runtime bound to the engine. The
+setters return new builders so you can reuse a configuration as a starting point.
+
 The wrapper allocates a separate request channel per run, with at most 32 host
 calls. The per-message limit on serialized host-tool arguments and responses
-defaults to 256 KiB; set `maxPayloadBytes` on `createToolRuntime` to override it
-in UTF-8 bytes without changing the call budget. Validate inputs and enforce
-application permissions in the handler. A handler receives an `AbortSignal`;
+defaults to 256 KiB. Use `.maxPayloadBytes(bytes)` to override it in UTF-8 bytes.
+Validate inputs and enforce application permissions in the handler. A handler
+receives an `AbortSignal`.
 `runtime.runJs(code, signal)` supports cancellation. An abort does not undo an
 external effect already performed by a handler.
 

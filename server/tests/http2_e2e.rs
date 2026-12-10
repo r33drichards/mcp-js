@@ -416,7 +416,8 @@ async fn header_injection_applies_per_stream_for_matching_host() {
         r#"{helpers}
         const session = http2.connect("http://{addr}");
         const stream = session.request(
-            {{ ':method': 'POST', ':path': '/echo.Service/Echo', 'content-type': 'application/grpc' }});
+            {{ ':method': 'POST', ':path': '/echo.Service/Echo', ':scheme': 'http',
+               ':authority': '{addr}', 'content-type': 'application/grpc' }});
         const done = collectCall(stream);
         stream.write(grpcFrame(Buffer.from("x")));
         stream.end();

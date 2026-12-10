@@ -291,6 +291,21 @@ fn effective_port(scheme: &str, port: Option<u16>) -> Option<u16> {
     port.or_else(|| default_port_for_scheme(&scheme.to_ascii_lowercase()))
 }
 
+/// Check the HTTP routing authority against the origin used for credential matching.
+pub(super) fn authority_matches_origin(
+    authority: &str,
+    scheme: &str,
+    host: &str,
+    port: Option<u16>,
+) -> bool {
+    let Some(default_port) = default_port_for_scheme(scheme) else {
+        return false;
+    };
+    let port = port.unwrap_or(default_port);
+    (port == default_port && authority.eq_ignore_ascii_case(host))
+        || authority.eq_ignore_ascii_case(&format!("{host}:{port}"))
+}
+
 fn require_non_empty(field: &str, value: String) -> Result<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -454,6 +469,11 @@ pub async fn apply_header_rules_tracked(
     method: &str,
     headers: &mut HashMap<String, String>,
 ) -> Result<Vec<InjectedHeader>, String> {
+    if headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("host") && !authority_matches_origin(value, scheme, host, port)
+    }) {
+        return Ok(Vec::new());
+    }
     let mut injected = Vec::new();
     for (rule_idx, rule) in rules.iter().enumerate() {
         if !rule.matches(scheme, host, port, method) {
@@ -1198,6 +1218,16 @@ mod tests {
 
     use crate::engine::opa::{EvalMode, LocalPolicyEvaluator, PolicyEvaluatorKind};
 
+    #[test]
+    fn authority_matches_the_origin_with_its_effective_port() {
+        assert!(authority_matches_origin("API.Example", "https", "api.example", None));
+        assert!(authority_matches_origin("api.example:443", "https", "api.example", None));
+        assert!(authority_matches_origin("[::1]:8443", "https", "[::1]", Some(8443)));
+        assert!(!authority_matches_origin("api.example", "https", "api.example", Some(8443)));
+        assert!(!authority_matches_origin("api.example:80", "https", "api.example", None));
+        assert!(!authority_matches_origin("other.example", "https", "api.example", None));
+    }
+
     fn rule_matches_url(rule: &HeaderRule, url: &str, method: &str) -> bool {
         let parsed = url::Url::parse(url).expect("test URL should parse");
         rule.matches(
@@ -1824,6 +1854,12 @@ allow if {{
             .await
             .expect("method mismatch should not fail");
         assert!(headers.is_empty());
+
+        headers.insert("Host".into(), "other.example".into());
+        apply_header_rules(&rules, "https", "example.com", None, "POST", &mut headers)
+            .await
+            .expect("a request with a different routing authority remains uncredentialed");
+        assert!(!headers.contains_key("authorization"));
     }
 
     #[tokio::test]

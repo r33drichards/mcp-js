@@ -29,7 +29,8 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use super::fetch::{
-    HeaderRule, apply_header_rules, b64_decode, b64_encode, resolve_network_target,
+    HeaderRule, apply_header_rules, authority_matches_origin, b64_decode, b64_encode,
+    resolve_network_target,
 };
 use super::hooks::{HookChain, PreOutcome};
 use super::opa::PolicyChain;
@@ -419,17 +420,24 @@ async fn do_h2_request(
         }
     }
 
-    // Server-side credential injection, scoped by the session's origin — gRPC
-    // metadata rides plain HTTP/2 headers, so this is where x-api-key-style
-    // rules land without the isolate ever seeing the values.
-    apply_header_rules(
-        &header_rules,
-        &session.scheme,
-        &session.host,
-        Some(session.port),
-        &method,
-        &mut headers,
-    )
+    let uri = http::Uri::builder()
+        .scheme(scheme.as_str())
+        .authority(authority.as_str())
+        .path_and_query(path.as_str())
+        .build()
+        .map_err(|e| format!("http2: invalid stream URI: {e}"))?;
+    // Only inject when the stream addresses the same origin as the connection.
+    if scheme.eq_ignore_ascii_case(&session.scheme)
+        && authority_matches_origin(&authority, &session.scheme, &session.host, Some(session.port))
+    {
+        apply_header_rules(
+            &header_rules,
+            &session.scheme,
+            &session.host,
+            Some(session.port),
+            &method,
+            &mut headers,
+        )
         .await
         .map_err(|e| {
             format!(
@@ -437,6 +445,7 @@ async fn do_h2_request(
                 session.host
             )
         })?;
+    }
 
     let policy_input = H2RequestPolicyInput {
         operation: "request",
@@ -456,7 +465,6 @@ async fn do_h2_request(
         ));
     }
 
-    let uri = format!("{scheme}://{authority}{path}");
     let mut builder = http::Request::builder()
         .method(
             method
