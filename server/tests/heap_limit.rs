@@ -322,10 +322,7 @@ fn worker_engine(data: &std::path::Path) -> server::engine::Engine {
         ))
 }
 
-#[tokio::test]
-async fn worker_console_is_visible_before_the_execution_finishes() {
-    let data = tempfile::tempdir().unwrap();
-    let engine = worker_engine(data.path());
+async fn start_worker_and_wait_for_output(engine: &server::engine::Engine) -> String {
     // The console publishes full pages during execution and flushes the tail on exit.
     let page_size = server::engine::console::BLOB_PAGE_SIZE;
     let id = engine.run_js(format!(
@@ -340,23 +337,38 @@ async fn worker_console_is_visible_before_the_execution_finishes() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("the running worker must publish its output");
+    id
+}
+
+#[tokio::test]
+async fn worker_console_is_visible_before_the_execution_finishes() {
+    let data = tempfile::tempdir().unwrap();
+    let engine = worker_engine(data.path());
+    let id = start_worker_and_wait_for_output(&engine).await;
     assert_eq!(engine.get_execution(id.clone()).unwrap().status, "running");
     engine.cancel_execution(id).unwrap();
 }
 
-/// Production Engine submissions cross the disposable-process boundary. A
-/// structural V8 OOM may abort that child, but the host registry remains alive
-/// and a subsequent ordinary execution still completes.
+/// Exercise an abrupt child exit independently of how V8 handles a particular
+/// allocation. A later execution still uses a fresh real worker.
 #[tokio::test]
-async fn fatal_oom_worker_exit_does_not_abort_server_engine() {
+async fn worker_exit_does_not_abort_server_engine() {
     let data = tempfile::tempdir().unwrap();
-    let engine = worker_engine(data.path());
-
-    let fatal = engine
-        .run_js("new Array(1e9).fill(0)")
-        .execute()
-        .await
-        .unwrap();
+    let stop = data.path().join("stop-first-worker");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/stop_execution_worker.py");
+    let worker = server::engine::execution_worker::ExecutionWorkerConfig::new(
+        if cfg!(windows) { "python" } else { "python3" },
+        vec![
+            fixture.to_str().unwrap().to_owned(),
+            stop.to_str().unwrap().to_owned(),
+            env!("CARGO_BIN_EXE_server").to_owned(),
+        ],
+        data.path().join("workers"),
+    );
+    let engine = worker_engine(data.path()).with_execution_worker(worker);
+    let fatal = start_worker_and_wait_for_output(&engine).await;
+    std::fs::write(stop, b"stop").unwrap();
     let fatal = wait_for_terminal(&engine, fatal).await;
     assert_eq!(fatal.status, "failed");
     assert!(
