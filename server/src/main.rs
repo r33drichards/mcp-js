@@ -1649,8 +1649,8 @@ mod tests {
         let rules = load_fetch_header_rules(&[], &Some(json.to_string()))
             .expect("JSON origin should parse");
 
-        assert_eq!(rules[0].scheme, "https");
-        assert_eq!(rules[0].port, 8443);
+        assert_eq!(rules[0].scheme(), "https");
+        assert_eq!(rules[0].port(), 8443);
     }
 
     #[test]
