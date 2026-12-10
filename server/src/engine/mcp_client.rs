@@ -48,6 +48,8 @@ pub enum McpServerAuth {
         #[serde(default)]
         client_secret: Option<String>,
         #[serde(default)]
+        authorization_server: Option<String>,
+        #[serde(default)]
         redirect_port: Option<u16>,
         #[serde(default)]
         token_cache: Option<String>,
@@ -61,6 +63,7 @@ impl std::fmt::Debug for McpServerAuth {
                 scope,
                 client_id,
                 client_secret,
+                authorization_server,
                 redirect_port,
                 token_cache,
             } => formatter
@@ -71,6 +74,7 @@ impl std::fmt::Debug for McpServerAuth {
                     "client_secret",
                     &client_secret.as_ref().map(|_| "[REDACTED]"),
                 )
+                .field("authorization_server", authorization_server)
                 .field("redirect_port", redirect_port)
                 .field("token_cache", token_cache)
                 .finish(),
@@ -122,6 +126,18 @@ impl McpServerConfig {
         {
             return Err(format!(
                 "MCP server '{}': OAuth client_secret requires client_id",
+                self.name
+            ));
+        }
+
+        if let Some(McpServerAuth::OauthBrowser {
+            client_secret: Some(_),
+            authorization_server: None,
+            ..
+        }) = &self.auth
+        {
+            return Err(format!(
+                "MCP server '{}': OAuth client_secret requires authorization_server",
                 self.name
             ));
         }
@@ -712,12 +728,14 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
                     scope,
                     client_id,
                     client_secret,
+                    authorization_server,
                     redirect_port,
                     token_cache,
                 }) => Some((
                     scope.as_deref(),
                     client_id.as_deref(),
                     client_secret.as_deref(),
+                    authorization_server.as_deref(),
                     *redirect_port,
                     token_cache.as_deref(),
                 )),
@@ -727,8 +745,14 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
 
             loop {
                 let token =
-                    if let Some((scope, client_id, client_secret, redirect_port, token_cache)) =
-                        oauth
+                    if let Some((
+                        scope,
+                        client_id,
+                        client_secret,
+                        authorization_server,
+                        redirect_port,
+                        token_cache,
+                    )) = oauth
                     {
                         Some(
                             super::mcp_oauth::resolve_browser_oauth(
@@ -737,6 +761,7 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
                                 scope,
                                 client_id,
                                 client_secret,
+                                authorization_server,
                                 redirect_port,
                                 token_cache,
                             )
@@ -766,7 +791,7 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
                                 && !retried_unauthorized
                                 && is_oauth_unauthorized(&error) =>
                         {
-                            let token_cache = oauth.and_then(|value| value.4);
+                            let token_cache = oauth.and_then(|value| value.5);
                             super::mcp_oauth::invalidate_cached_access_token(
                                 &config.name,
                                 token_cache,
@@ -1431,6 +1456,7 @@ mod tests {
                 scope: None,
                 client_id: None,
                 client_secret: None,
+                authorization_server: None,
                 redirect_port: None,
                 token_cache: None,
             }),

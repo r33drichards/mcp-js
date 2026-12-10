@@ -7,6 +7,8 @@
 
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/mcp-js?referralCode=cj5P6Z&utm_medium=integration&utm_source=template&utm_campaign=generic)
 
+Railway deployments require a signing-key endpoint before startup. Set
+`JWKS_URL` when following the [deployment guide](./RAILWAY.md).
 
 **mcp-v8** is a [Model Context Protocol](https://modelcontextprotocol.io) server,
 written in Rust, that lets an AI agent **run JavaScript and TypeScript in a
@@ -67,8 +69,8 @@ the `docker-compose.*.yml` stacks), or [build from source](#build-from-source).
 
 Prefer a hosted server? [Deploy on Railway](./RAILWAY.md) — the repo's
 `railway.json` configures the build, healthcheck, and restart policy, and
-[RAILWAY.md](./RAILWAY.md) walks through the volume, variables, and one-click
-template setup.
+[RAILWAY.md](./RAILWAY.md) walks through the volume, variables, mandatory
+public-listener authentication, and one-click template setup.
 
 ### Connect an MCP client
 
@@ -222,6 +224,7 @@ available through the compact `--mcp-server` syntax.
       "scope": ["tools.read", "tools.call"],
       "client_id": "optional-registered-client-id",
       "client_secret": "optional-client-secret",
+      "authorization_server": "https://login.example.com",
       "redirect_port": 48123,
       "token_cache": "/home/alice/.cache/mcp-js/oauth-protected.json"
     }
@@ -229,9 +232,14 @@ available through the compact `--mcp-server` syntax.
 ]
 ```
 
-All fields inside `auth` other than `type` are optional. Without `client_id`,
+All fields inside `auth` other than `type` are optional unless `client_secret`
+is set, in which case `authorization_server` is required. Without `client_id`,
 the server uses OAuth dynamic client registration; otherwise it uses the
 provided registered client. `scope` is an array of requested scopes.
+`authorization_server` pins discovery to the configured issuer. For a pinned
+flow, discovered metadata must contain that exact issuer and its token endpoint
+must use the same origin, so a protected resource cannot redirect the static
+client secret to another authorization server.
 
 Protected-resource, authorization, token, and dynamic-registration endpoints
 require HTTPS unless they are loopback endpoints. This permits local OAuth test

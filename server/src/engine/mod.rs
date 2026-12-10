@@ -25,6 +25,7 @@ pub mod mcp_client;
 pub mod host_tools;
 pub mod mcp_oauth;
 pub mod module_loader;
+mod native_io;
 pub mod node_compat;
 pub mod opa;
 pub mod run_js_file;
@@ -1327,6 +1328,7 @@ pub fn execute_stateless(
 
     let result = catch_unwind(AssertUnwindSafe(|| {
         let params = create_params_with_heap_limit(heap_memory_max_bytes);
+        let native_io_budget = native_io::NativeIoBudget::default();
         let mut extensions = Vec::new();
         if console_tree.is_some() || host_console_writer.is_some() || process_exit_state.is_some() {
             extensions.push(console::create_extension());
@@ -1364,10 +1366,13 @@ pub fn execute_stateless(
 
         // Always create a module loader — all code runs as ES modules.
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
-            Some(config) => Rc::new(module_loader::NetworkModuleLoader::with_config(
+            Some(config) => Rc::new(module_loader::NetworkModuleLoader::with_config_and_budget(
                 config.clone(),
+                native_io_budget.clone(),
             )),
-            None => Rc::new(module_loader::NetworkModuleLoader::new()),
+            None => Rc::new(module_loader::NetworkModuleLoader::new_with_budget(
+                native_io_budget.clone(),
+            )),
         };
 
         let mut runtime = JsRuntime::new(DenoRuntimeOptions {
@@ -1377,6 +1382,10 @@ pub fn execute_stateless(
             validate_import_attributes_cb: Some(Box::new(validate_node_import_attributes)),
             ..Default::default()
         });
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(compression::DecompressionBudget::new(heap_memory_max_bytes));
 
         // Current-thread runtime that drives this isolate's async ops (see
         // `execute_module` / `isolate_runtime`).
@@ -1395,6 +1404,10 @@ pub fn execute_stateless(
         if let Some(state) = process_exit_state {
             runtime.op_state().borrow_mut().put(state.clone());
         }
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(native_io_budget.clone());
 
         // Put fetch config in OpState if OPA is configured.
         if let Some(fc) = fetch_config {
@@ -1661,6 +1674,7 @@ pub fn execute_stateful(
 
         let startup_snapshot = leaked_snapshot.as_ref().map(|(_, s)| *s);
         let params = create_params_with_heap_limit(heap_memory_max_bytes);
+        let native_io_budget = native_io::NativeIoBudget::default();
 
         let mut extensions = Vec::new();
         if console_tree.is_some() || host_console_writer.is_some() || process_exit_state.is_some() {
@@ -1699,10 +1713,13 @@ pub fn execute_stateful(
 
         // Always create a module loader — all code runs as ES modules.
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
-            Some(config) => Rc::new(module_loader::NetworkModuleLoader::with_config(
+            Some(config) => Rc::new(module_loader::NetworkModuleLoader::with_config_and_budget(
                 config.clone(),
+                native_io_budget.clone(),
             )),
-            None => Rc::new(module_loader::NetworkModuleLoader::new()),
+            None => Rc::new(module_loader::NetworkModuleLoader::new_with_budget(
+                native_io_budget.clone(),
+            )),
         };
 
         let mut runtime = JsRuntimeForSnapshot::new(DenoRuntimeOptions {
@@ -1713,6 +1730,10 @@ pub fn execute_stateful(
             validate_import_attributes_cb: Some(Box::new(validate_node_import_attributes)),
             ..Default::default()
         });
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(compression::DecompressionBudget::new(heap_memory_max_bytes));
 
         // Current-thread runtime that drives this isolate's async ops (see
         // `execute_module` / `isolate_runtime`).
@@ -1731,6 +1752,10 @@ pub fn execute_stateful(
         if let Some(state) = process_exit_state {
             runtime.op_state().borrow_mut().put(state.clone());
         }
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(native_io_budget.clone());
 
         // Put fetch config in OpState if OPA is configured.
         if let Some(fc) = fetch_config {
