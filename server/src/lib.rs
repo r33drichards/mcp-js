@@ -8,6 +8,8 @@ pub mod mcp_sse;
 pub mod api;
 pub mod bootstrap;
 pub mod session;
+mod owner_binding;
+pub mod owner_storage;
 pub mod sandbox;
 
 uniffi::setup_scaffolding!();

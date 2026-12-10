@@ -70,9 +70,19 @@ Other claims remain application metadata:
 |---|---|
 | `azp`, custom claims | Not used for authorization |
 
-The service deliberately uses a single-principal authorization model. Only the
-configured issuer/subject pair is admitted, and that owner receives the
-protected API capabilities. Run separate deployments for separate owners.
+Each authenticated deployment serves one owner. On first startup, the server
+records the configured JWT issuer and subject as a fingerprint in its storage.
+On restart, it checks the binding before accepting application requests.
+Renewing the token or rotating signing keys preserves access for the same
+issuer and subject. Changing either value, or turning off JWT authentication,
+fails startup against a bound store. Give a second owner fresh directories,
+a separate SQLite database, DynamoDB namespace or Raft cluster as applicable,
+and a separate S3 bucket when object storage is configured.
+
+Legacy data without a recorded owner remains in its original keyspace.
+Identify its owner before migrating it. Back up and restore the ownership
+marker together with the data. Scheduled workers also bind their replay
+ledger so restarting cannot reset a previously accepted job.
 
 ## Enforcement behavior
 

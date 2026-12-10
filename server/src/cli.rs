@@ -41,7 +41,7 @@ impl std::fmt::Display for StoreKind {
 ///
 /// Every flag is also bindable from an `MCP_V8_*` environment variable
 /// (precedence: explicit CLI flag > env var > default).
-#[derive(Parser, StructuredArgs, Debug)]
+#[derive(Clone, Parser, StructuredArgs, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct Cli {
     /// Load configuration from a single TOML or JSON file (format chosen by

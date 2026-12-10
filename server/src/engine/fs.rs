@@ -556,7 +556,7 @@ impl FsService {
         encoding: Option<&str>,
     ) -> Result<FsEffective, FsError> {
         check_host_policy(
-            &self.config.hooks,
+            self.config.hooks(),
             op,
             path,
             destination,

@@ -457,7 +457,9 @@ mod imp {
                     if error.kind() == io::ErrorKind::NotFound
                         || error.kind() == io::ErrorKind::NotADirectory =>
                 {
-                    let name = probe.file_name().ok_or(error)?;
+                    let Some(name) = probe.file_name() else {
+                        return Err(error);
+                    };
                     suffix.push(c_name(name)?);
                     if !probe.pop() {
                         return Err(error);

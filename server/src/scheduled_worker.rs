@@ -77,6 +77,10 @@ impl Launch {
 }
 impl Worker {
     pub fn new(config: Config) -> Result<Arc<Self>, String> {
+        Self::new_for_owner(config, &crate::owner_storage::OwnerStorage::default())
+    }
+
+    fn new_for_owner(config: Config, owner: &crate::owner_storage::OwnerStorage) -> Result<Arc<Self>, String> {
         if config.namespace.is_empty()
             || config.worker_id.is_empty()
             || config.admission_urls.is_empty()
@@ -99,7 +103,13 @@ impl Worker {
             return Err("worker requires a fresh directory or bound sled store".into());
         }
         let db = sled::open(&config.data_dir).map_err(|e| e.to_string())?;
-        let binding = serde_json::to_vec(&(1, &config.namespace, &config.worker_id)).unwrap();
+        // Keep the scheduler's replay ledger tied to its original identity.
+        // Restarting with another owner must never forget an existing receipt.
+        let binding = if owner.is_authenticated() {
+            serde_json::to_vec(&(2, &config.namespace, &config.worker_id, owner.key("")))
+        } else {
+            serde_json::to_vec(&(1, &config.namespace, &config.worker_id))
+        }.map_err(|error| error.to_string())?;
         match db.get("binding").map_err(|e| e.to_string())? {
             Some(old) if old.as_ref() != binding => {
                 return Err("worker store identity/version mismatch".into());
@@ -405,8 +415,12 @@ pub fn configured() -> bool {
     std::env::var_os("MCP_SCHEDULED_WORKER_CONFIG").is_some()
 }
 pub fn from_environment() -> Result<Arc<Worker>, String> {
+    from_environment_for_owner(&crate::owner_storage::OwnerStorage::default())
+}
+
+pub(crate) fn from_environment_for_owner(owner: &crate::owner_storage::OwnerStorage) -> Result<Arc<Worker>, String> {
     let path = std::env::var_os("MCP_SCHEDULED_WORKER_CONFIG").ok_or("worker config missing")?;
     let config = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    Worker::new(config)
+    Worker::new_for_owner(config, owner)
 }

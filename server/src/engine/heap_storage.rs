@@ -848,6 +848,7 @@ impl HeapStorage for FileHeapStorage {
 #[derive(Clone)]
 pub struct S3HeapStorage {
     bucket: String,
+    owner: crate::owner_storage::OwnerStorage,
     client: Arc<S3Client>,
     // The runtime the S3 client (and its hyper connection pool / IO reactor)
     // was created on. S3 calls are dispatched here even when invoked from
@@ -890,9 +891,43 @@ impl S3HeapStorage {
     pub fn from_client(bucket: impl Into<String>, client: S3Client) -> Self {
         Self {
             bucket: bucket.into(),
+            owner: Default::default(),
             client: Arc::new(client),
             runtime: tokio::runtime::Handle::current(),
         }
+    }
+
+    pub(crate) async fn read_deployment_marker(&self, key: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+        match self.client.get_object().bucket(&self.bucket).key(key).send().await {
+            Ok(output) => {
+                let length = output.content_length();
+                collect_s3_body(key, output.body, length, Some(max_bytes)).await.map(Some)
+            }
+            Err(error) if error.raw_response().is_some_and(|response| response.status().as_u16() == 404) => Ok(None),
+            Err(error) => Err(format!("read S3 deployment binding: {error}")),
+        }
+    }
+
+    pub(crate) async fn claim_deployment_marker(&self, key: &str, value: &[u8]) -> Result<(), String> {
+        match self.client.put_object().bucket(&self.bucket).key(key).if_none_match("*")
+            .body(ByteStream::from(value.to_vec())).send().await {
+            Ok(_) => Ok(()),
+            // The caller reads back the winner before opening any data.
+            Err(error) if error.raw_response().is_some_and(|response| response.status().as_u16() == 412) => Ok(()),
+            Err(error) => Err(format!("claim S3 deployment binding: {error}")),
+        }
+    }
+
+    fn with_owner(mut self, owner: &crate::owner_storage::OwnerStorage) -> Self {
+        self.owner = owner.clone();
+        self
+    }
+
+    fn object_key(&self, logical: &str) -> Result<String, String> {
+        if self.owner.is_authenticated() {
+            validate_blob_key(logical)?;
+        }
+        Ok(self.owner.key(logical))
     }
 
     async fn on_runtime<T: Send + 'static>(
@@ -913,7 +948,7 @@ impl S3HeapStorage {
     async fn put_blocking(&self, name: &str, data: &[u8]) -> Result<(), String> {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
-        let name = name.to_string();
+        let key = self.object_key(name)?;
         let data = data.to_vec();
         // Run on the S3 client's own runtime (see `runtime` field), awaiting the
         // JoinHandle — which is safe to poll from any runtime.
@@ -921,7 +956,7 @@ impl S3HeapStorage {
             client
                 .put_object()
                 .bucket(bucket)
-                .key(name)
+                .key(key)
                 .body(ByteStream::from(data))
                 .send()
                 .await
@@ -934,12 +969,13 @@ impl S3HeapStorage {
     async fn get_blocking(&self, name: &str, max_bytes: Option<usize>) -> Result<Vec<u8>, String> {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
+        let key = self.object_key(name)?;
         let name = name.to_string();
         self.on_runtime(async move {
             let output = client
                 .get_object()
                 .bucket(bucket)
-                .key(&name)
+                .key(&key)
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -955,13 +991,14 @@ impl HeapStorage for S3HeapStorage {
     async fn put_immutable(&self, name: &str, data: &[u8]) -> Result<(), String> {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
+        let key = self.object_key(name)?;
         let name = name.to_owned();
         let data = data.to_vec();
         self.on_runtime(async move {
             match client
                 .put_object()
                 .bucket(&bucket)
-                .key(&name)
+                .key(&key)
                 .if_none_match("*")
                 .body(ByteStream::from(data.clone()))
                 .send()
@@ -976,7 +1013,7 @@ impl HeapStorage for S3HeapStorage {
                     let existing = client
                         .get_object()
                         .bucket(&bucket)
-                        .key(&name)
+                        .key(&key)
                         .send()
                         .await
                         .map_err(|e| format!("immutable object verification: {e}"))?;
@@ -1404,19 +1441,23 @@ pub enum BlobBackendConfig {
 }
 impl BlobBackendConfig {
     pub async fn build(self) -> AnyHeapStorage {
+        self.build_for_owner(&crate::owner_storage::OwnerStorage::default()).await
+    }
+
+    pub(crate) async fn build_for_owner(self, owner: &crate::owner_storage::OwnerStorage) -> AnyHeapStorage {
         match self {
             Self::Directory { path } => AnyHeapStorage::File(FileHeapStorage::new(path)),
             Self::S3 {
                 bucket,
                 cache_dir: Some(path),
             } => AnyHeapStorage::S3WithFsCache(WriteThroughCacheHeapStorage::new(
-                S3HeapStorage::new(bucket).await,
+                S3HeapStorage::new(bucket).await.with_owner(owner),
                 path,
             )),
             Self::S3 {
                 bucket,
                 cache_dir: None,
-            } => AnyHeapStorage::S3(S3HeapStorage::new(bucket).await),
+            } => AnyHeapStorage::S3(S3HeapStorage::new(bucket).await.with_owner(owner)),
         }
     }
 }

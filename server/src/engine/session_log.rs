@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cluster::ClusterNode;
+use crate::owner_storage::ClusterStorage;
 use mcp_metadata_store::{MetadataStore, SledStore, Write};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,7 +72,7 @@ pub struct SessionLog {
     db: Arc<dyn MetadataStore>,
     /// When set, writes are routed through Raft consensus and reads come
     /// from the cluster's replicated data tree.
-    cluster_node: Option<Arc<ClusterNode>>,
+    cluster_node: Option<ClusterStorage>,
 }
 
 impl SessionLog {
@@ -96,7 +97,11 @@ impl SessionLog {
         Self { db, cluster_node: None }
     }
 
-    pub fn with_cluster(mut self, node: Arc<ClusterNode>) -> Self {
+    pub fn with_cluster(self, node: Arc<ClusterNode>) -> Self {
+        self.with_cluster_storage(node.into())
+    }
+
+    pub(crate) fn with_cluster_storage(mut self, node: ClusterStorage) -> Self {
         self.cluster_node = Some(node);
         self
     }

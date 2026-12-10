@@ -1,0 +1,318 @@
+//! Bind the configured backing stores to one deployment owner before serving.
+use crate::cli::{Cli, StoreKind};
+use crate::cluster::ClusterNode;
+use crate::engine::heap_storage::S3HeapStorage;
+use crate::owner_storage::OwnerStorage;
+use anyhow::{Context, Result, bail};
+use mcp_metadata_store::{MetadataStore, Write};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const MARKER: &str = ".mcp-js-owner-v1";
+const MISMATCH: &str =
+    "storage owner mismatch: use the original JWT issuer and subject or fresh storage";
+const MAX_MARKER: usize = 128;
+
+pub(crate) fn prepare_marker_dir(root: &Path) -> Result<PathBuf> {
+    let directory = root.join(".mcp-js-deployment");
+    if !directory.is_dir() {
+        fs::create_dir_all(&directory)?;
+        #[cfg(unix)]
+        File::open(root)?.sync_all()?;
+    }
+    Ok(directory)
+}
+
+impl OwnerStorage {
+    fn expected_marker(&self) -> Option<String> {
+        self.is_authenticated().then(|| self.key(""))
+    }
+
+    fn verify_marker(&self, value: &[u8]) -> Result<()> {
+        match self.expected_marker() {
+            Some(expected) if value == expected.as_bytes() => Ok(()),
+            _ => bail!(MISMATCH),
+        }
+    }
+
+    /// Check existing roots first. Only an authenticated server claims an unbound root.
+    pub fn local_roots(&self, cli: &Cli) -> BTreeSet<PathBuf> {
+        let mut roots = BTreeSet::from([PathBuf::from(&cli.session_db_path)]);
+        if cli.heap_store == StoreKind::Dir {
+            roots.insert(PathBuf::from(
+                cli.heap_dir
+                    .as_deref()
+                    .unwrap_or(crate::sandbox::DEFAULT_HEAP_DIR),
+            ));
+        }
+        if cli.fs_store == StoreKind::Dir {
+            roots.insert(
+                cli.fs_dir
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| Path::new(&cli.session_db_path).join("fs-blobs")),
+            );
+        }
+        if cli.fs_store != StoreKind::None
+            && cli.sqlite_path.is_none()
+            && cli.dynamodb_table.is_none()
+        {
+            roots.extend(cli.fs_labels_db.as_ref().map(PathBuf::from));
+        }
+        if cli.s3_bucket.is_some() {
+            roots.extend(cli.cache_dir.as_ref().map(PathBuf::from));
+        }
+        if cli.cluster_port.is_none() && !crate::scheduled_worker::configured() {
+            roots.extend(std::env::var_os("MCP_V8_HTTP_FUNCTIONS_DIR").map(PathBuf::from));
+        }
+        roots
+    }
+
+    pub fn check_local_root(&self, root: &Path) -> Result<bool> {
+        let path = root.join(".mcp-js-deployment/owner-v1");
+        let mut data = Vec::new();
+        match File::open(&path) {
+            Ok(file) => {
+                file.take((MAX_MARKER + 1) as u64).read_to_end(&mut data)?;
+                self.verify_marker(&data)
+                    .with_context(|| format!("owner binding at {}", root.display()))?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    pub fn bind_local_root(&self, root: &Path) -> Result<()> {
+        if self.check_local_root(root)? {
+            return Ok(());
+        }
+        let Some(expected) = self.expected_marker() else {
+            return Ok(());
+        };
+        let directory = prepare_marker_dir(root)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
+        temp.write_all(expected.as_bytes())?;
+        temp.as_file().sync_all()?;
+        match temp.persist_noclobber(directory.join("owner-v1")) {
+            Ok(_) => (),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+                if !self.check_local_root(root)? {
+                    bail!("owner binding disappeared during startup");
+                }
+            }
+            Err(e) => return Err(e.error.into()),
+        }
+        #[cfg(unix)]
+        File::open(&directory)?.sync_all()?;
+        Ok(())
+    }
+
+    async fn metadata_binding(cli: &Cli) -> Result<Option<(Box<dyn MetadataStore>, &'static str)>> {
+        if cli.sqlite_path.is_some() && (cli.dynamodb_table.is_some() || cli.cluster_port.is_some())
+        {
+            bail!("SQLite metadata cannot be combined with DynamoDB metadata or Raft cluster mode");
+        }
+        if cli.dynamodb_table.is_some() && cli.cluster_port.is_some() {
+            bail!("DynamoDB metadata and Raft cluster mode cannot be combined");
+        }
+        if let Some(path) = cli.sqlite_path.clone() {
+            let store = tokio::task::spawn_blocking(move || {
+                mcp_metadata_store::SqliteStore::open(path, MARKER)
+            })
+            .await?
+            .map_err(anyhow::Error::msg)?;
+            return Ok(Some((Box::new(store), "SQLite deployment binding")));
+        }
+        if let Some(table) = &cli.dynamodb_table {
+            let sdk = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+            let namespace = format!(
+                "deployment-v1-{}",
+                blake3::hash(cli.dynamodb_namespace.as_bytes()).to_hex()
+            );
+            let store = mcp_metadata_store::DynamoDbStore::new(
+                aws_sdk_dynamodb::Client::new(&sdk),
+                table,
+                &namespace,
+            )
+            .map_err(anyhow::Error::msg)?;
+            return Ok(Some((Box::new(store), "DynamoDB deployment binding")));
+        }
+        Ok(None)
+    }
+
+    pub async fn bind_shared_stores(&self, cli: &Cli, cluster: Option<&ClusterNode>) -> Result<()> {
+        const TREE: &str = "deployment";
+        const KEY: &[u8] = b"owner-v1";
+        // Preflight all configured backends before writing a binding to a fresh one.
+        let metadata = Self::metadata_binding(cli).await?;
+        let mut new_metadata = None;
+        if let Some((store, label)) = metadata.as_ref() {
+            match store
+                .get(TREE, KEY)
+                .await
+                .map_err(anyhow::Error::msg)
+                .context(*label)?
+            {
+                Some(value) => self.verify_marker(&value).context(*label)?,
+                None => new_metadata = Some((store, *label)),
+            }
+        }
+        let mut new_bucket = None;
+        if let Some(bucket) = &cli.s3_bucket {
+            let storage = S3HeapStorage::new(bucket).await;
+            match storage
+                .read_deployment_marker(MARKER, MAX_MARKER)
+                .await
+                .map_err(anyhow::Error::msg)?
+            {
+                Some(data) => self.verify_marker(&data).context("S3 deployment binding")?,
+                None => new_bucket = Some(storage),
+            }
+        }
+        if let Some(node) = cluster {
+            self.bind_cluster(node).await?;
+        }
+        let Some(expected) = self.expected_marker() else {
+            return Ok(());
+        };
+        if let Some((store, label)) = new_metadata {
+            let binding = Write::new(TREE, KEY, expected.as_bytes());
+            if store
+                .compare_and_swap(binding, None, vec![])
+                .await
+                .map_err(anyhow::Error::msg)
+                .context(label)?
+            {
+                store.flush().map_err(anyhow::Error::msg).context(label)?;
+            } else {
+                let winner = store
+                    .get(TREE, KEY)
+                    .await
+                    .map_err(anyhow::Error::msg)?
+                    .context("owner binding disappeared")?;
+                self.verify_marker(&winner).context(label)?;
+            }
+        }
+        if let Some(storage) = new_bucket {
+            storage
+                .claim_deployment_marker(MARKER, expected.as_bytes())
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let data = storage
+                .read_deployment_marker(MARKER, MAX_MARKER)
+                .await
+                .map_err(anyhow::Error::msg)?
+                .context("S3 deployment binding disappeared")?;
+            self.verify_marker(&data).context("S3 deployment binding")?;
+        }
+        Ok(())
+    }
+
+    async fn bind_cluster(&self, node: &ClusterNode) -> Result<()> {
+        let expected = self
+            .expected_marker()
+            .unwrap_or_else(|| "unprotected".into());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let bind = async {
+            loop {
+                let claim = async {
+                    if node
+                        .cas_or_forward(MARKER.into(), None, expected.clone())
+                        .await?
+                    {
+                        return Ok(true);
+                    }
+                    // A follower's local read can be stale. Confirm the same binding at quorum.
+                    node.cas_or_forward(MARKER.into(), Some(expected.clone()), expected.clone())
+                        .await
+                }
+                .await;
+                match claim {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => bail!(MISMATCH),
+                    Err(e)
+                        if e == "no leader elected yet"
+                            || e.starts_with("unknown leader address")
+                            || e == "failed to forward cas to leader" =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(e) => return Err(anyhow::Error::msg(e)),
+                }
+            }
+        };
+        tokio::time::timeout_at(deadline, bind)
+            .await
+            .context("timed out confirming the Raft deployment owner")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn only_one_owner_can_claim_a_new_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let claims = [
+            OwnerStorage::for_principal("idp", "alice"),
+            OwnerStorage::for_principal("idp", "bob"),
+        ];
+        let start = Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let threads = claims
+                .iter()
+                .map(|claim| {
+                    scope.spawn(|| {
+                        start.wait();
+                        claim.bind_local_root(dir.path()).is_ok()
+                    })
+                })
+                .collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|won| **won).count(), 1);
+        for (claim, won) in claims.iter().zip(results) {
+            assert_eq!(claim.bind_local_root(dir.path()).is_ok(), won);
+        }
+        assert!(OwnerStorage::default().bind_local_root(dir.path()).is_err());
+        let fresh = tempfile::tempdir().unwrap();
+        claims[1].bind_local_root(fresh.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn raft_confirms_the_owner_through_a_committed_proposal() {
+        let node = ClusterNode::new(
+            Default::default(),
+            sled::Config::new().temporary(true).open().unwrap(),
+        );
+        node.state.write().await.current_term = 1;
+        node.sim_install_elected_leader(1).await;
+        let pump_node = Arc::clone(&node);
+        let pump = tokio::spawn(async move {
+            loop {
+                pump_node.sim_commit().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let alice = OwnerStorage::for_principal("idp", "alice");
+        alice.bind_cluster(&node).await.unwrap();
+        assert!(
+            OwnerStorage::for_principal("idp", "bob")
+                .bind_cluster(&node)
+                .await
+                .is_err()
+        );
+        assert!(OwnerStorage::default().bind_cluster(&node).await.is_err());
+        alice.bind_cluster(&node).await.unwrap();
+        pump.abort();
+    }
+}

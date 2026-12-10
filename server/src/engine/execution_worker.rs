@@ -133,6 +133,15 @@ impl CrashBudget {
 }
 
 /// Launch information shared by every execution submitted to this server.
+/// The supervisor delegates execution. Its child serves a private stdio protocol.
+#[derive(Clone)]
+pub(super) enum ExecutionProcess {
+    Embedded,
+    Supervisor(ExecutionWorkerConfig),
+    Worker,
+}
+
+/// Launch information shared by every execution submitted to this server.
 #[derive(Clone)]
 pub struct ExecutionWorkerConfig {
     command: String,
