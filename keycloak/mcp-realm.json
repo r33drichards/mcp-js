@@ -2,6 +2,14 @@
   "realm": "mcp",
   "enabled": true,
   "sslRequired": "none",
+  "users": [
+    {
+      "id": "b58a0271-1732-43b4-a640-1227a1b205a1",
+      "username": "service-account-mcp-client",
+      "enabled": true,
+      "serviceAccountClientId": "mcp-client"
+    }
+  ],
   "roles": {
     "realm": [
       {
