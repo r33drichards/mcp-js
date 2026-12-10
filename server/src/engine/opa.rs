@@ -353,8 +353,9 @@ pub struct OperationPolicies {
     /// operation's executor, mutually exclusive with `pre`/`post`. Entries
     /// are hook sources or the built-ins `"@inject"`, `"@policy"` (places
     /// the `policies` chain), and `"@execute"` (the real executor; required,
-    /// last). JS sources in a stack use the layered contract
-    /// `handle(input, next)`. Currently supported for `fetch` only.
+    /// last). Injection and policy are final gates, in that order; configured
+    /// layers may not follow them. JS sources in a stack use the layered
+    /// contract `handle(input, next)`. Currently supported for `fetch` only.
     #[serde(default)]
     pub stack: Vec<super::hooks::StackEntry>,
 }

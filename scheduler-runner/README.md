@@ -111,19 +111,25 @@ termination arrangement for remote access. Both worker and callback clients requ
 HTTPS except loopback HTTP. Redirects/retries are disabled. Callback endpoints are
 tried in configured order after a definitive 409 (no acquired owner) or a definite
 connection-establishment failure. Any network ambiguity or other error stops the
-attempt; this is conservative failure behavior, not general leader discovery. Fixed-voter scheduler networking now requires a shared cluster credential and
-binds the configured advertised address. Set `cluster_bearer_env` in each runner
-config to an environment reference (see `example.json`); provide the same secret
-on every voter. It is never persisted in the checkpoint, membership or log. All
-cluster HTTP routes, including status/data reads, require that bearer. Pure
-in-process model nodes can omit it, but cannot start a network listener/elections.
-Legacy dynamic cluster mode retains its existing network behavior.
+attempt; this is conservative failure behavior, not general leader discovery.
+Fixed-voter scheduler networking requires both a shared route credential and a
+unique Ed25519 identity for every voter. Set `cluster_bearer_env` and
+`cluster_signing_key_env` to environment references on each runner. Set
+`cluster_public_key_envs` to the node-ID-to-environment-reference map for every
+fixed voter. Signing keys are base64-without-padding PKCS#8 documents; public
+keys are base64-without-padding raw 32-byte Ed25519 keys. Each private key is
+available only to its matching voter, while every voter receives the public-key
+map. These credentials are never persisted in the checkpoint, membership or log.
 
-The shared bearer authenticates callers; it does not encrypt HTTP or make Raft
-Byzantine-tolerant. Keep cluster ports firewalled on a private network and use
-operator-supplied encrypted transport for remote links. The admission listener
-also speaks HTTP and requires existing TLS termination for remote use. This
-change creates no deployed credential and changes no deployed security setting.
+All cluster HTTP routes, including status/data reads, require the shared bearer.
+Consensus requests additionally carry identity-bound election certificates and
+followers apply commits only with distinct signed receipts from a sealed-voter
+majority. A voter holding the shared bearer therefore cannot impersonate another
+voter or manufacture quorum state. This does not encrypt HTTP or make arbitrary
+application behavior by an elected malicious leader Byzantine-safe. Keep cluster
+ports firewalled on a private network and use operator-supplied encrypted
+transport for remote links. Pure in-process model nodes can omit credentials but
+cannot start a network listener or elections; legacy dynamic mode is unchanged.
 
 ## Local management
 

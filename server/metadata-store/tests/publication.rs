@@ -138,6 +138,9 @@ impl MetadataStore for LostReply {
     async fn put(&self, w: Write) -> Result<()> {
         self.store.put(w).await
     }
+    async fn delete(&self, tree: &str, key: &[u8]) -> Result<()> {
+        self.store.delete(tree, key).await
+    }
     async fn scan(&self, t: &str, p: &[u8], r: bool, l: Option<usize>) -> Result<Vec<Row>> {
         self.store.scan(t, p, r, l).await
     }
