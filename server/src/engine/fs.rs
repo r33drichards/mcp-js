@@ -83,16 +83,23 @@ pub(crate) struct NonemptyFsPolicy {
 }
 
 impl NonemptyFsPolicy {
+    const REQUIRED: &'static str =
+        "filesystem configuration must declare policies, pre hooks, or a stack hook";
+
+    fn from_hooks(hooks: Arc<HookChain>) -> Result<Self, String> {
+        if !hooks.has_pre_authorizer() {
+            return Err(Self::REQUIRED.into());
+        }
+        Ok(Self { hooks })
+    }
+
     pub(crate) fn from_operation_policies(config: OperationPolicies) -> Result<Self, String> {
         let has_stack_hook = config
             .stack
             .iter()
             .any(|entry| matches!(entry, StackEntry::Source(_)));
         if config.policies.is_empty() && config.pre.is_empty() && !has_stack_hook {
-            return Err(
-                "filesystem configuration must declare policies, pre hooks, or a stack hook"
-                    .to_string(),
-            );
+            return Err(Self::REQUIRED.into());
         }
         let hooks = super::hooks::build_hook_chain(
             "filesystem",
@@ -101,9 +108,7 @@ impl NonemptyFsPolicy {
             "data.mcp.filesystem.allow",
             HOOK_CAPS,
         )?;
-        Ok(Self {
-            hooks: Arc::new(hooks),
-        })
+        Self::from_hooks(Arc::new(hooks))
     }
 }
 
@@ -112,7 +117,7 @@ impl NonemptyFsPolicy {
 /// chain cannot be combined with host reads from an overlay miss.
 #[derive(Clone, Debug)]
 enum FsAccess {
-    NoPassthrough(Arc<HookChain>),
+    NoPassthrough(NonemptyFsPolicy),
     ReadThrough(NonemptyFsPolicy),
 }
 
@@ -124,16 +129,16 @@ pub struct FsConfig {
 }
 
 impl FsConfig {
-    /// Create from a full [`HookChain`] (used with `--policies-json`).
-    pub fn new_with_hooks(hooks: Arc<HookChain>) -> Self {
-        Self {
-            access: FsAccess::NoPassthrough(hooks),
-            mcp_headers: None,
-        }
+    /// Enable filesystem access with a chain that can authorize operations before dispatch.
+    pub fn new_with_hooks(hooks: Arc<HookChain>) -> Result<Self, String> {
+        NonemptyFsPolicy::from_hooks(hooks).map(Self::new_with_policy)
     }
 
     pub(crate) fn new_with_policy(policy: NonemptyFsPolicy) -> Self {
-        Self::new_with_hooks(policy.hooks)
+        Self {
+            access: FsAccess::NoPassthrough(policy),
+            mcp_headers: None,
+        }
     }
 
     pub(crate) fn new_read_through(policy: NonemptyFsPolicy) -> Self {
@@ -143,8 +148,8 @@ impl FsConfig {
         }
     }
 
-    /// Create from a bare [`PolicyChain`], wrapped as the sole pre hook.
-    pub fn new(chain: Arc<PolicyChain>) -> Self {
+    /// Enable filesystem access with a nonempty policy chain.
+    pub fn new(chain: Arc<PolicyChain>) -> Result<Self, String> {
         Self::new_with_hooks(Arc::new(HookChain::from_policy("filesystem", chain)))
     }
 
@@ -155,8 +160,7 @@ impl FsConfig {
 
     fn hooks(&self) -> &HookChain {
         match &self.access {
-            FsAccess::NoPassthrough(hooks) => hooks,
-            FsAccess::ReadThrough(policy) => &policy.hooks,
+            FsAccess::NoPassthrough(policy) | FsAccess::ReadThrough(policy) => &policy.hooks,
         }
     }
 
@@ -1950,6 +1954,15 @@ async fn check_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_filesystem_constructors_require_an_authorizer() {
+        let empty = Arc::new(PolicyChain::new(vec![], super::super::opa::EvalMode::All));
+        assert!(FsConfig::new(empty).is_err());
+        assert!(FsConfig::new_with_hooks(Arc::new(HookChain::permissive("filesystem"))).is_err());
+        let config = FsConfig::new(Arc::new(PolicyChain::allow_all())).unwrap();
+        assert!(!config.read_through());
+    }
 
     #[test]
     fn test_fs_policy_input_serialization() {

@@ -225,6 +225,8 @@ impl LocalPolicyEvaluator {
 pub enum PolicyEvaluatorKind {
     Remote(RemotePolicyEvaluator),
     Local(LocalPolicyEvaluator),
+    /// The caller explicitly granted all operations on this capability.
+    AllowAll,
 }
 
 impl PolicyEvaluatorKind {
@@ -232,6 +234,7 @@ impl PolicyEvaluatorKind {
         match self {
             Self::Remote(e) => e.evaluate_policy(input).await,
             Self::Local(e) => e.evaluate_policy(input),
+            Self::AllowAll => Ok(true),
         }
     }
 }
@@ -264,6 +267,15 @@ pub struct PolicyChain {
 impl PolicyChain {
     pub fn new(evaluators: Vec<PolicyEvaluatorKind>, mode: EvalMode) -> Self {
         Self { evaluators, mode }
+    }
+
+    /// An explicit unconditional policy for trusted callers granting a capability.
+    pub fn allow_all() -> Self {
+        Self::new(vec![PolicyEvaluatorKind::AllowAll], EvalMode::All)
+    }
+
+    pub(super) fn has_evaluators(&self) -> bool {
+        !self.evaluators.is_empty()
     }
 
     /// Evaluate the policy chain. Returns `Ok(true)` if the chain allows.
