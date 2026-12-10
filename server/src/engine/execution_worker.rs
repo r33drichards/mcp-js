@@ -249,7 +249,7 @@ impl ExecutionWorkerConfig {
             env,
         )
         .await?;
-        seed_artifacts(&client, artifact_store).await?;
+        let mut seeded_artifacts = seed_artifacts(&client, artifact_store).await?;
         let request = json!({
             "code": code,
             "heap": heap,
@@ -281,7 +281,12 @@ impl ExecutionWorkerConfig {
                 .call_tool("get_execution", json!({"execution_id": child_id}))
                 .await
                 .map_err(&disconnected)?;
-            tool_json(&response)
+            let body = tool_json(&response)?;
+            if body.get("status").is_none() {
+                return Err(body["error"].as_str()
+                    .unwrap_or("Execution worker omitted its terminal status").to_owned());
+            }
+            Ok(body)
         };
         tokio::pin!(run);
         let body = loop {
@@ -294,6 +299,21 @@ impl ExecutionWorkerConfig {
                 }
             }
         };
+        if let Some(store) = artifact_store {
+            // Output writes update the parent's recency when copied below.
+            for meta in body["artifacts"].as_array().into_iter().flatten() {
+                if let Some(key) = meta["key"].as_str() {
+                    seeded_artifacts.remove(key);
+                }
+            }
+            let accessed: Vec<String> = serde_json::from_value(body["worker_artifact_accesses"].clone())
+                .map_err(|error| format!("Invalid execution worker artifact access list: {error}"))?;
+            for key in accessed {
+                if let Some(created_at) = seeded_artifacts.get(&key) {
+                    store.read_with_recency(&key, |meta| meta.created_at == *created_at)?;
+                }
+            }
+        }
         let artifacts = copy_artifacts(&client, &body, artifact_store, execution_id).await?;
         registry.set_artifacts(execution_id, artifacts);
 
@@ -320,20 +340,21 @@ impl ExecutionWorkerConfig {
 async fn seed_artifacts(
     client: &EphemeralMcpClient,
     artifact_store: Option<&ArtifactStore>,
-) -> Result<(), String> {
+) -> Result<HashMap<String, String>, String> {
+    let mut seeded = HashMap::new();
     let Some(store) = artifact_store else {
-        return Ok(());
+        return Ok(seeded);
     };
-    for meta in store.list()? {
-        let artifact = store
-            .get(&meta.key)?
-            .ok_or_else(|| format!("Artifact '{}' disappeared during worker setup", meta.key))?;
+    for key in store.worker_seed_keys()? {
+        let Some(artifact) = store.read_with_recency(&key, |_| false)? else {
+            continue; // It was evicted after listing.
+        };
         let result = client
             .call_tool(
                 "execution_worker_seed_artifact",
                 json!({
-                    "key": meta.key,
-                    "mime_type": meta.mime_type,
+                    "key": key,
+                    "mime_type": artifact.meta.mime_type,
                     "data_base64": base64::engine::general_purpose::STANDARD.encode(artifact.bytes),
                 }),
             )
@@ -342,8 +363,9 @@ async fn seed_artifacts(
         if let Some(error) = body.get("error").and_then(Value::as_str) {
             return Err(format!("Execution worker artifact setup failed: {error}"));
         }
+        seeded.insert(key, artifact.meta.created_at);
     }
-    Ok(())
+    Ok(seeded)
 }
 
 fn path_string(path: &Path) -> Result<String, String> {

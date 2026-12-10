@@ -459,6 +459,19 @@ pub fn fetch_header_rule(
     static_headers: Option<HashMap<String, String>>,
     oauth: Option<OAuthClientCredentialsConfig>,
 ) -> Result<HeaderRule, RuntimeError> {
+    fetch_header_rule_for_origin(host, None, None, methods, static_headers, oauth)
+}
+
+/// Build a validated fetch header rule bound to an explicit origin. Missing
+/// origin fields use the secure HTTPS default.
+pub fn fetch_header_rule_for_origin(
+    host: String,
+    scheme: Option<String>,
+    port: Option<u16>,
+    methods: Vec<String>,
+    static_headers: Option<HashMap<String, String>>,
+    oauth: Option<OAuthClientCredentialsConfig>,
+) -> Result<HeaderRule, RuntimeError> {
     let result = match (static_headers, oauth) {
         (Some(_), Some(_)) => {
             return Err(RuntimeError::InvalidConfig {
@@ -479,9 +492,11 @@ pub fn fetch_header_rule(
         }
         (None, Some(oauth)) => HeaderRule::oauth_client_credentials(host, methods, oauth),
     };
-    result.map_err(|error| RuntimeError::InvalidConfig {
-        message: format!("invalid fetch header rule: {error}"),
-    })
+    result
+        .and_then(|rule| rule.with_origin(scheme.unwrap_or_else(|| "https".to_string()), port))
+        .map_err(|error| RuntimeError::InvalidConfig {
+            message: format!("invalid fetch header rule: {error}"),
+        })
 }
 
 fn validate_wasm_module_name(name: &str) -> Result<(), RuntimeError> {

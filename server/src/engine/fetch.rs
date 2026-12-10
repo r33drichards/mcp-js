@@ -122,8 +122,13 @@ pub enum HeaderInjection {
 /// A rule for injecting headers into outgoing fetch requests.
 #[derive(Clone, Debug)]
 pub struct HeaderRule {
+    /// URL scheme this credential may be sent over. Defaults to `https`.
+    scheme: String,
     /// Host to match (exact match or leading-wildcard like "*.github.com"). Case-insensitive.
     pub host: String,
+    /// Effective destination port this credential may be sent to. Defaults to
+    /// the standard port for `scheme` (`443` for HTTPS).
+    port: u16,
     /// HTTP methods to match (e.g., ["GET", "POST"]). Empty means all methods.
     pub methods: Vec<String>,
     /// Injection strategy for matching requests.
@@ -145,7 +150,9 @@ impl HeaderRule {
         let dynamic_auth_source = build_dynamic_auth_source(&injection);
 
         Ok(Self {
+            scheme: "https".to_string(),
             host,
+            port: 443,
             methods: normalize_methods(methods),
             injection,
             override_existing: true,
@@ -158,6 +165,21 @@ impl HeaderRule {
     pub fn with_override_existing(mut self, override_existing: bool) -> Self {
         self.override_existing = override_existing;
         self
+    }
+
+    /// Bind this rule to an explicit URL scheme and effective port. Omitting
+    /// `port` selects the standard port for the scheme.
+    pub fn with_origin(mut self, scheme: String, port: Option<u16>) -> Result<Self> {
+        let scheme = require_non_empty("scheme", scheme)?.to_ascii_lowercase();
+        let default_port = default_port_for_scheme(&scheme).ok_or_else(|| {
+            anyhow::anyhow!(
+                "fetch rule unsupported scheme '{}'; expected http, https, ws, or wss",
+                scheme
+            )
+        })?;
+        self.scheme = scheme;
+        self.port = port.unwrap_or(default_port);
+        Ok(self)
     }
 
     pub fn static_header(
@@ -186,6 +208,14 @@ impl HeaderRule {
         )
     }
 
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     pub fn methods(&self) -> &[String] {
         &self.methods
     }
@@ -204,7 +234,19 @@ impl HeaderRule {
         }
     }
 
-    fn matches(&self, request_host: &str, request_method: &str) -> bool {
+    fn matches(
+        &self,
+        request_scheme: &str,
+        request_host: &str,
+        request_port: Option<u16>,
+        request_method: &str,
+    ) -> bool {
+        if !self.scheme.eq_ignore_ascii_case(request_scheme)
+            || effective_port(request_scheme, request_port) != Some(self.port)
+        {
+            return false;
+        }
+
         if !self.methods.is_empty() {
             let method_upper = request_method.to_uppercase();
             if !self.methods.iter().any(|m| m.eq_ignore_ascii_case(&method_upper)) {
@@ -226,7 +268,9 @@ impl HeaderRule {
 
 impl PartialEq for HeaderRule {
     fn eq(&self, other: &Self) -> bool {
-        self.host == other.host
+        self.scheme == other.scheme
+            && self.host == other.host
+            && self.port == other.port
             && self.methods == other.methods
             && self.injection == other.injection
             && self.override_existing == other.override_existing
@@ -234,6 +278,33 @@ impl PartialEq for HeaderRule {
 }
 
 impl Eq for HeaderRule {}
+
+fn default_port_for_scheme(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        _ => None,
+    }
+}
+
+fn effective_port(scheme: &str, port: Option<u16>) -> Option<u16> {
+    port.or_else(|| default_port_for_scheme(&scheme.to_ascii_lowercase()))
+}
+
+/// Check the HTTP routing authority against the origin used for credential matching.
+pub(super) fn authority_matches_origin(
+    authority: &str,
+    scheme: &str,
+    host: &str,
+    port: Option<u16>,
+) -> bool {
+    let Some(default_port) = default_port_for_scheme(scheme) else {
+        return false;
+    };
+    let port = port.unwrap_or(default_port);
+    (port == default_port && authority.eq_ignore_ascii_case(host))
+        || authority.eq_ignore_ascii_case(&format!("{host}:{port}"))
+}
 
 fn require_non_empty(field: &str, value: String) -> Result<String> {
     let trimmed = value.trim();
@@ -367,11 +438,13 @@ fn normalize_methods(methods: Vec<String>) -> Vec<String> {
 /// is always fill-only-if-absent (a caller-supplied value is left untouched).
 pub async fn apply_header_rules(
     rules: &[HeaderRule],
+    scheme: &str,
     host: &str,
+    port: Option<u16>,
     method: &str,
     headers: &mut HashMap<String, String>,
 ) -> Result<(), String> {
-    apply_header_rules_tracked(rules, host, method, headers).await?;
+    apply_header_rules_tracked(rules, scheme, host, port, method, headers).await?;
     Ok(())
 }
 
@@ -390,13 +463,20 @@ pub struct InjectedHeader {
 /// otherwise a credential intended for host A would ride along to host B.
 pub async fn apply_header_rules_tracked(
     rules: &[HeaderRule],
+    scheme: &str,
     host: &str,
+    port: Option<u16>,
     method: &str,
     headers: &mut HashMap<String, String>,
 ) -> Result<Vec<InjectedHeader>, String> {
+    if headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("host") && !authority_matches_origin(value, scheme, host, port)
+    }) {
+        return Ok(Vec::new());
+    }
     let mut injected = Vec::new();
     for (rule_idx, rule) in rules.iter().enumerate() {
-        if !rule.matches(host, method) {
+        if !rule.matches(scheme, host, port, method) {
             continue;
         }
 
@@ -1138,6 +1218,33 @@ mod tests {
 
     use crate::engine::opa::{EvalMode, LocalPolicyEvaluator, PolicyEvaluatorKind};
 
+    #[test]
+    fn authority_matches_the_origin_with_its_effective_port() {
+        assert!(authority_matches_origin("API.Example", "https", "api.example", None));
+        assert!(authority_matches_origin("api.example:443", "https", "api.example", None));
+        assert!(authority_matches_origin("[::1]:8443", "https", "[::1]", Some(8443)));
+        assert!(!authority_matches_origin("api.example", "https", "api.example", Some(8443)));
+        assert!(!authority_matches_origin("api.example:80", "https", "api.example", None));
+        assert!(!authority_matches_origin("other.example", "https", "api.example", None));
+    }
+
+    fn rule_matches_url(rule: &HeaderRule, url: &str, method: &str) -> bool {
+        let parsed = url::Url::parse(url).expect("test URL should parse");
+        rule.matches(
+            parsed.scheme(),
+            parsed.host_str().unwrap_or(""),
+            parsed.port(),
+            method,
+        )
+    }
+
+    fn rule_for_url(rule: HeaderRule, url: &str) -> HeaderRule {
+        let parsed = url::Url::parse(url).expect("test URL should parse");
+        rule
+            .with_origin(parsed.scheme().to_string(), parsed.port())
+            .expect("test origin should be valid")
+    }
+
     #[derive(Clone)]
     struct TestTokenServer {
         base_url: String,
@@ -1478,10 +1585,10 @@ allow if {{
             },
         )
         .expect("rule should be valid");
-        assert!(rule.matches("api.github.com", "GET"));
-        assert!(rule.matches("api.github.com", "POST"));
-        assert!(!rule.matches("other.github.com", "GET"));
-        assert!(!rule.matches("github.com", "GET"));
+        assert!(rule_matches_url(&rule, "https://api.github.com", "GET"));
+        assert!(rule_matches_url(&rule, "https://api.github.com", "POST"));
+        assert!(!rule_matches_url(&rule, "https://other.github.com", "GET"));
+        assert!(!rule_matches_url(&rule, "https://github.com", "GET"));
     }
 
     #[test]
@@ -1494,10 +1601,12 @@ allow if {{
             },
         )
         .expect("rule should be valid");
-        assert!(rule.matches("api.github.com", "GET"));
-        assert!(rule.matches("github.com", "GET"));
-        assert!(rule.matches("sub.api.github.com", "GET"));
-        assert!(!rule.matches("github.org", "GET"));
+        assert!(rule_matches_url(&rule, "https://api.github.com", "GET"));
+        assert!(rule_matches_url(&rule, "https://github.com", "GET"));
+        assert!(rule_matches_url(&rule, "https://sub.api.github.com", "GET"));
+        assert!(!rule_matches_url(&rule, "https://github.org", "GET"));
+        assert!(!rule_matches_url(&rule, "http://api.github.com", "GET"));
+        assert!(!rule_matches_url(&rule, "https://api.github.com:8443", "GET"));
     }
 
     #[test]
@@ -1510,8 +1619,8 @@ allow if {{
             },
         )
         .expect("rule should be valid");
-        assert!(rule.matches("api.github.com", "GET"));
-        assert!(rule.matches("API.GITHUB.COM", "GET"));
+        assert!(rule_matches_url(&rule, "https://api.github.com", "GET"));
+        assert!(rule_matches_url(&rule, "https://API.GITHUB.COM", "GET"));
     }
 
     #[test]
@@ -1524,9 +1633,9 @@ allow if {{
             },
         )
         .expect("rule should be valid");
-        assert!(rule.matches("example.com", "GET"));
-        assert!(rule.matches("example.com", "post"));
-        assert!(!rule.matches("example.com", "DELETE"));
+        assert!(rule_matches_url(&rule, "https://example.com", "GET"));
+        assert!(rule_matches_url(&rule, "https://example.com", "post"));
+        assert!(!rule_matches_url(&rule, "https://example.com", "DELETE"));
     }
 
     #[test]
@@ -1539,10 +1648,60 @@ allow if {{
             },
         )
         .expect("rule should be valid");
-        assert!(rule.matches("example.com", "GET"));
-        assert!(rule.matches("example.com", "POST"));
-        assert!(rule.matches("example.com", "DELETE"));
-        assert!(rule.matches("example.com", "PATCH"));
+        assert!(rule_matches_url(&rule, "https://example.com", "GET"));
+        assert!(rule_matches_url(&rule, "https://example.com", "POST"));
+        assert!(rule_matches_url(&rule, "https://example.com", "DELETE"));
+        assert!(rule_matches_url(&rule, "https://example.com", "PATCH"));
+    }
+
+    #[test]
+    fn test_header_rule_defaults_to_https_origin() {
+        let rule = HeaderRule::static_header(
+            "api.example.com".to_string(),
+            vec![],
+            "authorization".to_string(),
+            "Bearer tok".to_string(),
+        )
+        .expect("rule should be valid");
+
+        assert_eq!(rule.scheme, "https");
+        assert_eq!(rule.port, 443);
+        assert!(rule_matches_url(&rule, "https://api.example.com", "GET"));
+        assert!(rule_matches_url(&rule, "https://api.example.com:443", "GET"));
+        assert!(!rule_matches_url(&rule, "http://api.example.com", "GET"));
+        assert!(!rule_matches_url(&rule, "https://api.example.com:8443", "GET"));
+    }
+
+    #[test]
+    fn test_header_rule_allows_explicit_non_default_origin() {
+        let rule = HeaderRule::static_header(
+            "127.0.0.1".to_string(),
+            vec![],
+            "authorization".to_string(),
+            "Bearer tok".to_string(),
+        )
+        .expect("rule should be valid")
+        .with_origin("http".to_string(), Some(8080))
+        .expect("explicit HTTP origin should be valid");
+
+        assert!(rule_matches_url(&rule, "http://127.0.0.1:8080", "GET"));
+        assert!(!rule_matches_url(&rule, "http://127.0.0.1", "GET"));
+        assert!(!rule_matches_url(&rule, "https://127.0.0.1:8080", "GET"));
+    }
+
+    #[test]
+    fn test_header_rule_rejects_unsupported_scheme() {
+        let error = HeaderRule::static_header(
+            "api.example.com".to_string(),
+            vec![],
+            "authorization".to_string(),
+            "Bearer tok".to_string(),
+        )
+        .expect("rule should be valid")
+        .with_origin("ftp".to_string(), None)
+        .expect_err("unsupported credential transport should fail");
+
+        assert!(error.to_string().contains("unsupported scheme"));
     }
 
     #[test]
@@ -1623,7 +1782,7 @@ allow if {{
         )
         .expect("rule should be valid")];
         let mut headers = HashMap::new();
-        apply_header_rules(&rules, "example.com", "GET", &mut headers)
+        apply_header_rules(&rules, "https", "example.com", None, "GET", &mut headers)
             .await
             .expect("rule application should succeed");
         assert_eq!(headers["authorization"], "Bearer injected");
@@ -1645,7 +1804,7 @@ allow if {{
         .expect("rule should be valid")];
         let mut headers = HashMap::new();
         headers.insert("authorization".to_string(), "Bearer placeholder".to_string());
-        apply_header_rules(&rules, "example.com", "GET", &mut headers)
+        apply_header_rules(&rules, "https", "example.com", None, "GET", &mut headers)
             .await
             .expect("rule application should succeed");
         assert_eq!(headers["authorization"], "Bearer injected");
@@ -1666,7 +1825,7 @@ allow if {{
         .with_override_existing(false)];
         let mut headers = HashMap::new();
         headers.insert("authorization".to_string(), "Bearer user-provided".to_string());
-        apply_header_rules(&rules, "example.com", "GET", &mut headers)
+        apply_header_rules(&rules, "https", "example.com", None, "GET", &mut headers)
             .await
             .expect("rule application should succeed");
         assert_eq!(headers["authorization"], "Bearer user-provided");
@@ -1685,16 +1844,22 @@ allow if {{
         let mut headers = HashMap::new();
 
         // Host mismatch
-        apply_header_rules(&rules, "other.com", "POST", &mut headers)
+        apply_header_rules(&rules, "https", "other.com", None, "POST", &mut headers)
             .await
             .expect("host mismatch should not fail");
         assert!(headers.is_empty());
 
         // Method mismatch
-        apply_header_rules(&rules, "example.com", "GET", &mut headers)
+        apply_header_rules(&rules, "https", "example.com", None, "GET", &mut headers)
             .await
             .expect("method mismatch should not fail");
         assert!(headers.is_empty());
+
+        headers.insert("Host".into(), "other.example".into());
+        apply_header_rules(&rules, "https", "example.com", None, "POST", &mut headers)
+            .await
+            .expect("a request with a different routing authority remains uncredentialed");
+        assert!(!headers.contains_key("authorization"));
     }
 
     #[tokio::test]
@@ -1711,7 +1876,7 @@ allow if {{
         )
         .expect("rule should be valid")];
         let mut headers = HashMap::new();
-        apply_header_rules(&rules, "example.com", "GET", &mut headers)
+        apply_header_rules(&rules, "https", "example.com", None, "GET", &mut headers)
             .await
             .expect("rule application should succeed");
         assert_eq!(headers["authorization"], "Bearer tok");
@@ -1729,7 +1894,7 @@ allow if {{
         let rules = vec![oauth_rule_for_host("example.com", token_server.token_url())];
         let mut headers = HashMap::new();
 
-        apply_header_rules(&rules, "example.com", "GET", &mut headers)
+        apply_header_rules(&rules, "https", "example.com", None, "GET", &mut headers)
             .await
             .expect("dynamic auth should be injected");
 
@@ -1756,7 +1921,7 @@ allow if {{
             "Bearer user-provided".to_string(),
         )]);
 
-        apply_header_rules(&rules, "example.com", "GET", &mut headers)
+        apply_header_rules(&rules, "https", "example.com", None, "GET", &mut headers)
             .await
             .expect("user-provided authorization should win");
 
@@ -1775,7 +1940,10 @@ allow if {{
         let echo_server = start_echo_server().await;
         let policy_chain = wrap_with_rules(
             allow_when_authorization_matches("Bearer policy-token"),
-            vec![oauth_rule_for_host("127.0.0.1", token_server.token_url())],
+            vec![rule_for_url(
+                oauth_rule_for_host("127.0.0.1", token_server.token_url()),
+                &echo_server.url,
+            )],
         );
 
         let response = do_fetch(
@@ -1831,7 +1999,9 @@ allow if {{
             None,
             wrap_with_rules(
                 Arc::new(PolicyChain::new(vec![], EvalMode::All)),
-                vec![oauth_rule_for_host("example.com", token_server.token_url())],
+                vec![oauth_rule_for_host("example.com", token_server.token_url())
+                    .with_origin("http".to_string(), None)
+                    .expect("explicit HTTP origin should be valid")],
             ),
             reqwest::Client::new(),
             NativeIoBudget::default(),

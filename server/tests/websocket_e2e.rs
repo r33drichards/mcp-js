@@ -287,7 +287,14 @@ async fn websocket_handshake_receives_injected_header_for_matching_host() {
         "x-api-key".to_string(),
         "secret-handshake-token".to_string(),
     )
-    .expect("rule should be valid");
+    .expect("rule should be valid")
+    .with_origin(
+        "ws".to_string(),
+        url::Url::parse(&server.url())
+            .expect("test URL should parse")
+            .port(),
+    )
+    .expect("test origin should be valid");
     let engine = build_engine(
         WebSocketConfig::new_with_chain(allow_all_chain()).with_header_rules(vec![rule]),
     );
@@ -326,7 +333,14 @@ async fn websocket_secret_never_sent_to_non_matching_host() {
         "authorization".to_string(),
         "Bearer super-secret".to_string(),
     )
-    .expect("rule should be valid");
+    .expect("rule should be valid")
+    .with_origin(
+        "ws".to_string(),
+        url::Url::parse(&server.url())
+            .expect("test URL should parse")
+            .port(),
+    )
+    .expect("test origin should be valid");
     let engine = build_engine(
         WebSocketConfig::new_with_chain(allow_all_chain()).with_header_rules(vec![rule]),
     );

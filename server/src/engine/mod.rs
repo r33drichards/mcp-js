@@ -3442,7 +3442,7 @@ impl Engine {
         (cancelled_executions, closed_mcp_connections)
     }
 
-    fn artifact_store(&self) -> Result<ArtifactStore, String> {
+    pub(crate) fn artifact_store(&self) -> Result<ArtifactStore, String> {
         if let Some(store) = &self.artifact_store_override {
             return Ok(store.clone());
         }

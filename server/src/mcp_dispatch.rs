@@ -132,6 +132,11 @@ pub async fn run_js(
     args: &Value,
 ) -> Value {
     let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    if runtime.is_execution_worker() {
+        if let Err(error) = runtime.artifact_store().and_then(|store| store.mark_worker_seeded()) {
+            return json!({ "error": error });
+        }
+    }
     let execution_id = match submit_run_js(runtime, session_id, mcp_headers, args, None).await {
         Ok(id) => id,
         Err(e) if wait || runtime.is_execution_worker() => return json!({"error": e}),
@@ -284,7 +289,7 @@ pub async fn run_js_blocking(
 
 fn get_execution(runtime: &Engine, args: &Value) -> Value {
     let id = string_arg(args, "execution_id").unwrap_or_default();
-    match runtime.get_execution(id) {
+    let mut response = match runtime.get_execution(id) {
         Ok(info) => json!({
             "execution_id": info.id,
             "status": info.status,
@@ -296,8 +301,15 @@ fn get_execution(runtime: &Engine, args: &Value) -> Value {
             "completed_at": info.completed_at,
             "artifacts": info.artifacts,
         }),
-        Err(e) => json!({ "error": e.message() }),
+        Err(e) => return json!({ "error": e.message() }),
+    };
+    if runtime.is_execution_worker() {
+        match runtime.artifact_store().and_then(|store| store.worker_accessed_keys()) {
+            Ok(keys) => response["worker_artifact_accesses"] = json!(keys),
+            Err(error) => return json!({ "error": error }),
+        }
     }
+    response
 }
 
 /// Fetch an artifact by key; the payload is returned as an extra content

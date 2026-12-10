@@ -196,7 +196,10 @@ async fn pending_publication_conflict_is_provisional_and_replaced_proposal_is_un
             }],
             leader_commit: 1,
             peer_addrs: None,
-            learner_addrs: None
+            learner_addrs: None,
+            election_proof: vec![],
+            commit_proof: vec![],
+            signature: None,
         })
         .await
         .success
@@ -296,7 +299,10 @@ async fn follower_references_need_shared_blobs_and_do_not_replicate_payload_byte
                 entries: entries.clone(),
                 leader_commit: entries.last().unwrap().index,
                 peer_addrs: None,
-                learner_addrs: None
+                learner_addrs: None,
+                election_proof: vec![],
+                commit_proof: vec![],
+                signature: None,
             })
             .await
             .success
