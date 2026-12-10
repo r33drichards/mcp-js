@@ -21,6 +21,7 @@ uniffi-builder-derive = { path = "uniffi-builder-derive" }
 anyhow = "1.0.98"
 axum = { version = "0.8.4", features = ["ws"] }
 base64 = "0.22"
+ring = "0.17"
 rmcp = { version = "3.5.1", features = ["server", "client", "macros", "schemars", "server-side-http", "transport-streamable-http-server", "transport-io", "transport-child-process", "client-side-sse", "transport-streamable-http-client-reqwest", "reqwest", "auth"] }
 # Legacy rmcp pinned ONLY for its standalone HTTP+SSE server transport, which
 # rmcp dropped after 0.1.x. Renamed so it coexists with the primary `rmcp` above;
