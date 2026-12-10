@@ -326,9 +326,11 @@ fn worker_engine(data: &std::path::Path) -> server::engine::Engine {
 async fn worker_console_is_visible_before_the_execution_finishes() {
     let data = tempfile::tempdir().unwrap();
     let engine = worker_engine(data.path());
-    let id = engine.run_js(
-        "console.log('worker ready'); await new Promise(() => setInterval(() => {}, 1000));"
-    ).execute().await.unwrap();
+    // The console publishes full pages during execution and flushes the tail on exit.
+    let page_size = server::engine::console::BLOB_PAGE_SIZE;
+    let id = engine.run_js(format!(
+        "console.log('worker ready'.padEnd({page_size}, ' ')); await new Promise(() => setInterval(() => {{}}, 1000));"
+    )).execute().await.unwrap();
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let info = engine.get_execution(id.clone()).unwrap();

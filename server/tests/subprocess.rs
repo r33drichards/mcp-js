@@ -8,6 +8,64 @@ use server::engine::{
 
 static INIT: Once = Once::new();
 
+#[cfg(unix)]
+#[test]
+fn subprocess_environment_is_explicit_only() {
+    const WORKER: &str = "MCP_SUBPROCESS_ENV_TEST_WORKER";
+    const HOST_SECRET: &str = "MCP_SUBPROCESS_HOST_SECRET";
+
+    if std::env::var_os(WORKER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("subprocess_environment_is_explicit_only")
+            .arg("--exact")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(WORKER, "1")
+            .env(HOST_SECRET, "must-not-reach-child")
+            .output()
+            .expect("spawn subprocess environment test worker");
+        assert!(
+            output.status.success(),
+            "subprocess environment test worker failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    INIT.call_once(initialize_v8);
+    let policy = Arc::new(PolicyChain::new(vec![], EvalMode::All));
+    let subprocess = SubprocessConfig::new(policy);
+    let code = r#"
+        const condition =
+            'test -z "${MCP_SUBPROCESS_HOST_SECRET+x}" && ' +
+            'test "$MCP_SUBPROCESS_ALLOWED" = visible';
+        const options = { env: { MCP_SUBPROCESS_ALLOWED: 'visible' } };
+
+        const direct = await new Deno.Command('/bin/sh', {
+            args: ['-c', condition],
+            ...options,
+        }).output();
+        if (!direct.success) {
+            throw new Error('Deno.Command received ambient or lost explicit environment');
+        }
+
+        const shell = await child_process.exec(condition, options);
+        if (!shell.success) {
+            throw new Error('child_process.exec received ambient or lost explicit environment');
+        }
+    "#;
+    let (result, _) = execute_stateless(
+        code,
+        ExecutionConfig::new(64 * 1024 * 1024)
+            .maybe_subprocess_config(Some(&subprocess)),
+    );
+    assert!(
+        result.is_ok(),
+        "subprocess environment isolation failed: {result:?}"
+    );
+}
+
 #[test]
 fn subprocess_runs_without_fetch_or_filesystem_config() {
     INIT.call_once(initialize_v8);
@@ -50,9 +108,18 @@ fn child_process_fork_relays_node_ipc() {
     let victim = child.with_extension("victim");
     std::fs::write(&victim, "keep").unwrap();
     let victim_path = serde_json::to_string(victim.to_str().unwrap()).unwrap();
+    // Nix may place node outside the default executable search path. Resolve
+    // the test executable in the harness without passing its PATH to the child.
+    let node = std::process::Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .expect("the IPC integration test requires Node.js");
+    assert!(node.status.success(), "could not resolve the Node.js executable");
+    let node_path = String::from_utf8(node.stdout).unwrap();
+    let node_path = serde_json::to_string(node_path.trim_end()).unwrap();
     let code = format!(
         r#"
-        globalThis.__NODE_TEST_EXEC_PATH__ = 'node';
+        globalThis.__NODE_TEST_EXEC_PATH__ = {node_path};
         const {{ fork }} = await import('node:child_process');
         const {{ once }} = await import('node:events');
         const child = fork({child_path});
