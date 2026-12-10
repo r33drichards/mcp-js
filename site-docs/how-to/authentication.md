@@ -99,15 +99,14 @@ docker compose -f docker-compose.secure-sessions.yml up --build -d
 JWKS_URL=http://keycloak:8080/realms/mcp/protocol/openid-connect/certs
 JWKS_ISSUER=http://localhost:8080/realms/mcp
 JWKS_AUDIENCE=mcp-client
-JWKS_SUBJECT=service-account-mcp-client
+JWKS_SUBJECT=b58a0271-1732-43b4-a640-1227a1b205a1
 JWKS_ALGORITHM=RS256
 ```
 
 Add these values to the mcp-v8 service environment. In Keycloak, add an
 `oidc-audience-mapper` for `mcp-client` so access tokens contain
 `aud: mcp-client`; tokens acquired through the host URL use the configured
-`localhost` issuer and the client-credentials service account has subject
-`service-account-mcp-client`.
+`localhost` issuer and the imported service account’s user ID is its signed `sub` claim.
 
 **Acquire a client-credentials token:**
 

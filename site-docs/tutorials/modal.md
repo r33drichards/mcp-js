@@ -312,16 +312,18 @@ serving the realm's JWKS at
 
 ## Require auth on the sandbox and connect Claude Code
 
-Point mcp-v8 at Keycloak's key set and token trust domain by adding four variables to the **mcp-js**
+Point mcp-v8 at Keycloak's key set and token trust domain by adding these variables to the **mcp-js**
 service (from the [Deploy it to Railway](#deploy-it-to-railway) step):
 
 ```env
 JWKS_URL=https://<keycloak-domain>/realms/mcp/protocol/openid-connect/certs
 JWKS_ISSUER=https://<keycloak-domain>/realms/mcp
 JWKS_AUDIENCE=mcp-client
-JWKS_SUBJECT=service-account-mcp-client
+JWKS_SUBJECT=b58a0271-1732-43b4-a640-1227a1b205a1
 JWKS_ALGORITHM=RS256
 ```
+
+The subject above is the user ID in the bundled realm. For another realm, use the subject of its service account.
 
 > **Bring Keycloak up first.** mcp-v8 fetches the JWKS at startup and **exits if
 > the endpoint is unreachable**, so confirm Keycloak is serving before you set
