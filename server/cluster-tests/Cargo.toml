@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 [workspace]
 [dependencies]
+base64 = "0.22"
+ring = "0.17"
+sha2 = "0.10"
 subtle = "2.6"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }

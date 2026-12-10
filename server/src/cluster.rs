@@ -158,10 +158,18 @@ pub struct ReplicationProof {
 
 /// Process-local fixed-voter identity. The PKCS#8 private key is unique to
 /// this node; all nodes receive only the raw Ed25519 public keys of peers.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FixedPeerIdentity {
     pub signing_key_pkcs8: Vec<u8>,
     pub public_keys: HashMap<String, Vec<u8>>,
+}
+
+impl std::fmt::Debug for FixedPeerIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixedPeerIdentity")
+            .field("public_keys", &self.public_keys.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FixedPeerIdentity {

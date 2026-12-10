@@ -105,11 +105,10 @@ async fn main() -> Result<(), String> {
                 .map(|key| (node_id.clone(), key))
         })
         .collect::<Result<_, _>>()?;
-    let cluster_identity =
-        mcp_js_scheduler_runner::cluster::FixedPeerIdentity::from_base64(
-            &signing_key,
-            public_keys,
-        )?;
+    let cluster_identity = mcp_js_scheduler_runner::cluster::FixedPeerIdentity::from_base64(
+        &signing_key,
+        public_keys,
+    )?;
     let path = std::path::Path::new(&config.data_dir);
     let existing = path.exists()
         && std::fs::read_dir(path)

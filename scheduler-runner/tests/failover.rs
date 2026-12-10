@@ -297,8 +297,8 @@ fn authenticated_nodes(
     let material = configs
         .iter()
         .map(|config| {
-            let private_key = Ed25519KeyPair::generate_pkcs8(&random)
-                .map_err(|_| "generate test cluster key")?;
+            let private_key =
+                Ed25519KeyPair::generate_pkcs8(&random).map_err(|_| "generate test cluster key")?;
             let key_pair = Ed25519KeyPair::from_pkcs8(private_key.as_ref())
                 .map_err(|_| "parse test cluster key")?;
             Ok((

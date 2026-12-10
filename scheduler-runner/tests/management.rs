@@ -6,8 +6,7 @@ use tokio::process::{Child, Command};
 
 const OPERATOR: &str = "disposable-test-operator";
 const RECOVERY: &str = "disposable-test-recovery";
-const SIGNING_KEY: &str =
-    "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g";
+const SIGNING_KEY: &str = "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g";
 const PUBLIC_KEY: &str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 struct Runner {
     _dir: tempfile::TempDir,

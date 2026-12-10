@@ -151,7 +151,8 @@ async fn three_real_binaries_manage_dispatch_and_preserve_unknown_after_leader_d
         for (j, public_key) in TEST_PUBLIC_KEYS.iter().enumerate() {
             command.env(format!("TEST_CLUSTER_PUBLIC_{j}"), public_key);
         }
-        let mut child = command.arg(path)
+        let mut child = command
+            .arg(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
