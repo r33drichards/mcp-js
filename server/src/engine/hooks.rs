@@ -1135,7 +1135,7 @@ impl HookChain {
         !self.post.is_empty()
     }
 
-    pub(super) fn has_pre_authorizer(&self) -> bool {
+    pub(crate) fn has_pre_authorizer(&self) -> bool {
         fn authorizes(hook: &Hook) -> bool {
             match hook {
                 Hook::Policy(chain) => chain.has_evaluators(),

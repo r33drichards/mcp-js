@@ -892,11 +892,32 @@ fn is_oauth_unauthorized(error: &rmcp::service::ClientInitializeError) -> bool {
 /// Configuration stored in deno_core's OpState for the MCP ops.
 #[derive(Clone)]
 pub struct McpConfig {
-    pub provider: McpToolProvider,
-    /// Optional hook chain for `mcp.callTool()` calls: pre hooks may deny or
+    provider: McpToolProvider,
+    /// Required hook chain for `mcp.callTool()` calls: pre hooks may deny or
     /// mutate the call (server/tool/arguments), the policy gates the
     /// effective call, post hooks may deny or mutate the tool result.
-    pub hooks: Option<std::sync::Arc<super::hooks::HookChain>>,
+    hooks: std::sync::Arc<super::hooks::HookChain>,
+}
+
+impl McpConfig {
+    /// Build guest-visible MCP configuration. Upstream connectivity is not
+    /// authorization, so it requires an operator-supplied hook chain. Host
+    /// tools are already restricted to the request-scoped server/tool allowlist
+    /// supplied by the embedding host and retain that explicit opt-in behavior.
+    pub fn for_provider(
+        provider: McpToolProvider,
+        hooks: Option<std::sync::Arc<super::hooks::HookChain>>,
+    ) -> Option<Self> {
+        let hooks = match (&provider, hooks) {
+            (McpToolProvider::Upstream(_), Some(hooks)) if hooks.has_pre_authorizer() => hooks,
+            (McpToolProvider::Upstream(_), _) => return None,
+            (McpToolProvider::Host(_), Some(hooks)) => hooks,
+            (McpToolProvider::Host(_), None) => std::sync::Arc::new(
+                super::hooks::HookChain::permissive("request-scoped host tools"),
+            ),
+        };
+        Some(Self { provider, hooks })
+    }
 }
 
 #[derive(Clone)]
@@ -977,63 +998,11 @@ async fn op_mcp_call_tool(
         let mut server_name = server_name;
         let mut tool_name = tool_name;
         let mut arguments = arguments;
-        let mut eff_input: Option<serde_json::Value> = None;
 
         // Layered-stack mode: the tool call is the innermost layer; layers
         // may rewrite the call, short-circuit with a synthetic result,
         // retry, or transform the result.
-        if let Some(ref hooks) = hooks {
-            if hooks.has_stack() {
-                let policy_input = McpToolPolicyInput {
-                    operation: "mcp_call_tool",
-                    server: server_name.clone(),
-                    tool: tool_name.clone(),
-                    arguments: arguments
-                        .as_ref()
-                        .map(|a| serde_json::Value::Object(a.clone()))
-                        .unwrap_or(serde_json::Value::Null),
-                };
-                let input_value = serde_json::to_value(&policy_input).map_err(|e| {
-                    JsErrorBox::generic(format!(
-                        "mcp.callTool: failed to serialize input: {}",
-                        e
-                    ))
-                })?;
-                let provider = provider.clone();
-                let executor: super::hooks::StackExecutor =
-                    std::sync::Arc::new(move |effective: serde_json::Value| {
-                        let provider = provider.clone();
-                        Box::pin(async move {
-                            let eff: EffectiveMcpCall = serde_json::from_value(effective)
-                                .map_err(|e| {
-                                    format!("mcp.callTool: invalid effective input: {}", e)
-                                })?;
-                            let arguments = match eff.arguments {
-                                serde_json::Value::Object(map) => Some(map),
-                                serde_json::Value::Null => None,
-                                other => {
-                                    return Err(format!(
-                                        "mcp.callTool: layer produced non-object arguments: {}",
-                                        other
-                                    ));
-                                }
-                            };
-                            provider.call_tool(&eff.server, &eff.tool, arguments).await
-                        })
-                            as std::pin::Pin<
-                                Box<dyn std::future::Future<Output = _> + Send>,
-                            >
-                    });
-                let output = hooks
-                    .run_stack_full(input_value, |_| Ok(()), executor)
-                    .await
-                    .map_err(|e| JsErrorBox::generic(e))?;
-                return Ok(output.to_string());
-            }
-        }
-
-        // Run pre hooks + policy if configured; a hook may rewrite the call.
-        if let Some(ref hooks) = hooks {
+        if hooks.has_stack() {
             let policy_input = McpToolPolicyInput {
                 operation: "mcp_call_tool",
                 server: server_name.clone(),
@@ -1045,47 +1014,94 @@ async fn op_mcp_call_tool(
             };
             let input_value = serde_json::to_value(&policy_input).map_err(|e| {
                 JsErrorBox::generic(format!(
-                    "mcp.callTool: failed to serialize policy input: {}",
+                    "mcp.callTool: failed to serialize input: {}",
                     e
                 ))
             })?;
-            let effective = match hooks.run_pre(input_value).await.map_err(|e| {
-                JsErrorBox::generic(format!("mcp.callTool: hook chain error: {}", e))
-            })? {
-                super::hooks::PreOutcome::Allow(v) => {
-                    super::hooks::verify_operation(&v, "mcp_call_tool", "mcp.callTool")
-                        .map_err(JsErrorBox::generic)?;
-                    v
-                }
-                super::hooks::PreOutcome::Deny(deny) => {
-                    return Err(JsErrorBox::generic(format!(
-                        "mcp.callTool {}: {}.{} is not allowed",
-                        deny, server_name, tool_name
-                    )));
-                }
-            };
-
-            let eff: EffectiveMcpCall = serde_json::from_value(effective.clone())
-                .map_err(|e| {
-                    JsErrorBox::generic(format!(
-                        "mcp.callTool: invalid effective input after pre hooks: {}",
-                        e
-                    ))
-                })?;
-            server_name = eff.server;
-            tool_name = eff.tool;
-            arguments = match eff.arguments {
-                serde_json::Value::Object(map) => Some(map),
-                serde_json::Value::Null => None,
-                other => {
-                    return Err(JsErrorBox::generic(format!(
-                        "mcp.callTool: pre hook produced non-object arguments: {}",
-                        other
-                    )));
-                }
-            };
-            eff_input = Some(effective);
+            let provider = provider.clone();
+            let executor: super::hooks::StackExecutor =
+                std::sync::Arc::new(move |effective: serde_json::Value| {
+                    let provider = provider.clone();
+                    Box::pin(async move {
+                        let eff: EffectiveMcpCall = serde_json::from_value(effective)
+                            .map_err(|e| {
+                                format!("mcp.callTool: invalid effective input: {}", e)
+                            })?;
+                        let arguments = match eff.arguments {
+                            serde_json::Value::Object(map) => Some(map),
+                            serde_json::Value::Null => None,
+                            other => {
+                                return Err(format!(
+                                    "mcp.callTool: layer produced non-object arguments: {}",
+                                    other
+                                ));
+                            }
+                        };
+                        provider.call_tool(&eff.server, &eff.tool, arguments).await
+                    })
+                        as std::pin::Pin<
+                            Box<dyn std::future::Future<Output = _> + Send>,
+                        >
+                });
+            let output = hooks
+                .run_stack_full(input_value, |_| Ok(()), executor)
+                .await
+                .map_err(|e| JsErrorBox::generic(e))?;
+            return Ok(output.to_string());
         }
+
+        // Every injected MCP provider has a hook chain; run it before dispatch
+        // and let a hook rewrite the effective call when configured to do so.
+        let policy_input = McpToolPolicyInput {
+            operation: "mcp_call_tool",
+            server: server_name.clone(),
+            tool: tool_name.clone(),
+            arguments: arguments
+                .as_ref()
+                .map(|a| serde_json::Value::Object(a.clone()))
+                .unwrap_or(serde_json::Value::Null),
+        };
+        let input_value = serde_json::to_value(&policy_input).map_err(|e| {
+            JsErrorBox::generic(format!(
+                "mcp.callTool: failed to serialize policy input: {}",
+                e
+            ))
+        })?;
+        let effective = match hooks.run_pre(input_value).await.map_err(|e| {
+            JsErrorBox::generic(format!("mcp.callTool: hook chain error: {}", e))
+        })? {
+            super::hooks::PreOutcome::Allow(v) => {
+                super::hooks::verify_operation(&v, "mcp_call_tool", "mcp.callTool")
+                    .map_err(JsErrorBox::generic)?;
+                v
+            }
+            super::hooks::PreOutcome::Deny(deny) => {
+                return Err(JsErrorBox::generic(format!(
+                    "mcp.callTool {}: {}.{} is not allowed",
+                    deny, server_name, tool_name
+                )));
+            }
+        };
+
+        let eff: EffectiveMcpCall = serde_json::from_value(effective.clone())
+            .map_err(|e| {
+                JsErrorBox::generic(format!(
+                    "mcp.callTool: invalid effective input after pre hooks: {}",
+                    e
+                ))
+            })?;
+        server_name = eff.server;
+        tool_name = eff.tool;
+        arguments = match eff.arguments {
+            serde_json::Value::Object(map) => Some(map),
+            serde_json::Value::Null => None,
+            other => {
+                return Err(JsErrorBox::generic(format!(
+                    "mcp.callTool: pre hook produced non-object arguments: {}",
+                    other
+                )));
+            }
+        };
 
         let result = provider
             .call_tool(&server_name, &tool_name, arguments)
@@ -1094,18 +1110,16 @@ async fn op_mcp_call_tool(
 
         // Post hooks see {"input": <effective call>, "output": <tool result>}
         // and may mutate or deny the result.
-        if let (Some(hooks), Some(eff_input)) = (hooks.as_ref(), eff_input.as_ref()) {
-            if hooks.has_post() {
-                return match hooks.run_post(eff_input, result).await.map_err(|e| {
-                    JsErrorBox::generic(format!("mcp.callTool: post hook error: {}", e))
-                })? {
-                    super::hooks::PostOutcome::Allow(v) => Ok(v.to_string()),
-                    super::hooks::PostOutcome::Deny(deny) => Err(JsErrorBox::generic(format!(
-                        "mcp.callTool result {}: {}.{}",
-                        deny, server_name, tool_name
-                    ))),
-                };
-            }
+        if hooks.has_post() {
+            return match hooks.run_post(&effective, result).await.map_err(|e| {
+                JsErrorBox::generic(format!("mcp.callTool: post hook error: {}", e))
+            })? {
+                super::hooks::PostOutcome::Allow(v) => Ok(v.to_string()),
+                super::hooks::PostOutcome::Deny(deny) => Err(JsErrorBox::generic(format!(
+                    "mcp.callTool result {}: {}.{}",
+                    deny, server_name, tool_name
+                ))),
+            };
         }
 
         Ok(result.to_string())
@@ -1265,6 +1279,43 @@ mod tests {
 
     fn tool(name: &'static str, desc: &'static str) -> Tool {
         Tool::new(name, desc, schema(json!({"x": {"type": "number"}})))
+    }
+
+    #[test]
+    fn upstream_config_requires_hooks_and_host_tools_remain_explicitly_available() {
+        let upstream = McpToolProvider::Upstream(McpClientManager::from_tools_for_test(
+            HashMap::new(),
+        ));
+        let host = McpToolProvider::Host(
+            super::super::host_tools::HostToolRun::create(
+                "host".into(),
+                vec![super::super::ToolDefinition {
+                    name: "echo".into(),
+                    description: None,
+                    input_schema_json: r#"{"type":"object"}"#.into(),
+                }],
+            )
+            .unwrap(),
+        );
+        let hooks = StdArc::new(super::super::hooks::HookChain::permissive("mcp_tools"));
+
+        assert!(McpConfig::for_provider(upstream.clone(), None).is_none());
+        assert!(McpConfig::for_provider(upstream.clone(), Some(hooks.clone())).is_none());
+        let empty = super::super::hooks::HookChain::from_policy(
+            "mcp_tools",
+            StdArc::new(super::super::opa::PolicyChain::new(Vec::new(), Default::default())),
+        );
+        assert!(McpConfig::for_provider(upstream.clone(), Some(StdArc::new(empty))).is_none());
+        let config = serde_json::from_value(json!({
+            "policies": [{"url": "https://policy.example/mcp"}]
+        })).unwrap();
+        let authorized = super::super::hooks::build_hook_chain(
+            "mcp_tools", &config, "mcp/tools", "data.mcp.tools.allow",
+            super::super::hooks::HookCaps { input_mutation: true, post: true },
+        ).unwrap();
+        assert!(McpConfig::for_provider(upstream, Some(StdArc::new(authorized))).is_some());
+        assert!(McpConfig::for_provider(host.clone(), None).is_some());
+        assert!(McpConfig::for_provider(host, Some(hooks)).is_some());
     }
 
     #[test]
