@@ -31,7 +31,7 @@ struct GrpcServerState {
 }
 
 struct GrpcServer {
-    addr: String,
+    addr: std::net::SocketAddr,
     state: GrpcServerState,
 }
 
@@ -51,7 +51,7 @@ impl GrpcServer {
 async fn start_grpc_server() -> GrpcServer {
     let state = GrpcServerState::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
+    let addr = listener.local_addr().unwrap();
 
     let accept_state = state.clone();
     tokio::spawn(async move {

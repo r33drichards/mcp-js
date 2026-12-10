@@ -1382,6 +1382,10 @@ pub fn execute_stateless(
             validate_import_attributes_cb: Some(Box::new(validate_node_import_attributes)),
             ..Default::default()
         });
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(compression::DecompressionBudget::new(heap_memory_max_bytes));
 
         // Current-thread runtime that drives this isolate's async ops (see
         // `execute_module` / `isolate_runtime`).
@@ -1726,6 +1730,10 @@ pub fn execute_stateful(
             validate_import_attributes_cb: Some(Box::new(validate_node_import_attributes)),
             ..Default::default()
         });
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(compression::DecompressionBudget::new(heap_memory_max_bytes));
 
         // Current-thread runtime that drives this isolate's async ops (see
         // `execute_module` / `isolate_runtime`).
