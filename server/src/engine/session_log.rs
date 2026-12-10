@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use crate::cluster::ClusterNode;
-use mcp_metadata_store::{MetadataStore, SledStore, Write};
+use mcp_metadata_store::{MetadataStore, Row, SledStore, Write};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionLogEntry {
@@ -218,16 +218,39 @@ impl SessionLog {
         (u64::from_be_bytes(prefix) % slots as u64) as usize
     }
 
-    fn local_slot_key(slot: usize) -> [u8; 8] {
-        (slot as u64).to_be_bytes()
+    fn local_slot_key(slot: usize) -> [u8; 9] {
+        // Session entries, including historical ones, always have eight-byte keys.
+        let mut key = [0; 9];
+        key[0] = b'q';
+        key[1..].copy_from_slice(&(slot as u64).to_be_bytes());
+        key
     }
 
     fn cluster_slot_key(slot: usize) -> String {
         format!("{SL_RETENTION_PREFIX}{slot:04}")
     }
 
+    async fn local_session_rows(
+        &self,
+        session: &str,
+        reverse: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<Row>, String> {
+        if session != LOCAL_RETENTION_TREE {
+            return self.db.scan(session, b"", reverse, limit).await;
+        }
+        // This tree may also contain a real session with the same name.
+        // Apply the limit after removing the internal quota records.
+        let mut rows = self.db.scan(session, b"", reverse, None).await?;
+        rows.retain(|(key, _)| key.len() == 8);
+        if let Some(limit) = limit {
+            rows.truncate(limit);
+        }
+        Ok(rows)
+    }
+
     async fn existing_local_retention(&self, session: &str) -> Result<SessionRetention, String> {
-        let rows = self.db.scan(session, b"", false, None).await?;
+        let rows = self.local_session_rows(session, false, None).await?;
         let mut bytes = 0u64;
         let mut last_sequence = 0u64;
         for (key, value) in &rows {
@@ -447,13 +470,13 @@ impl SessionLog {
             return Ok(names);
         }
 
-        Ok(self
-            .db
-            .tree_names()
-            .await?
-            .into_iter()
-            .filter(|name| name != LOCAL_RETENTION_TREE)
-            .collect())
+        let mut names = self.db.tree_names().await?;
+        if names.iter().any(|name| name == LOCAL_RETENTION_TREE)
+            && self.local_session_rows(LOCAL_RETENTION_TREE, false, Some(1)).await?.is_empty()
+        {
+            names.retain(|name| name != LOCAL_RETENTION_TREE);
+        }
+        Ok(names)
     }
 
     /// List all entries for a session, oldest first.
@@ -473,7 +496,7 @@ impl SessionLog {
             return Ok(results);
         }
 
-        self.db.scan(session, b"", false, None).await?.into_iter().map(|(key, value)| {
+        self.local_session_rows(session, false, None).await?.into_iter().map(|(key, value)| {
             let index = u64::from_be_bytes(key.try_into().map_err(|_| "Invalid key length")?);
             let entry = serde_json::from_slice(&value).map_err(|e| e.to_string())?;
             Ok(SessionSnapshotView::new(index, entry))
@@ -495,7 +518,7 @@ impl SessionLog {
             };
         }
 
-        self.db.scan(session, b"", true, Some(1)).await?.first()
+        self.local_session_rows(session, true, Some(1)).await?.first()
             .map(|(_,v)| serde_json::from_slice(v).map_err(|e| e.to_string())).transpose()
     }
 
@@ -612,6 +635,27 @@ mod fork_tests {
         let outcome = log.fork("nope", "child").await.unwrap();
         assert_eq!(outcome, ForkOutcome::SourceEmpty);
         assert!(log.get_latest("child").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn session_reads_leave_missing_trees_absent() {
+        let (log, _d) = log();
+        assert!(log.get_latest("missing").await.unwrap().is_none());
+        assert!(log.list_entries("another").await.unwrap().is_empty());
+        assert!(log.list_sessions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn quota_records_coexist_with_a_session_named_after_the_table() {
+        let (log, _d) = log();
+        let name = LOCAL_RETENTION_TREE;
+        log.db.put(Write::new(name, 0_u64.to_be_bytes().to_vec(),
+            serde_json::to_vec(&entry("old", None)).unwrap())).await.unwrap();
+        log.append("other", entry("other", None)).await.unwrap();
+        assert_eq!(log.append(name, entry("new", None)).await.unwrap(), 1);
+        assert_eq!(log.list_entries(name).await.unwrap().len(), 2);
+        assert_eq!(log.get_latest(name).await.unwrap().unwrap().output_heap, "new");
+        assert!(log.list_sessions().await.unwrap().iter().any(|n| n == name));
     }
 
     #[tokio::test]

@@ -194,6 +194,7 @@ struct ArtifactLru {
     memory: Option<Arc<super::heap_storage::MemoryHeapStorage>>,
     events: VecDeque<ArtifactEviction>,
     dropped_events: u64,
+    gc_pending: bool,
 }
 
 impl ArtifactLru {
@@ -318,6 +319,7 @@ impl ArtifactStore {
             memory,
             events: VecDeque::new(),
             dropped_events: 0,
+            gc_pending: false,
         };
         let latest = items.last().and_then(|item| item.0).unwrap_or(0);
         for (_, _, key, size, object) in items {
@@ -326,20 +328,22 @@ impl ArtifactStore {
         }
         state.rank = state.rank.max(latest);
         let evicted = state.trim(&self.tree, ArtifactEviction::log)?;
-        if evicted > 0 {
-            self.collect_unreferenced_payloads();
+        if evicted > 0 && self.tree.has_objects() {
+            state.gc_pending = !self.collect_unreferenced_payloads();
         }
         self.lru = Some(Arc::new(Mutex::new(state)));
         Ok(self)
     }
 
-    fn collect_unreferenced_payloads(&self) {
+    fn collect_unreferenced_payloads(&self) -> bool {
         if let Err(error) = self
             .tree
             .collect_runtime_objects(std::time::Duration::ZERO)
         {
             tracing::warn!(%error, "artifact payload collection deferred");
+            return false;
         }
+        true
     }
 
     pub(crate) fn take_evictions(&self) -> Result<ArtifactEvictions, String> {
@@ -428,15 +432,21 @@ impl ArtifactStore {
             .insert_object_metadata(key.as_bytes(), value, payload)
             .map_err(|error| format!("artifact: failed to store '{key}': {error}"))?;
         drop(lease);
+        let mut collect = false;
         if let (Some(lru), Some(rank)) = (lru.as_mut(), access_rank) {
+            let replaced = lru.entries.get(key).is_some_and(|old| old.object != object);
             lru.record(key, size, rank, object);
+            // A partial trim can retire some metadata before a later removal fails.
+            let over_budget = lru.used > lru.limit || lru.entries.len() > lru.max_entries;
+            lru.gc_pending |= replaced || over_budget;
             lru.trim(&self.tree, on_eviction)?;
+            collect = std::mem::take(&mut lru.gc_pending);
         }
         drop(lru);
-        if self.lru.is_some() && self.tree.has_objects() {
-            // Overwriting one key can orphan a content-addressed object even
-            // when no capacity eviction was needed.
-            self.collect_unreferenced_payloads();
+        if collect && self.tree.has_objects() && !self.collect_unreferenced_payloads() {
+            if let Some(lru) = &self.lru {
+                lru.lock().map_err(|_| "artifact LRU lock poisoned")?.gc_pending = true;
+            }
         }
 
         Ok(ArtifactMeta {
