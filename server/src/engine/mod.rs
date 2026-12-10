@@ -2928,6 +2928,10 @@ impl Engine {
         mcp_headers: Option<serde_json::Value>,
         host_tools: Option<Arc<host_tools::HostToolRun>>,
     ) -> Result<ExecutionId, String> {
+        if let Some(key) = heap.as_deref().filter(|key| !key.is_empty()) {
+            // Validate caller input before resolving source files or touching storage.
+            parse_heap_snapshot_key(key)?;
+        }
         let registry = self
             .execution_registry
             .as_ref()
@@ -2948,13 +2952,6 @@ impl Engine {
 
         // Strip TypeScript types before V8 execution (no-op for plain JS)
         let code = strip_typescript_types(&code)?;
-
-        let id = uuid::Uuid::new_v4().to_string();
-        let console_tree = registry.register(&id)?;
-        let host_console_writer = self
-            .host_console_bridge
-            .as_ref()
-            .map(|bridge| bridge.for_execution(id.clone()));
 
         // Resolve which heap snapshot to restore. An explicit `heap` always
         // wins. Otherwise, when a `session` is given, fall back to that
@@ -3023,18 +3020,24 @@ impl Engine {
                     parse_heap_snapshot_key(h)?;
                     let max_bytes =
                         snapshot_read_limit(self.heap_memory_max_bytes, heap_memory_max_mb)?;
-                    match storage.get_bounded(h, max_bytes).await.ok() {
-                        Some(data) if !data.is_empty() => {
-                            Some(unwrap_snapshot_for_id(&data, h)?)
-                        }
-                        _ => None,
-                    }
+                    let data = storage
+                        .get_bounded(h, max_bytes)
+                        .await
+                        .map_err(|error| format!("Failed to restore heap snapshot: {error}"))?;
+                    Some(unwrap_snapshot_for_id(&data, h)?)
                 }
                 _ => None,
             }
         } else {
             None
         };
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let console_tree = registry.register(&id)?;
+        let host_console_writer = self
+            .host_console_bridge
+            .as_ref()
+            .map(|bridge| bridge.for_execution(id.clone()));
 
         let engine = self.clone();
         let id_bg = id.clone();
@@ -3746,6 +3749,31 @@ pub use ffi::*;
 #[cfg(test)]
 mod snapshot_content_id_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_missing_or_empty_snapshot_does_not_start_a_fresh_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let heap = heap_storage::FileHeapStorage::new(dir.path().join("heaps"));
+        let empty = "a".repeat(64);
+        heap.put(&empty, b"").await.unwrap();
+        let registry = Arc::new(
+            ExecutionRegistry::new(dir.path().join("registry").to_str().unwrap()).unwrap(),
+        );
+        let engine = Engine::new_stateful(
+            AnyHeapStorage::File(heap), None, None, 16 * 1024 * 1024, 10, 1,
+        )
+        .with_execution_registry(registry.clone());
+
+        for (key, expected) in [
+            (String::from("invalid"), "Invalid heap snapshot key"),
+            ("b".repeat(64), "Failed to restore heap snapshot"),
+            (empty, "Snapshot data too small"),
+        ] {
+            let error = engine.run_js("1").heap(key).execute().await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(registry.list().unwrap().is_empty());
+    }
 
     #[test]
     fn snapshot_payload_must_match_requested_content_id() {
