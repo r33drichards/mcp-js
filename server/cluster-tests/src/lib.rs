@@ -79,6 +79,9 @@ mod tests {
                 leader_commit: 1,
                 peer_addrs: None,
                 learner_addrs: None,
+                election_proof: vec![],
+                commit_proof: vec![],
+                signature: None,
             })
             .await;
         assert!(response.success);
@@ -113,6 +116,9 @@ mod tests {
                 leader_commit: 1,
                 peer_addrs: None,
                 learner_addrs: None,
+                election_proof: vec![],
+                commit_proof: vec![],
+                signature: None,
             })
             .await;
         assert!(response.success);
@@ -126,6 +132,9 @@ mod tests {
                 leader_commit: 1,
                 peer_addrs: None,
                 learner_addrs: None,
+                election_proof: vec![],
+                commit_proof: vec![],
+                signature: None,
             })
             .await;
         assert!(!response.success);

@@ -3,9 +3,14 @@ version: "3.8"
 # 3-node MCP-JS cluster with nginx load balancer.
 #
 # Usage:
+#   export MCP_V8_CLUSTER_TOKEN="$(openssl rand -hex 32)"
 #   docker compose -f docker-compose.cluster.yml up --build
 #
 # The load balancer is accessible at http://localhost:8080/mcp
+
+x-raft-environment: &raft-environment
+  MCP_V8_CLUSTER_TOKEN: ${MCP_V8_CLUSTER_TOKEN:?Set one shared cluster token}
+  MCP_V8_CLUSTER_BIND_HOST: 0.0.0.0
 
 services:
   # ── Nginx load balancer ──────────────────────────────────────────────
@@ -25,6 +30,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.source
+    environment: *raft-environment
     command:
       - --http-port=3000
       - --heap-store=dir
@@ -46,6 +52,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.source
+    environment: *raft-environment
     command:
       - --http-port=3000
       - --heap-store=dir
@@ -67,6 +74,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.source
+    environment: *raft-environment
     command:
       - --http-port=3000
       - --heap-store=dir

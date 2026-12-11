@@ -123,6 +123,24 @@ async fn console_reads_cap_caller_selected_byte_and_line_limits() {
 }
 
 #[test]
+fn pagination_over_legacy_pages_preserves_totals_and_offsets() {
+    let db = sled::Config::new().temporary(true).open().unwrap();
+    let raw = db.open_tree("ex:legacy-pages").unwrap();
+    for index in 0..350u64 {
+        raw.insert(index.to_be_bytes(), format!("row {index:03}\n").as_bytes()).unwrap();
+    }
+    let registry = ExecutionRegistry::from_db(db).unwrap();
+    let page = registry.get_console_output("legacy-pages", Some(256), Some(3), None, None).unwrap();
+    assert_eq!(page.data, "row 255\nrow 256\nrow 257");
+    assert_eq!((page.total_lines, page.total_bytes), (350, 2800));
+    assert_eq!((page.start_byte, page.next_byte_offset), (2040, 2064));
+    assert!(page.has_more);
+    let tail = registry.get_console_output("legacy-pages", None, None, Some(2792), Some(8)).unwrap();
+    assert_eq!(tail.data, "row 349\n");
+    assert!(!tail.has_more);
+}
+
+#[test]
 fn host_owned_quota_keeps_existing_raw_console_pages_readable() {
     let db = sled::Config::new().temporary(true).open().unwrap();
     db.open_tree("ex:legacy")
@@ -130,12 +148,76 @@ fn host_owned_quota_keeps_existing_raw_console_pages_readable() {
         .insert(0u64.to_be_bytes(), b"legacy raw page\n")
         .unwrap();
 
-    let registry = ExecutionRegistry::from_db(db).unwrap();
+    db.open_tree("ex:control")
+        .unwrap()
+        .insert(0u64.to_be_bytes(), &[2, 1, 0])
+        .unwrap();
+    let registry = ExecutionRegistry::from_db(db.clone()).unwrap();
+    let tree = registry.register("new").unwrap();
+    tree.insert(0u64.to_be_bytes(), b"new").unwrap();
+    registry.write_console_page("new", 0, b"new").unwrap();
+    let total = db
+        .open_tree("__runtime_console_quota:v1")
+        .unwrap()
+        .get(b"retained_bytes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        u64::from_be_bytes(total.as_ref().try_into().unwrap()),
+        b"legacy raw page\n".len() as u64 + 3 + 3
+    );
     let page = registry
         .get_console_output("legacy", Some(1), Some(1), None, None)
         .unwrap();
     assert_eq!(page.data, "legacy raw page");
 }
+
+#[tokio::test]
+async fn full_console_quota_preserves_worker_results() {
+    use mcp_metadata_store::runtime_tree::MAX_RETAINED_CONSOLE_BYTES;
+    use server::engine::{Engine, execution_worker::ExecutionWorkerConfig};
+
+    let data = tempfile::tempdir().unwrap();
+    let db = sled::Config::new().temporary(true).open().unwrap();
+    db.open_tree("__runtime_console_quota:v1")
+        .unwrap()
+        .insert(b"retained_bytes", &MAX_RETAINED_CONSOLE_BYTES.to_be_bytes())
+        .unwrap();
+    let registry = Arc::new(ExecutionRegistry::from_db(db).unwrap());
+    let engine = Engine::new_stateless(16 * 1024 * 1024, 30, 1)
+        .with_execution_registry(registry.clone())
+        .with_execution_worker(ExecutionWorkerConfig::new(
+            env!("CARGO_BIN_EXE_server"),
+            Vec::new(),
+            data.path().join("workers"),
+        ));
+    let id = engine
+        .run_js("console.log('ordinary log'); artifact('answer', 'text/plain', String(6 * 7));")
+        .execute()
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let result = engine.get_execution(id.clone()).unwrap();
+            if !matches!(result.status.as_str(), "pending" | "running") {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.status, "completed", "{result:?}");
+    assert_eq!(engine.get_artifact("answer").unwrap().bytes, b"42");
+    assert_eq!(
+        registry
+            .get_console_output(&id, None, None, Some(0), Some(16))
+            .unwrap()
+            .total_bytes,
+        0
+    );
+}
+
 #[tokio::test]
 async fn early_console_windows_do_not_fetch_missing_later_objects() {
     let blobs = Arc::new(Counting::default());
@@ -332,6 +414,12 @@ fn local_collection_reclaims_overwrites_but_respects_readers_and_age() {
     );
     assert_eq!(tree.get_object(old.clone()).unwrap(), b"old");
     drop(lease);
+    let old_file = std::fs::File::open(root.path().join(old.key())).unwrap();
+    let now = std::time::SystemTime::now();
+    old_file.set_modified(now + Duration::from_secs(3600)).unwrap();
+    assert!(RuntimeStore::collect_runtime_objects(&[store.clone()], Duration::ZERO)
+        .unwrap_err().contains("dated in the future"));
+    old_file.set_modified(now).unwrap();
     assert_eq!(
         RuntimeStore::collect_runtime_objects(&[store.clone()], Duration::from_secs(3600)).unwrap(),
         0
@@ -441,11 +529,10 @@ impl BlobStorage for FailingBlob {
 }
 #[test]
 fn console_flush_surfaces_blob_failures_without_publishing_pages() {
-    let store = RuntimeStore::new(Arc::new(SledStore(
-        sled::Config::new().temporary(true).open().unwrap(),
-    )))
-    .unwrap()
-    .with_blobs(Arc::new(FailingBlob));
+    let db = sled::Config::new().temporary(true).open().unwrap();
+    let store = RuntimeStore::new(Arc::new(SledStore(db.clone())))
+        .unwrap()
+        .with_blobs(Arc::new(FailingBlob));
     let tree = store.tree("ex:failed");
     let state = ConsoleLogState::new(tree.clone());
     state.write(b"tail buffered until execution ends");
@@ -464,6 +551,23 @@ fn console_flush_surfaces_blob_failures_without_publishing_pages() {
             .contains("injected publication failure")
     );
     assert!(tree.pages().unwrap().is_empty());
+    // A retry of an ambiguously failed external blob write reuses its reservation.
+    let tail = b"tail buffered until execution ends";
+    assert!(
+        tree.insert(0u64.to_be_bytes(), tail)
+            .unwrap_err()
+            .contains("injected publication failure")
+    );
+    let total = db
+        .open_tree("__runtime_console_quota:v1")
+        .unwrap()
+        .get(b"retained_bytes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        u64::from_be_bytes(total.as_ref().try_into().unwrap()),
+        tail.len() as u64
+    );
 }
 
 #[cfg(unix)]

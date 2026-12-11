@@ -4,9 +4,14 @@ version: "3.8"
 # Used for load testing — no heap persistence overhead.
 #
 # Usage:
+#   export MCP_V8_CLUSTER_TOKEN="$(openssl rand -hex 32)"
 #   docker compose -f docker-compose.cluster-stateless.yml up --build
 #
 # The load balancer is accessible at http://localhost:8080/mcp
+
+x-raft-environment: &raft-environment
+  MCP_V8_CLUSTER_TOKEN: ${MCP_V8_CLUSTER_TOKEN:?Set one shared cluster token}
+  MCP_V8_CLUSTER_BIND_HOST: 0.0.0.0
 
 services:
   # ── Nginx load balancer ──────────────────────────────────────────────
@@ -26,6 +31,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.source
+    environment: *raft-environment
     command:
       - --http-port=3000
       - --cluster-port=4000
@@ -42,6 +48,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.source
+    environment: *raft-environment
     command:
       - --http-port=3000
       - --cluster-port=4000
@@ -58,6 +65,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.source
+    environment: *raft-environment
     command:
       - --http-port=3000
       - --cluster-port=4000

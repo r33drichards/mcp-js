@@ -1,5 +1,6 @@
 //! Runtime storage bootstrap shared by the CLI and embedded library hosts.
 
+use crate::owner_storage::{ClusterStorage, OwnerStorage};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
@@ -96,6 +97,11 @@ pub struct RuntimeBootstrap {
 }
 
 impl RuntimeBootstrap {
+    pub fn with_worker_stdio(mut self) -> Self {
+        self.engine = self.engine.with_worker_stdio();
+        self
+    }
+
     pub fn with_execution_worker(
         mut self,
         worker: crate::engine::execution_worker::ExecutionWorkerConfig,
@@ -249,13 +255,7 @@ impl RuntimeBootstrap {
             "data.mcp.fs_snapshot.allow",
             CAPS_GATE_ONLY,
         )?;
-        let mcp_tools_hooks = build_op_hooks(
-            policies.mcp_tools,
-            "mcp_tools",
-            "mcp/tools",
-            "data.mcp.tools.allow",
-            CAPS_FULL,
-        )?;
+        let mcp_tools_hooks = build_mcp_tools_hooks(policies.mcp_tools)?;
         let subprocess_hooks = build_op_hooks(
             policies.subprocess,
             "subprocess",
@@ -412,6 +412,25 @@ impl RuntimeBootstrap {
     }
 }
 
+/// Guest upstream tools must have a gate that can authorize the call before dispatch.
+fn build_mcp_tools_hooks(
+    config: Option<OperationPolicies>,
+) -> Result<Option<Arc<crate::engine::hooks::HookChain>>, RuntimeError> {
+    let hooks = build_op_hooks(
+        config,
+        "mcp_tools",
+        "mcp/tools",
+        "data.mcp.tools.allow",
+        crate::engine::hooks::HookCaps { input_mutation: true, post: true },
+    )?;
+    if hooks.as_ref().is_some_and(|chain| !chain.has_pre_authorizer()) {
+        return Err(RuntimeError::InvalidConfig {
+            message: "mcp_tools configuration must declare policies, pre hooks, or an authorizing stack layer".to_owned(),
+        });
+    }
+    Ok(hooks)
+}
+
 /// Build a hook chain (pre hooks → policies-as-final-pre-hook → post hooks,
 /// or a layered stack) for one operation from its parsed config.
 fn build_op_hooks(
@@ -454,6 +473,19 @@ pub fn fetch_header_rule(
     static_headers: Option<HashMap<String, String>>,
     oauth: Option<OAuthClientCredentialsConfig>,
 ) -> Result<HeaderRule, RuntimeError> {
+    fetch_header_rule_for_origin(host, None, None, methods, static_headers, oauth)
+}
+
+/// Build a validated fetch header rule bound to an explicit origin. Missing
+/// origin fields use the secure HTTPS default.
+pub fn fetch_header_rule_for_origin(
+    host: String,
+    scheme: Option<String>,
+    port: Option<u16>,
+    methods: Vec<String>,
+    static_headers: Option<HashMap<String, String>>,
+    oauth: Option<OAuthClientCredentialsConfig>,
+) -> Result<HeaderRule, RuntimeError> {
     let result = match (static_headers, oauth) {
         (Some(_), Some(_)) => {
             return Err(RuntimeError::InvalidConfig {
@@ -474,9 +506,11 @@ pub fn fetch_header_rule(
         }
         (None, Some(oauth)) => HeaderRule::oauth_client_credentials(host, methods, oauth),
     };
-    result.map_err(|error| RuntimeError::InvalidConfig {
-        message: format!("invalid fetch header rule: {error}"),
-    })
+    result
+        .and_then(|rule| rule.with_origin(scheme.unwrap_or_else(|| "https".to_string()), port))
+        .map_err(|error| RuntimeError::InvalidConfig {
+            message: format!("invalid fetch header rule: {error}"),
+        })
 }
 
 fn validate_wasm_module_name(name: &str) -> Result<(), RuntimeError> {
@@ -551,6 +585,29 @@ pub(crate) async fn build_storage_engine_with_artifact_blobs(
     cluster_node: Option<Arc<ClusterNode>>,
     artifact_blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
 ) -> Result<RuntimeBootstrap> {
+    build_storage(config, cluster_node, OwnerStorage::default(), artifact_blobs).await
+}
+
+pub async fn build_storage_engine_for_owner(
+    config: StorageBootstrapConfig,
+    cluster_node: Option<Arc<ClusterNode>>,
+    owner: OwnerStorage,
+) -> Result<RuntimeBootstrap> {
+    build_storage(config, cluster_node, owner, None).await
+}
+
+async fn build_storage(
+    mut config: StorageBootstrapConfig,
+    cluster_node: Option<Arc<ClusterNode>>,
+    owner: OwnerStorage,
+    artifact_blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
+) -> Result<RuntimeBootstrap> {
+    config.fs_dir = owner.fs_dir(config.fs_store, config.fs_dir.as_deref(), &config.session_db_path);
+    config.heap_dir = owner.heap_dir(config.heap_store, config.heap_dir.as_deref());
+    config.fs_labels_db = config.fs_labels_db.as_deref().map(|path| owner.local(path));
+    config.cache_dir = config.cache_dir.as_deref().map(|path| owner.local(path));
+    config.execution_db_path = config.execution_db_path.as_deref().map(|path| owner.local(path));
+    config.session_db_path = owner.local(&config.session_db_path);
     if config.sqlite_path.is_some() && (config.dynamodb_table.is_some() || cluster_node.is_some()) {
         bail!("SQLite metadata cannot be combined with DynamoDB metadata or Raft cluster mode");
     }
@@ -560,8 +617,8 @@ pub(crate) async fn build_storage_engine_with_artifact_blobs(
     initialize_v8();
     let heap_enabled = config.heap_enabled();
 
-    let engine = if heap_enabled {
-        let heap_storage = build_heap_storage(&config).await?;
+    let mut engine = if heap_enabled {
+        let heap_storage = build_heap_storage(&config, &owner).await?;
         tracing::info!("Heap persistence: ENABLED");
         Engine::new_stateful(
             heap_storage,
@@ -580,16 +637,18 @@ pub(crate) async fn build_storage_engine_with_artifact_blobs(
         )
     };
 
-    let engine = attach_session_log(engine, &config, cluster_node.as_ref()).await?;
-    let engine = attach_heap_tags(engine, &config, cluster_node.as_ref()).await?;
-    let engine = attach_filesystem(engine, &config, cluster_node.as_ref()).await?;
+    engine.storage_owner = owner.clone();
+    let cluster_storage = cluster_node.as_ref().map(|node| ClusterStorage::new(node.clone(), owner));
+    let engine = attach_session_log(engine, &config, cluster_storage.as_ref()).await?;
+    let engine = attach_heap_tags(engine, &config, cluster_storage.as_ref()).await?;
+    let engine = attach_filesystem(engine, &config, cluster_storage.as_ref()).await?;
     Ok(RuntimeBootstrap {
         engine: attach_execution_registry(engine, &config, artifact_blobs).await?,
         cluster_node,
     })
 }
 
-async fn build_heap_storage(config: &StorageBootstrapConfig) -> Result<AnyHeapStorage> {
+async fn build_heap_storage(config: &StorageBootstrapConfig, owner: &OwnerStorage) -> Result<AnyHeapStorage> {
     use crate::engine::heap_storage::BlobBackendConfig;
     let backend = match config.heap_store {
         StoreKind::S3 => BlobBackendConfig::S3 {
@@ -601,13 +660,13 @@ async fn build_heap_storage(config: &StorageBootstrapConfig) -> Result<AnyHeapSt
         },
         StoreKind::None => bail!("heap storage requested while heap persistence is disabled"),
     };
-    Ok(backend.build().await)
+    Ok(backend.build_for_owner(owner).await)
 }
 
-async fn configured_metadata(config: &StorageBootstrapConfig, domain: &str) -> Result<Option<Arc<dyn mcp_metadata_store::MetadataStore>>> {
+async fn configured_metadata(config: &StorageBootstrapConfig, domain: &str, owner: &OwnerStorage) -> Result<Option<Arc<dyn mcp_metadata_store::MetadataStore>>> {
     if let Some(path) = &config.sqlite_path {
         let path = path.clone();
-        let namespace = domain.to_owned();
+        let namespace = owner.metadata(domain);
         let store = tokio::task::spawn_blocking(move ||
             mcp_metadata_store::SqliteStore::open(path, &namespace)
         ).await?.map_err(|e| anyhow!(e))?;
@@ -615,7 +674,7 @@ async fn configured_metadata(config: &StorageBootstrapConfig, domain: &str) -> R
     }
     let Some(table) = &config.dynamodb_table else { return Ok(None); };
     let sdk = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-    let namespace = format!("{}/{domain}", config.dynamodb_namespace);
+    let namespace = owner.metadata(&format!("{}/{domain}", config.dynamodb_namespace));
     let store = mcp_metadata_store::DynamoDbStore::new(aws_sdk_dynamodb::Client::new(&sdk), table, &namespace)
         .map_err(|e| anyhow!(e))?;
     // Probe permissions/table existence now, so an explicit backend fails
@@ -627,12 +686,12 @@ async fn configured_metadata(config: &StorageBootstrapConfig, domain: &str) -> R
 async fn attach_session_log(
     engine: Engine,
     config: &StorageBootstrapConfig,
-    cluster_node: Option<&Arc<ClusterNode>>,
+    cluster_node: Option<&ClusterStorage>,
 ) -> Result<Engine> {
     if !config.heap_enabled() && !config.fs_enabled() {
         return Ok(engine);
     }
-    let log = match if let Some(store) = configured_metadata(config, "sessions").await? {
+    let log = match if let Some(store) = configured_metadata(config, "sessions", &engine.storage_owner).await? {
         Ok(SessionLog::from_store(store))
     } else { SessionLog::new(&config.session_db_path) } {
         Ok(log) => log,
@@ -648,7 +707,7 @@ async fn attach_session_log(
     tracing::info!("Session log backend: {}", config.sqlite_path.as_deref().or(config.dynamodb_table.as_deref()).unwrap_or(&config.session_db_path));
     let log = if let Some(cluster_node) = cluster_node {
         tracing::info!("Session log will use Raft cluster for replication");
-        log.with_cluster(cluster_node.clone())
+        log.with_cluster_storage(cluster_node.clone())
     } else {
         log
     };
@@ -661,19 +720,19 @@ async fn attach_session_log(
 async fn attach_heap_tags(
     engine: Engine,
     config: &StorageBootstrapConfig,
-    cluster_node: Option<&Arc<ClusterNode>>,
+    cluster_node: Option<&ClusterStorage>,
 ) -> Result<Engine> {
     if !config.heap_enabled() {
         return Ok(engine);
     }
     let path = format!("{}/heap-tags", config.session_db_path);
-    match if let Some(store) = configured_metadata(config, "tags").await? {
+    match if let Some(store) = configured_metadata(config, "tags", &engine.storage_owner).await? {
         Ok(HeapTagStore::from_store(store))
     } else { HeapTagStore::new(&path) } {
         Ok(store) => {
             tracing::info!("Heap tag backend: {}", config.sqlite_path.as_deref().or(config.dynamodb_table.as_deref()).unwrap_or(&path));
             let store = if let Some(cluster_node) = cluster_node {
-                store.with_cluster(cluster_node.clone())
+                store.with_cluster_storage(cluster_node.clone())
             } else {
                 store
             };
@@ -693,7 +752,7 @@ async fn attach_heap_tags(
 async fn attach_filesystem(
     engine: Engine,
     config: &StorageBootstrapConfig,
-    cluster_node: Option<&Arc<ClusterNode>>,
+    cluster_node: Option<&ClusterStorage>,
 ) -> Result<Engine> {
     if !config.fs_enabled() {
         return Ok(engine);
@@ -713,9 +772,9 @@ async fn attach_filesystem(
             cache_dir: config.cache_dir.as_ref().map(Into::into),
         }
     } else { BlobBackendConfig::Directory { path: store_dir.clone().into() } };
-    let backend: Arc<dyn HeapStorage> = Arc::new(backend.build().await);
+    let backend: Arc<dyn HeapStorage> = Arc::new(backend.build_for_owner(&engine.storage_owner).await);
     let store = Arc::new(FsStore::new(backend));
-    match if let Some(store) = configured_metadata(config, "labels").await? {
+    match if let Some(store) = configured_metadata(config, "labels", &engine.storage_owner).await? {
         Ok(LabelStore::from_store(store))
     } else { LabelStore::new(&labels_db) } {
         Ok(labels) => {
@@ -726,7 +785,7 @@ async fn attach_filesystem(
             );
             let labels = if let Some(cluster_node) = cluster_node {
                 tracing::info!("FS label writes will route through the Raft cluster leader");
-                labels.with_cluster(cluster_node.clone())
+                labels.with_cluster_storage(cluster_node.clone())
             } else {
                 labels
             };
@@ -744,14 +803,14 @@ async fn attach_filesystem(
 }
 
 async fn runtime_blobs(
-    bucket: Option<String>, directory: std::path::PathBuf, cache_dir: Option<String>,
+    bucket: Option<String>, directory: std::path::PathBuf, cache_dir: Option<String>, owner: &OwnerStorage,
 ) -> Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs> {
     use crate::engine::heap_storage::BlobBackendConfig;
     let config = match bucket {
         Some(bucket) => BlobBackendConfig::S3 { bucket, cache_dir: cache_dir.map(Into::into) },
         None => BlobBackendConfig::Directory { path: directory },
     };
-    Arc::new(config.build().await)
+    Arc::new(config.build_for_owner(owner).await)
 }
 
 async fn attach_execution_registry(
@@ -759,26 +818,27 @@ async fn attach_execution_registry(
     config: &StorageBootstrapConfig,
     artifact_blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
 ) -> Result<Engine> {
+    let owner = engine.storage_owner.clone();
     let payload_directory = std::path::Path::new(&config.session_db_path).join("runtime-blobs");
     let cache_dir = config.cache_dir.clone();
     if config.sqlite_path.is_some() {
-        let store = configured_metadata(config, "runtime")
+        let store = configured_metadata(config, "runtime", &engine.storage_owner)
             .await?
             .ok_or_else(|| anyhow!("SQLite runtime metadata backend is unavailable"))?;
         let bucket = config.s3_bucket.clone();
         let remote = mcp_metadata_store::RuntimeStore::from_factory(async move {
-            Ok((store, Some(runtime_blobs(bucket, payload_directory, cache_dir).await)))
+            Ok((store, Some(runtime_blobs(bucket, payload_directory, cache_dir, &owner).await)))
         }).map_err(|error|anyhow!(error))?;
         return Ok(engine.with_execution_registry(Arc::new(ExecutionRegistry::from_runtime(remote))));
     }
     if let Some(table) = config.dynamodb_table.clone() {
-        let namespace = format!("{}/runtime", config.dynamodb_namespace);
+        let namespace = owner.metadata(&format!("{}/runtime", config.dynamodb_namespace));
         let bucket = config.s3_bucket.clone();
         let remote = mcp_metadata_store::RuntimeStore::from_factory(async move {
             let sdk = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
             let store: Arc<dyn mcp_metadata_store::MetadataStore> = Arc::new(mcp_metadata_store::DynamoDbStore::new(aws_sdk_dynamodb::Client::new(&sdk), table, &namespace)?);
             store.get("__probe", b"ready").await?;
-            let blobs = Some(runtime_blobs(bucket, payload_directory, cache_dir).await);
+            let blobs = Some(runtime_blobs(bucket, payload_directory, cache_dir, &owner).await);
             Ok((store, blobs))
         }).map_err(|e|anyhow!(e))?;
         return Ok(engine.with_execution_registry(Arc::new(ExecutionRegistry::from_runtime(remote))));
@@ -792,7 +852,7 @@ async fn attach_execution_registry(
         });
     let bucket = config.s3_bucket.clone();
     match ExecutionRegistry::new(&path).and_then(|registry| registry.with_local_blob_factory(async move {
-        Ok(Some(runtime_blobs(bucket, payload_directory, cache_dir).await))
+        Ok(Some(runtime_blobs(bucket, payload_directory, cache_dir, &owner).await))
     })) {
         Ok(registry) => {
             let registry = registry.with_local_artifact_blobs(artifact_blobs).map_err(|e| anyhow!(e))?;
@@ -1057,5 +1117,35 @@ mod tests {
         let mut fs = config(data_dir.path());
         fs.fs_store = StoreKind::S3;
         assert!(build_storage_engine(fs, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_requires_pre_dispatch_authority() {
+        assert!(build_mcp_tools_hooks(None).unwrap().is_none());
+        for config in [
+            r#"{}"#,
+            r#"{"post":[{"url":"https://policy.example/mcp/post"}]}"#,
+            r#"{"stack":["@execute"]}"#,
+        ] {
+            let config = serde_json::from_str(config).unwrap();
+            assert!(build_mcp_tools_hooks(Some(config)).is_err());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let executor = dir.path().join("executor.js");
+        std::fs::write(&executor, "function handle(input) { return {}; }").unwrap();
+        let virtual_only = serde_json::from_value(serde_json::json!({
+            "stack": [{"execute": {"url": format!("file://{}", executor.display())}}]
+        })).unwrap();
+        assert!(build_mcp_tools_hooks(Some(virtual_only)).is_err());
+
+        for config in [
+            r#"{"pre":[{"url":"https://policy.example/mcp/pre"}]}"#,
+            r#"{"policies":[{"url":"https://policy.example/mcp"}]}"#,
+            r#"{"stack":[{"url":"https://policy.example/mcp/layer"},"@execute"]}"#,
+        ] {
+            let config = serde_json::from_str(config).unwrap();
+            assert!(build_mcp_tools_hooks(Some(config)).unwrap().is_some());
+        }
     }
 }

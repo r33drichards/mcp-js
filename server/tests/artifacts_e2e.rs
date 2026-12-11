@@ -342,6 +342,7 @@ async fn test_artifact_on_fresh_and_restored_heap_snapshot() {
 struct HttpServer {
     child: Option<tokio::process::Child>,
     base_url: String,
+    _data_dir: tempfile::TempDir,
 }
 
 impl HttpServer {
@@ -349,8 +350,11 @@ impl HttpServer {
         let port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
+        let data_dir = tempfile::tempdir()?;
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
-            .args(&["--http-port", &port.to_string()])
+            .args(["--http-port", &port.to_string(), "--session-db-path"])
+            .arg(data_dir.path())
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -370,6 +374,7 @@ impl HttpServer {
                 return Ok(HttpServer {
                     child: Some(child),
                     base_url,
+                    _data_dir: data_dir,
                 });
             }
             sleep(Duration::from_millis(100)).await;

@@ -596,6 +596,9 @@ async fn execute_subprocess_effective(
     let mut cmd = tokio::process::Command::new(&eff.command);
     cmd.args(&eff.args);
     cmd.kill_on_drop(true);
+    // `eff.env` is the complete child environment. Do not inherit ambient
+    // server variables that the policy could not inspect.
+    cmd.env_clear();
     if let Some(ref cwd) = eff.cwd {
         cmd.current_dir(cwd);
     }

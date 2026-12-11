@@ -61,7 +61,7 @@ When the isolate approaches the configured limit, a `near_heap_limit_callback` f
 
 > Out of memory: V8 heap limit exceeded. Try increasing heap_memory_max_mb.
 
-The cap is configured by `--heap-memory-max` (in MB; server default 8 MB) and can be overridden per call with `heap_memory_max_mb`. Both the server flag and the per-call override are clamped to a minimum of 8 MB (`MIN_HEAP_MEMORY_MB`).
+Set the deployment ceiling with `--heap-memory-max` in MiB. V8 requires at least 16 MiB, so the default flag value of 8 gives an effective ceiling of 16 MiB. A caller can use `heap_memory_max_mb` to request less memory. The server clamps the request between 16 MiB and the effective deployment ceiling before reading a snapshot or starting V8.
 
 ## Timeout enforcement
 
@@ -71,7 +71,7 @@ Execution runs on a Tokio blocking thread (`spawn_blocking`) to avoid blocking t
 2. The blocking task is joined to allow the isolate to unwind cleanly.
 3. The execution record is marked `timed_out`.
 
-The server default is 30 seconds (`DEFAULT_EXECUTION_TIMEOUT_SECS`). The per-call override `execution_timeout_secs` accepts values in the range 1–300 s.
+The server default is 30 seconds. Both `--execution-timeout` and the per-call `execution_timeout_secs` accept 1–300 seconds. A call uses the smaller of its request and the configured ceiling.
 
 ## Stateful vs. stateless execution paths
 

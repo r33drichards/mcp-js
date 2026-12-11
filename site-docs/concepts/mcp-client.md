@@ -64,7 +64,7 @@ Stubs can be disabled entirely with `--mcp-stubs false`. The prefix can be chang
 
 ## Connecting multiple servers
 
-mcp-v8 connects to all configured upstream servers at startup and keeps those connections alive. Each server has a unique logical name (a duplicate name causes a startup error). All tools from all servers are accessible in the JavaScript global `mcp` object simultaneously:
+mcp-v8 connects to all configured upstream servers at startup and keeps those connections alive. Each server has a unique logical name (a duplicate name causes a startup error). Once an `mcp_tools` authorization chain is configured, its allowed tools are accessible through the JavaScript global `mcp` object:
 
 ```js
 mcp.servers           // ["github", "jira", "db"]
@@ -91,7 +91,11 @@ A single `run_js` call from the agent orchestrates two upstream MCP servers, wit
 
 ## Policy and security
 
-Each `mcp.callTool` invocation is checked against the `mcp_tools` OPA policy chain (if configured) before reaching the upstream server. The policy input is:
+Connected upstream servers are not guest authority by themselves. The JavaScript
+`mcp` global is injected only when an `mcp_tools` policy, pre hook, or stack is
+configured; empty, post-only, and executor-only configurations are rejected. Each
+`mcp.callTool` invocation is then checked by that chain before reaching the
+upstream server. The policy input is:
 
 ```json
 {

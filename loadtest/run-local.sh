@@ -68,6 +68,7 @@ if [ "$TOPOLOGY" = "single" ]; then
 
   TARGET_URLS="http://127.0.0.1:3001"
 else
+  export MCP_V8_CLUSTER_TOKEN="${MCP_V8_CLUSTER_TOKEN:-$(openssl rand -hex 32)}"
   for i in 1 2 3; do
     HTTP_PORT=$((3000 + i))
     CLUSTER_PORT=$((4000 + i))
@@ -128,7 +129,7 @@ done
 if [ "$TOPOLOGY" = "cluster" ]; then
   echo "Waiting for Raft leader election..."
   for i in $(seq 1 30); do
-    ROLE=$(curl -sf --max-time 5 http://127.0.0.1:4001/raft/status 2>/dev/null \
+    ROLE=$(curl -sf --max-time 5 -H "Authorization: Bearer ${MCP_V8_CLUSTER_TOKEN}" http://127.0.0.1:4001/raft/status 2>/dev/null \
       | python3 -c "import sys,json; print(json.load(sys.stdin).get('role',''))" 2>/dev/null || true)
     if [ "$ROLE" = "Leader" ] || [ "$ROLE" = "Follower" ]; then
       echo "  Raft operational (node1: ${ROLE})"
