@@ -156,11 +156,15 @@ release and publishes both npm packages at the same tag-derived version.
    under npm `latest`; prereleases publish under `next`, so a release candidate
    cannot replace `latest` accidentally. The workflow also verifies that the
    peeled tag target equals its workflow SHA and is contained in `origin/main`.
-4. Watch the tag-push runs of **Release Rust Server** and **Publish npm
-   Packages**. These workflows create the GitHub release and attach the tested
-   Rust binaries and Node, musl, and client tarballs. The npm workflow
-   publishes the validated Node and client tarballs using OIDC with provenance.
-5. Verify the GitHub release, its assets and prerelease status, and both npm
+4. In GitHub, open **Releases → Draft a new release** and choose the tag you
+   just pushed. Generate the release notes, select **Set as a pre-release**
+   for a prerelease tag, and click **Publish release**. If a workflow has
+   created the release by then, use that release entry for the notes.
+5. Watch the tag-push runs of **Release Rust Server** and **Publish npm
+   Packages**. These workflows attach the tested Rust binaries and Node, musl,
+   and client tarballs to the GitHub release. The npm workflow publishes the
+   validated Node and client tarballs using OIDC with provenance.
+6. Verify the GitHub release, its assets and prerelease status, and both npm
    versions with their dist-tags and provenance.
 
    ```sh

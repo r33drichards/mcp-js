@@ -12,9 +12,11 @@ release verification.
    `npm-publish`, and permission to run `npm publish`.
 3. Push an annotated `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-rc.N` tag
    directly to `origin`. This starts **Release Rust Server** and **Publish npm
-   Packages**, which create the GitHub release, attach the tested artifacts,
-   and publish both npm packages.
-4. Watch both workflows to completion. Verify the GitHub release and its
+   Packages**.
+4. Publish the GitHub release for the existing tag from the **Releases** page.
+   Generate release notes and mark release candidates as prereleases. The
+   workflows attach the tested artifacts and publish both npm packages.
+5. Watch both workflows to completion. Verify the GitHub release and its
    assets, both npm versions, their provenance, and their dist-tags. Stable
    releases publish to `latest` and prereleases publish to `next`.
 
