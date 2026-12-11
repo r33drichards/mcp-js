@@ -35,8 +35,9 @@ Fetch parameters are fixed:
 
 - Connect timeout: **10 seconds**
 - Total request timeout: **30 seconds**
+- Redirect limit: **10 hops**
 
-If the HTTP response is a redirect, the loader records the final URL. If the final URL path ends in `.ts` or `.tsx`, the response body is passed through the same swc-based TypeScript transpiler used for inline code before being handed to V8 as JavaScript.
+The HTTP client does not follow redirects below the policy layer. The loader resolves each `Location` value against the current URL, rejects non-HTTP targets and HTTPS-to-HTTP downgrades, and evaluates the module hook/policy chain for the normalized destination before sending the next request. Allowed redirects retain their final, authorized URL as module identity so relative imports resolve against the correct base. If that URL path ends in `.ts` or `.tsx`, the response body is passed through the same swc-based TypeScript transpiler used for inline code before being handed to V8 as JavaScript.
 
 ```mermaid
 sequenceDiagram
@@ -55,7 +56,13 @@ sequenceDiagram
     else policy allows (or no policy)
         Policy-->>Loader: true
         Loader->>CDN: GET https://esm.sh/lodash-es
-        CDN-->>Loader: 200 JS source
+        CDN-->>Loader: redirect or 200 JS source
+        loop for each redirect, up to 10
+            Loader->>Policy: evaluate(normalized redirect URL)
+            Policy-->>Loader: allow or deny
+            Loader->>CDN: GET authorized redirect URL
+            CDN-->>Loader: redirect or 200 JS source
+        end
         Loader-->>JS: ModuleSource
     end
 ```
@@ -70,10 +77,11 @@ This enables packages such as `npm:pngjs@7.0.0` to use the embedded stream and z
 
 ## Policy gating
 
-When a `modules` policy chain is configured, it is evaluated inside the `load` phase, after `allow_external` has already been confirmed but before the HTTP request is sent. This means:
+When a `modules` policy chain is configured, it is evaluated inside the `load` phase, after `allow_external` has already been confirmed but before each HTTP request is sent. This means:
 
 1. The `allow_external` flag acts as a binary kill switch — no policy can override it.
 2. The policy acts as a fine-grained allowlist on top of the flag.
+3. Every redirect destination receives a fresh policy evaluation before it can be contacted.
 
 The policy receives an `input` document with the following shape:
 
@@ -92,17 +100,17 @@ The policy receives an `input` document with the following shape:
 
 `specifier_type` is derived from the resolved URL:
 
-- `"npm"` — resolved URL contains `esm.sh/` (excluding `esm.sh/jsr/`)
-- `"jsr"` — resolved URL contains `esm.sh/jsr/`
+- `"npm"` — resolved URL uses the `https://esm.sh` origin without URL credentials (excluding `/jsr/` paths)
+- `"jsr"` — resolved URL uses that same origin and a `/jsr/` path
 - `"url"` — any other HTTP/HTTPS URL
 
-The policy entrypoint is `data.mcp.modules.allow`. A `false` or undefined result blocks loading; the execution receives a module import denial error.
+For a redirect, both `specifier` and `resolved_url` contain that hop's normalized destination. The policy entrypoint is `data.mcp.modules.allow`. A `false` or undefined result blocks loading before the destination is contacted; the execution receives a module import denial error.
 
 ## Supply-chain risk considerations
 
 Even with a policy, consider the following:
 
-- The policy allowlists by host and path prefix, but CDN redirects may land on a different subdomain (e.g. a `*.esm.sh` CDN edge). The example policy in `policies/modules.rego` accounts for this with a wildcard suffix rule for `.esm.sh`.
+- The policy allowlists by host and path prefix, and CDN redirects may land on a different subdomain (e.g. a `*.esm.sh` CDN edge). Each edge must be allowed explicitly; the example policy in `policies/modules.rego` does this with a wildcard suffix rule for `.esm.sh`.
 - Pinning by exact path prefix (e.g. `/lodash-es@4.17.21`) prevents loading a newer, potentially modified version of a package.
 - An HTTP (non-TLS) import URL allows a man-in-the-middle to serve modified module source. Prefer `https://` URLs and treat `http://` as suitable only in controlled development environments.
 - Modules are fetched fresh on every execution that imports them; there is no built-in module cache across executions. This means network availability affects execution reliability, but also means no stale cached code is served.

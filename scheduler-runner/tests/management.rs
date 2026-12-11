@@ -6,6 +6,8 @@ use tokio::process::{Child, Command};
 
 const OPERATOR: &str = "disposable-test-operator";
 const RECOVERY: &str = "disposable-test-recovery";
+const SIGNING_KEY: &str = "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g";
+const PUBLIC_KEY: &str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo";
 struct Runner {
     _dir: tempfile::TempDir,
     child: Child,
@@ -19,7 +21,7 @@ impl Runner {
         let management = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = management.local_addr().unwrap();
         let cluster_addr = cluster.local_addr().unwrap();
-        let config = json!({"node_id":"test", "advertise_addr":cluster_addr.to_string(), "cluster_port":cluster_addr.port(), "peers":[], "data_dir":dir.path().join("data"), "admission_addr":"127.0.0.1:0", "admission_bearer_env":"TEST_ADMISSION", "cluster_bearer_env":"TEST_CLUSTER", "management":{"addr":addr.to_string(),"bearer_env":"TEST_OPERATOR","recovery_bearer_env":"TEST_RECOVERY"}, "remote":{"url":"http://127.0.0.1:1","namespace":"test","worker_id":"test","bearer_env":"TEST_WORKER","expires_at":Utc::now()+Delta::hours(1),"session":"test","timeout_seconds":1,"heap_mb":32}});
+        let config = json!({"node_id":"test", "advertise_addr":cluster_addr.to_string(), "cluster_port":cluster_addr.port(), "peers":[], "data_dir":dir.path().join("data"), "admission_addr":"127.0.0.1:0", "admission_bearer_env":"TEST_ADMISSION", "cluster_bearer_env":"TEST_CLUSTER", "cluster_signing_key_env":"TEST_CLUSTER_SIGNING", "cluster_public_key_envs":{"test":"TEST_CLUSTER_PUBLIC"}, "management":{"addr":addr.to_string(),"bearer_env":"TEST_OPERATOR","recovery_bearer_env":"TEST_RECOVERY"}, "remote":{"url":"http://127.0.0.1:1","namespace":"test","worker_id":"test","bearer_env":"TEST_WORKER","expires_at":Utc::now()+Delta::hours(1),"session":"test","timeout_seconds":1,"heap_mb":32}});
         let path = dir.path().join("config.json");
         std::fs::write(&path, config.to_string()).unwrap();
         drop(cluster);
@@ -31,6 +33,8 @@ impl Runner {
             .env("TEST_WORKER", "disposable-test-worker")
             .env("TEST_ADMISSION", "disposable-test-admission")
             .env("TEST_CLUSTER", "disposable-test-cluster")
+            .env("TEST_CLUSTER_SIGNING", SIGNING_KEY)
+            .env("TEST_CLUSTER_PUBLIC", PUBLIC_KEY)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())

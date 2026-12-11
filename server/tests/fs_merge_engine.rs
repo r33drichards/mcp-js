@@ -40,7 +40,7 @@ struct H {
 fn harness() -> H {
     let store = Arc::new(FsStore::in_memory());
     let engine = Engine::new_stateless(32 * 1024 * 1024, 30, 2)
-        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All))))
+        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
         .with_execution_registry(Arc::new(ExecutionRegistry::new(&tmp("reg")).unwrap()))
         .with_fs_snapshots(store.clone(), Arc::new(LabelStore::in_memory()));
     H { engine: Engine::from_engine(engine), store }
@@ -71,7 +71,7 @@ fn harness_with_policy(rego: &str) -> H {
         build_policy_chain(&policies, "mcp/fs_snapshot", "data.mcp.fs_snapshot.allow").unwrap();
     let store = Arc::new(FsStore::in_memory());
     let engine = Engine::new_stateless(32 * 1024 * 1024, 30, 2)
-        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All))))
+        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
         .with_execution_registry(Arc::new(ExecutionRegistry::new(&tmp("reg-policy")).unwrap()))
         .with_fs_snapshots(store.clone(), Arc::new(LabelStore::in_memory()))
         .with_fs_snapshot_policy(Arc::new(chain));

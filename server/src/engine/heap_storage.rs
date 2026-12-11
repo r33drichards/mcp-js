@@ -1,6 +1,5 @@
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
-use futures::TryStreamExt;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 

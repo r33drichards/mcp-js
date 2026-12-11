@@ -17,6 +17,25 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
+const TEST_PRIVATE_KEYS: [&str; 3] = [
+    "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g",
+    "MC4CAQAwBQYDK2VwBCIEIEzNCJso/5banbbDRuwRTg9bijGfNaumJNqM9u1PuKb7",
+    "MC4CAQAwBQYDK2VwBCIEIMWqjfQ/n4N77bdELzHct7Fm04U1B28JS4XOOi4LRFj3",
+];
+const TEST_PUBLIC_KEYS: [&str; 3] = [
+    "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+    "PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw",
+    "/FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU",
+];
+
+fn public_key_envs(node_ids: &[String]) -> std::collections::HashMap<String, String> {
+    node_ids
+        .iter()
+        .enumerate()
+        .map(|(i, node_id)| (node_id.clone(), format!("TEST_CLUSTER_PUBLIC_{i}")))
+        .collect()
+}
+
 struct Runner {
     child: Child,
     input: ChildStdin,
@@ -120,12 +139,19 @@ async fn three_real_binaries_manage_dispatch_and_preserve_unknown_after_leader_d
         .collect();
     drop(sockets);
     let authority = remote(&worker_url); // Exactly the same immutable contract on all voters.
+    let node_ids = (0..3).map(|i| format!("r{i}")).collect::<Vec<_>>();
+    let public_key_envs = public_key_envs(&node_ids);
     let mut runners = Vec::new();
     for i in 0..3 {
-        let config = json!({"node_id":format!("r{i}"),"advertise_addr":format!("127.0.0.1:{}",ports[i]),"cluster_port":ports[i],"peers":(0..3).filter(|j| *j!=i).map(|j| format!("r{j}@127.0.0.1:{}",ports[j])).collect::<Vec<_>>(),"admission_addr":"127.0.0.1:0","admission_bearer_env":"PATH", "cluster_bearer_env":"PATH","data_dir":directory.path().join(format!("data-{i}")),"schedules":[],"remote":authority});
+        let config = json!({"node_id":format!("r{i}"),"advertise_addr":format!("127.0.0.1:{}",ports[i]),"cluster_port":ports[i],"peers":(0..3).filter(|j| *j!=i).map(|j| format!("r{j}@127.0.0.1:{}",ports[j])).collect::<Vec<_>>(),"admission_addr":"127.0.0.1:0","admission_bearer_env":"PATH", "cluster_bearer_env":"PATH","cluster_signing_key_env":format!("TEST_CLUSTER_SIGNING_{i}"),"cluster_public_key_envs":public_key_envs,"data_dir":directory.path().join(format!("data-{i}")),"schedules":[],"remote":authority});
         let path = directory.path().join(format!("config-{i}.json"));
         std::fs::write(&path, config.to_string()).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-js-scheduler-runner"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-js-scheduler-runner"));
+        command.env(format!("TEST_CLUSTER_SIGNING_{i}"), TEST_PRIVATE_KEYS[i]);
+        for (j, public_key) in TEST_PUBLIC_KEYS.iter().enumerate() {
+            command.env(format!("TEST_CLUSTER_PUBLIC_{j}"), public_key);
+        }
+        let mut child = command
             .arg(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -225,11 +251,13 @@ fn existing_unsealed_or_foreign_store_is_rejected_without_reset() {
         } else {
             std::fs::write(data.join("state.sqlite3"), "preserved").unwrap();
         }
-        let config = json!({"node_id":"r","advertise_addr":"127.0.0.1:4401","cluster_port":4401,"peers":[],"admission_addr":"127.0.0.1:0","admission_bearer_env":"PATH", "cluster_bearer_env":"PATH","data_dir":data,"remote":remote("http://127.0.0.1:1")});
+        let config = json!({"node_id":"r","advertise_addr":"127.0.0.1:4401","cluster_port":4401,"peers":[],"admission_addr":"127.0.0.1:0","admission_bearer_env":"PATH", "cluster_bearer_env":"PATH","cluster_signing_key_env":"TEST_CLUSTER_SIGNING_0","cluster_public_key_envs":{"r":"TEST_CLUSTER_PUBLIC_0"},"data_dir":data,"remote":remote("http://127.0.0.1:1")});
         let path = directory.path().join("config.json");
         std::fs::write(&path, config.to_string()).unwrap();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_mcp-js-scheduler-runner"))
             .arg(path)
+            .env("TEST_CLUSTER_SIGNING_0", TEST_PRIVATE_KEYS[0])
+            .env("TEST_CLUSTER_PUBLIC_0", TEST_PUBLIC_KEYS[0])
             .output()
             .unwrap();
         assert!(!output.status.success());
@@ -299,11 +327,14 @@ async fn graceful_shutdown_keeps_admission_callbacks_alive_until_dispatch_drains
     drop(sockets);
     let config = json!({"node_id":"drain-runner","advertise_addr":format!("127.0.0.1:{}",ports[0]),"cluster_port":ports[0],
         "peers":[],"data_dir":dir.path().join("state"),"admission_addr":format!("127.0.0.1:{}",ports[1]),
-        "admission_bearer_env":"PATH","cluster_bearer_env":"PATH","schedules":[],"remote":remote(&worker_url)});
+        "admission_bearer_env":"PATH","cluster_bearer_env":"PATH","cluster_signing_key_env":"TEST_CLUSTER_SIGNING_0",
+        "cluster_public_key_envs":{"drain-runner":"TEST_CLUSTER_PUBLIC_0"},"schedules":[],"remote":remote(&worker_url)});
     let config_path = dir.path().join("runner.json");
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_mcp-js-scheduler-runner"))
         .arg(&config_path)
+        .env("TEST_CLUSTER_SIGNING_0", TEST_PRIVATE_KEYS[0])
+        .env("TEST_CLUSTER_PUBLIC_0", TEST_PUBLIC_KEYS[0])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -20,7 +20,7 @@ trait JwksKeyLoader: Send + Sync {
 }
 
 struct ReqwestJwksKeyLoader {
-    jwks_url: String,
+    jwks_url: reqwest::Url,
     client: reqwest::Client,
 }
 
@@ -33,14 +33,41 @@ pub struct JwksKeyStore {
     last_refresh_attempt: Mutex<Instant>,
 }
 
+#[derive(Clone, Copy)]
+enum JwksTransportPolicy {
+    HttpsOnly,
+    AllowLoopbackHttp,
+}
+
 impl JwksKeyStore {
-    /// Create a new key store and perform an initial fetch.
+    /// Create a new key store from an HTTPS endpoint and perform an initial fetch.
     pub async fn new(jwks_url: String) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
+        Self::new_with_policy(jwks_url, JwksTransportPolicy::HttpsOnly).await
+    }
+
+    /// Create a key store for local development, permitting HTTP only when the
+    /// endpoint host is a literal loopback IP address.
+    pub async fn new_for_loopback_development(jwks_url: String) -> Result<Self, String> {
+        Self::new_with_policy(jwks_url, JwksTransportPolicy::AllowLoopbackHttp).await
+    }
+
+    async fn new_with_policy(
+        jwks_url: String,
+        transport_policy: JwksTransportPolicy,
+    ) -> Result<Self, String> {
+        let jwks_url = validate_jwks_url(&jwks_url, transport_policy)?;
+        let mut client_builder = reqwest::Client::builder()
+            // A validated URL must not redirect to an unvalidated transport or host.
+            .redirect(reqwest::redirect::Policy::none());
+        if jwks_url.scheme() == "http" {
+            // A proxy could otherwise carry a loopback URL over plaintext to another host.
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder
             .connect_timeout(JWKS_CONNECT_TIMEOUT)
             .timeout(JWKS_REQUEST_TIMEOUT)
             .build()
-            .map_err(|e| format!("JWKS client setup failed: {}", e))?;
+            .map_err(|e| format!("JWKS client setup failed: {e}"))?;
         Self::new_with_loader(Arc::new(ReqwestJwksKeyLoader { jwks_url, client })).await
     }
 
@@ -55,10 +82,10 @@ impl JwksKeyStore {
 
     async fn fetch_keys_inner(
         client: &reqwest::Client,
-        url: &str,
+        url: &reqwest::Url,
     ) -> Result<JwksKeys, String> {
         let mut resp = client
-            .get(url)
+            .get(url.clone())
             .send()
             .await
             .map_err(|e| format!("JWKS fetch failed: {}", e))?;
@@ -172,6 +199,33 @@ impl JwksKeyLoader for ReqwestJwksKeyLoader {
     async fn load_keys(&self) -> Result<JwksKeys, String> {
         JwksKeyStore::fetch_keys_inner(&self.client, &self.jwks_url).await
     }
+}
+
+fn validate_jwks_url(
+    value: &str,
+    transport_policy: JwksTransportPolicy,
+) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(value).map_err(|e| format!("Invalid JWKS URL: {e}"))?;
+    if url.scheme() == "https" {
+        return Ok(url);
+    }
+
+    let is_literal_loopback = match url.host() {
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        _ => false,
+    };
+    if url.scheme() == "http"
+        && matches!(transport_policy, JwksTransportPolicy::AllowLoopbackHttp)
+        && is_literal_loopback
+    {
+        return Ok(url);
+    }
+
+    Err(
+        "JWKS URL must use HTTPS; plain HTTP requires the explicit loopback-development option and a literal loopback IP address"
+            .to_string(),
+    )
 }
 
 /// Verifies JWTs against a JWKS endpoint. All token claims are returned so
@@ -335,7 +389,6 @@ async fn enforce_bearer_auth_inner(
     } else {
         tracing::warn!(
             method = %request.method(),
-            uri = %request.uri(),
             "rejecting request without a valid JWT (JWKS enforcement enabled)"
         );
         (
@@ -404,7 +457,7 @@ pub fn apply_auth_enforcement_with_origins(
 mod tests {
     use super::{
         JWKS_REFRESH_INTERVAL, JwksKeyLoader, JwksKeyStore, JwksKeys,
-        cors_preflight_response, extract_session_token,
+        cors_preflight_response, extract_session_token, validate_jwks_url, JwksTransportPolicy,
     };
     use axum::http::{Method, Request, StatusCode, header};
     use futures::poll;
@@ -696,5 +749,51 @@ mod tests {
             "successful retry should return rotated key B"
         );
         assert_eq!(loader.count(), 3);
+    }
+
+    #[test]
+    fn jwks_url_requires_https_by_default() {
+        assert!(
+            validate_jwks_url(
+                "https://idp.example.com/.well-known/jwks.json",
+                JwksTransportPolicy::HttpsOnly,
+            )
+            .is_ok()
+        );
+        for url in [
+            "http://idp.example.com/jwks.json",
+            "http://127.0.0.1:8080/jwks.json",
+            "ftp://idp.example.com/jwks.json",
+        ] {
+            assert!(
+                validate_jwks_url(url, JwksTransportPolicy::HttpsOnly).is_err(),
+                "strict JWKS policy must reject {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn jwks_url_loopback_development_policy_is_narrow() {
+        for url in [
+            "http://127.0.0.1:8080/jwks.json",
+            "http://127.255.255.254/jwks.json",
+            "http://[::1]:8080/jwks.json",
+        ] {
+            assert!(
+                validate_jwks_url(url, JwksTransportPolicy::AllowLoopbackHttp).is_ok(),
+                "loopback development policy should allow {url}"
+            );
+        }
+        for url in [
+            "http://idp.example.com/jwks.json",
+            "http://localhost:8080/jwks.json",
+            "http://10.0.0.1/jwks.json",
+            "http://[::ffff:127.0.0.1]/jwks.json",
+        ] {
+            assert!(
+                validate_jwks_url(url, JwksTransportPolicy::AllowLoopbackHttp).is_err(),
+                "loopback development policy must reject {url}"
+            );
+        }
     }
 }

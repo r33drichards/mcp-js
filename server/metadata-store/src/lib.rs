@@ -41,6 +41,11 @@ pub trait MetadataStore: Send + Sync {
 
     async fn get(&self, tree: &str, key: &[u8]) -> Result<Option<Vec<u8>>>;
     async fn put(&self, write: Write) -> Result<()>;
+    /// Remove one metadata row. Backends without native deletion may retain a
+    /// backend-private tombstone, but subsequent get and scan calls omit it.
+    async fn delete(&self, _tree: &str, _key: &[u8]) -> Result<()> {
+        Err("metadata deletion is not supported by this backend".into())
+    }
     /// Byte-lexicographic order, optionally reversed. Limit applies after prefix
     /// selection. Results are not a multi-page point-in-time snapshot.
     async fn scan(

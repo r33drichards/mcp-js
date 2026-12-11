@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 
 use server::engine::fs::FsConfig;
-use server::engine::opa::{EvalMode, PolicyChain};
+use server::engine::opa::PolicyChain;
 use server::engine::{fetch::FetchConfig, initialize_v8, ExecutionConfig};
 
 static INIT: Once = Once::new();
@@ -45,9 +45,9 @@ fn run_scan() -> serde_json::Value {
     let db = sled::open(&tmp).expect("open sled db");
     let tree = db.open_tree("console").expect("open tree");
 
-    let allow_all = || Arc::new(PolicyChain::new(vec![], EvalMode::All));
+    let allow_all = || Arc::new(PolicyChain::allow_all());
     let fetch_config = FetchConfig::new_with_chain(allow_all());
-    let fs_config = FsConfig::new(allow_all());
+    let fs_config = FsConfig::new(allow_all()).expect("explicit filesystem policy");
 
     let config = ExecutionConfig::new(64 * 1024 * 1024)
         .console_tree(tree.clone())

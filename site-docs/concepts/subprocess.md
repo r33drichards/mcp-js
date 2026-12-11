@@ -52,18 +52,18 @@ The input document sent to OPA contains:
 | `command` | the binary (e.g. `"ls"`) | the shell (`"/bin/sh"`) |
 | `args` | the args array | `["-c", "<shell command string>"]` |
 | `cwd` | string or omitted | string or omitted |
-| `env` | object or omitted | object or omitted |
+| `env` | complete child environment, or omitted for empty | complete child environment, or omitted for empty |
 
 The entrypoint evaluated is `data.mcp.subprocess.allow`.
 
 ## Security model and risks
 
-**Subprocess is a high-privilege capability.**  A process spawned by the server inherits the server's OS credentials, file descriptors, and environment variables (unless overridden via `env`).  An LLM agent with subprocess access can read arbitrary files, exfiltrate data over the network, and modify the host filesystem, subject only to the OS user's permissions and the Rego policy.
+**Subprocess is a high-privilege capability.**  A process spawned by the server inherits the server's OS credentials and accessible resources, but starts with an empty environment.  Only variables supplied through `env` are added, and the policy evaluates that same map before execution.  An LLM agent with subprocess access can read arbitrary files, exfiltrate data over the network, and modify the host filesystem, subject only to the OS user's permissions and the Rego policy.
 
 Key risks to consider:
 
 - **Shell injection** — `child_process.exec` passes the full command string to `/bin/sh -c`.  If an agent can influence that string with user-supplied data, it can break out of any prefix-based allow-list.  Prefer `Deno.Command` when the binary and arguments are known at policy-write time.
-- **Env var leakage** — the spawned process inherits the server's environment.  If the server holds secrets in environment variables (e.g. `AWS_SECRET_ACCESS_KEY`), those are visible to the child unless the policy or the calling code takes steps to scrub them.
+- **Explicit environment values** — every value supplied through `env` is visible to both the policy service and the child.  Do not put secrets in this map unless both are trusted to receive them.
 - **Transitive access** — a subprocess that itself can execute further processes (e.g. a shell, `xargs`, `make`) can bypass a command allow-list unless the allow-list accounts for this.
 - **Resource exhaustion** — there is no built-in CPU or memory limit on spawned processes; `--execution-timeout` covers the JavaScript execution context, not the child process itself.
 
