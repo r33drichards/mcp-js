@@ -702,7 +702,12 @@ async fn single_owner_is_permanent_across_restarts() {
             s3.objects
                 .hide_missing_owner
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            storage.object_store = Some(s3);
+            s3.objects.fail_put.store(true, std::sync::atomic::Ordering::SeqCst);
+            storage.object_store = Some(s3.clone());
+            let failed = HttpServer::start_at(&jwks_url, false, EXPECTED_ISSUER, "second-account", &storage)
+                .await.err().expect("a denied bucket must fail before claiming the new SQLite database");
+            assert!(failed.to_string().contains("S3 deployment binding"), "{failed}");
+            s3.objects.fail_put.store(false, std::sync::atomic::Ordering::SeqCst);
             let mut unprotected = HttpServer::start_at("", false, "", "", &storage)
                 .await
                 .unwrap();

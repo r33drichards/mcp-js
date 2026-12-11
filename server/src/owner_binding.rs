@@ -165,11 +165,26 @@ impl OwnerStorage {
         let mut new_bucket = None;
         if let Some(bucket) = &cli.s3_bucket {
             let storage = S3HeapStorage::new(bucket).await;
-            match storage
+            let mut marker = storage
                 .read_deployment_marker(MARKER, MAX_MARKER)
                 .await
-                .map_err(anyhow::Error::msg)?
-            {
+                .map_err(anyhow::Error::msg)?;
+            if matches!(marker, S3DeploymentMarker::Forbidden) {
+                // Without ListBucket, absence and denied reads can look identical.
+                // Probe with a neutral conditional create before binding any other store.
+                storage
+                    .claim_deployment_marker(MARKER, UNPROTECTED.as_bytes(), None)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                marker = storage
+                    .read_deployment_marker(MARKER, MAX_MARKER)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                if !matches!(marker, S3DeploymentMarker::Stored { .. }) {
+                    bail!("unable to read S3 deployment binding after conditional probe");
+                }
+            }
+            match marker {
                 S3DeploymentMarker::Stored { bytes, etag } if bytes == UNPROTECTED.as_bytes() => {
                     if self.is_authenticated() {
                         let tag = etag.context("S3 unprotected marker has no ETag")?;
@@ -180,10 +195,8 @@ impl OwnerStorage {
                     .verify_marker(&bytes)
                     .context("S3 deployment binding")?,
                 S3DeploymentMarker::Absent if !self.is_authenticated() => (),
-                S3DeploymentMarker::Absent | S3DeploymentMarker::Forbidden => {
-                    // Only a conditional create and successful readback can resolve a 403.
-                    new_bucket = Some((storage, None));
-                }
+                S3DeploymentMarker::Absent => new_bucket = Some((storage, None)),
+                S3DeploymentMarker::Forbidden => bail!("S3 deployment binding is unreadable"),
             }
         }
         if let Some(node) = cluster {
