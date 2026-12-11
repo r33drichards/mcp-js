@@ -2,7 +2,7 @@
 
 This lesson starts one experimental runner and one dedicated worker on loopback,
 then observes a minute-based occurrence. You need a current `main` checkout,
-Rust, Python 3, curl, and three terminals in the repository root. Allow up to two minutes.
+Rust, Python 3, OpenSSL, curl, and three terminals in the repository root. Allow up to two minutes.
 Read [feature status](../reference/scheduler-http-status.md): this is a local
 lesson for the current runtime, not a production deployment recipe.
 
@@ -18,6 +18,9 @@ export MCP_SCHEDULER_ADMISSION_TOKEN=local-tutorial-admission
 export MCP_SCHEDULER_OPERATOR_TOKEN=local-tutorial-operator
 export MCP_SCHEDULER_CLUSTER_TOKEN=local-tutorial-cluster
 export MCP_SCHEDULE_LESSON="$(mktemp -d)"
+openssl genpkey -algorithm ED25519 -out "$MCP_SCHEDULE_LESSON/runner-key.pem"
+export MCP_SCHEDULER_RUNNER_SIGNING_KEY="$(openssl pkey -in "$MCP_SCHEDULE_LESSON/runner-key.pem" -outform DER | base64 | tr -d '=\n')"
+export MCP_SCHEDULER_RUNNER_PUBLIC_KEY="$(openssl pkey -in "$MCP_SCHEDULE_LESSON/runner-key.pem" -pubout -outform DER | tail -c 32 | base64 | tr -d '=\n')"
 python3 - <<'PYTHON'
 import datetime, json, os
 from pathlib import Path
@@ -33,6 +36,10 @@ runner = {
     'node_id': 'lesson-runner', 'advertise_addr': '127.0.0.1:4401',
     'cluster_port': 4401, 'peers': [], 'data_dir': str(root / 'runner-store'),
     'cluster_bearer_env': 'MCP_SCHEDULER_CLUSTER_TOKEN',
+    'cluster_signing_key_env': 'MCP_SCHEDULER_RUNNER_SIGNING_KEY',
+    'cluster_public_key_envs': {
+        'lesson-runner': 'MCP_SCHEDULER_RUNNER_PUBLIC_KEY'
+    },
     'admission_addr': '127.0.0.1:4501',
     'admission_bearer_env': 'MCP_SCHEDULER_ADMISSION_TOKEN',
     'management': {
@@ -56,8 +63,8 @@ PYTHON
 MCP_SCHEDULED_WORKER_CONFIG="$MCP_SCHEDULE_LESSON/worker.json"   ./target/debug/server --heap-store none --http-port 8080 --bind-host 127.0.0.1
 ```
 
-These four bearer values are disposable lesson constants. Keep this experiment on
-loopback; use existing managed credentials in a real installation. The worker
+These four bearer values and the generated voter key are disposable lesson
+credentials. Keep this experiment on loopback; use existing managed credentials in a real installation. The worker
 exposes only scheduled routes, so `/api/exec` and HTTP functions are absent. The
 runner management listener has a distinct operator credential. This lesson leaves
 remote recovery disabled by omitting `recovery_bearer_env`.
@@ -72,6 +79,8 @@ export MCP_SCHEDULER_WORKER_TOKEN=local-tutorial-worker
 export MCP_SCHEDULER_ADMISSION_TOKEN=local-tutorial-admission
 export MCP_SCHEDULER_OPERATOR_TOKEN=local-tutorial-operator
 export MCP_SCHEDULER_CLUSTER_TOKEN=local-tutorial-cluster
+export MCP_SCHEDULER_RUNNER_SIGNING_KEY="$(openssl pkey -in "$MCP_SCHEDULE_LESSON/runner-key.pem" -outform DER | base64 | tr -d '=\n')"
+export MCP_SCHEDULER_RUNNER_PUBLIC_KEY="$(openssl pkey -in "$MCP_SCHEDULE_LESSON/runner-key.pem" -pubout -outform DER | tail -c 32 | base64 | tr -d '=\n')"
 scheduler-runner/target/debug/mcp-js-scheduler-runner "$MCP_SCHEDULE_LESSON/runner.json"
 ```
 

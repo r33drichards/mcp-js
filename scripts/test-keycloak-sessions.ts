@@ -8,6 +8,7 @@
 // 3. Invalid/forged tokens are rejected
 //
 // Prerequisites:
+//   Set MCP_CLIENT_SECRET and KC_BOOTSTRAP_ADMIN_PASSWORD as described in the authentication guide.
 //   docker compose -f docker-compose.secure-sessions.yml up --build -d
 //   Wait for Keycloak to be healthy (~30s)
 //
@@ -26,7 +27,10 @@ import { ClientCredentialsProvider } from "./oauth-client-credentials-provider.t
 const KEYCLOAK_URL = Deno.env.get("KEYCLOAK_URL") ?? "http://localhost:8080";
 const MCP_URL = Deno.env.get("MCP_SERVER_URL") ?? "http://localhost:3000";
 const CLIENT_ID = "mcp-client";
-const CLIENT_SECRET = "mcp-client-secret";
+const CLIENT_SECRET = Deno.env.get("MCP_CLIENT_SECRET") ?? "";
+if (!CLIENT_SECRET) {
+  throw new Error("Set MCP_CLIENT_SECRET to the value used for the Keycloak realm import");
+}
 const REALM = "mcp";
 const TOKEN_URL = `${KEYCLOAK_URL}/realms/${REALM}/protocol/openid-connect/token`;
 
@@ -150,7 +154,11 @@ console.log("Token claims (subset):", {
 });
 console.log();
 
-report("token has sub claim", typeof claims.sub === "string" && (claims.sub as string).length > 0);
+const realm = JSON.parse(await Deno.readTextFile(new URL("../keycloak/mcp-realm.json", import.meta.url)));
+const serviceAccount = realm.users.find((user: { serviceAccountClientId?: string }) =>
+  user.serviceAccountClientId === CLIENT_ID
+);
+report("token identifies the configured service account", typeof serviceAccount?.id === "string" && claims.sub === serviceAccount.id);
 report("token has azp claim", claims.azp === CLIENT_ID);
 report("session_id NOT in JWT (comes from X-MCP-Session-Id header instead)", claims.session_id === undefined);
 console.log();

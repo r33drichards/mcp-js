@@ -31,7 +31,7 @@ struct GrpcServerState {
 }
 
 struct GrpcServer {
-    addr: String,
+    addr: std::net::SocketAddr,
     state: GrpcServerState,
 }
 
@@ -51,7 +51,7 @@ impl GrpcServer {
 async fn start_grpc_server() -> GrpcServer {
     let state = GrpcServerState::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
+    let addr = listener.local_addr().unwrap();
 
     let accept_state = state.clone();
     tokio::spawn(async move {
@@ -405,7 +405,9 @@ async fn header_injection_applies_per_stream_for_matching_host() {
         "x-api-key".to_string(),
         "grpc-credential".to_string(),
     )
-    .expect("rule should be valid");
+    .expect("rule should be valid")
+    .with_origin("http".to_string(), Some(server.addr.port()))
+    .expect("test origin should be valid");
     let engine = build_engine(
         Http2Config::new_with_chain(allow_all_chain()).with_header_rules(vec![rule]),
     );
@@ -414,7 +416,8 @@ async fn header_injection_applies_per_stream_for_matching_host() {
         r#"{helpers}
         const session = http2.connect("http://{addr}");
         const stream = session.request(
-            {{ ':method': 'POST', ':path': '/echo.Service/Echo', 'content-type': 'application/grpc' }});
+            {{ ':method': 'POST', ':path': '/echo.Service/Echo', ':scheme': 'http',
+               ':authority': '{addr}', 'content-type': 'application/grpc' }});
         const done = collectCall(stream);
         stream.write(grpcFrame(Buffer.from("x")));
         stream.end();
@@ -450,7 +453,9 @@ async fn secret_never_sent_to_non_matching_host() {
         "authorization".to_string(),
         "Bearer super-secret".to_string(),
     )
-    .expect("rule should be valid");
+    .expect("rule should be valid")
+    .with_origin("http".to_string(), Some(server.addr.port()))
+    .expect("test origin should be valid");
     let engine = build_engine(
         Http2Config::new_with_chain(allow_all_chain()).with_header_rules(vec![rule]),
     );

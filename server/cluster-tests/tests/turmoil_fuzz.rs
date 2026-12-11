@@ -125,6 +125,7 @@ fn run_seed(seed: u64) {
                     term: 1, index: 1, key: RECEIPT.into(), value: STABLE_VALUE.into(), extra: vec![],
                 }],
                 leader_commit: 1, peer_addrs: None, learner_addrs: None,
+                election_proof: vec![], commit_proof: vec![], signature: None,
             };
             assert!(node.handle_append_entries(boot).await.success);
             let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
@@ -209,6 +210,7 @@ fn run_seed(seed: u64) {
                         candidate_id: format!("candidate-{}", (bits >> 8) % 3),
                         last_log_index: (bits >> 16) % 4,
                         last_log_term: (bits >> 24) % (term + 1),
+                        signature: None,
                     };
                     let body = serde_json::to_vec(&vote)?;
                     if let Some((code, response)) =
@@ -244,6 +246,9 @@ fn run_seed(seed: u64) {
                         leader_commit: (bits >> 24) % 4,
                         peer_addrs: None,
                         learner_addrs: None,
+                        election_proof: vec![],
+                        commit_proof: vec![],
+                        signature: None,
                     };
                     let body = serde_json::to_vec(&append)?;
                     if let Some((code, response)) =

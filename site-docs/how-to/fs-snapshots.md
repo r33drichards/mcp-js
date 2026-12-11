@@ -6,6 +6,10 @@ The HTTP and CLI examples assume a server reachable at `http://localhost:3000`; 
 
 ## Enable the feature
 
+Rust embedders must supply an authorizer when constructing `FsConfig`. Both
+`FsConfig::new(policy)` and `FsConfig::new_with_hooks(hooks)` return a
+`Result`. Propagate the error at startup before calling `Engine::with_fs_config`.
+
 Filesystem snapshots are off by default. Snapshot storage requires a nonempty filesystem policy, even when passthrough is disabled. For example, `/etc/mcp-v8/filesystem.rego` can authorize the virtual paths used below:
 
 ```rego

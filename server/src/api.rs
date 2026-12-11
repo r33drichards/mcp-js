@@ -1921,7 +1921,9 @@ impl crate::scheduled_worker::Runtime for ScheduledRuntime {
     }
 }
 pub fn scheduled_router(runtime: Arc<Engine>) -> Result<Router, String> {
-    Ok(crate::scheduled_worker::from_environment()?.router(Arc::new(ScheduledRuntime(runtime))))
+    let owner = runtime.storage_owner.expected_marker();
+    let worker = crate::scheduled_worker::from_environment_for_owner(owner.as_deref())?;
+    Ok(worker.router(Arc::new(ScheduledRuntime(runtime))))
 }
 
 #[cfg(test)]

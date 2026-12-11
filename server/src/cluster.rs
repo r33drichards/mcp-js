@@ -5,12 +5,14 @@
 //! data API.
 
 use futures::{stream::FuturesUnordered, StreamExt};
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use http_body_util::BodyExt;
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rand::Rng;
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
@@ -91,12 +93,26 @@ pub struct AppendEntriesRequest {
     /// voting set the leader does. Absent (None) for older nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learner_addrs: Option<Vec<String>>,
+    /// Majority certificate proving that this fixed-voter leader won `term`.
+    /// Dynamic clusters omit it for wire compatibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub election_proof: Vec<VoteProof>,
+    /// Majority certificate for the exact log prefix ending at `leader_commit`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_proof: Vec<ReplicationProof>,
+    /// Signature by `leader_id` over every other request field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppendEntriesResponse {
     pub term: u64,
     pub success: bool,
+    /// A fixed voter signs the exact durable prefix it acknowledged. The
+    /// leader cannot turn one peer's response into another peer's receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<ReplicationProof>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,12 +121,173 @@ pub struct RequestVoteRequest {
     pub candidate_id: String,
     pub last_log_index: u64,
     pub last_log_term: u64,
+    /// Signature by `candidate_id` over the complete vote request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RequestVoteResponse {
     pub term: u64,
     pub vote_granted: bool,
+    /// Durable, identity-bound vote used to form a fixed-voter election proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<VoteProof>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoteProof {
+    pub voter_id: String,
+    pub term: u64,
+    pub candidate_id: String,
+    pub last_log_index: u64,
+    pub last_log_term: u64,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicationProof {
+    pub voter_id: String,
+    pub term: u64,
+    pub leader_id: String,
+    pub log_index: u64,
+    /// SHA-256 of the complete serialized log prefix through `log_index`.
+    pub log_digest: String,
+    pub signature: String,
+}
+
+/// Process-local fixed-voter identity. The PKCS#8 private key is unique to
+/// this node; all nodes receive only the raw Ed25519 public keys of peers.
+#[derive(Clone)]
+pub struct FixedPeerIdentity {
+    pub signing_key_pkcs8: Vec<u8>,
+    pub public_keys: HashMap<String, Vec<u8>>,
+}
+
+impl std::fmt::Debug for FixedPeerIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixedPeerIdentity")
+            .field("public_keys", &self.public_keys.keys())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FixedPeerIdentity {
+    /// Decode deployment keys without ever persisting them in the Raft store.
+    pub fn from_base64(
+        signing_key_pkcs8: &str,
+        public_keys: HashMap<String, String>,
+    ) -> Result<Self, String> {
+        let decode = |value: &str| {
+            STANDARD_NO_PAD
+                .decode(value)
+                .map_err(|_| "invalid base64 cluster identity key".to_string())
+        };
+        Ok(Self {
+            signing_key_pkcs8: decode(signing_key_pkcs8)?,
+            public_keys: public_keys
+                .into_iter()
+                .map(|(node_id, key)| decode(&key).map(|key| (node_id, key)))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+struct FixedAuth {
+    signing_key: Ed25519KeyPair,
+    public_keys: HashMap<String, Vec<u8>>,
+}
+
+impl FixedAuth {
+    fn sign(&self, payload: &[u8]) -> String {
+        STANDARD_NO_PAD.encode(self.signing_key.sign(payload).as_ref())
+    }
+
+    fn verify(&self, node_id: &str, payload: &[u8], signature: &str) -> bool {
+        let Some(public_key) = self.public_keys.get(node_id) else {
+            return false;
+        };
+        let Ok(signature) = STANDARD_NO_PAD.decode(signature) else {
+            return false;
+        };
+        UnparsedPublicKey::new(&ED25519, public_key)
+            .verify(payload, &signature)
+            .is_ok()
+    }
+}
+
+impl RequestVoteRequest {
+    fn signing_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "mcp-js/raft/request-vote/v1",
+            self.term,
+            &self.candidate_id,
+            self.last_log_index,
+            self.last_log_term,
+        ))
+        .expect("serialize vote signature payload")
+    }
+}
+
+impl VoteProof {
+    fn signing_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "mcp-js/raft/vote-proof/v1",
+            &self.voter_id,
+            self.term,
+            &self.candidate_id,
+            self.last_log_index,
+            self.last_log_term,
+        ))
+        .expect("serialize vote proof payload")
+    }
+}
+
+impl ReplicationProof {
+    fn signing_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "mcp-js/raft/replication-proof/v1",
+            &self.voter_id,
+            self.term,
+            &self.leader_id,
+            self.log_index,
+            &self.log_digest,
+        ))
+        .expect("serialize replication proof payload")
+    }
+}
+
+impl AppendEntriesRequest {
+    fn signing_bytes(&self) -> Vec<u8> {
+        let peer_addrs = self.peer_addrs.as_ref().map(|peers| {
+            peers
+                .iter()
+                .map(|(id, address)| (id.clone(), address.clone()))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let mut learner_addrs = self.learner_addrs.clone();
+        if let Some(learners) = &mut learner_addrs {
+            learners.sort();
+        }
+        let mut election_proof = self.election_proof.clone();
+        election_proof.sort_by(|left, right| left.voter_id.cmp(&right.voter_id));
+        let mut commit_proof = self.commit_proof.clone();
+        commit_proof.sort_by(|left, right| left.voter_id.cmp(&right.voter_id));
+        serde_json::to_vec(&(
+            "mcp-js/raft/append-entries/v1",
+            self.term,
+            &self.leader_id,
+            self.prev_log_index,
+            self.prev_log_term,
+            &self.entries,
+            self.leader_commit,
+            peer_addrs,
+            learner_addrs,
+            election_proof,
+            commit_proof,
+        ))
+        .expect("serialize append signature payload")
+    }
 }
 
 /// Outbound Raft RPC transport. Production uses reqwest; simulations can
@@ -373,6 +550,12 @@ pub struct RaftState {
     // Leader-only state
     pub next_index: HashMap<String, u64>,
     pub match_index: HashMap<String, u64>,
+    // Identity-bound fixed-voter receipts. Unlike match_index, these can be
+    // presented to followers as proof that a quorum stored one exact prefix.
+    pub match_proofs: HashMap<String, ReplicationProof>,
+    // Certificates for the current leadership term and committed prefix.
+    pub election_proof: Vec<VoteProof>,
+    pub commit_proof: Vec<ReplicationProof>,
     // Timing
     pub last_heartbeat: Instant,
     // Dynamic peer set (addresses used for Raft RPCs)
@@ -403,6 +586,9 @@ impl RaftState {
             last_applied: 0,
             next_index: HashMap::new(),
             match_index: HashMap::new(),
+            match_proofs: HashMap::new(),
+            election_proof: Vec::new(),
+            commit_proof: Vec::new(),
             last_heartbeat: Instant::now(),
             peers: Vec::new(),
             peer_addrs: HashMap::new(),
@@ -444,6 +630,7 @@ pub struct ClusterNode {
     shutdown: CancellationToken,
     fixed_voters: Option<HashMap<String, String>>,
     rpc_bearer: Option<String>,
+    fixed_auth: Option<FixedAuth>,
     /// Fault-injection hook for simulation and fuzz harnesses: when set,
     /// every durable write fails and the node stops itself. Never set in
     /// production.
@@ -585,6 +772,7 @@ impl ClusterNode {
             shutdown: CancellationToken::new(),
             fixed_voters,
             rpc_bearer: None,
+            fixed_auth: None,
             fail_flush: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -597,6 +785,9 @@ impl ClusterNode {
         token: String,
     ) -> Result<Arc<Self>, String> {
         let client = rpc_client(Some(&token))?;
+        if db.contains_key("raft_fixed_voters").map_err(|error| error.to_string())? {
+            return Err("sealed fixed voters require peer identity credentials".into());
+        }
         Ok(Self::install_rpc_bearer(Self::new(config, db), token, client))
     }
 
@@ -672,10 +863,44 @@ impl ClusterNode {
         self.fixed_voters.is_some()
     }
 
-    /// Credentials are process-local and never persisted with membership or logs.
-    pub fn new_fixed_authenticated(config: ClusterConfig, db: sled::Db, token: String) -> Result<Arc<Self>, String> {
+    /// Credentials are process-local and never persisted with membership or
+    /// logs. The shared bearer protects every route, while the unique signing
+    /// key binds consensus messages and quorum receipts to a sealed voter ID.
+    pub fn new_fixed_authenticated(
+        config: ClusterConfig,
+        db: sled::Db,
+        token: String,
+        identity: FixedPeerIdentity,
+    ) -> Result<Arc<Self>, String> {
         let client = rpc_client(Some(&token))?;
-        let node = Self::new_fixed(config, db)?;
+        let mut node = Self::new_fixed(config, db)?;
+        let voters = node.fixed_voters.as_ref().expect("fixed voters");
+        if voters.keys().any(|id| !identity.public_keys.contains_key(id))
+            || !identity.public_keys.contains_key(&node.config.node_id)
+        {
+            return Err("cluster identity requires public keys for every voter and this node".into());
+        }
+        if identity.public_keys.values().any(|key| key.len() != 32) {
+            return Err("cluster identity requires 32-byte Ed25519 public keys".into());
+        }
+        let unique_keys: HashSet<_> = identity.public_keys.values().collect();
+        if unique_keys.len() != identity.public_keys.len() {
+            return Err("cluster voter public keys must be unique".into());
+        }
+        // PKCS#8 v1 can omit the public key. Verify the derived key against
+        // this voter's configured public key for both v1 and v2 documents.
+        let signing_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&identity.signing_key_pkcs8)
+            .map_err(|_| "invalid Ed25519 cluster signing key")?;
+        if signing_key.public_key().as_ref()
+            != identity.public_keys[&node.config.node_id].as_slice()
+        {
+            return Err("cluster signing key does not match node identity".into());
+        }
+        let exclusive = Arc::get_mut(&mut node).expect("unshared new node");
+        exclusive.fixed_auth = Some(FixedAuth {
+            signing_key,
+            public_keys: identity.public_keys,
+        });
         Ok(Self::install_rpc_bearer(node, token, client))
     }
 
@@ -751,12 +976,20 @@ impl ClusterNode {
         self.await_commit(&entry).await
     }
 
-    /// Start Raft loops without binding an OS listener. Used by simulations
-    /// that serve the same HTTP handler over a different Tokio transport.
-    pub fn start_background_tasks(self: &Arc<Self>) -> Result<(), String> {
+    fn require_network_credentials(&self) -> Result<(), String> {
         if self.rpc_bearer.is_none() {
             return Err("cluster networking requires a cluster credential".into());
         }
+        if self.has_fixed_voters() && self.fixed_auth.is_none() {
+            return Err("fixed-voter networking requires peer identity credentials".into());
+        }
+        Ok(())
+    }
+
+    /// Start Raft loops without binding an OS listener. Used by simulations
+    /// that serve the same HTTP handler over a different Tokio transport.
+    pub fn start_background_tasks(self: &Arc<Self>) -> Result<(), String> {
+        self.require_network_credentials()?;
         let node = self.clone();
         tokio::spawn(async move { node.run_election_timer().await });
         let node = self.clone();
@@ -859,6 +1092,143 @@ impl ClusterNode {
         } else {
             Ok(())
         }
+    }
+
+    fn log_digest(log: &[LogEntry], index: u64) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        if index == 0 || index as usize > log.len() {
+            return None;
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"mcp-js/raft/log-prefix/v1");
+        for entry in log.iter().take(index as usize) {
+            let bytes = serde_json::to_vec(entry).ok()?;
+            digest.update((bytes.len() as u64).to_be_bytes());
+            digest.update(bytes);
+        }
+        Some(STANDARD_NO_PAD.encode(digest.finalize()))
+    }
+
+    fn sign_vote_proof(&self, request: &RequestVoteRequest) -> Option<VoteProof> {
+        let auth = self.fixed_auth.as_ref()?;
+        let mut proof = VoteProof {
+            voter_id: self.config.node_id.clone(),
+            term: request.term,
+            candidate_id: request.candidate_id.clone(),
+            last_log_index: request.last_log_index,
+            last_log_term: request.last_log_term,
+            signature: String::new(),
+        };
+        proof.signature = auth.sign(&proof.signing_bytes());
+        Some(proof)
+    }
+
+    fn valid_vote_proof(&self, request: &RequestVoteRequest, proof: &VoteProof) -> bool {
+        let Some(auth) = &self.fixed_auth else {
+            return false;
+        };
+        proof.term == request.term
+            && proof.candidate_id == request.candidate_id
+            && proof.last_log_index == request.last_log_index
+            && proof.last_log_term == request.last_log_term
+            && self
+                .fixed_voters
+                .as_ref()
+                .is_some_and(|voters| voters.contains_key(&proof.voter_id))
+            && auth.verify(&proof.voter_id, &proof.signing_bytes(), &proof.signature)
+    }
+
+    fn valid_election_proof(
+        &self,
+        term: u64,
+        leader_id: &str,
+        proofs: &[VoteProof],
+    ) -> bool {
+        let (Some(auth), Some(voters)) = (&self.fixed_auth, &self.fixed_voters) else {
+            return false;
+        };
+        let majority = voters.len() / 2 + 1;
+        let mut identities = HashSet::new();
+        proofs.len() >= majority
+            && proofs.iter().all(|proof| {
+                proof.term == term
+                    && proof.candidate_id == leader_id
+                    && voters.contains_key(&proof.voter_id)
+                    && identities.insert(proof.voter_id.as_str())
+                    && auth.verify(
+                        &proof.voter_id,
+                        &proof.signing_bytes(),
+                        &proof.signature,
+                    )
+            })
+            && identities.len() >= majority
+    }
+
+    fn sign_replication_proof(
+        &self,
+        term: u64,
+        leader_id: &str,
+        log_index: u64,
+        log_digest: String,
+    ) -> Option<ReplicationProof> {
+        let auth = self.fixed_auth.as_ref()?;
+        let mut proof = ReplicationProof {
+            voter_id: self.config.node_id.clone(),
+            term,
+            leader_id: leader_id.to_string(),
+            log_index,
+            log_digest,
+            signature: String::new(),
+        };
+        proof.signature = auth.sign(&proof.signing_bytes());
+        Some(proof)
+    }
+
+    fn valid_replication_proof(
+        &self,
+        term: u64,
+        leader_id: &str,
+        log_index: u64,
+        log_digest: &str,
+        proof: &ReplicationProof,
+    ) -> bool {
+        let (Some(auth), Some(voters)) = (&self.fixed_auth, &self.fixed_voters) else {
+            return false;
+        };
+        proof.term == term
+            && proof.leader_id == leader_id
+            && proof.log_index == log_index
+            && proof.log_digest == log_digest
+            && voters.contains_key(&proof.voter_id)
+            && auth.verify(&proof.voter_id, &proof.signing_bytes(), &proof.signature)
+    }
+
+    fn valid_commit_proof(
+        &self,
+        term: u64,
+        leader_id: &str,
+        log_index: u64,
+        log_digest: &str,
+        proofs: &[ReplicationProof],
+    ) -> bool {
+        let Some(voters) = &self.fixed_voters else {
+            return false;
+        };
+        let majority = voters.len() / 2 + 1;
+        let mut identities = HashSet::new();
+        proofs.len() >= majority
+            && proofs.iter().all(|proof| {
+                identities.insert(proof.voter_id.as_str())
+                    && self.valid_replication_proof(
+                        term,
+                        leader_id,
+                        log_index,
+                        log_digest,
+                        proof,
+                    )
+            })
+            && identities.len() >= majority
     }
 
     fn durable<T>(&self, result: sled::Result<T>) -> Result<T, String> {
@@ -1016,18 +1386,31 @@ impl ClusterNode {
         let total_voters = voter_count + 1;
         let majority = total_voters / 2 + 1;
         let mut votes: usize = 1; // vote for self
+        let mut vote_request = RequestVoteRequest {
+            term,
+            candidate_id: self.config.node_id.clone(),
+            last_log_index,
+            last_log_term,
+            signature: None,
+        };
+        if let Some(auth) = &self.fixed_auth {
+            vote_request.signature = Some(auth.sign(&vote_request.signing_bytes()));
+        }
+        let mut vote_proofs = self
+            .sign_vote_proof(&vote_request)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut proven_voters = vote_proofs
+            .iter()
+            .map(|proof| proof.voter_id.clone())
+            .collect::<HashSet<_>>();
 
         // Poll replies in completion order, not peer order. These futures are
         // owned by the election: reaching a quorum, stepping down or stopping
         // drops outstanding RPCs rather than leaving detached tasks behind.
         let mut requests = FuturesUnordered::new();
         for peer in &peers {
-            let req = RequestVoteRequest {
-                term,
-                candidate_id: self.config.node_id.clone(),
-                last_log_index,
-                last_log_term,
-            };
+            let req = vote_request.clone();
             let rpc = self.peer_rpc.clone();
             requests.push(async move { rpc.request_vote(peer, req).await });
         }
@@ -1055,6 +1438,9 @@ impl ClusterNode {
                     state.role = Role::Follower;
                     state.voted_for = None;
                     state.leader_id = None;
+                    state.election_proof.clear();
+                    state.commit_proof.clear();
+                    state.match_proofs.clear();
                     let _ = self.persist_meta(&state);
                     return;
                 }
@@ -1065,6 +1451,15 @@ impl ClusterNode {
                     return;
                 }
                 if resp.term == term && resp.vote_granted {
+                    if self.fixed_auth.is_some() {
+                        let Some(proof) = resp.proof.filter(|proof| {
+                            self.valid_vote_proof(&vote_request, proof)
+                                && proven_voters.insert(proof.voter_id.clone())
+                        }) else {
+                            continue;
+                        };
+                        vote_proofs.push(proof);
+                    }
                     votes += 1;
                 }
             }
@@ -1075,6 +1470,9 @@ impl ClusterNode {
             if self.healthy().is_ok() && state.current_term == term && state.role == Role::Candidate {
                 state.role = Role::Leader;
                 state.leader_id = Some(self.config.node_id.clone());
+                state.election_proof = vote_proofs;
+                state.commit_proof.clear();
+                state.match_proofs.clear();
                 let last_index = state.last_log_index();
                 for peer in &state.peers.clone() {
                     state.next_index.insert(peer.clone(), last_index + 1);
@@ -1171,6 +1569,8 @@ impl ClusterNode {
             leader_commit,
             current_peer_addrs,
             current_learners,
+            election_proof,
+            commit_proof,
         ) = {
             let state = self.state.read().await;
             if state.role != Role::Leader {
@@ -1195,6 +1595,21 @@ impl ClusterNode {
                     bytes += size;
                     true
                 }).cloned().collect();
+            let (leader_commit, commit_proof) = if self.fixed_auth.is_some() {
+                let proof_matches_commit = state.commit_index > 0
+                    && state.commit_proof.iter().all(|proof| {
+                        proof.term == state.current_term
+                            && proof.leader_id == self.config.node_id
+                            && proof.log_index == state.commit_index
+                    });
+                if proof_matches_commit && !state.commit_proof.is_empty() {
+                    (state.commit_index, state.commit_proof.clone())
+                } else {
+                    (0, Vec::new())
+                }
+            } else {
+                (state.commit_index, Vec::new())
+            };
             // peer_addrs already includes self (set during initialization)
             (
                 state.current_term,
@@ -1202,13 +1617,15 @@ impl ClusterNode {
                 prev_idx,
                 prev_term,
                 entries,
-                state.commit_index,
+                leader_commit,
                 state.peer_addrs.clone(),
                 state.learners.iter().cloned().collect::<Vec<String>>(),
+                state.election_proof.clone(),
+                commit_proof,
             )
         };
 
-        let req = AppendEntriesRequest {
+        let mut req = AppendEntriesRequest {
             term,
             leader_id,
             prev_log_index,
@@ -1217,7 +1634,13 @@ impl ClusterNode {
             leader_commit,
             peer_addrs: Some(current_peer_addrs),
             learner_addrs: Some(current_learners),
+            election_proof,
+            commit_proof,
+            signature: None,
         };
+        if let Some(auth) = &self.fixed_auth {
+            req.signature = Some(auth.sign(&req.signing_bytes()));
+        }
 
         if let Some(ae_resp) = self.peer_rpc.append_entries(peer, req).await {
             self.accept_append_response(
@@ -1246,6 +1669,9 @@ impl ClusterNode {
             state.role = Role::Follower;
             state.voted_for = None;
             state.leader_id = None;
+            state.election_proof.clear();
+            state.commit_proof.clear();
+            state.match_proofs.clear();
             let _ = self.persist_meta(&state);
             return;
         }
@@ -1258,6 +1684,30 @@ impl ClusterNode {
         }
         let matched = matched_index;
         if ae_resp.success {
+            // Learners never contribute to a commit certificate, so their
+            // catch-up cursor does not require a voter receipt.
+            let requires_voter_proof = self.fixed_auth.is_some()
+                && matched > 0
+                && !state.learners.contains(peer);
+            if requires_voter_proof {
+                let Some(log_digest) = Self::log_digest(&state.log, matched) else {
+                    return;
+                };
+                let Some(proof) = ae_resp.proof.filter(|proof| {
+                    self.fixed_voters.as_ref().is_some_and(|voters| {
+                        voters.get(&proof.voter_id).is_some_and(|address| address == peer)
+                    }) && self.valid_replication_proof(
+                        term,
+                        &self.config.node_id,
+                        matched,
+                        &log_digest,
+                        proof,
+                    )
+                }) else {
+                    return;
+                };
+                state.match_proofs.insert(peer.to_string(), proof);
+            }
             let old = state.match_index.get(peer).copied().unwrap_or(0);
             state.match_index.insert(peer.to_string(), old.max(matched));
             let next = state.next_index.get(peer).copied().unwrap_or(1);
@@ -1278,31 +1728,91 @@ impl ClusterNode {
             return;
         }
 
-        // Only voting members count toward the commit quorum. Learners are
-        // still replicated to (they remain in `peers`), but a write commits as
-        // soon as a majority of voters — including the leader — has it.
-        let voter_peers = state.voter_peers();
-        let total_voters = voter_peers.len() + 1;
-        let majority = total_voters / 2 + 1;
-
-        // Find the highest N such that a majority of match_index[i] >= N
-        // and log[N].term == currentTerm
-        let last_idx = state.last_log_index();
-        for n in (state.commit_index + 1..=last_idx).rev() {
-            let mut replication_count: usize = 1; // count self
-            for peer in &voter_peers {
-                if state.match_index.get(peer).copied().unwrap_or(0) >= n {
-                    replication_count += 1;
+        if let (Some(voters), Some(_)) = (&self.fixed_voters, &self.fixed_auth) {
+            // Fixed voters require transferable quorum evidence, not merely a
+            // leader-local count. Each candidate index needs exact, distinct
+            // signatures over the same cumulative log digest.
+            let majority = voters.len() / 2 + 1;
+            let last_idx = state.last_log_index();
+            let mut candidates = state
+                .match_proofs
+                .values()
+                .filter(|proof| proof.log_index > state.commit_index)
+                .map(|proof| proof.log_index)
+                .collect::<Vec<_>>();
+            if voters.len() == 1 && last_idx > state.commit_index {
+                candidates.push(last_idx);
+            }
+            if state.commit_index > 0 && state.commit_proof.is_empty() {
+                candidates.push(state.commit_index);
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            for n in candidates.into_iter().rev() {
+                if n > last_idx
+                    || (n > state.commit_index
+                        && !state
+                            .log
+                            .get((n - 1) as usize)
+                            .is_some_and(|entry| entry.term == state.current_term))
+                {
+                    continue;
+                }
+                let Some(log_digest) = Self::log_digest(&state.log, n) else {
+                    continue;
+                };
+                let Some(self_proof) = self.sign_replication_proof(
+                    state.current_term,
+                    &self.config.node_id,
+                    n,
+                    log_digest.clone(),
+                ) else {
+                    continue;
+                };
+                let mut proofs = vec![self_proof];
+                let mut identities = HashSet::from([self.config.node_id.clone()]);
+                for proof in state.match_proofs.values() {
+                    if !identities.contains(&proof.voter_id)
+                        && self.valid_replication_proof(
+                            state.current_term,
+                            &self.config.node_id,
+                            n,
+                            &log_digest,
+                            proof,
+                        )
+                    {
+                        identities.insert(proof.voter_id.clone());
+                        proofs.push(proof.clone());
+                    }
+                }
+                if proofs.len() >= majority {
+                    state.commit_index = state.commit_index.max(n);
+                    state.commit_proof = proofs;
+                    break;
                 }
             }
-            if replication_count >= majority
-                && state
-                    .log
-                    .get((n - 1) as usize)
-                    .is_some_and(|entry| entry.term == state.current_term)
-            {
-                state.commit_index = n;
-                break;
+        } else {
+            // Dynamic mode keeps standard Raft's leader-local quorum count.
+            let voter_peers = state.voter_peers();
+            let total_voters = voter_peers.len() + 1;
+            let majority = total_voters / 2 + 1;
+            let last_idx = state.last_log_index();
+            for n in (state.commit_index + 1..=last_idx).rev() {
+                let mut replication_count: usize = 1; // count self
+                for peer in &voter_peers {
+                    if state.match_index.get(peer).copied().unwrap_or(0) >= n {
+                        replication_count += 1;
+                    }
+                }
+                if replication_count >= majority
+                    && state
+                        .log
+                        .get((n - 1) as usize)
+                        .is_some_and(|entry| entry.term == state.current_term)
+                {
+                    state.commit_index = n;
+                    break;
+                }
             }
         }
 
@@ -1346,10 +1856,21 @@ impl ClusterNode {
         let reject = |term| AppendEntriesResponse {
             term,
             success: false,
+            proof: None,
         };
         if self.healthy().is_err() || req.term > MAX_RAFT_TERM || req.term < state.current_term
             || req.entries.iter().any(|entry| serde_json::to_vec(entry).map_or(true, |bytes| bytes.len() > MAX_APPEND_BYTES)) {
             return reject(state.current_term);
+        }
+        if let Some(auth) = &self.fixed_auth {
+            let signed = req.signature.as_deref().is_some_and(|signature| {
+                auth.verify(&req.leader_id, &req.signing_bytes(), signature)
+            });
+            if !signed
+                || !self.valid_election_proof(req.term, &req.leader_id, &req.election_proof)
+            {
+                return reject(state.current_term);
+            }
         }
         if let Some(voters) = &self.fixed_voters {
             if !voters.contains_key(&req.leader_id) {
@@ -1373,6 +1894,9 @@ impl ClusterNode {
         }
         state.role = Role::Follower;
         state.leader_id = Some(req.leader_id.clone());
+        state.election_proof.clear();
+        state.commit_proof.clear();
+        state.match_proofs.clear();
         if self.persist_meta(&state).is_err() {
             return reject(state.current_term);
         }
@@ -1424,9 +1948,31 @@ impl ClusterNode {
                 state.log.push(entry.clone());
             }
         }
-        // Do not commit an unvalidated local suffix on a short heartbeat.
         let matched = req.prev_log_index + req.entries.len() as u64;
-        state.commit_index = state.commit_index.max(req.leader_commit.min(matched));
+        if self.fixed_auth.is_some() {
+            // A lagging follower waits until it has the entire certified
+            // prefix. It never reinterprets a certificate for a later index as
+            // authority to commit an earlier partial batch.
+            if req.leader_commit > state.commit_index && req.leader_commit <= matched {
+                let Some(log_digest) = Self::log_digest(&state.log, req.leader_commit) else {
+                    return reject(state.current_term);
+                };
+                if !self.valid_commit_proof(
+                    req.term,
+                    &req.leader_id,
+                    req.leader_commit,
+                    &log_digest,
+                    &req.commit_proof,
+                ) {
+                    return reject(state.current_term);
+                }
+                state.commit_index = req.leader_commit;
+                state.commit_proof = req.commit_proof.clone();
+            }
+        } else {
+            // Do not commit an unvalidated local suffix on a short heartbeat.
+            state.commit_index = state.commit_index.max(req.leader_commit.min(matched));
+        }
         if self.apply_committed(&mut state).is_err() {
             return reject(state.current_term);
         }
@@ -1448,9 +1994,17 @@ impl ClusterNode {
                 return reject(state.current_term);
             }
         }
+        let proof = if matched > 0 {
+            Self::log_digest(&state.log, matched).and_then(|log_digest| {
+                self.sign_replication_proof(req.term, &req.leader_id, matched, log_digest)
+            })
+        } else {
+            None
+        };
         AppendEntriesResponse {
             term: state.current_term,
             success: true,
+            proof,
         }
     }
 
@@ -1463,10 +2017,16 @@ impl ClusterNode {
                 .fixed_voters
                 .as_ref()
                 .is_some_and(|voters| !voters.contains_key(&req.candidate_id))
+            || self.fixed_auth.as_ref().is_some_and(|auth| {
+                !req.signature.as_deref().is_some_and(|signature| {
+                    auth.verify(&req.candidate_id, &req.signing_bytes(), signature)
+                })
+            })
         {
             return RequestVoteResponse {
                 term: state.current_term,
                 vote_granted: false,
+                proof: None,
             };
         }
         // Learners are non-voting: they never grant votes, so a candidate that
@@ -1481,6 +2041,7 @@ impl ClusterNode {
             return RequestVoteResponse {
                 term: state.current_term,
                 vote_granted: false,
+                proof: None,
             };
         }
 
@@ -1488,6 +2049,7 @@ impl ClusterNode {
             return RequestVoteResponse {
                 term: state.current_term,
                 vote_granted: false,
+                proof: None,
             };
         }
 
@@ -1496,6 +2058,9 @@ impl ClusterNode {
             state.role = Role::Follower;
             state.voted_for = None;
             state.leader_id = None;
+            state.election_proof.clear();
+            state.commit_proof.clear();
+            state.match_proofs.clear();
         }
 
         let can_vote =
@@ -1513,12 +2078,14 @@ impl ClusterNode {
             RequestVoteResponse {
                 term: state.current_term,
                 vote_granted: durable,
+                proof: durable.then(|| self.sign_vote_proof(&req)).flatten(),
             }
         } else {
             let _ = self.persist_meta(&state);
             RequestVoteResponse {
                 term: state.current_term,
                 vote_granted: false,
+                proof: None,
             }
         }
     }
@@ -2181,9 +2748,7 @@ where
 pub async fn start_cluster_server(
     node: Arc<ClusterNode>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if node.rpc_bearer.is_none() {
-        return Err("cluster networking requires a cluster credential".into());
-    }
+    node.require_network_credentials()?;
     let addr = if node.has_fixed_voters() {
         node.config
             .advertise_addr
