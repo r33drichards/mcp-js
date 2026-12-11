@@ -4,16 +4,16 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { packResult, checkDependencies, checkTarball, checkElf } from './packaging.mjs';
+import { packResult, checkDependencies, checkTarball, checkElf, tarballFiles } from './packaging.mjs';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), 'mcp-node-consumer-'));
 const run = (cmd, args, cwd = temp) => execFileSync(cmd, args, { cwd, encoding: 'utf8', timeout: 180000, env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '', LD_LIBRARY_PATH: '', LD_PRELOAD: '' } });
+const bothLibcs = process.argv[3] === '--both-libcs';
 try {
   let tarball;
   if (process.argv[2]) {
     tarball = resolve(process.argv[2]);
-    const paths = run('tar', ['-tzf', tarball]).trim().split('\n');
-    checkTarball(paths.map(path => ({ path: path.replace(/^package\//, '') })));
+    checkTarball(tarballFiles(tarball), bothLibcs);
   } else {
     const result = packResult(JSON.parse(run('npm', ['pack', '--json', '--pack-destination', temp], root)));
     checkTarball(result.files);
@@ -22,13 +22,16 @@ try {
   writeFileSync(join(temp, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
   run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', tarball]);
   const installed = join(temp, 'node_modules', '@wholelottahoopla', 'mcp-js-node');
-  const installedLibrary = join(installed, 'dist', 'libserver.so');
-  const expectedLibc = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).libc;
+  const expectedLibc = bothLibcs ? ['glibc', 'musl'] :
+    JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).libc;
   const manifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));
   assert.deepEqual(manifest.libc, expectedLibc, 'Installed SDK targets the expected libc');
+  const libc = bothLibcs && !process.report.getReport().header.glibcVersionRuntime ? 'musl' : expectedLibc[0];
+  const library = bothLibcs && libc === 'musl' ? 'libserver-musl.so' : 'libserver.so';
+  const installedLibrary = join(installed, 'dist', library);
   checkElf(readFileSync(installedLibrary));
   if (readFileSync(join(installed, 'LICENSE'), 'utf8') !== readFileSync(join(root, '../LICENSE'), 'utf8')) throw new Error('Installed license differs from repository license');
-  checkDependencies(run('readelf', ['-d', installedLibrary]), run('ldd', [installedLibrary]), expectedLibc[0]);
+  checkDependencies(run('readelf', ['-d', installedLibrary]), run('ldd', [installedLibrary]), libc);
   cpSync(join(root, 'tests/consumer.mjs'), join(temp, 'consumer.mjs'));
   writeFileSync(join(temp, 'consumer.ts'), `
 import { Engine, ToolRuntimeBuilder } from "@wholelottahoopla/mcp-js-node";

@@ -94,6 +94,11 @@ test('tarball includes native library, ESM, types and license only', () => {
   for (const path of ['generated/index.ts', 'tests/consumer.mjs', 'dist/secret.txt']) {
     assert.throws(() => checkTarball([...files, { path }]));
   }
+  const bothLibcs = [...files, { path: 'dist/libserver-musl.so' }];
+  checkTarball(bothLibcs, true);
+  assert.throws(() => checkTarball(bothLibcs));
+  assert.throws(() => checkTarball(files, true));
+  assert.throws(() => checkTarball([...files, files[0]]));
 });
 
 test('ESM conversion fixes imports and exports without changing data or package imports', async () => {
