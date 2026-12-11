@@ -10,17 +10,20 @@ revision being shipped.
 
 | Concern | Integrated behavior |
 |---|---|
-| Scheduler Raft transport | Required `cluster_bearer_env`; all fixed-voter HTTP routes authenticate the shared bearer and bind the configured advertised address |
+| Scheduler Raft transport | Shared route bearer plus unique Ed25519 voter identities; signed election and replication quorums gate fixed-voter commits |
 | Resource bounds | 4 MiB checkpoint cap; claim/admission metadata retires with core records; 512 KiB scheduled/admission bodies; bounded replication batches and checked terms; no general log compaction |
 | Admission refusal | HTTP 409 and definite connection-establishment errors advance to the next callback; ambiguous sends stop |
 | Rejected admission | Only a bound, quorum-confirmed terminal fence can establish not-launched; existing permits and uncertain outcomes retain capacity |
 | Uncertain cancellation | Explicit dispatcher-and-work quiescence attestation can abandon `Unknown` or unresolved `Cancelling`; never automatic |
 | Shutdown and Engine lifetime | Admission remains available during drain; driver panic/abort does not confirm stopped while blocking execution remains alive |
 
-Set `cluster_bearer_env` on every runner, resolving to the same existing secret on
-all voters. Bearer authentication does not encrypt HTTP or make Raft Byzantine-
-tolerant: keep private network boundaries and encrypted transport for remote links.
-Legacy dynamic cluster mode is not changed by this fixed-voter protection.
+Set `cluster_bearer_env` on every runner to the same route secret. Give each voter
+its own `cluster_signing_key_env`, and map every sealed voter ID to its public-key
+environment reference in `cluster_public_key_envs`. These signatures prevent one
+bearer-holding voter from impersonating peers or manufacturing a commit quorum;
+they do not encrypt HTTP or make elected application behavior Byzantine-safe.
+Keep private network boundaries and encrypted transport for remote links. Legacy
+dynamic cluster mode is not changed by this fixed-voter protection.
 
 ## Implemented features and remaining work
 

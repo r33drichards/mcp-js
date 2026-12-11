@@ -10,7 +10,7 @@ use dashmap::DashMap;
 use deno_core::v8;
 use mcp_metadata_store::{MetadataStore, RuntimeStore, RuntimeTree};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::artifacts::ArtifactMeta;
 
@@ -95,6 +95,11 @@ pub struct ConsoleOutputPage {
 
 // ── ExecutionRegistry ────────────────────────────────────────────────────
 
+/// Maximum number of execution records and console trees retained at once.
+/// Admission evicts the oldest stopped terminal execution before accepting
+/// another record; running work is never selected for eviction.
+pub const MAX_RETAINED_EXECUTIONS: usize = 1_024;
+
 #[derive(Clone)]
 pub struct ExecutionRegistry {
     executions: Arc<DashMap<ExecutionId, ExecutionRecord>>,
@@ -104,6 +109,8 @@ pub struct ExecutionRegistry {
     payloads: Option<RuntimeStore>,
     artifact_payloads: Option<RuntimeStore>,
     persistence_errors: Arc<DashMap<String, String>>,
+    retention_lock: Arc<Mutex<()>>,
+    retention_limit: usize,
 }
 
 impl ExecutionRegistry {
@@ -123,6 +130,8 @@ impl ExecutionRegistry {
             payloads: Some(payloads),
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
+            retention_lock: Arc::new(Mutex::new(())),
+            retention_limit: MAX_RETAINED_EXECUTIONS,
         })
     }
 
@@ -144,14 +153,13 @@ impl ExecutionRegistry {
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
+            retention_lock: Arc::new(Mutex::new(())),
+            retention_limit: MAX_RETAINED_EXECUTIONS,
         })
     }
 
     /// Append one WAL console page on the owning host, never from a V8 worker.
     pub fn write_console_page(&self, id: &str, seq: u64, bytes: &[u8]) -> Result<(), String> {
-        if let Some(store) = &self.console_quota {
-            store.reserve_console_bytes(bytes.len() as u64)?;
-        }
         let tree = self.tree(&format!("ex:{}", id))?;
         tree.insert(seq.to_be_bytes(), bytes)
             .map_err(|e| format!("Failed to write console page: {}", e))?;
@@ -167,6 +175,8 @@ impl ExecutionRegistry {
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
+            retention_lock: Arc::new(Mutex::new(())),
+            retention_limit: MAX_RETAINED_EXECUTIONS,
         })
     }
 
@@ -179,7 +189,15 @@ impl ExecutionRegistry {
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
+            retention_lock: Arc::new(Mutex::new(())),
+            retention_limit: MAX_RETAINED_EXECUTIONS,
         }
+    }
+
+    #[cfg(test)]
+    fn with_retention_limit(mut self, limit: usize) -> Self {
+        self.retention_limit = limit;
+        self
     }
 
     pub fn with_blobs(
@@ -237,13 +255,15 @@ impl ExecutionRegistry {
         if let Some(store) = &self.remote {
             return Ok(store.tree(name));
         }
-        let tree = RuntimeTree::from(
-            self.db
-                .as_ref()
-                .ok_or("execution store unavailable")?
-                .open_tree(name)
-                .map_err(|e| e.to_string())?,
-        );
+        let tree = self.db
+            .as_ref()
+            .ok_or("execution store unavailable")?
+            .open_tree(name)
+            .map_err(|e| e.to_string())?;
+        if let Some(quota) = self.console_quota.as_ref().filter(|_| name.starts_with("ex:")) {
+            return Ok(RuntimeTree::LocalConsole { tree, quota: quota.clone() });
+        }
+        let tree = RuntimeTree::from(tree);
         Ok(match &self.payloads {
             Some(store) if name == "artifacts" || name.starts_with("ex:") => {
                 tree.with_payload_store(store.clone())
@@ -263,8 +283,112 @@ impl ExecutionRegistry {
         Ok(())
     }
 
+    /// Return every retained execution id, its start time, and whether it is
+    /// safe to evict. Local console trees left by a prior process are stale;
+    /// durable records are eligible only after reaching a terminal state.
+    fn retained_executions(&self) -> Result<Vec<(String, String, bool)>, String> {
+        if self.remote.is_some() {
+            let mut retained = Vec::new();
+            for row in self.tree("execution_records")?.iter() {
+                let (key, value) = row?;
+                let info: ExecutionInfo =
+                    serde_json::from_slice(&value).map_err(|e| e.to_string())?;
+                let id = String::from_utf8(key).map_err(|e| e.to_string())?;
+                let locally_active = self
+                    .executions
+                    .get(&id)
+                    .is_some_and(|record| !record.stopped);
+                retained.push((
+                    id,
+                    info.started_at,
+                    info.status != "running" && !locally_active,
+                ));
+            }
+            return Ok(retained);
+        }
+
+        let db = self.db.as_ref().ok_or("execution store unavailable")?;
+        db.tree_names()
+            .into_iter()
+            .filter_map(|name| {
+                name.strip_prefix(b"ex:").map(|id| {
+                    let id = String::from_utf8(id.to_vec()).map_err(|e| e.to_string())?;
+                    let (started_at, evictable) = self.executions.get(&id).map_or_else(
+                        || (String::new(), true),
+                        |record| {
+                            (
+                                record.started_at.clone(),
+                                record.stopped
+                                    && !matches!(record.status, ExecutionStatus::Running),
+                            )
+                        },
+                    );
+                    Ok((id, started_at, evictable))
+                })
+            })
+            .collect()
+    }
+
+    fn evict_execution(&self, id: &str) -> Result<(), String> {
+        let tree_name = format!("ex:{id}");
+        let tree = self.tree(&tree_name)?;
+        tree.evict_console_pages()?;
+        if self.remote.is_some() {
+            self.tree("execution_records")?.remove(id)?;
+        }
+        if let Some(db) = &self.db {
+            db.drop_tree(tree_name.as_bytes())
+                .map_err(|e| format!("failed to remove retained execution tree: {e}"))?;
+            let refs_tree = format!("runtime_refs:v1:{}", hex::encode(tree_name.as_bytes()));
+            db.drop_tree(refs_tree.as_bytes())
+                .map_err(|e| format!("failed to remove retained execution index: {e}"))?;
+        }
+        self.executions.remove(id);
+        self.persistence_errors.remove(id);
+        if let Err(error) = Self::collect_runtime_objects(
+            &[self],
+            std::time::Duration::ZERO,
+        ) {
+            tracing::warn!(%error, "execution payload collection deferred");
+        }
+        tracing::info!(execution_id = %id, reason = "capacity", "execution evicted");
+        Ok(())
+    }
+
+    fn make_retention_room(&self) -> Result<(), String> {
+        if self.retention_limit == 0 {
+            return Err("execution retention limit must be positive".into());
+        }
+        let mut retained = self.retained_executions()?;
+        if retained.len() < self.retention_limit {
+            return Ok(());
+        }
+        retained.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
+        let needed = retained.len() + 1 - self.retention_limit;
+        let candidates = retained
+            .into_iter()
+            .filter(|(_, _, evictable)| *evictable)
+            .map(|(id, _, _)| id)
+            .collect::<Vec<_>>();
+        if candidates.len() < needed {
+            return Err(format!(
+                "execution retention capacity reached (maximum {}); no stopped terminal execution can be evicted",
+                self.retention_limit
+            ));
+        }
+        for id in candidates.into_iter().take(needed) {
+            self.evict_execution(&id)?;
+        }
+        Ok(())
+    }
+
     /// Register a new execution. Returns its backend tree for console output.
     pub fn register(&self, id: &str) -> Result<RuntimeTree, String> {
+        let _retention = self
+            .retention_lock
+            .lock()
+            .map_err(|_| "execution retention lock poisoned")?;
+        self.make_retention_room()?;
         let tree_name = format!("ex:{}", id);
         let tree = self
             .tree(&tree_name)
@@ -538,32 +662,36 @@ impl ExecutionRegistry {
         byte_offset: Option<u64>,
         byte_limit: Option<u64>,
     ) -> Result<ConsoleOutputPage, String> {
+        let byte_limit = byte_limit.unwrap_or(4096).min(MAX_CONSOLE_OUTPUT_PAGE_BYTES);
+        let limit = line_limit.unwrap_or(100).min(MAX_CONSOLE_OUTPUT_PAGE_LINES);
         let tree_name = format!("ex:{}", id);
         let tree = self
             .tree(&tree_name)
             .map_err(|e| format!("Failed to open console tree: {}", e))?;
 
-        let pages = tree.pages()?;
-        let total_bytes = pages.iter().try_fold(0u64, |n, p| {
-            n.checked_add(p.length).ok_or("console length overflow")
-        })?;
-        let total_lines = pages.iter().try_fold(0u64, |n, p| {
-            n.checked_add(p.newlines)
-                .ok_or("console line count overflow")
-        })?;
+        let pages = tree.console_page_scan()?;
+        let mut total_bytes = 0u64;
+        let mut total_lines = 0u64;
+        let mut unterminated = false;
+        for page in pages.iter() {
+            let page = page?;
+            total_bytes = total_bytes.checked_add(page.length).ok_or("console length overflow")?;
+            total_lines = total_lines.checked_add(page.newlines).ok_or("console line count overflow")?;
+            if page.length > 0 {
+                unterminated = !page.ends_with_newline;
+            }
+        }
         if let Some(byte_offset) = byte_offset {
-            let byte_limit = byte_limit
-                .unwrap_or(4096)
-                .min(MAX_CONSOLE_OUTPUT_PAGE_BYTES);
             let start = byte_offset.min(total_bytes);
             let end = start.saturating_add(byte_limit).min(total_bytes);
             let mut offset = 0u64;
             let mut previous_lines = 0u64;
-            let mut start_line = total_lines + 1;
+            let mut start_line = total_lines.checked_add(1).ok_or("console line count overflow")?;
             let mut end_line = start_line;
             let mut output = Vec::new();
             let mut found = false;
-            for page in &pages {
+            for page in pages.iter() {
+                let page = page?;
                 let page_end = offset + page.length;
                 if page_end <= start {
                     previous_lines += page.newlines;
@@ -607,13 +735,7 @@ impl ExecutionRegistry {
         }
         let line_offset = line_offset.unwrap_or(1);
         let skip = line_offset.saturating_sub(1);
-        let limit = line_limit.unwrap_or(100).min(MAX_CONSOLE_OUTPUT_PAGE_LINES);
-        let unterminated = pages
-            .iter()
-            .rev()
-            .find(|p| p.length > 0)
-            .is_some_and(|p| !p.ends_with_newline);
-        let logical_lines = total_lines + u64::from(unterminated);
+        let logical_lines = total_lines.checked_add(u64::from(unterminated)).ok_or("console line count overflow")?;
         if skip >= logical_lines {
             return Ok(ConsoleOutputPage {
                 data: String::new(),
@@ -635,7 +757,8 @@ impl ExecutionRegistry {
         let mut output = Vec::new();
         let mut selected_lines = 0u64;
         let mut response_full = false;
-        for page in &pages {
+        for page in pages.iter() {
+            let page = page?;
             if start_byte.is_none()
                 && (remaining > page.newlines
                     || (remaining > 0 && remaining == page.newlines && page.ends_with_newline))
@@ -766,6 +889,105 @@ mod tests {
         registry.complete("running", "late completion".to_string(), None);
         assert_eq!(registry.get_status("running").as_deref(), Some("cancelled"));
         assert_eq!(registry.cancel_all(), 0);
+    }
+
+    #[test]
+    fn retention_evicts_oldest_stopped_terminal_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ExecutionRegistry::new(dir.path().to_str().unwrap())
+            .unwrap()
+            .with_retention_limit(2);
+        registry.register("oldest").unwrap();
+        registry.complete("oldest", "done".into(), None);
+        registry.mark_stopped("oldest");
+        registry.register("running").unwrap();
+
+        registry.register("newest").unwrap();
+
+        assert!(registry.get("oldest").unwrap().is_none());
+        assert_eq!(registry.get_status("running").as_deref(), Some("running"));
+        assert_eq!(registry.get_status("newest").as_deref(), Some("running"));
+        assert_eq!(registry.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn eviction_makes_retained_console_capacity_available_again() {
+        use mcp_metadata_store::runtime_tree::{
+            MAX_RETAINED_CONSOLE_BYTES, RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR,
+        };
+        use std::sync::Arc;
+
+        for mode in [
+            "host-sled", "inline-metadata", "local-objects", "busy-local-objects", "external-objects",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (registry, db) = if matches!(mode, "local-objects" | "busy-local-objects") {
+                let registry = ExecutionRegistry::new(dir.path().to_str().unwrap()).unwrap();
+                let db = registry.db.as_ref().unwrap().clone();
+                (registry, db)
+            } else {
+                let db = sled::open(dir.path()).unwrap();
+                let mut registry = if mode == "host-sled" {
+                    ExecutionRegistry::from_db(db.clone()).unwrap()
+                } else {
+                    ExecutionRegistry::from_store(Arc::new(mcp_metadata_store::SledStore(db.clone())))
+                        .unwrap()
+                };
+                if mode == "external-objects" {
+                    registry = registry.with_blobs(Arc::new(crate::engine::heap_storage::MemoryHeapStorage::new()));
+                }
+                (registry, db)
+            };
+            let registry = registry.with_retention_limit(1);
+            let old = registry.register("old").unwrap();
+            old.insert(0u64.to_be_bytes(), b"old output").unwrap();
+            // Exercise a full deployment without allocating 256 MiB in the fixture.
+            db.open_tree("__runtime_console_quota:v1")
+                .unwrap()
+                .insert(b"retained_bytes", &MAX_RETAINED_CONSOLE_BYTES.to_be_bytes())
+                .unwrap();
+            assert_eq!(
+                old.insert(1u64.to_be_bytes(), b"full").unwrap_err(),
+                RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR,
+                "{mode}"
+            );
+            registry.complete("old", "done".into(), None);
+            registry.mark_stopped("old");
+            let lease = (mode == "busy-local-objects").then(|| old.read_lease().unwrap());
+            let next = registry.register("next").unwrap();
+            if mode == "external-objects" || lease.is_some() {
+                assert_eq!(
+                    next.insert(0u64.to_be_bytes(), b"new output").unwrap_err(),
+                    RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR,
+                    "{mode}"
+                );
+                if mode == "external-objects" {
+                    continue;
+                }
+                drop(lease);
+                ExecutionRegistry::collect_runtime_objects(&[&registry], std::time::Duration::ZERO)
+                    .unwrap();
+            }
+            next.insert(0u64.to_be_bytes(), b"new output")
+                .unwrap_or_else(|e| panic!("{mode}: {e}"));
+            assert_eq!(next.pages().unwrap()[0].read().unwrap(), b"new output");
+            assert!(db.open_tree("__runtime_console_reservations:v1").unwrap()
+                .iter().all(|row| !row.unwrap().0.windows(6).any(|key| key == b"ex:old")));
+        }
+    }
+
+    #[test]
+    fn retention_never_evicts_running_executions() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ExecutionRegistry::new(dir.path().to_str().unwrap())
+            .unwrap()
+            .with_retention_limit(2);
+        registry.register("one").unwrap();
+        registry.register("two").unwrap();
+
+        assert!(registry.register("rejected").err().unwrap().contains("capacity"));
+        assert_eq!(registry.list().unwrap().len(), 2);
+        assert_eq!(registry.cancel_all(), 2);
     }
 }
 

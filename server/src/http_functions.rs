@@ -1,8 +1,10 @@
 //! Dynamic HTTP dispatch through the ordinary Engine, never the scheduler worker.
 //! Authentication is applied by the transport, exactly as for /api/exec.
+#[cfg(test)]
+use crate::cluster::ClusterNode;
 use crate::{
-    cluster::ClusterNode,
     engine::{Engine, ExecutionRequest},
+    owner_storage::ClusterStorage,
 };
 use axum::{
     Json, Router,
@@ -61,7 +63,7 @@ struct Entry {
 type Records = BTreeMap<String, Entry>;
 enum Backend {
     Local(sled::Tree),
-    Cluster(Arc<ClusterNode>),
+    Cluster(ClusterStorage),
 }
 struct Registry {
     backend: Backend,
@@ -69,7 +71,7 @@ struct Registry {
 }
 impl Registry {
     async fn load(&self) -> Result<(Option<String>, Records), Failure> {
-        let raw = match &self.backend {
+        let serialized = match &self.backend {
             Backend::Local(tree) => tree
                 .get(KEY)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -87,8 +89,10 @@ impl Registry {
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             }
         };
-        let records = match &raw {
-            Some(raw) => serde_json::from_str(raw).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        let records = match &serialized {
+            Some(value) => {
+                serde_json::from_str(value).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            }
             None => Records::new(),
         };
         if records.len() > MAX_DEFINITIONS
@@ -103,7 +107,7 @@ impl Registry {
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        Ok((raw, records))
+        Ok((serialized, records))
     }
     async fn cas(&self, old: Option<String>, records: &Records) -> Result<bool, Failure> {
         let new = serde_json::to_string(records).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -550,9 +554,9 @@ pub fn configured_router(engine: Arc<Engine>) -> Result<Router, String> {
         return Err("HTTP functions forbidden on scheduled-only workers".into());
     }
     let backend = match engine.http_functions_cluster() {
-        Some(node) => Backend::Cluster(node),
+        Some(node) => Backend::Cluster(ClusterStorage::new(node, engine.storage_owner.clone())),
         None => Backend::Local(
-            sled::open(dir)
+            sled::open(engine.storage_owner.directory(std::path::Path::new(&dir)))
                 .and_then(|db| db.open_tree("http-functions-v1"))
                 .map_err(|e| e.to_string())?,
         ),
@@ -944,7 +948,7 @@ mod tests {
             }
         });
         let registry = Registry {
-            backend: Backend::Cluster(leader.clone()),
+            backend: Backend::Cluster(leader.clone().into()),
             lock: Mutex::new(()),
         };
         let mut headers = HeaderMap::new();
@@ -974,12 +978,15 @@ mod tests {
                     leader_commit: commit,
                     peer_addrs: None,
                     learner_addrs: None,
+                    election_proof: vec![],
+                    commit_proof: vec![],
+                    signature: None,
                 })
                 .await
                 .success
         );
         let next = Registry {
-            backend: Backend::Cluster(follower.clone()),
+            backend: Backend::Cluster(follower.clone().into()),
             lock: Mutex::new(()),
         };
         assert_eq!(
@@ -1053,7 +1060,7 @@ mod tests {
         let restarted = ClusterNode::new(ClusterConfig::default(), follower.db.clone());
         assert_eq!(restarted.get(KEY).await.unwrap(), committed);
         let restored = Registry {
-            backend: Backend::Cluster(restarted.clone()),
+            backend: Backend::Cluster(restarted.clone().into()),
             lock: Mutex::new(()),
         };
         assert_eq!(

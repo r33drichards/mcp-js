@@ -70,9 +70,24 @@ Other claims remain application metadata:
 |---|---|
 | `azp`, custom claims | Not used for authorization |
 
-The service deliberately uses a single-principal authorization model. Only the
-configured issuer/subject pair is admitted, and that owner receives the
-protected API capabilities. Run separate deployments for separate owners.
+Each authenticated deployment serves one owner. On first startup, the server
+records the configured JWT issuer and subject as a fingerprint in its storage.
+On restart, it checks the binding before accepting application requests.
+Renewing the token or rotating signing keys preserves access for the same
+issuer and subject. Changing either value, or turning off JWT authentication,
+fails startup against a bound store. Give a second owner fresh directories,
+a separate SQLite database, DynamoDB namespace or Raft cluster as applicable,
+and a separate S3 bucket when object storage is configured. Grant S3
+`GetObject` and `PutObject` on the bucket's `.mcp-js-owner-v1` marker and
+the deployment's `owners/v1/` data prefix.
+If startup is interrupted while binding multiple stores, restore access and
+retry with the same issuer and subject. Each store keeps the ownership claim
+it has already accepted.
+
+Legacy data without a recorded owner remains in its original keyspace.
+Identify its owner before migrating it. Back up and restore the ownership
+marker together with the data. Scheduled workers also bind their replay
+ledger so restarting cannot reset a previously accepted job.
 
 ## Enforcement behavior
 
@@ -117,7 +132,8 @@ When `--jwks-url` is configured:
 
 - `--jwks-issuer`, `--jwks-audience`, `--jwks-subject`, and `--jwks-algorithm` are mandatory; authenticated mode fails startup without them.
 - mcp-v8 trusts only current, correctly signed tokens whose issuer, audience, and subject match that configuration.
-- The JWKS endpoint requires HTTPS by default. Plain HTTP requires an explicit opt-in and is limited to literal loopback addresses for local development.
+- The JWKS endpoint must use HTTPS. Plain HTTP is rejected unless `--allow-insecure-loopback-jwks` is set and the URL uses a literal loopback IP, which is intended only for local development.
+- JWKS redirects are not followed, non-success responses are rejected, and response bodies are limited to 1 MiB before parsing.
 - Verification is an access-control gate: a request without a valid token is rejected with `401` (see [Enforcement behavior](#enforcement-behavior)).
 
 ## See also

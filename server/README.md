@@ -203,7 +203,7 @@ CLI flag > env var > default), e.g. `MCP_V8_FS_STORE=dir`, `MCP_V8_S3_BUCKET=...
 
 ### Execution Limits
 
-- `--heap-memory-max <megabytes>`: Maximum V8 heap memory per isolate in megabytes (default: 8, minimum: 1).
+- `--heap-memory-max <megabytes>`: V8 heap ceiling per isolate in MiB. The flag defaults to 8 and accepts positive integers. V8 has a 16 MiB minimum, so the effective default is 16 MiB. Per-call requests are clamped to the effective ceiling.
 - `--execution-timeout <seconds>`: Maximum execution timeout in seconds (1–300, default: 30).
 - `--max-concurrent-executions <n>`: Maximum number of concurrent V8 executions (default: CPU core count). Controls how many JavaScript executions can run in parallel.
 
@@ -233,7 +233,7 @@ through `MCP_V8_CLUSTER_TOKEN` rather than a command-line argument.
 
 These options enable a policy-gated `fetch()` function in the JavaScript runtime. When fetch policies are configured via `--policies-json`, a `fetch(url, opts?)` global becomes available. `fetch()` follows the web standard Fetch API — it returns a Promise that resolves to a Response object. If fetch-header rules are configured, matching headers are applied first, then the resulting request is evaluated by policy.
 
-- `--fetch-header <RULE>`: Inject static headers or dynamic OAuth client-credentials tokens into matching fetch requests. Static format: `host=<host>,header=<name>,value=<val>[,methods=GET;POST]`. Dynamic format: `host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[,scope=<scope>][,refresh_buffer_secs=30][,methods=GET;POST]`. Can be specified multiple times. Requires fetch to be enabled via `--policies-json`. See [Fetch Header Injection](#fetch-header-injection) for details.
+- `--fetch-header <RULE>`: Inject static headers or dynamic OAuth client-credentials tokens into matching fetch requests. Rules default to HTTPS port 443; use optional `scheme` and `port` keys for another explicit origin. Static format: `host=<host>,header=<name>,value=<val>[,scheme=https][,port=443][,methods=GET;POST]`. Dynamic format: `host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[,scope=<scope>][,refresh_buffer_secs=30][,scheme=https][,port=443][,methods=GET;POST]`. Can be specified multiple times. Requires fetch to be enabled via `--policies-json`. See [Fetch Header Injection](#fetch-header-injection) for details.
 - `--fetch-header-config <PATH>`: Path to a JSON file with fetch header injection rules. Each rule uses either a static `headers` object or a dynamic `auth` block. Requires fetch to be enabled via `--policies-json`. See [Fetch Header Injection](#fetch-header-injection) for details.
 
 **Example:**
@@ -472,6 +472,7 @@ through `mcp.callTool()` and `mcp.listTools()`. Configure it with
       "scope": ["tools.read", "tools.call"],
       "client_id": "optional-registered-client-id",
       "client_secret": "optional-client-secret",
+      "authorization_server": "https://login.example.com",
       "redirect_port": 48123,
       "token_cache": "/home/alice/.cache/mcp-js/oauth-protected.json"
     }
@@ -479,11 +480,14 @@ through `mcp.callTool()` and `mcp.listTools()`. Configure it with
 ]
 ```
 
-`type` must be `oauth_browser`. Every other `auth` property is optional:
+`type` must be `oauth_browser`. Every other `auth` property is optional unless
+noted otherwise:
 
 - `scope` is an array of requested OAuth scopes.
 - `client_id` and `client_secret` select a pre-registered client. Omitting
   `client_id` uses OAuth dynamic client registration.
+- `authorization_server` pins discovery to an exact issuer. It is required when
+  `client_secret` is set; the discovered token endpoint must share its origin.
 - `redirect_port` requests a specific loopback callback port. Omit it to use an
   available ephemeral port. The redirect URI is always
   `http://localhost:<port>/callback`.
@@ -495,8 +499,11 @@ Protected-resource, authorization, token, and dynamic-registration endpoints
 require HTTPS unless they are loopback endpoints. This permits local OAuth test
 servers while refusing plaintext remote authorization infrastructure.
 
-The server discovers OAuth metadata before connecting. If a matching cache can
-provide an access token, it connects without showing a browser. OAuth
+The server discovers OAuth metadata before connecting. A configured
+`authorization_server` is contacted directly instead of trusting the protected
+resource to select it, and its metadata must name the configured issuer. If a
+matching cache can provide an access token, it connects without showing a
+browser. OAuth
 credentials are resolved on each initial connection or reconnect. Expired
 access tokens are refreshed with the cached refresh token during that
 resolution when possible; browser authorization runs only if no usable cached
@@ -807,9 +814,9 @@ If the OPA policy denies a request, the Promise returned by `fetch()` is rejecte
 
 ### Fetch Header Injection
 
-When using OPA-gated fetch, you can configure automatic header injection rules that add headers to outgoing `fetch()` requests based on the target host and HTTP method. Rules can be static (`headers`) or dynamic (`auth` via OAuth2 client credentials), which lets the server acquire and cache bearer tokens without embedding secrets in JavaScript code.
+When using OPA-gated fetch, you can configure automatic header injection rules that add headers to outgoing `fetch()` requests based on the target origin and HTTP method. Rules can be static (`headers`) or dynamic (`auth` via OAuth2 client credentials), which lets the server acquire and cache bearer tokens without embedding secrets in JavaScript code.
 
-Header injection rules are evaluated per-request. If a rule's host pattern and method filter match, its headers are injected into the request. **User-provided headers always take precedence** — a rule will not overwrite a header that JavaScript code already set.
+Header injection rules are evaluated per-request. The request's scheme, host pattern, effective port, and method filter must match before headers are injected. Rules default to `https` port `443`; plaintext or alternate-port origins must be configured explicitly. **User-provided headers always take precedence** — a rule will not overwrite a header that JavaScript code already set.
 
 There are no new top-level CLI flags for dynamic auth. The feature is configured through additional key-value pairs on `--fetch-header` or through the `auth` object inside `--fetch-header-config`.
 
@@ -820,16 +827,18 @@ Use `--fetch-header` to define rules inline.
 Static header syntax:
 
 ```
-host=<host>,header=<name>,value=<val>[,methods=GET;POST]
+host=<host>,header=<name>,value=<val>[,scheme=https][,port=443][,methods=GET;POST]
 ```
 
 Dynamic OAuth client-credentials syntax:
 
 ```
-host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[,scope=<scope>][,refresh_buffer_secs=30][,methods=GET;POST]
+host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[,scope=<scope>][,refresh_buffer_secs=30][,scheme=https][,port=443][,methods=GET;POST]
 ```
 
 - `host` — Host to match (exact or wildcard, see below). **Required.**
+- `scheme` — URL scheme to match: `http`, `https`, `ws`, or `wss`. Defaults to `https`.
+- `port` — Effective destination port to match. Defaults to the standard port for `scheme`.
 - `header` — Header name to inject. **Required.**
 - `value` — Static header value to inject. Required for static rules.
 - `token_url` — OAuth2 token endpoint for client credentials. Required for dynamic rules.
@@ -860,7 +869,9 @@ For managing many rules, use a JSON config file. Each rule uses either a static 
 ```json
 [
   {
+    "scheme": "https",
     "host": "api.github.com",
+    "port": 443,
     "methods": ["GET", "POST"],
     "headers": {
       "Authorization": "Bearer ghp_xxxx",
@@ -868,7 +879,9 @@ For managing many rules, use a JSON config file. Each rule uses either a static 
     }
   },
   {
+    "scheme": "https",
     "host": "api.example.com",
+    "port": 443,
     "methods": ["GET", "POST"],
     "auth": {
       "type": "oauth_client_credentials",
@@ -935,6 +948,8 @@ The same precedence rule applies to dynamic OAuth injection: if user code sets `
 For a quick local smoke test, `docker-compose.secure-sessions.yml` starts mcp-js with a dynamic `--fetch-header` rule pointed at this repo's local Keycloak realm, and the helper verifies bearer injection and token reuse:
 
 ```bash
+export MCP_CLIENT_SECRET="$(openssl rand -hex 32)"
+export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
 docker compose -f docker-compose.secure-sessions.yml up --build -d
 deno run -A scripts/test-keycloak-fetch-injection.ts
 docker compose -f docker-compose.secure-sessions.yml down -v

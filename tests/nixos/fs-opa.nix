@@ -13,13 +13,22 @@ let
 
     default allow = false
 
+    # Host policy receives resolved paths. The directory itself has no trailing slash.
     allow if {
-        startswith(input.path, "/tmp/allowed/")
+        input.operation == "mkdir"
+        input.path == "/tmp/allowed"
     }
 
-    # Also allow operations with a destination under /tmp/allowed/
     allow if {
         startswith(input.path, "/tmp/allowed/")
+        destination_allowed
+    }
+
+    destination_allowed if {
+        not input.destination
+    }
+
+    destination_allowed if {
         startswith(input.destination, "/tmp/allowed/")
     }
   '';
@@ -211,6 +220,15 @@ in
         """)
         print("CopyFile result: " + str(result))
         assert result["output"] == "copied", "Expected 'copied', got: " + str(result)
+
+    with subtest("an allowed source still requires an allowed copy destination"):
+        result = exec_js("""
+            try {
+                await fs.copyFile("/tmp/allowed/src.txt", "/tmp/disallowed-copy.txt");
+                console.log("unexpected copy");
+            } catch (e) { console.log(e.message); }
+        """)
+        assert "denied by policy" in result["output"], str(result)
 
     # ── Test 10: rm ───────────────────────────────────────────────────
 

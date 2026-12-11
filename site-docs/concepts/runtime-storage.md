@@ -39,6 +39,21 @@ existing domain. The optional `RaftMetadataStore` exposes local committed reads;
 stronger reads are unsupported and pending CAS conflicts remain provisional.
 Raft replication of a pointer does not replicate its blob contents.
 
+## Console retention
+
+An execution can capture 16 MiB of console output. The deployment can retain
+256 MiB across executions. Reading output returns at most 1 MiB or 10,000 lines
+per page. Use byte pagination for a single line longer than 1 MiB.
+For legacy inline output, the server counts bytes and lines in bounded batches
+and returns the requested window with the same offsets as new recordings.
+
+Evicting a stopped execution makes its inline console space reusable. For local
+object storage, a successful collection with a zero minimum age releases the
+charge. A later collection can finish an eviction that encountered a busy reader.
+S3 and other backends without verified collection keep the charge across
+restarts. Executions can still return results and artifacts when the console
+budget is full.
+
 ## Reclaim local runtime objects
 
 Overwrites and failed publication can leave unreferenced objects. The Rust API

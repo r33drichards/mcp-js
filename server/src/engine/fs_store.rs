@@ -532,8 +532,7 @@ impl FsStore {
                     .acquire()
                     .await
                     .expect("prefetch budget stays open");
-                let bytes = self.load_chunk(hash).await?;
-                Ok((*hash, bytes.len()))
+                self.load_chunk(hash).await.map(|bytes| (*hash, bytes.len()))
             })
             .collect();
         while let Some((hash, size)) = pending.try_next().await? {
