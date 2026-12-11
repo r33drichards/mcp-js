@@ -1,13 +1,15 @@
 # npm publishing runbook
 
-This repository publishes two public npm packages.
+This repository publishes four public npm packages.
 
 | Package | Source directory | License | Supported release target |
 | --- | --- | --- | --- |
 | `@wholelottahoopla/mcp-js-node` | `node/` | AGPL-3.0-only (verbatim root text in `node/LICENSE`) | Linux x64 with glibc or musl |
+| `@wholelottahoopla/mcp-js-node-linux-x64-gnu` | `node/` | AGPL-3.0-only | Linux x64 with glibc |
+| `@wholelottahoopla/mcp-js-node-linux-x64-musl` | `node/` | AGPL-3.0-only | Linux x64 with musl |
 | `@wholelottahoopla/mcp-js-client` | `clients/typescript/` | MIT; scoped text in `clients/typescript/LICENSE` | Node.js 18+ HTTP client |
 
-Do not publish either package until every gate in this document is satisfied.
+Do not publish these packages until the release checks have passed.
 The repository's [`npm-publish.yml`](../.github/workflows/npm-publish.yml) is
 intentionally tag/manual-only. Manual runs on `main` validate artifacts.
 Tag pushes and tagged runs dispatched by **Cut Release** attach the tested
@@ -19,8 +21,8 @@ GitHub Environment-protected `publish` job.
 
 The owner approved a deliberate package-level split: the HTTP client
 `@wholelottahoopla/mcp-js-client` is MIT-licensed and ships its own MIT
-`LICENSE`; the native `@wholelottahoopla/mcp-js-node` package remains
-AGPL-3.0-only and ships the verbatim root AGPL text. The HTTP copyright
+`LICENSE`. The Node SDK and its native packages are AGPL-3.0-only and ship
+the verbatim root AGPL text. The HTTP copyright
 attribution is grounded in the repository's pre-AGPL license commit
 `22a0bddb` and the TypeScript-client creation commits `8ba7855a` and
 `1f92b993`; no new rights-holder identity was invented.
@@ -32,9 +34,9 @@ attribution is grounded in the repository's pre-AGPL license commit
    rejects missing/non-x64 ELF files, RPATH/RUNPATH, absolute `DT_NEEDED`,
    unresolved libraries, Nix-store dependency resolutions, and Nix-store or CI
    workspace references in runtime loader metadata. **Publish npm Packages**
-   must verify the native builds and test the exact combined npm tarball with
-   Node.js and Bun on glibc and Alpine before publishing.
-2. **Configure trusted publishing for both packages.** For a new package name,
+   must verify the native builds and test the exact npm packages with Node.js
+   and Bun on glibc and Alpine before publishing.
+2. **Configure trusted publishing for each package.** For a new package name,
    follow [First publication bootstrap](#first-publication-bootstrap) to create
    the package before adding its trusted publisher.
 
@@ -78,27 +80,30 @@ login and 2FA from a maintainer account that can publish to the scope. The first
 publish creates the package settings page for trusted publishing. Provenance
 starts with subsequent GitHub-hosted OIDC releases.
 
-The repository release tag is the version authority for both npm packages, as it
+The repository release tag is the version authority for the npm packages, as it
 is for the existing Rust, Docker, and MCP Registry release workflows. The npm
 workflow stages that version into each selected `package.json` and the root
 entries in each `package-lock.json` before the Nix builds; no separate package
 version commit is required.
 
 For bootstrap, run **Publish npm Packages** manually on `main` with the `both`
-selection and the intended version. Download `npm-tarball-node-linux-x64` for
-the combined Node package or `npm-tarball-client` for the HTTP client. These
-tarballs passed outside-Nix consumer tests. For a Node release candidate,
-publish its `.tgz` from the downloaded artifact using the `next` tag.
+selection and a bootstrap version available on the new package name. Download
+`npm-tarball-node-registry` for the tested SDK and platform tarballs or
+`npm-tarball-client` for the HTTP client. Publish the archive for the name
+being initialized. For example, initialize the glibc and musl package names
+from a prerelease build with these commands.
 
 ```sh
 npm login
-npm publish ./wholelottahoopla-mcp-js-node-VERSION.tgz --access public --tag next
+npm publish ./wholelottahoopla-mcp-js-node-linux-x64-gnu-VERSION.tgz --access public --tag next
+npm publish ./wholelottahoopla-mcp-js-node-linux-x64-musl-VERSION.tgz --access public --tag next
 ```
 
 Use the client tarball when bootstrapping the client package and the `latest`
 tag for a stable bootstrap version.
-Complete the trusted-publisher setup above for **both** packages before pushing
-a fresh repository release tag.
+Complete the trusted-publisher setup for all four packages before pushing a
+fresh shared release tag. The shared release version must be available on all
+four package names.
 
 ## Reproducible builds and native cache
 
@@ -115,10 +120,13 @@ prepack's outside-Nix loader checks cannot run meaningfully in that sandbox;
 the mandatory installed-tarball gate performs ELF, license, dependency,
 TypeScript, and engine execution checks before release artifacts are uploaded.
 
-The npm workflow assembles both tested native SDK tarballs into a single
-package and verifies that their metadata and generated bindings match. It
-then installs and executes the exact combined tarball on glibc and Alpine.
-GitHub Releases retain the individual glibc and musl tarballs.
+The npm workflow verifies that the native SDK tarballs agree on package metadata
+and generated bindings. It puts each library into its platform package and
+pins both as optional dependencies of the Node SDK. On glibc and Alpine, npm
+and Bun install the SDK from a loopback test registry serving the exact release
+tarballs. The test checks that the installer downloads only the host's native
+package and that the SDK can execute it. GitHub Releases retain the standalone
+glibc and musl SDK tarballs.
 
 This native derivation consumes an externally generated engine and bindings.
 It is not yet a complete native flake output or an independently substitutable
@@ -140,13 +148,13 @@ and executes an installed tarball.
 ## Release checklist after OIDC setup
 
 npm follows the repository's shared release tags. One tag creates the GitHub
-release and publishes both npm packages at the same tag-derived version.
+release and publishes all four npm packages at the same tag-derived version.
 
 1. Merge the intended release commit into protected `main`. The checked-in npm
    manifest versions may remain development placeholders; CI stages the tag
    version into both manifests and lockfiles before building.
 2. Optionally run **Publish npm Packages** manually on `main` with package
-   `both` and the intended version to inspect both validated artifacts. Manual
+   `both` and the intended version to inspect the validated artifacts. Manual
    dispatch on `main` has no publishing path.
 3. Create and push an annotated tag for a fresh version. Replace `vVERSION`
    and `RELEASE_COMMIT` with the tag and the intended commit from `origin/main`.
@@ -158,7 +166,7 @@ release and publishes both npm packages at the same tag-derived version.
    ```
 
    Examples matching repository history are `v0.20.1` and `v0.21.0-rc.1`.
-   The strict semver is staged into both npm packages. Stable versions publish
+   The strict semver is used for each npm package. Stable versions publish
    under npm `latest`; prereleases publish under `next`, so a release candidate
    cannot replace `latest` accidentally. The workflow also verifies that the
    peeled tag target equals its workflow SHA and is contained in `origin/main`.
@@ -169,17 +177,17 @@ release and publishes both npm packages at the same tag-derived version.
 5. Watch the tag-push runs of **Release Rust Server** and **Publish npm
    Packages**. These workflows attach the tested Rust binaries and Node, musl,
    and client tarballs to the GitHub release. The npm workflow publishes the
-   validated combined Node tarball and the client tarball using OIDC with
-   provenance.
-6. Verify the GitHub release, its assets and prerelease status, and both npm
+   platform packages before the Node SDK and publishes the HTTP client. Each
+   publish uses OIDC with provenance.
+6. Verify the GitHub release, its assets and prerelease status, and all npm
    versions with their dist-tags and provenance.
 
    ```sh
    gh release view vVERSION --repo r33drichards/mcp-js --json tagName,isDraft,isPrerelease,assets,url
-   npm view @wholelottahoopla/mcp-js-node@VERSION version dist.integrity dist.attestations
-   npm view @wholelottahoopla/mcp-js-client@VERSION version dist.integrity dist.attestations
-   npm view @wholelottahoopla/mcp-js-node dist-tags
-   npm view @wholelottahoopla/mcp-js-client dist-tags
+   for pkg in mcp-js-node mcp-js-node-linux-x64-gnu mcp-js-node-linux-x64-musl mcp-js-client; do
+     npm view "@wholelottahoopla/$pkg@VERSION" version dist.integrity dist.attestations
+     npm view "@wholelottahoopla/$pkg" dist-tags
+   done
    mkdir /tmp/mcp-js-npm-smoke && cd /tmp/mcp-js-npm-smoke
    npm init -y
    npm install @wholelottahoopla/mcp-js-client@VERSION
@@ -189,7 +197,7 @@ release and publishes both npm packages at the same tag-derived version.
    npm audit signatures
    ```
 
-   Run native checks on Linux x64 glibc and Alpine and confirm both npm
+   Run native checks on Linux x64 glibc and Alpine and confirm all four npm
    package pages show provenance.
 
 ## Rollback and incident response

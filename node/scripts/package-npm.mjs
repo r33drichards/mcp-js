@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { checkTarball, packResult, tarballFiles } from './packaging.mjs';
+import {
+  checkNativeTarball, checkTarball, nativeDependencies, nativePackages, packResult, sdkPackage, tarballFiles,
+} from './packaging.mjs';
 import { parseReleaseTag } from './release-tag.mjs';
 
 const [version, glibcTarball, muslTarball, outputDirectory] = process.argv.slice(2);
@@ -25,12 +27,35 @@ function unpack(tarball, libc) {
     assert.ok(lstatSync(join(root, path)).isFile(), `Expected a regular file in SDK tarball: ${path}`);
   }
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-  assert.equal(manifest.name, '@wholelottahoopla/mcp-js-node');
+  assert.equal(manifest.name, sdkPackage);
   assert.equal(manifest.version, version);
   assert.deepEqual(manifest.os, ['linux']);
   assert.deepEqual(manifest.cpu, ['x64']);
   assert.deepEqual(manifest.libc, [libc]);
   return { root, paths, manifest };
+}
+
+function pack(directory, name) {
+  const result = packResult(JSON.parse(execFileSync('npm', [
+    'pack', '--ignore-scripts', '--json', '--pack-destination', output,
+  ], { cwd: directory, encoding: 'utf8', timeout: 180000 })), name);
+  console.log(join(output, result.filename));
+  return result.files;
+}
+
+function packNative(variant, libc, name) {
+  const directory = join(stage, `native-${libc}`);
+  mkdirSync(directory);
+  cpSync(join(variant.root, 'LICENSE'), join(directory, 'LICENSE'));
+  renameSync(join(variant.root, 'dist/libserver.so'), join(directory, 'libserver.so'));
+  writeFileSync(join(directory, 'README.md'),
+    `# ${name}\n\nLinux x64 ${libc} engine for [${sdkPackage}](https://www.npmjs.com/package/${sdkPackage}).\n`);
+  const { license, repository, os, cpu, publishConfig } = variant.manifest;
+  writeFileSync(join(directory, 'package.json'), JSON.stringify({
+    name, version, description: `Native mcp-js engine for Linux x64 ${libc}`,
+    license, repository, os, cpu, libc: [libc], files: ['libserver.so'], publishConfig,
+  }, null, 2) + '\n');
+  checkNativeTarball(pack(directory, name));
 }
 
 try {
@@ -45,27 +70,25 @@ try {
     assert.ok(readFileSync(join(glibc.root, path)).equals(readFileSync(join(musl.root, path))),
       `SDK tarballs disagree on ${path}`);
   }
-  renameSync(join(musl.root, 'dist/libserver.so'), join(glibc.root, 'dist/libserver-musl.so'));
+  mkdirSync(output, { recursive: true });
+  packNative(glibc, 'glibc', nativePackages.glibc);
+  packNative(musl, 'musl', nativePackages.musl);
 
   const bindingsPath = join(glibc.root, 'dist/server-ffi.js');
   const bindings = readFileSync(bindingsPath, 'utf8');
-  const crate = 'crateName: "server",';
-  assert.equal(bindings.split(crate).length, 2, 'Expected one generated server library lookup');
-  // Match the libc detection used by the pinned @ubjs/node native addon.
-  writeFileSync(bindingsPath, bindings.replace(crate,
-    'crateName: process.report.getReport().header.glibcVersionRuntime ? "server" : "server-musl",'));
+  const caller = 'callerUrl: import.meta.url,';
+  assert.equal(bindings.split(caller).length, 2, 'Expected one generated server library lookup');
+  // The pinned UniFFI loader appends the Node platform triple to npmPackageBase.
+  writeFileSync(bindingsPath, bindings.replace(caller,
+    `${caller}\n            npmPackageBase: "${sdkPackage}-",\n            tripleStyle: "node",`));
   writeFileSync(join(glibc.root, 'package.json'), JSON.stringify({
     ...glibc.manifest,
     description: 'Native embedded mcp-js engine for Node.js (Linux x64 glibc and musl)',
     libc: ['glibc', 'musl'],
+    optionalDependencies: nativeDependencies(version),
   }, null, 2) + '\n');
 
-  mkdirSync(output, { recursive: true });
-  const result = packResult(JSON.parse(execFileSync('npm', [
-    'pack', '--ignore-scripts', '--json', '--pack-destination', output,
-  ], { cwd: glibc.root, encoding: 'utf8', timeout: 180000 })));
-  checkTarball(result.files, true);
-  console.log(join(output, result.filename));
+  checkTarball(pack(glibc.root, sdkPackage), { standalone: false });
 } finally {
   rmSync(stage, { recursive: true, force: true });
 }
