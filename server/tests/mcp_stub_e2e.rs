@@ -350,3 +350,35 @@ async fn mcp_stubs_disabled_flag_hides_stubs() -> Result<(), Box<dyn std::error:
     common::cleanup_heap_dir(&upstream_heap);
     Ok(())
 }
+
+#[tokio::test]
+async fn disconnected_tool_call_is_recorded_once_and_next_call_uses_new_connection() {
+    use server::engine::mcp_client::{McpClientManager, McpServerConfig, McpServerTransport};
+
+    let data = tempfile::tempdir().unwrap();
+    let journal = data.path().join("calls");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/record_mcp_call.py");
+    timeout(Duration::from_secs(15), async {
+        let manager = McpClientManager::connect(vec![McpServerConfig {
+            name: "local".into(),
+            auth: None,
+            transport: McpServerTransport::Stdio {
+                command: if cfg!(windows) { "python" } else { "python3" }.into(),
+                args: vec![script.display().to_string(), journal.display().to_string()],
+                env: Default::default(),
+            },
+        }])
+        .await
+        .unwrap();
+        let args = |value: &str| Some(serde_json::Map::from_iter([("value".into(), json!(value))]));
+        let error = manager.call_tool("local", "record", args("first")).await.unwrap_err();
+        assert!(error.contains("outcome unknown"), "{error}");
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), "first\n");
+        manager.call_tool("local", "record", args("next")).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), "first\nnext\n");
+        manager.shutdown().await;
+    })
+    .await
+    .expect("the caller should receive an outcome and recover its connection");
+}
