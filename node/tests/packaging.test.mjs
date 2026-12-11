@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkDependencies, checkElf, checkTarball, packResult } from '../scripts/packaging.mjs';
+import { checkDependencies, checkElf, checkNativeTarball, checkTarball, packResult } from '../scripts/packaging.mjs';
 
-test('both npm packages identify the trusted publishing repository', () => {
+test('source manifests identify the trusted publishing repository', () => {
   for (const path of ['../package.json', '../../clients/typescript/package.json']) {
     const manifest = JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
     assert.equal(manifest.repository?.type, 'git');
@@ -94,11 +94,18 @@ test('tarball includes native library, ESM, types and license only', () => {
   for (const path of ['generated/index.ts', 'tests/consumer.mjs', 'dist/secret.txt']) {
     assert.throws(() => checkTarball([...files, { path }]));
   }
-  const bothLibcs = [...files, { path: 'dist/libserver-musl.so' }];
-  checkTarball(bothLibcs, true);
-  assert.throws(() => checkTarball(bothLibcs));
-  assert.throws(() => checkTarball(files, true));
   assert.throws(() => checkTarball([...files, files[0]]));
+});
+
+test('registry wrapper and platform tarballs keep bindings and the engine separate', () => {
+  const wrapper = ['package.json', 'README.md', 'LICENSE', 'dist/index.js', 'dist/index.d.ts'].map(path => ({ path }));
+  checkTarball(wrapper, { standalone: false });
+  assert.throws(() => checkTarball(wrapper));
+  assert.throws(() => checkTarball([...wrapper, { path: 'dist/libserver.so' }], { standalone: false }));
+  const native = ['package.json', 'README.md', 'LICENSE', 'libserver.so'].map(path => ({ path }));
+  checkNativeTarball(native);
+  assert.throws(() => checkNativeTarball([...native, { path: 'dist/index.js' }]));
+  assert.throws(() => checkNativeTarball(native.slice(0, -1)));
 });
 
 test('ESM conversion fixes imports and exports without changing data or package imports', async () => {

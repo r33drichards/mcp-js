@@ -1,36 +1,79 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, cpSync, rmSync, renameSync, existsSync, mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { packResult, checkDependencies, checkTarball, checkElf, tarballFiles } from './packaging.mjs';
+import {
+  checkDependencies, checkElf, checkTarball, nativeDependencies, nativePackages,
+  packResult, sdkPackage, tarballFiles,
+} from './packaging.mjs';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), 'mcp-node-consumer-'));
-const run = (cmd, args, cwd = temp) => execFileSync(cmd, args, { cwd, encoding: 'utf8', timeout: 180000, env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '', LD_LIBRARY_PATH: '', LD_PRELOAD: '' } });
-const bothLibcs = process.argv[3] === '--both-libcs';
+const registry = process.env.TEST_SDK_REGISTRY;
+const run = (cmd, args, cwd = temp) => execFileSync(cmd, args, {
+  cwd, encoding: 'utf8', timeout: 180000,
+  env: {
+    ...process.env, NODE_PATH: '', NODE_OPTIONS: '', LD_LIBRARY_PATH: '', LD_PRELOAD: '',
+    ...(registry && { npm_config_cache: join(temp, 'npm-cache'), BUN_INSTALL_CACHE_DIR: join(temp, 'bun-cache') }),
+  },
+});
+
+function writeConsumer(directory, dependency) {
+  writeFileSync(join(directory, 'package.json'), JSON.stringify({
+    private: true, type: 'module', dependencies: { [sdkPackage]: dependency },
+  }));
+  if (registry) {
+    writeFileSync(join(directory, '.npmrc'), `@wholelottahoopla:registry=${registry}\n`);
+  }
+}
+
+function platformLibrary(installed, version, libc, license) {
+  const requireFromSdk = createRequire(join(installed, 'package.json'));
+  const libraryManifest = requireFromSdk.resolve(`${nativePackages[libc]}/package.json`);
+  const manifest = JSON.parse(readFileSync(libraryManifest, 'utf8'));
+  assert.equal(manifest.version, version, 'Installed engine matches the SDK version');
+  assert.deepEqual(manifest.libc, [libc], 'Installed engine matches the host libc');
+  const otherLibc = libc === 'musl' ? 'glibc' : 'musl';
+  assert.throws(() => requireFromSdk.resolve(`${nativePackages[otherLibc]}/package.json`),
+    { code: 'MODULE_NOT_FOUND' }, 'The other libc package should be skipped');
+  const directory = dirname(libraryManifest);
+  assert.equal(readFileSync(join(directory, 'LICENSE'), 'utf8'), license, 'Installed engine license differs');
+  return join(directory, 'libserver.so');
+}
+
 try {
-  let tarball;
-  if (process.argv[2]) {
-    tarball = resolve(process.argv[2]);
-    checkTarball(tarballFiles(tarball), bothLibcs);
+  let dependency;
+  if (registry) {
+    dependency = process.argv[2];
+    assert.ok(dependency, 'Specify the SDK version to install from the test registry');
+  } else if (process.argv[2]) {
+    const tarball = resolve(process.argv[2]);
+    checkTarball(tarballFiles(tarball));
+    dependency = `file:${tarball}`;
   } else {
     const result = packResult(JSON.parse(run('npm', ['pack', '--json', '--pack-destination', temp], root)));
     checkTarball(result.files);
-    tarball = join(temp, result.filename);
+    dependency = `file:${join(temp, result.filename)}`;
   }
-  writeFileSync(join(temp, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
-  run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', tarball]);
-  const installed = join(temp, 'node_modules', '@wholelottahoopla', 'mcp-js-node');
-  const expectedLibc = bothLibcs ? ['glibc', 'musl'] :
+  writeConsumer(temp, dependency);
+  run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund']);
+  const installed = join(temp, 'node_modules', sdkPackage);
+  const expectedLibc = registry ? ['glibc', 'musl'] :
     JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).libc;
   const manifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));
   assert.deepEqual(manifest.libc, expectedLibc, 'Installed SDK targets the expected libc');
-  const libc = bothLibcs && !process.report.getReport().header.glibcVersionRuntime ? 'musl' : expectedLibc[0];
-  const library = bothLibcs && libc === 'musl' ? 'libserver-musl.so' : 'libserver.so';
-  const installedLibrary = join(installed, 'dist', library);
+  const license = readFileSync(join(root, '../LICENSE'), 'utf8');
+  assert.equal(readFileSync(join(installed, 'LICENSE'), 'utf8'), license, 'Installed SDK license differs');
+  const libc = registry && !process.report.getReport().header.glibcVersionRuntime ? 'musl' : expectedLibc[0];
+  if (registry) {
+    assert.equal(manifest.version, dependency);
+    assert.deepEqual(manifest.optionalDependencies, nativeDependencies(dependency));
+  }
+  const installedLibrary = registry ? platformLibrary(installed, dependency, libc, license) :
+    join(installed, 'dist', 'libserver.so');
   checkElf(readFileSync(installedLibrary));
-  if (readFileSync(join(installed, 'LICENSE'), 'utf8') !== readFileSync(join(root, '../LICENSE'), 'utf8')) throw new Error('Installed license differs from repository license');
   checkDependencies(run('readelf', ['-d', installedLibrary]), run('ldd', [installedLibrary]), libc);
   cpSync(join(root, 'tests/consumer.mjs'), join(temp, 'consumer.mjs'));
   writeFileSync(join(temp, 'consumer.ts'), `
@@ -55,13 +98,10 @@ engine.dispose();
     if (process.env.TEST_WITH_BUN === '1') {
       const bunConsumer = join(temp, 'bun-consumer');
       mkdirSync(bunConsumer);
-      writeFileSync(join(bunConsumer, 'package.json'), JSON.stringify({
-        private: true,
-        type: 'module',
-        dependencies: { [manifest.name]: `file:${tarball}` },
-      }));
+      writeConsumer(bunConsumer, dependency);
       cpSync(join(temp, 'consumer.mjs'), join(bunConsumer, 'consumer.mjs'));
       run('bun', ['install', '--ignore-scripts'], bunConsumer);
+      if (registry) platformLibrary(join(bunConsumer, 'node_modules', sdkPackage), dependency, libc, license);
       console.log(run('bun', ['consumer.mjs'], bunConsumer));
     }
   } finally {

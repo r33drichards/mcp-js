@@ -177,7 +177,7 @@ jobs:
       version: ${{ inputs.version }}
 
   build-node-npm-tarball:
-    name: Test combined Node tarball on glibc and Alpine
+    name: Test Node npm packages on glibc and Alpine
     needs: [build-tarballs, build-musl-tarball]
     if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.package == 'both')
     runs-on: ubuntu-24.04
@@ -194,7 +194,7 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: node/package-lock.json
-      - name: Assemble the npm tarball
+      - name: Assemble the SDK and platform tarballs
         env:
           REF: ${{ github.ref }}
           TAG: ${{ github.ref_name }}
@@ -207,12 +207,12 @@ jobs:
           fi
           sdk="sdk-inputs/wholelottahoopla-mcp-js-node-$version"
           node node/scripts/package-npm.mjs "$version" "$sdk.tgz" "$sdk-linux-x64-musl.tgz" release-artifacts
-      - name: Install and execute the tarball on glibc
+      - name: Install the SDK and test its glibc dependency
         run: |
           npm ci --include=dev --prefix node
           npm install --global bun@1.4.5
-          TEST_WITH_BUN=1 timeout 240s node node/scripts/test-package.mjs release-artifacts/*.tgz --both-libcs
-      - name: Install and execute the same tarball on Alpine
+          timeout 300s node node/scripts/test-npm-packages.mjs release-artifacts
+      - name: Install the SDK and test its musl dependency
         run: |
           docker run --rm --user 0:0 --entrypoint sh \
             -v "$PWD:/source:ro" -v "$PWD/release-artifacts:/artifacts:ro" \
@@ -222,11 +222,11 @@ jobs:
               cp /source/LICENSE /tmp/sdk/
               cp -R /source/node/package.json /source/node/scripts /source/node/tests /tmp/sdk/node/
               cp -R /source/node/node_modules/typescript /tmp/sdk/node/node_modules/
-              TEST_WITH_BUN=1 node /tmp/sdk/node/scripts/test-package.mjs /artifacts/*.tgz --both-libcs
+              node /tmp/sdk/node/scripts/test-npm-packages.mjs /artifacts
             '
       - uses: actions/upload-artifact@v4
         with:
-          name: npm-tarball-node-linux-x64
+          name: npm-tarball-node-registry
           path: release-artifacts/*.tgz
           if-no-files-found: error
           retention-days: 7
@@ -272,7 +272,7 @@ jobs:
           make_latest: ${{ steps.assets.outputs.make_latest }}
 
   publish:
-    name: Publish both tagged npm packages
+    name: Publish the tagged npm packages
     needs: [build-tarballs, build-node-npm-tarball]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
@@ -284,18 +284,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Resolve protected release tag
-        id: release
-        env:
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          release="$(node node/scripts/release-tag.mjs "$TAG_NAME")"
-          echo "version=$(node -p "JSON.parse(process.argv[1]).version" "$release")" >> "$GITHUB_OUTPUT"
-          echo "npm_tag=$(node -p "JSON.parse(process.argv[1]).npmTag" "$release")" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
-          name: npm-tarball-node-linux-x64
+          name: npm-tarball-node-registry
           path: release-artifacts/node
       - uses: actions/download-artifact@v4
         with:
@@ -314,43 +305,7 @@ jobs:
           if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 14)) throw new Error('Node.js 22.14.0 or newer is required');
           if (npmMajor < 11 || (npmMajor === 11 && (npmMinor < 5 || (npmMinor === 5 && npmPatch < 1)))) throw new Error('npm CLI 11.5.1 or newer is required');
           NODE
-      - name: Verify tagged tarball identities and payloads
+      - name: Verify and publish the tested tarballs with npm trusted publishing
         env:
-          EXPECTED_VERSION: ${{ steps.release.outputs.version }}
-        run: |
-          set -euo pipefail
-          verify() {
-            id="$1" expected_name="$2"
-            tarball="$(find "release-artifacts/$id" -type f -name '*.tgz' -print -quit)"
-            test -n "$tarball"
-            test "$(find "release-artifacts/$id" -type f -name '*.tgz' | wc -l)" = 1
-            rm -rf unpacked
-            mkdir unpacked
-            tar -xzf "$tarball" -C unpacked
-            node - "$expected_name" "$EXPECTED_VERSION" <<'NODE'
-          const fs = require('fs');
-          const [expectedName, expectedVersion] = process.argv.slice(2);
-          const manifest = JSON.parse(fs.readFileSync('unpacked/package/package.json', 'utf8'));
-          if (manifest.name !== expectedName || manifest.version !== expectedVersion) {
-            throw new Error(`tarball identity mismatch: ${manifest.name}@${manifest.version}`);
-          }
-          if (expectedName === '@wholelottahoopla/mcp-js-node') {
-            require('node:assert/strict').deepEqual(manifest.libc, ['glibc', 'musl']);
-          }
-          NODE
-            tar -tzf "$tarball" | sort > contents.txt
-            grep -qx 'package/package.json' contents.txt
-            grep -qx 'package/README.md' contents.txt
-            if [[ "$id" == node ]]; then
-              grep -qx 'package/dist/libserver.so' contents.txt
-              grep -qx 'package/dist/libserver-musl.so' contents.txt
-            fi
-          }
-          verify node '@wholelottahoopla/mcp-js-node'
-          verify client '@wholelottahoopla/mcp-js-client'
-      - name: Publish both packages with npm trusted publishing and provenance
-        env:
-          NPM_TAG: ${{ steps.release.outputs.npm_tag }}
-        run: |
-          npm publish "$(find release-artifacts/node -type f -name '*.tgz' -print -quit)" --access public --provenance --tag "$NPM_TAG"
-          npm publish "$(find release-artifacts/client -type f -name '*.tgz' -print -quit)" --access public --provenance --tag "$NPM_TAG"
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node node/scripts/publish-npm.mjs "$RELEASE_TAG" release-artifacts/node release-artifacts/client

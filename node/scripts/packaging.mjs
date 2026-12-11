@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 
-export function packResult(json) {
-  const result = Array.isArray(json) ? json[0] : json['@wholelottahoopla/mcp-js-node'];
+export const sdkPackage = '@wholelottahoopla/mcp-js-node';
+export const nativePackages = {
+  glibc: `${sdkPackage}-linux-x64-gnu`,
+  musl: `${sdkPackage}-linux-x64-musl`,
+};
+
+export function nativeDependencies(version) {
+  return Object.fromEntries(Object.values(nativePackages).map(name => [name, version]));
+}
+
+export function packResult(json, name = sdkPackage) {
+  const result = Array.isArray(json) ? json[0] : json[name];
   assert.ok(result?.filename && Array.isArray(result.files), 'Unrecognized npm pack --json output');
   return result;
 }
@@ -44,14 +54,25 @@ export function tarballFiles(tarball) {
     });
 }
 
-export function checkTarball(files, bothLibcs = false) {
+export function tarballManifest(tarball) {
+  return JSON.parse(execFileSync('tar', ['-xOf', tarball, 'package/package.json'], {
+    encoding: 'utf8', timeout: 90000,
+  }));
+}
+
+export function checkTarball(files, { standalone = true } = {}) {
   const paths = files.map(f => f.path);
-  const required = ['package.json', 'LICENSE', 'README.md', 'dist/index.js', 'dist/index.d.ts', 'dist/libserver.so'];
-  if (bothLibcs) required.push('dist/libserver-musl.so');
+  const required = ['package.json', 'LICENSE', 'README.md', 'dist/index.js', 'dist/index.d.ts'];
+  if (standalone) required.push('dist/libserver.so');
   for (const path of required) {
     assert.ok(paths.includes(path), `Tarball missing ${path}`);
   }
   assert.equal(new Set(paths).size, paths.length, 'Duplicate tarball paths');
   assert.ok(paths.every(p => required.includes(p) ||
     /^dist\/[\w-]+\.(?:js|d\.ts)$/.test(p)), 'Unexpected tarball payload');
+}
+
+export function checkNativeTarball(files) {
+  assert.deepEqual(files.map(f => f.path).sort(), ['LICENSE', 'README.md', 'libserver.so', 'package.json'],
+    'Unexpected platform package payload');
 }

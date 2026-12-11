@@ -7,9 +7,11 @@ declarations, not an HTTP client, Python bridge, or runtime CLI wrapper.
 ## Supported target and release status
 
 Release packages target **Linux x64**. The glibc build requires glibc 2.39
-or newer. The musl build supports Alpine. The npm tarball contains both
-libraries and selects the matching one at runtime. The GitHub release assets
-contain one library each. Tagged builds use the tag version.
+or newer. The musl build supports Alpine. The npm SDK declares optional
+dependencies on the glibc and musl packages at its own version. npm and Bun
+install the native package for the target, and the SDK loads it at runtime.
+The GitHub release assets each include their native library. Tagged builds
+use the tag version.
 
 Colocated loading makes the package movable; it does **not** make the shared
 library self-contained. The engine still needs compatible libc and any
@@ -24,8 +26,8 @@ with appropriate licensing, then rerun all gates. Do not bypass the checks with
 
 ## Install
 
-For an npm release with both libraries, replace `VERSION` with the published
-version. The same dependency works on glibc Linux and Alpine.
+Replace `VERSION` with the published version. The SDK with platform packages
+uses the same dependency on glibc Linux and Alpine.
 
 ```sh
 npm install '@wholelottahoopla/mcp-js-node@VERSION'
