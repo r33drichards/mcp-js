@@ -1,6 +1,6 @@
 # npm publishing runbook
 
-This repository has two public npm package candidates:
+This repository publishes two public npm packages.
 
 | Package | Source directory | License | Supported release target |
 | --- | --- | --- | --- |
@@ -25,7 +25,7 @@ attribution is grounded in the repository's pre-AGPL license commit
 `22a0bddb` and the TypeScript-client creation commits `8ba7855a` and
 `1f92b993`; no new rights-holder identity was invented.
 
-## Current release blockers
+## Release prerequisites
 
 1. **Validate the exact release head.** Every release change must pass the
    native Linux exact-Nix-tarball consumer gate on its final commit. The native package's `prepack`
@@ -33,53 +33,49 @@ attribution is grounded in the repository's pre-AGPL license commit
    unresolved libraries, Nix-store dependency resolutions, and Nix-store or CI
    workspace references in runtime loader metadata. The full native build and installed-tarball execution
    must pass on GitHub's Ubuntu runner; a local Nix build is not sufficient proof.
-2. **First-publication bootstrap is manual.** npm trusted-publisher settings
-   can only be configured in an existing package's npm settings. Because both scoped
-   package names are currently absent from npm, an owner must perform the first
-   approved public release manually before OIDC can be attached. Do not add an
-   npm token to GitHub Actions to bypass this limitation.
+2. **Configure trusted publishing for both packages.** For a new package name,
+   follow [First publication bootstrap](#first-publication-bootstrap) to create
+   the package before adding its trusted publisher.
 
 ## One-time owner setup after the first release
 
-Perform these steps separately for **each** package on npmjs.com:
+Perform these steps separately for **each** package on npmjs.com.
 
 1. Confirm the scope `@wholelottahoopla` is owned by the publishing npm account
    and that the package's `repository.url` exactly remains
    `https://github.com/r33drichards/mcp-js`.
-2. Open **Packages -> PACKAGE -> Settings -> Trusted publishing** and add a
-   GitHub Actions trusted publisher with these exact values:
-   - Organization or user: `r33drichards`
-   - Repository: `mcp-js`
-   - Workflow filename: `npm-publish.yml` (filename only)
-   - Environment name: `npm-publish`
-   - Allowed action: permit direct `npm publish` (the release workflow uses
-     direct publication, not staged publishing).
-3. In the GitHub repository, create the `npm-publish` Environment. Require
-   approval from the owner/release managers, allow deployment tags matching
-   only `v*.*.*`, and do not add npm credentials to that environment. Extend
-   the repository's release-tag rules for `v*.*.*` to restrict tag creation,
-   update, and deletion to release managers. Tags must target a commit already
-   contained in protected `main`; the workflow verifies this again.
+2. Open **Packages → PACKAGE → Settings → Trusted publishing** and add a
+   GitHub Actions trusted publisher with the following values.
+   - Set **Organization or user** to `r33drichards`.
+   - Set **Repository** to `mcp-js`.
+   - Set **Workflow filename** to `npm-publish.yml`.
+   - Set **Environment name** to `npm-publish`.
+   - Enable direct `npm publish` under **Allowed actions**.
+3. Configure the GitHub `npm-publish` environment to allow deployment tags
+   matching `v*.*.*`. Clear **Required reviewers** so the publish job starts
+   automatically. The release-tag ruleset restricts tag creation, update, and
+   deletion to release managers. The workflow verifies that the tagged commit
+   is already in protected `main`.
 4. On npm, after OIDC publishing has succeeded, set Publishing access to
    **Require two-factor authentication and disallow tokens**, then revoke any
    legacy automation tokens. This blocks long-lived token publishing while
    leaving OIDC trusted publishing functional.
 
-npm's trusted-publisher configuration is case-sensitive and cannot be edited
-in place. If its repository, workflow filename, or environment is wrong,
-delete it and create a new configuration. npm supports cloud-hosted runners;
-the workflow uses `ubuntu-24.04` and Node 24, and explicitly requires Node.js >=22.14.0 and npm >=11.5.1 for trusted publishing (rather than the older npm 9.5.0 provenance-only baseline).
+npm requires the first successful publish with a new trusted publisher within
+two days. Recreate an expired entry or an entry with an incorrect repository,
+workflow filename, or environment. Those values are case-sensitive. The
+workflow uses `ubuntu-24.04` and Node 24, and checks for Node.js >=22.14.0 and
+npm >=11.5.1 for trusted publishing.
 Public OIDC publication from this public repository produces provenance
 attestations automatically; the workflow also explicitly requests
 `--provenance`.
 
 ## First publication bootstrap
 
-Both package names currently return HTTP 404 from the npm registry, so npm has
-no package settings page on which to add a trusted publisher. Bootstrap each
-package once with an owner's normal interactive npm login and 2FA. Do not add
-that credential to GitHub, and do not use `--provenance` locally: npm provenance
-requires a supported cloud CI runner.
+For a new npm package name, publish an approved version with an interactive npm
+login and 2FA from a maintainer account that can publish to the scope. The first
+publish creates the package settings page for trusted publishing. Provenance
+starts with subsequent GitHub-hosted OIDC releases.
 
 The repository release tag is the version authority for both npm packages, as it
 is for the existing Rust, Docker, and MCP Registry release workflows. The npm
@@ -87,22 +83,21 @@ workflow stages that version into each selected `package.json` and the root
 entries in each `package-lock.json` before the Nix builds; no separate package
 version commit is required.
 
-For bootstrap, run **Publish npm Packages** manually on `main` with package
-`both` and the intended repository release version (for example `0.21.0`). A
-manual run cannot reach the OIDC publisher. Download `npm-tarball-node` and
-`npm-tarball-client` from the run's **Artifacts** section and inspect them.
-These are the exact Nix-produced tarballs that passed outside-Nix installed
-consumer tests. Publish each approved bootstrap artifact interactively:
+For bootstrap, run **Publish npm Packages** manually on `main` with the package
+selection and the intended version. Download the matching `npm-tarball-node` or
+`npm-tarball-client` artifact. These are the Nix-produced tarballs that passed
+outside-Nix consumer tests. For a Node release candidate, publish its
+`.tgz` from the downloaded artifact using the `next` tag.
 
 ```sh
 npm login
-npm publish path/to/wholelottahoopla-mcp-js-node-VERSION.tgz --access public
-npm publish path/to/wholelottahoopla-mcp-js-client-VERSION.tgz --access public
+npm publish ./wholelottahoopla-mcp-js-node-VERSION.tgz --access public --tag next
 ```
 
+Use the client tarball when bootstrapping the client package and the `latest`
+tag for a stable bootstrap version.
 Complete the trusted-publisher setup above for **both** packages before pushing
-the next repository release tag. Local bootstrap deliberately omits
-`--provenance`; provenance starts with subsequent GitHub-hosted OIDC releases.
+a fresh repository release tag.
 
 ## Reproducible builds and native cache
 
@@ -138,8 +133,8 @@ and executes an installed tarball.
 
 ## Release checklist after OIDC setup
 
-npm follows the repository's existing shared release tags. A single tag builds
-and publishes both package names at the same tag-derived version:
+npm follows the repository's shared release tags. One tag creates the GitHub
+release and publishes both npm packages at the same tag-derived version.
 
 1. Merge the intended release commit into protected `main`. The checked-in npm
    manifest versions may remain development placeholders; CI stages the tag
@@ -147,12 +142,13 @@ and publishes both package names at the same tag-derived version:
 2. Optionally run **Publish npm Packages** manually on `main` with package
    `both` and the intended version to inspect both validated artifacts. Manual
    dispatch on `main` has no publishing path.
-3. Create and push the same annotated tag used by the existing release and
-   Docker workflows:
+3. Create and push an annotated tag for a fresh version. Replace `vVERSION`
+   and `RELEASE_COMMIT` with the tag and the intended commit from `origin/main`.
 
    ```sh
-   git tag -a vVERSION -m "Release VERSION"
-   git push origin vVERSION
+   git fetch origin
+   git tag -a vVERSION RELEASE_COMMIT -m "Release vVERSION"
+   git push origin refs/tags/vVERSION
    ```
 
    Examples matching repository history are `v0.20.1` and `v0.21.0-rc.1`.
@@ -160,14 +156,23 @@ and publishes both package names at the same tag-derived version:
    under npm `latest`; prereleases publish under `next`, so a release candidate
    cannot replace `latest` accidentally. The workflow also verifies that the
    peeled tag target equals its workflow SHA and is contained in `origin/main`.
-4. Approve the protected `npm-publish` Environment deployment. The workflow
-   publishes only the exact Nix tarballs that passed their outside-Nix consumer,
-   identity, and payload gates, using OIDC with provenance.
-5. Verify both results:
+4. In GitHub, open **Releases → Draft a new release** and choose the tag you
+   just pushed. Generate the release notes, select **Set as a pre-release**
+   for a prerelease tag, and click **Publish release**. If a workflow has
+   created the release by then, use that release entry for the notes.
+5. Watch the tag-push runs of **Release Rust Server** and **Publish npm
+   Packages**. These workflows attach the tested Rust binaries and Node, musl,
+   and client tarballs to the GitHub release. The npm workflow publishes the
+   validated Node and client tarballs using OIDC with provenance.
+6. Verify the GitHub release, its assets and prerelease status, and both npm
+   versions with their dist-tags and provenance.
 
    ```sh
-   npm view @wholelottahoopla/mcp-js-node@VERSION version dist.integrity
-   npm view @wholelottahoopla/mcp-js-client@VERSION version dist.integrity
+   gh release view vVERSION --repo r33drichards/mcp-js --json tagName,isDraft,isPrerelease,assets,url
+   npm view @wholelottahoopla/mcp-js-node@VERSION version dist.integrity dist.attestations
+   npm view @wholelottahoopla/mcp-js-client@VERSION version dist.integrity dist.attestations
+   npm view @wholelottahoopla/mcp-js-node dist-tags
+   npm view @wholelottahoopla/mcp-js-client dist-tags
    mkdir /tmp/mcp-js-npm-smoke && cd /tmp/mcp-js-npm-smoke
    npm init -y
    npm install @wholelottahoopla/mcp-js-client@VERSION
@@ -182,10 +187,10 @@ and publishes both package names at the same tag-derived version:
 
 ## Rollback and incident response
 
-Published versions are immutable and consumers may cache them. Do not rely on
-unpublishing as a rollback plan. Stop/disable the GitHub Environment approval,
-deprecate the affected version on npm with a clear upgrade target, and publish
-a corrected patch version after the same validation and approval process.
+Published versions are immutable and consumers may cache them. Cancel pending
+publish runs and disable the npm workflow during a publishing incident.
+Deprecate the affected npm version with a clear upgrade target and publish a
+corrected patch version through the release checklist.
 For a credential or trusted-publisher incident, immediately remove the affected
 trusted publisher in npm, revoke any legacy tokens, audit recent releases and
 provenance, then restore a corrected publisher configuration only after review.

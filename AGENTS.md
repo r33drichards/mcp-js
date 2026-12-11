@@ -1,5 +1,25 @@
 # Agent guidance
 
+## Release to GitHub and npm
+
+Follow the [npm publishing runbook](docs/npm-publishing.md) for package setup and
+release verification.
+
+1. Select the intended commit from `origin/main`. Use a fresh release tag and a
+   version that is unused on both npm packages.
+2. Verify that both npm packages have a GitHub Actions trusted publisher for
+   `r33drichards/mcp-js` with workflow `npm-publish.yml`, environment
+   `npm-publish`, and permission to run `npm publish`.
+3. Push an annotated `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-rc.N` tag
+   directly to `origin`. This starts **Release Rust Server** and **Publish npm
+   Packages**.
+4. Publish the GitHub release for the existing tag from the **Releases** page.
+   Generate release notes and mark release candidates as prereleases. The
+   workflows attach the tested artifacts and publish both npm packages.
+5. Watch both workflows to completion. Verify the GitHub release and its
+   assets, both npm versions, their provenance, and their dist-tags. Stable
+   releases publish to `latest` and prereleases publish to `next`.
+
 ## Pull request labels
 
 Add the relevant labels to your PR as soon as they can help reviewers.
