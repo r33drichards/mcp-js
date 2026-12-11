@@ -699,19 +699,34 @@ async fn single_owner_is_permanent_across_restarts() {
         if sqlite {
             storage.sqlite = Some(storage.directory.path().join("metadata.sqlite"));
             let s3 = Arc::new(s3::S3::start().await);
-            s3.objects
-                .hide_missing_owner
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            s3.objects.fail_put.store(true, std::sync::atomic::Ordering::SeqCst);
+            use std::sync::atomic::Ordering::SeqCst;
             storage.object_store = Some(s3.clone());
-            let failed = HttpServer::start_at(&jwks_url, false, EXPECTED_ISSUER, "second-account", &storage)
-                .await.err().expect("a denied bucket must fail before claiming the new SQLite database");
-            assert!(failed.to_string().contains("S3 deployment binding"), "{failed}");
-            s3.objects.fail_put.store(false, std::sync::atomic::Ordering::SeqCst);
+            s3.objects.fail_put.store(true, SeqCst);
+            for hide_missing in [false, true] {
+                s3.objects.hide_missing_owner.store(hide_missing, SeqCst);
+                let failed = HttpServer::start_at(
+                    &jwks_url, false, EXPECTED_ISSUER, "second-account", &storage,
+                )
+                .await
+                .err()
+                .expect("a denied bucket must fail before claiming the new SQLite database");
+                assert!(failed.to_string().contains("S3 deployment binding"), "{failed}");
+            }
+            s3.objects.fail_put.store(false, SeqCst);
             let mut unprotected = HttpServer::start_at("", false, "", "", &storage)
                 .await
                 .unwrap();
             unprotected.stop().await;
+            // The neutral marker is visible, but promoting it can still be denied.
+            s3.objects.fail_put.store(true, SeqCst);
+            let failed = HttpServer::start_at(
+                &jwks_url, false, EXPECTED_ISSUER, "second-account", &storage,
+            )
+            .await
+            .err()
+            .expect("a denied owner claim must leave new metadata unbound");
+            assert!(failed.to_string().contains("S3 deployment binding"), "{failed}");
+            s3.objects.fail_put.store(false, SeqCst);
         }
         if !sqlite {
             let mut legacy = HttpServer::start_at("", false, "", "", &storage)

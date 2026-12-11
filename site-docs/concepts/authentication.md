@@ -80,6 +80,9 @@ a separate SQLite database, DynamoDB namespace or Raft cluster as applicable,
 and a separate S3 bucket when object storage is configured. Grant S3
 `GetObject` and `PutObject` on the bucket's `.mcp-js-owner-v1` marker and
 the deployment's `owners/v1/` data prefix.
+If startup is interrupted while binding multiple stores, restore access and
+retry with the same issuer and subject. Each store keeps the ownership claim
+it has already accepted.
 
 Legacy data without a recorded owner remains in its original keyspace.
 Identify its owner before migrating it. Back up and restore the ownership

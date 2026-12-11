@@ -203,6 +203,22 @@ impl OwnerStorage {
             self.bind_cluster(node).await?;
         }
         let expected = self.expected_marker().unwrap_or_else(|| UNPROTECTED.into());
+        // Confirm access to the bucket before permanently assigning a fresh metadata store.
+        if let Some((storage, unbound_etag)) = new_bucket {
+            storage
+                .claim_deployment_marker(MARKER, expected.as_bytes(), unbound_etag)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            match storage
+                .read_deployment_marker(MARKER, MAX_MARKER)
+                .await
+                .map_err(anyhow::Error::msg)?
+            {
+                S3DeploymentMarker::Stored { bytes, .. } if bytes == expected.as_bytes() => (),
+                S3DeploymentMarker::Stored { .. } => bail!("S3 deployment binding: {MISMATCH}"),
+                _ => bail!("unable to verify S3 deployment binding after conditional write"),
+            }
+        }
         if let Some((store, label)) = new_metadata.filter(|_| self.is_authenticated()) {
             let binding = Write::new(TREE, KEY, expected.as_bytes());
             if store
@@ -219,21 +235,6 @@ impl OwnerStorage {
                     .map_err(anyhow::Error::msg)?
                     .context("owner binding disappeared")?;
                 self.verify_marker(&winner).context(label)?;
-            }
-        }
-        if let Some((storage, unbound_etag)) = new_bucket {
-            storage
-                .claim_deployment_marker(MARKER, expected.as_bytes(), unbound_etag)
-                .await
-                .map_err(anyhow::Error::msg)?;
-            match storage
-                .read_deployment_marker(MARKER, MAX_MARKER)
-                .await
-                .map_err(anyhow::Error::msg)?
-            {
-                S3DeploymentMarker::Stored { bytes, .. } if bytes == expected.as_bytes() => (),
-                S3DeploymentMarker::Stored { .. } => bail!("S3 deployment binding: {MISMATCH}"),
-                _ => bail!("unable to verify S3 deployment binding after conditional write"),
             }
         }
         Ok(())
