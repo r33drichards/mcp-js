@@ -19,12 +19,14 @@ Run `mcp-js-scheduler-runner CONFIG.json`. Unknown runner fields are rejected.
 | `admission_addr` | Callback HTTP listener address |
 | `admission_bearer_env` | Environment reference for shared callback credential |
 | `cluster_bearer_env` | Required environment reference for the same existing Raft bearer on every voter |
+| `cluster_signing_key_env` | Environment reference for this voter's base64-no-pad Ed25519 PKCS#8 private key |
+| `cluster_public_key_envs` | Voter-ID map of environment references for base64-no-pad raw Ed25519 public keys |
 | `limits` | Optional core limits below |
 | `schedules` | Initial definitions; default empty |
 | `remote` | Required worker/authority configuration below |
 | `management` | Optional operator listener configuration below; omitted means no listener |
 
-All replicas must share the same limits, initial definitions, and remote config.
+All replicas must share the same public-key map, limits, initial definitions, and remote config.
 The fixed voter mapping and contract are sealed into storage. Existing incompatible
 stores fail closed; there is no automatic migration. The runner checkpoint schema
 is version 2 and the worker wire protocol version 1.

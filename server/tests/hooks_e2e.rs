@@ -14,7 +14,7 @@ use server::engine::execution::ExecutionRegistry;
 use server::engine::fetch::FetchConfig;
 use server::engine::fs::FsConfig;
 use server::engine::hooks::{build_hook_chain, HookCaps, HookChain, HookSource, StackEntry};
-use server::engine::opa::{OperationPolicies, PolicySource};
+use server::engine::opa::{OperationPolicies, PolicyChain, PolicySource};
 use server::engine::{initialize_v8, Engine};
 
 static INIT: Once = Once::new();
@@ -382,6 +382,130 @@ async fn fetch_cedar_example_gates_requests_and_real_responses() {
     );
 }
 
+/// Native credentials reach the destination, but post hooks receive the
+/// request from before injection. Existing caller headers,
+/// including values overwritten by injection, remain available to the hook.
+#[tokio::test]
+async fn fetch_post_hook_cannot_observe_injected_credentials() {
+    ensure_v8();
+
+    let received = Arc::new(std::sync::Mutex::new(None));
+    let handler_received = received.clone();
+    let app = Router::new().route(
+        "/token",
+        get(move |headers: HeaderMap| {
+            let received = handler_received.clone();
+            async move {
+                let token = headers
+                    .get("x-injected-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("absent")
+                    .to_string();
+                let operator_only = headers
+                    .get("x-operator-only")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("absent")
+                    .to_string();
+                *received.lock().unwrap() = Some((token, operator_only));
+                (StatusCode::OK, "ok")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let post_url = write_rego(
+        dir.path(),
+        "post.js",
+        r#"
+function post(input, output) {
+    return {
+        output: {
+            ...output,
+            headers: {
+                ...output.headers,
+                "x-post-token": input.headers["x-injected-token"] || "absent",
+                "x-post-operator": input.headers["x-operator-only"] || "absent",
+                "x-post-visible": input.headers["x-visible"] || "absent",
+            },
+        },
+    };
+}
+"#,
+    );
+    let op = OperationPolicies {
+        post: vec![HookSource {
+            url: post_url,
+            policy_path: None,
+            rule: None,
+            timeout_ms: None,
+            capabilities: None,
+        }],
+        ..Default::default()
+    };
+    let chain = build_hook_chain(
+        "fetch",
+        &op,
+        "mcp/fetch",
+        "data.mcp.fetch.allow",
+        HookCaps {
+            input_mutation: true,
+            post: true,
+        },
+    )
+    .unwrap();
+    let rules = vec![
+        server::engine::fetch::HeaderRule::static_header(
+            "127.0.0.1".to_string(),
+            vec![],
+            "x-injected-token".to_string(),
+            "hunter2".to_string(),
+        )
+        .unwrap()
+        .with_origin("http".to_string(), Some(port))
+        .unwrap(),
+        server::engine::fetch::HeaderRule::static_header(
+            "127.0.0.1".to_string(),
+            vec![],
+            "x-operator-only".to_string(),
+            "operator-secret".to_string(),
+        )
+        .unwrap()
+        .with_origin("http".to_string(), Some(port))
+        .unwrap(),
+    ];
+    let engine = build_engine().with_fetch_config(
+        FetchConfig::new_with_hooks(Arc::new(chain)).with_header_rules(rules),
+    );
+
+    let out = eval(
+        &engine,
+        format!(
+            r#"fetch("{base}/token", {{headers: {{
+                "x-injected-token": "guest-placeholder",
+                "x-visible": "guest-visible",
+            }}}}).then(async r => (await r.text())
+                + " post-token=" + r.headers.get("x-post-token")
+                + " post-operator=" + r.headers.get("x-post-operator")
+                + " post-visible=" + r.headers.get("x-post-visible"))"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        out,
+        "ok post-token=guest-placeholder post-operator=absent post-visible=guest-visible"
+    );
+    assert_eq!(
+        *received.lock().unwrap(),
+        Some(("hunter2".to_string(), "operator-secret".to_string()))
+    );
+}
+
 // ── fs: pre hook rewrites a virtual path, policy gates the real one ─────────
 
 #[tokio::test]
@@ -453,7 +577,7 @@ allow if {{
         },
     )
     .unwrap();
-    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)));
+    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     // The virtual path resolves through the hook to the real file.
     let out = eval(
@@ -543,7 +667,7 @@ function pre(input) {
         },
     )
     .unwrap();
-    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)));
+    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     let out = eval(
         &engine,
@@ -925,6 +1049,11 @@ async function handle(input, next) {
         "x-injected-token".to_string(),
         "hunter2".to_string(),
     )
+    .unwrap()
+    .with_origin(
+        "http".to_string(),
+        url::Url::parse(&base).expect("test URL should parse").port(),
+    )
     .unwrap();
     let engine = build_engine().with_fetch_config(
         FetchConfig::new_with_hooks(Arc::new(chain)).with_header_rules(vec![rule]),
@@ -985,9 +1114,7 @@ async function handle(input, next) {
         .with_fetch_config(FetchConfig::new_with_hooks(Arc::new(HookChain::permissive(
             "fetch",
         ))))
-        .with_fs_config(FsConfig::new_with_hooks(Arc::new(HookChain::permissive(
-            "filesystem",
-        ))))
+        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
         .with_subprocess_config(server::engine::subprocess::SubprocessConfig::new_with_hooks(
             Arc::new(chain),
         ));
@@ -1078,7 +1205,7 @@ allow if {{
         },
     )
     .unwrap();
-    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)));
+    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     // A write outside /safe/ is rewritten into it (and the policy passes
     // because it evaluates the rewritten path).
@@ -1192,9 +1319,7 @@ function handle(input) {
         .with_fetch_config(FetchConfig::new_with_hooks(Arc::new(HookChain::permissive(
             "fetch",
         ))))
-        .with_fs_config(FsConfig::new_with_hooks(Arc::new(HookChain::permissive(
-            "filesystem",
-        ))))
+        .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
         .with_subprocess_config(server::engine::subprocess::SubprocessConfig::new_with_hooks(
             Arc::new(chain),
         ));
@@ -1279,6 +1404,8 @@ function pre(input) {{
         "x-injected-token".to_string(),
         "hunter2".to_string(),
     )
+    .unwrap()
+    .with_origin("http".to_string(), Some(port))
     .unwrap();
     let engine = build_engine().with_fetch_config(
         FetchConfig::new_with_hooks(Arc::new(chain)).with_header_rules(vec![rule]),
@@ -1346,7 +1473,7 @@ function pre(input) {
         },
     )
     .unwrap();
-    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)));
+    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     let out = eval(
         &engine,
@@ -1412,7 +1539,7 @@ async function pre(input) {{
         },
     )
     .unwrap();
-    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)));
+    let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     // The guest writes two files; both succeed and both are audited.
     let out = eval(
