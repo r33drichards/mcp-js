@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 
 export function packResult(json) {
   const result = Array.isArray(json) ? json[0] : json['@wholelottahoopla/mcp-js-node'];
@@ -35,11 +36,22 @@ export function checkDependencies(dynamic, dependencies, libc = 'glibc') {
     'Native runtime metadata must not reference the Nix store or CI workspace');
 }
 
-export function checkTarball(files) {
+export function tarballFiles(tarball) {
+  return execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8', timeout: 90000 })
+    .trimEnd().split('\n').map(path => {
+      assert.ok(path.startsWith('package/'), `Unexpected tarball path: ${path}`);
+      return { path: path.slice('package/'.length) };
+    });
+}
+
+export function checkTarball(files, bothLibcs = false) {
   const paths = files.map(f => f.path);
-  for (const required of ['package.json', 'LICENSE', 'README.md', 'dist/index.js', 'dist/index.d.ts', 'dist/libserver.so']) {
-    assert.ok(paths.includes(required), `Tarball missing ${required}`);
+  const required = ['package.json', 'LICENSE', 'README.md', 'dist/index.js', 'dist/index.d.ts', 'dist/libserver.so'];
+  if (bothLibcs) required.push('dist/libserver-musl.so');
+  for (const path of required) {
+    assert.ok(paths.includes(path), `Tarball missing ${path}`);
   }
-  assert.ok(paths.every(p => ['package.json', 'LICENSE', 'README.md'].includes(p) ||
-    /^dist\/(?:[\w-]+\.(?:js|d\.ts)|libserver\.so)$/.test(p)), 'Unexpected tarball payload');
+  assert.equal(new Set(paths).size, paths.length, 'Duplicate tarball paths');
+  assert.ok(paths.every(p => required.includes(p) ||
+    /^dist\/[\w-]+\.(?:js|d\.ts)$/.test(p)), 'Unexpected tarball payload');
 }

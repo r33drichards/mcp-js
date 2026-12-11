@@ -176,6 +176,61 @@ jobs:
     with:
       version: ${{ inputs.version }}
 
+  build-node-npm-tarball:
+    name: Test combined Node tarball on glibc and Alpine
+    needs: [build-tarballs, build-musl-tarball]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && inputs.package == 'both')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: npm-tarball-{node,node-musl}
+          path: sdk-inputs
+          merge-multiple: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: node/package-lock.json
+      - name: Assemble the npm tarball
+        env:
+          REF: ${{ github.ref }}
+          TAG: ${{ github.ref_name }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="$REQUESTED_VERSION"
+          if [[ "$REF" == refs/tags/v* ]]; then
+            version="$(node node/scripts/release-tag.mjs "$TAG" | jq -er '.version')"
+          fi
+          sdk="sdk-inputs/wholelottahoopla-mcp-js-node-$version"
+          node node/scripts/package-npm.mjs "$version" "$sdk.tgz" "$sdk-linux-x64-musl.tgz" release-artifacts
+      - name: Install and execute the tarball on glibc
+        run: |
+          npm ci --include=dev --prefix node
+          npm install --global bun@1.4.5
+          TEST_WITH_BUN=1 timeout 240s node node/scripts/test-package.mjs release-artifacts/*.tgz --both-libcs
+      - name: Install and execute the same tarball on Alpine
+        run: |
+          docker run --rm --user 0:0 --entrypoint sh \
+            -v "$PWD:/source:ro" -v "$PWD/release-artifacts:/artifacts:ro" \
+            oven/bun:1.4.5-alpine -eu -c '
+              apk add --no-cache nodejs npm binutils libstdc++
+              mkdir -p /tmp/sdk/node/node_modules
+              cp /source/LICENSE /tmp/sdk/
+              cp -R /source/node/package.json /source/node/scripts /source/node/tests /tmp/sdk/node/
+              cp -R /source/node/node_modules/typescript /tmp/sdk/node/node_modules/
+              TEST_WITH_BUN=1 node /tmp/sdk/node/scripts/test-package.mjs /artifacts/*.tgz --both-libcs
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarball-node-linux-x64
+          path: release-artifacts/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
   attach-release-assets:
     name: Attach tested SDKs to GitHub Release
     needs: [build-tarballs, build-musl-tarball]
@@ -187,7 +242,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: npm-tarball-*
+          pattern: npm-tarball-{node,node-musl,client}
           path: release-artifacts
           merge-multiple: true
       - name: Stage tar.gz release assets
@@ -218,7 +273,7 @@ jobs:
 
   publish:
     name: Publish both tagged npm packages
-    needs: build-tarballs
+    needs: [build-tarballs, build-node-npm-tarball]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     environment: npm-publish
@@ -240,7 +295,7 @@ jobs:
           echo "npm_tag=$(node -p "JSON.parse(process.argv[1]).npmTag" "$release")" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
-          name: npm-tarball-node
+          name: npm-tarball-node-linux-x64
           path: release-artifacts/node
       - uses: actions/download-artifact@v4
         with:
@@ -279,10 +334,17 @@ jobs:
           if (manifest.name !== expectedName || manifest.version !== expectedVersion) {
             throw new Error(`tarball identity mismatch: ${manifest.name}@${manifest.version}`);
           }
+          if (expectedName === '@wholelottahoopla/mcp-js-node') {
+            require('node:assert/strict').deepEqual(manifest.libc, ['glibc', 'musl']);
+          }
           NODE
             tar -tzf "$tarball" | sort > contents.txt
             grep -qx 'package/package.json' contents.txt
             grep -qx 'package/README.md' contents.txt
+            if [[ "$id" == node ]]; then
+              grep -qx 'package/dist/libserver.so' contents.txt
+              grep -qx 'package/dist/libserver-musl.so' contents.txt
+            fi
           }
           verify node '@wholelottahoopla/mcp-js-node'
           verify client '@wholelottahoopla/mcp-js-client'

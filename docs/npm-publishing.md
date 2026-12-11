@@ -4,7 +4,7 @@ This repository publishes two public npm packages.
 
 | Package | Source directory | License | Supported release target |
 | --- | --- | --- | --- |
-| `@wholelottahoopla/mcp-js-node` | `node/` | AGPL-3.0-only; verbatim root text in `node/LICENSE` | Linux x64 with glibc only |
+| `@wholelottahoopla/mcp-js-node` | `node/` | AGPL-3.0-only; verbatim root text in `node/LICENSE` | Linux x64 with glibc or musl |
 | `@wholelottahoopla/mcp-js-client` | `clients/typescript/` | MIT; scoped text in `clients/typescript/LICENSE` | Node.js 18+ HTTP client |
 
 Do not publish either package until every gate in this document is satisfied.
@@ -31,8 +31,10 @@ attribution is grounded in the repository's pre-AGPL license commit
    native Linux exact-Nix-tarball consumer gate on its final commit. The native package's `prepack`
    rejects missing/non-x64 ELF files, RPATH/RUNPATH, absolute `DT_NEEDED`,
    unresolved libraries, Nix-store dependency resolutions, and Nix-store or CI
-   workspace references in runtime loader metadata. The full native build and installed-tarball execution
-   must pass on GitHub's Ubuntu runner; a local Nix build is not sufficient proof.
+   workspace references in runtime loader metadata. Run **Publish npm Packages**
+   with the `both` selection on the intended commit on `main` to verify the
+   native builds and the exact combined npm tarball with Node.js and Bun on
+   glibc and Alpine.
 2. **Configure trusted publishing for both packages.** For a new package name,
    follow [First publication bootstrap](#first-publication-bootstrap) to create
    the package before adding its trusted publisher.
@@ -83,11 +85,11 @@ workflow stages that version into each selected `package.json` and the root
 entries in each `package-lock.json` before the Nix builds; no separate package
 version commit is required.
 
-For bootstrap, run **Publish npm Packages** manually on `main` with the package
-selection and the intended version. Download the matching `npm-tarball-node` or
-`npm-tarball-client` artifact. These are the Nix-produced tarballs that passed
-outside-Nix consumer tests. For a Node release candidate, publish its
-`.tgz` from the downloaded artifact using the `next` tag.
+For bootstrap, run **Publish npm Packages** manually on `main` with the `both`
+selection and the intended version. Download `npm-tarball-node-linux-x64` for
+the combined Node package or `npm-tarball-client` for the HTTP client. These
+tarballs passed outside-Nix consumer tests. For a Node release candidate,
+publish its `.tgz` from the downloaded artifact using the `next` tag.
 
 ```sh
 npm login
@@ -113,6 +115,11 @@ and executes the engine. Packing inside Nix disables lifecycle scripts because
 prepack's outside-Nix loader checks cannot run meaningfully in that sandbox;
 the mandatory installed-tarball gate performs ELF, license, dependency,
 TypeScript, and engine execution checks before release artifacts are uploaded.
+
+The npm workflow assembles both tested native SDK tarballs into a single
+package and verifies that their metadata and generated bindings match. It
+then installs and executes the exact combined tarball on glibc and Alpine.
+GitHub Releases retain the individual glibc and musl tarballs.
 
 This native derivation consumes an externally generated engine and bindings.
 It is not yet a complete native flake output or an independently substitutable
@@ -163,7 +170,8 @@ release and publishes both npm packages at the same tag-derived version.
 5. Watch the tag-push runs of **Release Rust Server** and **Publish npm
    Packages**. These workflows attach the tested Rust binaries and Node, musl,
    and client tarballs to the GitHub release. The npm workflow publishes the
-   validated Node and client tarballs using OIDC with provenance.
+   validated combined Node tarball and the client tarball using OIDC with
+   provenance.
 6. Verify the GitHub release, its assets and prerelease status, and both npm
    versions with their dist-tags and provenance.
 
@@ -182,8 +190,8 @@ release and publishes both npm packages at the same tag-derived version.
    npm audit signatures
    ```
 
-   Run native checks on supported Linux x64 glibc and confirm both npm package
-   pages show provenance.
+   Run native checks on Linux x64 glibc and Alpine and confirm both npm
+   package pages show provenance.
 
 ## Rollback and incident response
 
