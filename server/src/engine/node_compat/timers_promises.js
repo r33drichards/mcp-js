@@ -1,16 +1,6 @@
-// node:timers/promises — promisified timers over the runtime timer
-// globals. Supports the options Node-targeting packages actually pass:
-// `signal` (AbortSignal cancellation) everywhere; `ref` is accepted and
-// ignored (the execution timeout owns the event-loop lifetime).
-//
-// Deliberate divergence: the setInterval() async iterator waits per
-// iteration instead of buffering missed ticks, so a slow consumer sees
-// interval-spaced yields rather than a burst of queued ones.
-
 const g = globalThis;
 
 function abortError(signal) {
-    // Node rejects with the signal's reason when one was provided.
     if (signal.reason !== undefined) return signal.reason;
     const err = new Error('The operation was aborted');
     err.name = 'AbortError';

@@ -1,20 +1,9 @@
-//! Open Policy Agent (OPA) policy evaluation.
-//!
-//! Supports two evaluator backends:
-//! - **Remote**: queries an OPA REST API server (`http://` / `https://` URLs)
-//! - **Local**: evaluates Rego files on disk via `regorus` (`file://` URLs)
-//!
-//! Multiple evaluators can be composed into a [`PolicyChain`] with configurable
-//! evaluation mode (all-must-allow or any-allows).
-
 use std::path::Path;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-// ── Remote (OPA REST API) evaluator ──────────────────────────────────────
 
-/// Async OPA client that queries a remote OPA server via its REST API.
 #[derive(Clone, Debug)]
 pub struct OpaClient {
     base_url: String,
@@ -36,21 +25,11 @@ struct OpaResultBody {
     allow: Option<bool>,
 }
 
-/// How long one request to OPA may take, connection included.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long connecting may take. Far shorter than the request: an address
-/// that does not answer (a replica that is gone, or not reachable yet) must
-/// leave time to try another.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Why a request to OPA gave no decision.
 enum Failure {
-    /// Nothing answered, or what answered was not OPA deciding: the request
-    /// could not be sent, timed out, or a gateway said the server is away.
-    /// Another replica may answer.
     Transport(String),
-    /// OPA answered, and the answer is not a decision. Asking again would
-    /// get the same.
     Answer(String),
 }
 
@@ -64,16 +43,6 @@ impl OpaClient {
         Self { base_url, client }
     }
 
-    /// Evaluate an OPA policy. Returns `Ok(true)` if the policy allows the
-    /// operation, `Ok(false)` if denied, or `Err` on connectivity / parse errors.
-    ///
-    /// `policy_path` is appended to `/v1/data/` — e.g. `"mcp/fetch"` becomes
-    /// `POST {base_url}/v1/data/mcp/fetch`.
-    ///
-    /// A request that fails in transport is made once more, on a new
-    /// connection: behind a load balancer a replica being replaced must not
-    /// turn into a denial while another is serving. A decision is never
-    /// asked for twice: an answer from OPA, allow or deny, is final.
     pub async fn evaluate<T: Serialize>(&self, policy_path: &str, input: &T) -> Result<bool, String> {
         let url = format!("{}/v1/data/{}", self.base_url.trim_end_matches('/'), policy_path);
         let body = OpaRequest { input };
@@ -118,7 +87,6 @@ impl OpaClient {
     }
 }
 
-/// Wraps an [`OpaClient`] + policy path for remote policy evaluation.
 #[derive(Debug)]
 pub struct RemotePolicyEvaluator {
     client: OpaClient,
@@ -138,10 +106,7 @@ impl RemotePolicyEvaluator {
     }
 }
 
-// ── Local (regorus) evaluator ────────────────────────────────────────────
 
-/// Evaluates Rego policies from local files using the `regorus` engine.
-/// The engine is wrapped in a `Mutex` because `regorus::Engine` is `!Sync`.
 #[derive(Debug)]
 pub struct LocalPolicyEvaluator {
     engine: Mutex<regorus::Engine>,
@@ -149,7 +114,6 @@ pub struct LocalPolicyEvaluator {
 }
 
 impl LocalPolicyEvaluator {
-    /// Create from a single `.rego` file.
     pub fn from_file<P: AsRef<Path>>(path: P, eval_rule: String) -> Result<Self, String> {
         let path = path.as_ref();
         let source = std::fs::read_to_string(path)
@@ -164,7 +128,6 @@ impl LocalPolicyEvaluator {
         })
     }
 
-    /// Create from a directory of `.rego` files (non-recursive, sorted alphabetically).
     pub fn from_directory<P: AsRef<Path>>(dir: P, eval_rule: String) -> Result<Self, String> {
         let dir = dir.as_ref();
         let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -200,8 +163,6 @@ impl LocalPolicyEvaluator {
         let input_clone = input.clone();
         let eval_rule = self.eval_rule.clone();
 
-        // regorus::Engine is !Send, so we must evaluate under the lock
-        // synchronously. The regorus evaluation is CPU-bound and fast.
         let mut engine = self.engine.lock().map_err(|e| format!("Policy engine lock poisoned: {}", e))?;
 
         let regorus_input = regorus::Value::from(input_clone);
@@ -217,15 +178,11 @@ impl LocalPolicyEvaluator {
     }
 }
 
-// ── PolicyEvaluatorKind ──────────────────────────────────────────────────
 
-/// Enum dispatch for policy evaluators, avoiding `async_trait` boxing which
-/// can conflict with deno_core's op driver `RefCell` polling internals.
 #[derive(Debug)]
 pub enum PolicyEvaluatorKind {
     Remote(RemotePolicyEvaluator),
     Local(LocalPolicyEvaluator),
-    /// The caller explicitly granted all operations on this capability.
     AllowAll,
 }
 
@@ -239,15 +196,11 @@ impl PolicyEvaluatorKind {
     }
 }
 
-// ── PolicyChain ──────────────────────────────────────────────────────────
 
-/// How multiple policy evaluators are composed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EvalMode {
-    /// All evaluators must return `true` (AND logic). Default.
     All,
-    /// Any evaluator returning `true` is sufficient (OR logic).
     Any,
 }
 
@@ -257,7 +210,6 @@ impl Default for EvalMode {
     }
 }
 
-/// An ordered list of policy evaluators with a configurable [`EvalMode`].
 #[derive(Debug)]
 pub struct PolicyChain {
     evaluators: Vec<PolicyEvaluatorKind>,
@@ -269,7 +221,6 @@ impl PolicyChain {
         Self { evaluators, mode }
     }
 
-    /// An explicit unconditional policy for trusted callers granting a capability.
     pub fn allow_all() -> Self {
         Self::new(vec![PolicyEvaluatorKind::AllowAll], EvalMode::All)
     }
@@ -278,8 +229,6 @@ impl PolicyChain {
         !self.evaluators.is_empty()
     }
 
-    /// Evaluate the policy chain. Returns `Ok(true)` if the chain allows.
-    /// An empty chain is permissive (returns `true`).
     pub async fn evaluate(&self, input: &serde_json::Value) -> Result<bool, String> {
         if self.evaluators.is_empty() {
             return Ok(true);
@@ -306,91 +255,41 @@ impl PolicyChain {
     }
 }
 
-// ── JSON configuration types ─────────────────────────────────────────────
 
-/// Top-level `--policies-json` configuration. Keys are operation names.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PoliciesConfig {
-    /// Policy chain for `fetch()` operations.
     pub fetch: Option<OperationPolicies>,
-    /// Policy chain for WebSocket connects. The policy input is
-    /// `{ "operation": "connect", "url", "protocols", "headers", "url_parsed" }`.
     pub websocket: Option<OperationPolicies>,
-    /// Policy chain for HTTP/2 sessions and streams (the node:http2 shim).
-    /// Inputs: `{ "operation": "connect", "url", "url_parsed" }` per session
-    /// and `{ "operation": "request", "scheme", "authority", "method",
-    /// "path", "headers" }` per stream.
     pub http2: Option<OperationPolicies>,
-    /// Policy chain for module import auditing.
     pub modules: Option<OperationPolicies>,
-    /// Policy chain for filesystem operations.
     pub filesystem: Option<OperationPolicies>,
-    /// Policy chain for fs snapshot reads, discovery, merges, and pointer
-    /// moves. Inputs retain `op`, `label`, and `ca_id`, with request context
-    /// and operation-specific resolved ids supplied when available.
     pub fs_snapshot: Option<OperationPolicies>,
-    /// Policy chain for MCP tool calls (`mcp.callTool()`).
     pub mcp_tools: Option<OperationPolicies>,
-    /// Policy chain for subprocess execution (`Deno.Command`, `child_process.exec`).
     pub subprocess: Option<OperationPolicies>,
-    /// Policy chain for `run_js` file-path reads (the `file` parameter). The
-    /// policy input is `{ "operation": "read", "path": "<canonical path>" }`.
     pub run_js_file: Option<OperationPolicies>,
 }
 
-/// Per-operation policy and hook configuration.
-///
-/// `policies` is the deny/allow gate; `pre` and `post` are composable hooks
-/// (see [`super::hooks`]). Internally the policies are themselves run as the
-/// *final* pre hook, so they always evaluate the effective (post-mutation)
-/// operation input.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct OperationPolicies {
-    /// Evaluation mode for `policies`: `"all"` (default) or `"any"`.
     #[serde(default)]
     pub mode: EvalMode,
-    /// Ordered list of policy sources.
     #[serde(default)]
     pub policies: Vec<PolicySource>,
-    /// Ordered pre hooks: run before the operation (and before `policies`),
-    /// each seeing the operation input; a hook may deny or mutate it.
     #[serde(default)]
     pub pre: Vec<super::hooks::HookSource>,
-    /// Ordered post hooks: run after the operation, each seeing the input and
-    /// output; a hook may deny the result or mutate the output. Only
-    /// supported for operations that produce a hookable output.
     #[serde(default)]
     pub post: Vec<super::hooks::HookSource>,
-    /// Layered stack (v2): an explicit ordered list of layers wrapping the
-    /// operation's executor, mutually exclusive with `pre`/`post`. Entries
-    /// are hook sources or the built-ins `"@inject"`, `"@policy"` (places
-    /// the `policies` chain), and `"@execute"` (the real executor; required,
-    /// last). Injection and policy are final gates, in that order; configured
-    /// layers may not follow them. JS sources in a stack use the layered
-    /// contract `handle(input, next)`. Currently supported for `fetch` only.
     #[serde(default)]
     pub stack: Vec<super::hooks::StackEntry>,
 }
 
-/// A single policy source — either a remote OPA server or a local Rego file/directory.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PolicySource {
-    /// URL of the policy source:
-    /// - `http://` / `https://` → remote OPA REST API
-    /// - `file://` → local `.rego` file or directory of `.rego` files
     pub url: String,
-    /// (Remote only) OPA REST API data path, e.g. `"mcp/fetch"`.
-    /// Defaults are per-operation: `"mcp/fetch"` for fetch, `"mcp/modules"` for modules.
     pub policy_path: Option<String>,
-    /// (Local only) Regorus eval rule, e.g. `"data.mcp.fetch.allow"`.
-    /// Defaults are per-operation.
     pub rule: Option<String>,
 }
 
-/// Build a [`PolicyChain`] from a list of [`PolicySource`]s.
-///
-/// `default_remote_path` is the OPA REST API path used when `policy_path` is omitted.
-/// `default_local_rule` is the regorus eval rule used when `rule` is omitted.
 pub fn build_policy_chain(
     op_policies: &OperationPolicies,
     default_remote_path: &str,
@@ -435,7 +334,6 @@ pub fn build_policy_chain(
     Ok(PolicyChain::new(evaluators, op_policies.mode))
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -475,7 +373,6 @@ allow if {
         path
     }
 
-    // ── LocalPolicyEvaluator tests ───────────────────────────────────────
 
     #[tokio::test]
     async fn test_local_evaluator_allow() {
@@ -514,7 +411,6 @@ allow if {
     #[tokio::test]
     async fn test_local_evaluator_from_directory() {
         let dir = tempfile::tempdir().unwrap();
-        // Two policies in the same package — rules combine.
         write_rego_file(dir.path(), "a_base.rego", r#"
 package mcp.test
 default allow = false
@@ -524,7 +420,6 @@ allow if { input.ok == true }
 package mcp.test
 allow if { input.admin == true }
 "#);
-        // Non-rego file should be ignored.
         write_rego_file(dir.path(), "notes.txt", "not a policy");
 
         let eval = LocalPolicyEvaluator::from_directory(dir.path(), "data.mcp.test.allow".to_string()).unwrap();
@@ -547,7 +442,6 @@ allow if { input.admin == true }
         assert!(result.unwrap_err().contains("No .rego files"));
     }
 
-    // ── PolicyChain tests ────────────────────────────────────────────────
 
     #[tokio::test]
     async fn test_chain_all_mode_all_allow() {
@@ -614,7 +508,6 @@ allow if { input.admin == true }
         assert!(chain.evaluate(&serde_json::json!({})).await.unwrap());
     }
 
-    // ── build_policy_chain tests ─────────────────────────────────────────
 
     #[test]
     fn test_build_chain_file_url() {
@@ -684,7 +577,6 @@ allow if { input.admin == true }
         assert!(result.unwrap_err().contains("Unsupported policy URL scheme"));
     }
 
-    // ── PoliciesConfig deserialization ────────────────────────────────────
 
     #[test]
     fn test_policies_config_deserialize() {
@@ -725,7 +617,7 @@ allow if { input.admin == true }
         }"#;
         let config: PoliciesConfig = serde_json::from_str(json).unwrap();
         let fetch = config.fetch.unwrap();
-        assert_eq!(fetch.mode, EvalMode::All); // default
+        assert_eq!(fetch.mode, EvalMode::All);
         assert!(config.modules.is_none());
         assert!(config.mcp_tools.is_none());
     }
@@ -750,7 +642,6 @@ allow if { input.admin == true }
         assert_eq!(mcp_tools.policies[0].rule.as_deref(), Some("data.mcp.tools.allow"));
     }
 
-    // ── Integration: local rego through build_policy_chain + evaluate ────
 
     #[tokio::test]
     async fn test_local_chain_end_to_end() {
@@ -762,7 +653,7 @@ allow if { input.admin == true }
             policies: vec![PolicySource {
                 url: format!("file://{}", dir.path().join("fetch.rego").display()),
                 policy_path: None,
-                rule: None, // will use default
+                rule: None,
             }],
             ..Default::default()
         };
@@ -775,7 +666,6 @@ allow if { input.admin == true }
         assert!(!chain.evaluate(&post_input).await.unwrap());
     }
 
-    // ── MCP tools policy tests ────────────────────────────────────────────
 
     fn mcp_tools_rego() -> &'static str {
         r#"
@@ -810,7 +700,6 @@ allow if {
         };
         let chain = build_policy_chain(&op, "mcp/tools", "data.mcp.tools.allow").unwrap();
 
-        // Allowed: math.add
         let input = serde_json::json!({
             "operation": "mcp_call_tool",
             "server": "math",
@@ -819,7 +708,6 @@ allow if {
         });
         assert!(chain.evaluate(&input).await.unwrap());
 
-        // Allowed: any tool on "utils" server
         let input = serde_json::json!({
             "operation": "mcp_call_tool",
             "server": "utils",
@@ -845,7 +733,6 @@ allow if {
         };
         let chain = build_policy_chain(&op, "mcp/tools", "data.mcp.tools.allow").unwrap();
 
-        // Denied: math.subtract (only math.add is allowed)
         let input = serde_json::json!({
             "operation": "mcp_call_tool",
             "server": "math",
@@ -854,7 +741,6 @@ allow if {
         });
         assert!(!chain.evaluate(&input).await.unwrap());
 
-        // Denied: unknown server
         let input = serde_json::json!({
             "operation": "mcp_call_tool",
             "server": "secret",
@@ -866,7 +752,6 @@ allow if {
 
     #[tokio::test]
     async fn test_mcp_tools_policy_no_chain_allows_all() {
-        // Empty chain should allow all calls (permissive default).
         let chain = PolicyChain::new(vec![], EvalMode::All);
         let input = serde_json::json!({
             "operation": "mcp_call_tool",
@@ -919,7 +804,6 @@ allow if {
         assert_eq!(run_js_file.policies[0].rule.as_deref(), Some("data.mcp.run_js_file.allow"));
     }
 
-    // ── Subprocess policy tests ──────────────────────────────────────────
 
     fn subprocess_rego() -> &'static str {
         r#"
@@ -955,7 +839,6 @@ allow if {
         };
         let chain = build_policy_chain(&op, "mcp/subprocess", "data.mcp.subprocess.allow").unwrap();
 
-        // Allowed: command_output for "echo"
         let input = serde_json::json!({
             "operation": "command_output",
             "command": "echo",
@@ -963,7 +846,6 @@ allow if {
         });
         assert!(chain.evaluate(&input).await.unwrap());
 
-        // Allowed: exec with "echo hello"
         let input = serde_json::json!({
             "operation": "exec",
             "command": "/bin/sh",
@@ -988,7 +870,6 @@ allow if {
         };
         let chain = build_policy_chain(&op, "mcp/subprocess", "data.mcp.subprocess.allow").unwrap();
 
-        // Denied: command_output for "rm"
         let input = serde_json::json!({
             "operation": "command_output",
             "command": "rm",
@@ -996,7 +877,6 @@ allow if {
         });
         assert!(!chain.evaluate(&input).await.unwrap());
 
-        // Denied: exec with "rm -rf /"
         let input = serde_json::json!({
             "operation": "exec",
             "command": "/bin/sh",
@@ -1005,19 +885,13 @@ allow if {
         assert!(!chain.evaluate(&input).await.unwrap());
     }
 
-    // ── Remote evaluator: transport failures ─────────────────────────────
 
-    /// What the stand-in OPA does with each connection it accepts, in order.
-    /// After the list, it keeps doing the last.
     #[derive(Clone, Copy)]
     enum Reply {
-        /// Read the request, then close without answering.
         Hang,
-        /// Answer with this status and body.
         Http(u16, &'static str),
     }
 
-    /// A stand-in OPA on a local port: its URL and how many requests it got.
     async fn stand_in(replies: Vec<Reply>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1030,7 +904,6 @@ allow if {
                 let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let reply = replies[n.min(replies.len() - 1)];
                 tokio::spawn(async move {
-                    // The whole request: headers, then a body of Content-Length.
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
                     loop {
@@ -1060,7 +933,6 @@ allow if {
                         );
                         let _ = socket.write_all(response.as_bytes()).await;
                     }
-                    // Dropping the socket closes it: for Hang, with no answer.
                 });
             }
         });
@@ -1106,8 +978,6 @@ allow if {
 
     #[tokio::test]
     async fn test_remote_decision_is_never_asked_for_twice() {
-        // A denial is an answer. So is an allow, an undefined result, and an
-        // error of OPA's own: none is a reason to ask another replica.
         let (result, requests) = ask(vec![Reply::Http(200, DENY), Reply::Http(200, ALLOW)]).await;
         assert_eq!((result, requests), (Ok(false), 1));
 
@@ -1130,7 +1000,6 @@ allow if {
 
     #[tokio::test]
     async fn test_remote_nothing_listening_fails_fast_twice() {
-        // A port nothing listens on: refused at once, both times.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);

@@ -3,7 +3,6 @@ let
   craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
   inherit (pkgs) lib;
 
-  # Build the server from the same workspace and lockfile as Cargo CI.
   serverSrc = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -29,13 +28,11 @@ let
     buildInputs = [ pkgs.openssl ];
     LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
     RUSTY_V8_ARCHIVE = "${rustyV8Archive}";
-    # Keep networked integration tests in the existing CI and NixOS VM checks.
     doCheck = false;
   };
   serverDeps = craneLib.buildDepsOnly (builtins.removeAttrs serverCommon [ "src" ] // {
     dummySrc = craneLib.mkDummySrc {
       inherit (serverCommon) src;
-      # Downstream dependencies need the real API of this local registry patch.
       extraDummyScript = ''
         rm -rf "$out/server/vendor/url"
         mkdir -p "$out/server/vendor"
@@ -44,8 +41,6 @@ let
     };
   });
 
-  # The runner is its own Cargo workspace and imports these shared sources.
-  # Keep the relative paths without making unrelated server code an input.
   runnerSrc = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -71,8 +66,6 @@ let
   runnerDeps = craneLib.buildDepsOnly (builtins.removeAttrs runnerCommon [ "src" ] // {
     dummySrc = craneLib.mkDummySrc {
       src = runnerSrc;
-      # Crane preserves only a root Cargo.lock by default. This workspace
-      # lives below the shared source root and Cargo runs from that directory.
       extraDummyScript = ''
         cp ${../scheduler-runner/Cargo.lock} "$out/scheduler-runner/Cargo.lock"
       '';
@@ -83,7 +76,6 @@ in {
 
   server = craneLib.buildPackage (serverCommon // {
     cargoArtifacts = serverDeps;
-    # Both default and docs-tools expose this build, including the generators.
     cargoBuildExtraArgs = "--bins";
     meta.mainProgram = "server";
   });

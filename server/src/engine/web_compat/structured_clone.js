@@ -1,13 +1,3 @@
-// structuredClone + MessageChannel/MessagePort.
-//
-// Implements the HTML structured clone algorithm in pure JS for the value
-// types that exist in this runtime: primitives, plain objects and class
-// instances (cloned as plain objects, prototype not preserved — per spec),
-// Array (holes preserved), Map, Set, Date, RegExp, ArrayBuffer (+transfer
-// via ArrayBuffer.prototype.transfer), TypedArrays/DataView (shared-buffer
-// identity preserved), Error subclasses, DOMException, Boolean/Number/
-// String/BigInt wrappers, and Blob/File when present. Symbols, functions,
-// and objects with unserializable internal slots throw DataCloneError.
 (function () {
     'use strict';
     if (typeof globalThis.structuredClone === 'function' &&
@@ -17,9 +7,6 @@
 
     var TypedArray = Object.getPrototypeOf(Uint8Array);
 
-    // Interface constructors are captured on first use, so cloning keeps
-    // working after user code deletes them from the global ("an object
-    // whose interface is deleted from the global must still deserialize").
     function makeLazyRef(name) {
         var cached;
         return function () {
@@ -36,8 +23,6 @@
     var WritableStreamRef = makeLazyRef('WritableStream');
     var TransformStreamRef = makeLazyRef('TransformStream');
     var SharedArrayBufferRef = function () {
-        // Not a lazy ref: SAB objects exist (WebAssembly.Memory shared
-        // buffers) even where the global binding is absent.
         if (typeof SharedArrayBuffer === 'function') return SharedArrayBuffer;
         return null;
     };
@@ -102,29 +87,19 @@
             return out;
         }
         if (SharedArrayBufferRef() !== null && value instanceof SharedArrayBufferRef()) {
-            // Without cross-origin isolation, serializing shared memory
-            // throws (browsers behave the same; crossOriginIsolated is
-            // false in this runtime).
             throw cloneError(value);
         }
         if (value instanceof TypedArray || value instanceof DataView) {
-            // Out-of-bounds views (fixed-length views over a resizable
-            // buffer that shrank) are not serializable. Detached-buffer
-            // views also land here — but a view over a transfer-listed
-            // buffer is fine: the buffer is still attached (detach happens
-            // after serialization) and maps to its replacement.
             try {
                 if (value instanceof DataView) {
-                    void value.byteLength; // throws when OOB
+                    void value.byteLength;
                 } else {
-                    value.subarray(0, 0); // ValidateTypedArray throws when OOB
+                    value.subarray(0, 0);
                 }
             } catch (_) {
                 throw cloneError(value);
             }
             var buf = cloneValue(value.buffer, memo, transferMap);
-            // Length-tracking views over resizable buffers keep tracking:
-            // constructed without an explicit length.
             var tracking = value.buffer.resizable === true &&
                 value.byteOffset + value.byteLength === value.buffer.byteLength;
             if (value instanceof DataView) {
@@ -162,7 +137,6 @@
         }
         if (value instanceof Error) {
             var Ctor = ERROR_TYPES[value.name] || Error;
-            // An empty message stays a *missing* own property on the clone.
             out = value.message === '' || value.message === undefined
                 ? new Ctor() : new Ctor(value.message);
             memo.set(value, out);
@@ -172,7 +146,7 @@
                 if (Ctor === ERROR_TYPES.AggregateError && Array.isArray(value.errors)) {
                     out.errors = cloneValue(value.errors, memo, transferMap);
                 }
-            } catch (_) { /* stack/cause copying is best-effort */ }
+            } catch (_) {   }
             return out;
         }
         if (BlobRef() !== null && value instanceof BlobRef()) {
@@ -183,14 +157,12 @@
             memo.set(value, out);
             return out;
         }
-        // Wrapper objects.
         var tag = Object.prototype.toString.call(value);
         if (tag === '[object Boolean]') { out = Object(Boolean.prototype.valueOf.call(value)); memo.set(value, out); return out; }
         if (tag === '[object Number]') { out = Object(Number.prototype.valueOf.call(value)); memo.set(value, out); return out; }
         if (tag === '[object String]') { out = Object(String.prototype.valueOf.call(value)); memo.set(value, out); return out; }
         if (tag === '[object BigInt]') { out = Object(BigInt.prototype.valueOf.call(value)); memo.set(value, out); return out; }
 
-        // Unserializable exotic/platform objects.
         if (value instanceof Promise ||
             (typeof WeakMap === 'function' && value instanceof WeakMap) ||
             (typeof WeakSet === 'function' && value instanceof WeakSet) ||
@@ -199,10 +171,6 @@
             throw cloneError(value);
         }
 
-        // Platform objects (Event, EventTarget, URL, Headers, ...) are not
-        // serializable unless special-cased above. Heuristic: a prototype
-        // below Object.prototype carrying its own Symbol.toStringTag is a
-        // branded platform (or platform-like) class.
         if (!Array.isArray(value)) {
             var proto = Object.getPrototypeOf(value);
             while (proto !== null && proto !== Object.prototype) {
@@ -223,8 +191,6 @@
             return out;
         }
 
-        // Ordinary objects (including class instances): own enumerable
-        // string-keyed properties, prototype not preserved.
         out = {};
         memo.set(value, out);
         var okeys = Object.keys(value);
@@ -234,10 +200,6 @@
         return out;
     }
 
-    // Internal: clone with a transfer list. Per the spec, transferables
-    // detach only AFTER serialization — views over a transfer-listed buffer
-    // still have their geometry while the value is cloned. prepare
-    // validates and builds replacements; commit detaches the originals.
     function prepareTransfer(transfer) {
         var transferMap = new Map();
         var entries = [];
@@ -252,8 +214,6 @@
                 if (t.detached === true || typeof t.transfer !== 'function') {
                     throw cloneError(t);
                 }
-                // Plain-ArrayBuffer copy in both branches: slice() would
-                // consult @@species and hand back a subclass instance.
                 var replacement = (function (src) {
                     var ab = src.resizable
                         ? new ArrayBuffer(src.byteLength, { maxByteLength: src.maxByteLength })
@@ -280,20 +240,18 @@
                 transferredPorts.push(fresh);
                 entries.push({ kind: 'port', original: t, fresh: fresh });
             } else if (ReadableStreamRef() !== null && t instanceof ReadableStreamRef()) {
-                // Same-realm stream transfer: the replacement reads what the
-                // original would produce; the original ends up locked.
                 if (t.locked) throw cloneError(t);
                 transferMap.set(t, t.pipeThrough(new (TransformStreamRef())()));
             } else if (WritableStreamRef() !== null && t instanceof WritableStreamRef()) {
                 if (t.locked) throw cloneError(t);
                 var ts = new (TransformStreamRef())();
-                ts.readable.pipeTo(t).catch(function () { /* surfaced via writer */ });
+                ts.readable.pipeTo(t).catch(function () {   });
                 transferMap.set(t, ts.writable);
             } else if (TransformStreamRef() !== null && t instanceof TransformStreamRef()) {
                 if (t.readable.locked || t.writable.locked) throw cloneError(t);
                 var inTs = new (TransformStreamRef())();
                 var outReadable = t.readable.pipeThrough(new (TransformStreamRef())());
-                inTs.readable.pipeTo(t.writable).catch(function () { /* surfaced via writer */ });
+                inTs.readable.pipeTo(t.writable).catch(function () {   });
                 transferMap.set(t, { readable: outReadable, writable: inTs.writable });
             } else {
                 throw cloneError(t);
@@ -306,7 +264,7 @@
         for (var i = 0; i < prepared.entries.length; i++) {
             var e = prepared.entries[i];
             if (e.kind === 'buffer') {
-                e.original.transfer(); // detach; contents already copied
+                e.original.transfer();
             } else {
                 completePortTransfer(e.original, e.fresh);
             }
@@ -338,7 +296,6 @@
         return structuredCloneWithTransfer(value, transfer).value;
     };
 
-    // ── MessageChannel / MessagePort ────────────────────────────────────
     var internal = globalThis.__webCompatInternal;
     var portData = new WeakMap();
     var allowPort = false;
@@ -365,8 +322,6 @@
         }
     }
 
-    // Complete a port transfer: the fresh port takes over the entanglement
-    // and the buffered queue; the original is neutered.
     function completePortTransfer(port, fresh) {
         var d = pdata(port);
         var fd = portData.get(fresh);
@@ -401,15 +356,11 @@
             var cloned = structuredCloneWithTransfer(
                 message, transfer ? Array.from(transfer) : []);
             var data = cloned.value;
-            // Transferred ports surface on the event's ports array, in
-            // transfer-list order.
             var ports = cloned.transferredPorts;
             var target = d.entangled;
             if (!target || d.closed) return;
             var td = pdata(target);
             if (td.closed) return;
-            // Delivery is a task, so handlers attached later in the same
-            // synchronous block still receive the message.
             setTimeout(function () {
                 if (td.closed) return;
                 if (td.enabled) {
@@ -437,7 +388,6 @@
     });
     internal.defineEventHandler(MessagePort.prototype, 'onmessage');
     internal.defineEventHandler(MessagePort.prototype, 'onmessageerror');
-    // Setting onmessage enables the port (spec behavior).
     (function () {
         var desc = Object.getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage');
         Object.defineProperty(MessagePort.prototype, 'onmessage', {

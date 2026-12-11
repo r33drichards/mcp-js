@@ -1,4 +1,3 @@
-//! A simple wait-free, grow-only pagetable, assumes a dense keyspace.
 #![allow(unsafe_code)]
 
 use std::{
@@ -84,8 +83,6 @@ fn drop_iter<T>(iter: core::slice::Iter<'_, Atomic<T>>) {
     for child in iter {
         let shared_child = child.load(Relaxed, &guard);
         if shared_child.is_null() {
-            // this does not leak because the PageTable is
-            // assumed to be dense.
             break;
         }
         unsafe {
@@ -94,7 +91,6 @@ fn drop_iter<T>(iter: core::slice::Iter<'_, Atomic<T>>) {
     }
 }
 
-/// A simple lock-free radix tree.
 pub struct PageTable {
     head: Atomic<Node1>,
 }
@@ -107,12 +103,6 @@ impl Default for PageTable {
 }
 
 impl PageTable {
-    /// # Panics
-    ///
-    /// will panic if the item is not null already,
-    /// which represents a serious failure to
-    /// properly handle lifecycles of pages in the
-    /// using system.
     pub(crate) fn insert<'g>(
         &self,
         pid: PageId,
@@ -129,7 +119,6 @@ impl PageTable {
         PageView { read: shared, entry: tip }
     }
 
-    /// Try to get a value from the tree.
     pub(crate) fn get<'g>(
         &self,
         pid: PageId,
@@ -191,7 +180,6 @@ impl PageTable {
 
 #[inline]
 fn split_fanout(id: PageId) -> (usize, usize) {
-    // right shift 32 on 32-bit pointer systems panics
     #[cfg(target_pointer_width = "64")]
     assert!(
         id <= 1 << MAX_PID_BITS,

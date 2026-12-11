@@ -10,7 +10,6 @@ use crossbeam_epoch::{unprotected, Atomic, Guard, Owned, Shared};
 
 use crate::debug_delay;
 
-/// A node in the lock-free `Stack`.
 #[derive(Debug)]
 pub struct Node<T: Send + 'static> {
     pub(crate) inner: T,
@@ -23,8 +22,6 @@ impl<T: Send + 'static> Drop for Node<T> {
             let mut cursor = self.next.load(Acquire, unprotected());
 
             while !cursor.is_null() {
-                // we carefully unset the next pointer here to avoid
-                // a stack overflow when freeing long lists.
                 let node = cursor.into_owned();
                 cursor = node.next.swap(Shared::null(), Acquire, unprotected());
                 drop(node);
@@ -33,8 +30,6 @@ impl<T: Send + 'static> Drop for Node<T> {
     }
 }
 
-/// A simple lock-free stack, with the ability to atomically
-/// append or entirely swap-out entries.
 pub struct Stack<T: Send + 'static> {
     head: Atomic<Node<T>>,
 }
@@ -91,7 +86,6 @@ impl<T: Send + 'static> Deref for Node<T> {
 }
 
 impl<T: Send + Sync + 'static> Stack<T> {
-    /// Add an item to the stack, spinning until successful.
     pub(crate) fn push(&self, inner: T, guard: &Guard) {
         debug_delay();
         let node = Owned::new(Node { inner, next: Atomic::null() });
@@ -110,7 +104,6 @@ impl<T: Send + Sync + 'static> Stack<T> {
         }
     }
 
-    /// Clears the stack and returns all items
     pub(crate) fn take_iter<'a>(
         &self,
         guard: &'a Guard,
@@ -129,7 +122,6 @@ impl<T: Send + Sync + 'static> Stack<T> {
         iter
     }
 
-    /// Pop the next item off the stack. Returns None if nothing is there.
     #[cfg(any(test, feature = "event_log"))]
     pub(crate) fn pop(&self, guard: &Guard) -> Option<T> {
         use std::ptr;
@@ -143,8 +135,6 @@ impl<T: Send + Sync + 'static> Stack<T> {
                     match self.head.compare_and_set(head, next, Release, guard)
                     {
                         Ok(_) => unsafe {
-                            // we unset the next pointer before destruction
-                            // to avoid double-frees.
                             h.next.store(Shared::default(), SeqCst);
                             guard.defer_destroy(head);
                             return Some(ptr::read(&h.inner));
@@ -157,14 +147,11 @@ impl<T: Send + Sync + 'static> Stack<T> {
         }
     }
 
-    /// Returns the current head pointer of the stack, which can
-    /// later be used as the key for cas and cap operations.
     pub(crate) fn head<'g>(&self, guard: &'g Guard) -> Shared<'g, Node<T>> {
         self.head.load(Acquire, guard)
     }
 }
 
-/// An iterator over nodes in a lock-free stack.
 pub struct Iter<'a, T>
 where
     T: Send + 'static + Sync,
@@ -177,7 +164,6 @@ impl<'a, T> Iter<'a, T>
 where
     T: 'a + Send + 'static + Sync,
 {
-    /// Creates a `Iter` from a pointer to one.
     pub(crate) fn from_ptr<'b>(
         ptr: Shared<'b, Node<T>>,
         guard: &'b Guard,
@@ -221,7 +207,7 @@ where
 }
 
 #[test]
-#[cfg(not(miri))] // can't create threads
+#[cfg(not(miri))]
 fn basic_functionality() {
     use crossbeam_epoch::pin;
     use crossbeam_utils::CachePadded;

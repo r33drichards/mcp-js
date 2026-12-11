@@ -1,16 +1,3 @@
-/// Tests for the operator-configured pre-run scripts:
-///
-/// - `--init-script`: runs before an execution whenever the isolate lacks the
-///   `__mcpV8InitDone` marker (fresh isolates, and restored heaps that never
-///   ran it). On success the marker is set and baked into the heap snapshot,
-///   so each stateful heap lineage runs it once. In stateless mode every
-///   isolate is fresh, so it runs before every execution.
-/// - `--pre-run-script`: runs before every execution, right before user code.
-///
-/// Ordering is: marker-gated init script → pre-run script → user code.
-///
-/// Since all code runs as ES modules (no expression return values), tests use
-/// console.log() to capture output via sled and assert on the captured content.
 use std::sync::{Arc, Once};
 
 use server::engine::{Engine, ExecutionConfig, execute_stateful, execute_stateless, unwrap_snapshot};
@@ -31,7 +18,6 @@ fn rand_id() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() as u64
 }
 
-/// Create a temp sled tree for console capture.
 fn console_tree() -> (sled::Tree, std::path::PathBuf) {
     let tmp = std::env::temp_dir().join(format!(
         "mcp-pre-run-test-{}-{}",
@@ -43,7 +29,6 @@ fn console_tree() -> (sled::Tree, std::path::PathBuf) {
     (tree, tmp)
 }
 
-/// Read all console output from a sled tree.
 fn read_console(tree: &sled::Tree) -> String {
     let mut buf = Vec::new();
     for entry in tree.iter().flatten() {
@@ -52,8 +37,6 @@ fn read_console(tree: &sled::Tree) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
-/// Run stateful with the given scripts and (wrapped) input snapshot; return
-/// (console output, wrapped output snapshot) or the execution error.
 fn run_stateful(
     code: &str,
     wrapped_snapshot: Option<&[u8]>,
@@ -78,10 +61,7 @@ fn run_stateful(
     }
 }
 
-// ── Stateless mode ──────────────────────────────────────────────────────
 
-/// In stateless mode every isolate is fresh, so both scripts run on every
-/// execution, in order: init → pre-run → user code.
 #[test]
 fn stateless_scripts_run_every_execution_in_order() {
     ensure_v8();
@@ -104,8 +84,6 @@ fn stateless_scripts_run_every_execution_in_order() {
     }
 }
 
-/// Module bindings of a script must not leak into the user code's scope
-/// (only explicit `globalThis` assignments are shared).
 #[test]
 fn stateless_script_bindings_do_not_leak() {
     ensure_v8();
@@ -123,7 +101,6 @@ fn stateless_script_bindings_do_not_leak() {
     assert!(output.contains("secret=undefined shared=2"), "got: {}", output);
 }
 
-/// Scripts run as ES modules, so `import` of embedded node: modules works.
 #[test]
 fn init_script_can_import_node_modules() {
     ensure_v8();
@@ -140,12 +117,7 @@ fn init_script_can_import_node_modules() {
     assert!(output.contains("joined=a/b"), "got: {}", output);
 }
 
-// ── Stateful mode: marker-gated init across a heap lineage ──────────────
 
-/// The init script runs on the first (fresh) execution and is skipped on the
-/// snapshot-restored follow-up; the pre-run script runs both times; init
-/// globals and the marker survive in the heap. The marker is hidden from
-/// enumeration.
 #[test]
 fn stateful_init_runs_once_per_lineage() {
     ensure_v8();
@@ -174,17 +146,13 @@ fn stateful_init_runs_once_per_lineage() {
     assert!(out2.contains("enumerated=false"), "marker should be DONT_ENUM: {}", out2);
 }
 
-/// A heap created without the init script (e.g. before the flag existed) gets
-/// initialized on its next run under a flag-carrying server, exactly once.
 #[test]
 fn pre_existing_heap_gets_init_on_restore() {
     ensure_v8();
-    // Run A: no scripts configured → marker-less heap.
     let (out_a, snap_a) = run_stateful("console.log('USERA')", None, None, None)
         .expect("run A should succeed");
     assert!(!out_a.contains("INIT"), "got: {}", out_a);
 
-    // Run B: restore the marker-less heap with an init script → it runs.
     let (out_b, snap_b) = run_stateful(
         "console.log('USERB v=' + globalThis.v)",
         Some(&snap_a),
@@ -194,7 +162,6 @@ fn pre_existing_heap_gets_init_on_restore() {
     .expect("run B should succeed");
     assert!(out_b.contains("INIT") && out_b.contains("USERB v=7"), "got: {}", out_b);
 
-    // Run C: the lineage is now marked → init is skipped.
     let (out_c, _snap_c) = run_stateful(
         "console.log('USERC v=' + globalThis.v)",
         Some(&snap_b),
@@ -206,18 +173,14 @@ fn pre_existing_heap_gets_init_on_restore() {
     assert!(out_c.contains("USERC v=7"), "init globals persist in the heap: {}", out_c);
 }
 
-/// The marker is only set after a successful init run, so a failing init
-/// fails the execution, persists nothing, and retries on the next run.
 #[test]
 fn failed_init_does_not_persist_marker() {
     ensure_v8();
-    // Fresh run with a throwing init → prefixed error, no snapshot produced.
     let err = run_stateful("console.log('USER')", None, Some("throw new Error('boom')"), None)
         .expect_err("throwing init should fail the execution");
     assert!(err.contains("init script failed"), "got: {}", err);
     assert!(err.contains("boom"), "got: {}", err);
 
-    // Build a marker-less lineage, fail init on it once, then succeed.
     let (_out, snap) = run_stateful("console.log('SEED')", None, None, None)
         .expect("seed run should succeed");
     let err = run_stateful("console.log('USER')", Some(&snap), Some("throw new Error('boom')"), None)
@@ -234,7 +197,6 @@ fn failed_init_does_not_persist_marker() {
     assert!(out.contains("INIT") && out.contains("USER ok=1"), "got: {}", out);
 }
 
-/// Deleting the marker from user code forces a re-init on the next run.
 #[test]
 fn deleting_marker_forces_reinit() {
     ensure_v8();
@@ -257,8 +219,6 @@ fn deleting_marker_forces_reinit() {
     assert!(out3.contains("INIT") && out3.contains("n=2"), "marker deleted → re-init: {}", out3);
 }
 
-/// A failing pre-run script fails the execution with a prefixed error, on
-/// fresh and restored isolates alike.
 #[test]
 fn failed_pre_run_script_fails_execution() {
     ensure_v8();
@@ -274,7 +234,6 @@ fn failed_pre_run_script_fails_execution() {
     assert!(err.contains("pre-run script failed"), "got: {}", err);
 }
 
-// ── Engine-level (production async path) ────────────────────────────────
 
 fn make_registry() -> Arc<ExecutionRegistry> {
     let tmp = std::env::temp_dir().join(format!(
@@ -285,7 +244,6 @@ fn make_registry() -> Arc<ExecutionRegistry> {
     Arc::new(ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry"))
 }
 
-/// Submit code and wait for the result (blocking poll).
 async fn run_and_wait(engine: &Engine, code: &str) -> Result<String, String> {
     let exec_id = engine.run_js(code).execute().await?;
     for _ in 0..600 {
@@ -303,7 +261,6 @@ async fn run_and_wait(engine: &Engine, code: &str) -> Result<String, String> {
     Err("Execution did not complete within timeout".to_string())
 }
 
-/// The Engine builders thread both scripts into executions.
 #[tokio::test]
 async fn engine_threads_scripts_into_executions() {
     ensure_v8();
@@ -323,7 +280,6 @@ async fn engine_threads_scripts_into_executions() {
     assert!(result.is_ok(), "stateless init runs on every execution, got: {:?}", result);
 }
 
-/// Engine-level error surface: a failing init script fails the execution.
 #[tokio::test]
 async fn engine_surfaces_init_script_errors() {
     ensure_v8();

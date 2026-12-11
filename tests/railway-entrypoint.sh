@@ -64,7 +64,6 @@ assert_refused
 MCP_V8_RAILWAY_ALLOW_UNAUTHENTICATED=wrong
 assert_refused
 
-# Railway services can gain a public route after their first startup.
 RAILWAY_PROJECT_ID=example-project
 RAILWAY_PUBLIC_DOMAIN=
 MCP_V8_RAILWAY_ALLOW_UNAUTHENTICATED=

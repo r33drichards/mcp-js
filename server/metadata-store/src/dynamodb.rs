@@ -7,9 +7,6 @@ use aws_sdk_dynamodb::{
 };
 use std::collections::{BTreeSet, HashMap};
 
-/// A pre-provisioned table with String partition key `pk` and String sort key
-/// `sk`. Each namespace is isolated; each tree occupies one partition. Hex
-/// encoding preserves binary-key ordering and supports empty keys via a sentinel.
 #[derive(Clone)]
 pub struct DynamoDbStore {
     client: Client,
@@ -43,7 +40,6 @@ impl DynamoDbStore {
     fn item(&self, w: &Write) -> Result<HashMap<String, A>> {
         let pk = self.pk(&w.tree);
         let sk = Self::sk(&w.key);
-        // Conservative size bound, including attribute names and headroom.
         if pk.len() > 2048
             || sk.len() > 1024
             || pk.len() + sk.len() + w.value.len() + 64 > 400 * 1024
@@ -190,8 +186,6 @@ impl MetadataStore for DynamoDbStore {
         if total > 4 * 1024 * 1024 {
             return Err("DynamoDB transaction exceeds 4 MiB".into());
         }
-        // TransactionConflict is not a failed comparison. Retry only that
-        // definite no-commit result; never replay an ambiguous transport error.
         let request_token = uuid::Uuid::new_v4().to_string();
         for attempt in 0..8 {
             match self
@@ -219,7 +213,6 @@ impl MetadataStore for DynamoDbStore {
         unreachable!()
     }
     async fn generate_id(&self) -> Result<u64> {
-        // Atomic increment; gaps are allowed, uniqueness and monotonicity are not.
         let result = self
             .client
             .update_item()
@@ -245,8 +238,6 @@ impl MetadataStore for DynamoDbStore {
             .map_err(|e| format!("invalid sequence: {e}"))
     }
     async fn tree_names(&self) -> Result<Vec<String>> {
-        // Session discovery is uncommon. Scan is paginated and namespace-
-        // filtered; no GSI is required. Reads within a tree use Query instead.
         let mut names = BTreeSet::new();
         let mut cursor = None;
         loop {

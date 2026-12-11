@@ -1,9 +1,3 @@
-// node:assert — the strict-comparison core used by Node's own test suite:
-// ok/equal/strictEqual/deepStrictEqual and friends, throws/rejects with
-// error validation (constructor, regexp, object, function), match, fail,
-// AssertionError. Legacy-loose deepEqual/equal are supported with
-// SameValueZero-ish coercion semantics close enough for the vendored
-// tests.
 import { inspect } from 'node:util';
 
 function codedTypeError(code, message) {
@@ -73,7 +67,7 @@ class AssertionError extends Error {
 
 function isDeepEqual(a, b, strict, memo) {
     if (Object.is(a, b)) return true;
-    if (!strict && a == null && b == null) return a === b || (a == b); // eslint-disable-line eqeqeq
+    if (!strict && a == null && b == null) return a === b || (a == b);
     if (typeof a === 'number' && typeof b === 'number') {
         return strict ? Object.is(a, b) : (a === b || (Number.isNaN(a) && Number.isNaN(b)));
     }
@@ -82,8 +76,8 @@ function isDeepEqual(a, b, strict, memo) {
         if (typeof a !== 'object' || a === null || b === null) return a === b;
         if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
     } else {
-        if (a == null || b == null) return a == b; // eslint-disable-line eqeqeq
-        if (typeof a !== 'object' && typeof b !== 'object') return a == b; // eslint-disable-line eqeqeq
+        if (a == null || b == null) return a == b;
+        if (typeof a !== 'object' && typeof b !== 'object') return a == b;
         if (typeof a !== 'object' || typeof b !== 'object') return false;
     }
 
@@ -120,7 +114,6 @@ function isDeepEqual(a, b, strict, memo) {
         if (!(b instanceof Map) || a.size !== b.size) return false;
         for (const [k, v] of a) {
             if (!b.has(k)) {
-                // Non-reference keys need a deep scan.
                 let found = false;
                 for (const [bk, bv] of b) {
                     if (isDeepEqual(k, bk, strict, memo) && isDeepEqual(v, bv, strict, memo)) {
@@ -345,12 +338,9 @@ function checkExpected(actual, expected, message, fn, operator) {
             Error.isPrototypeOf?.(expected)) {
             return false;
         }
-        // Validation function.
         return expected.call({}, actual) === true;
     }
     if (expected instanceof RegExp) {
-        // Node tests the stringified error ("Error: msg"), not the message
-        // alone — anchored patterns like /^Error: out$/ depend on it.
         return expected.test(String(actual));
     }
     if (typeof expected === 'object' && expected !== null) {
@@ -374,7 +364,6 @@ function checkExpected(actual, expected, message, fn, operator) {
 function validateThrown(thrown, expected, message, fn, operator) {
     if (expected === undefined) return;
     if (typeof expected === 'string') {
-        // string expected means it's actually the message parameter
         return;
     }
     if (typeof expected === 'function' && expected.prototype !== undefined &&
@@ -497,13 +486,11 @@ const assert = Object.assign(ok, {
         });
     },
     equal(actual, expected, message) {
-        // eslint-disable-next-line eqeqeq
         if (actual != expected && !(Number.isNaN(actual) && Number.isNaN(expected))) {
             innerFail({ actual, expected, operator: '==', message, stackStartFn: assert.equal });
         }
     },
     notEqual(actual, expected, message) {
-        // eslint-disable-next-line eqeqeq
         if (actual == expected || (Number.isNaN(actual) && Number.isNaN(expected))) {
             innerFail({ actual, expected, operator: '!=', message, stackStartFn: assert.notEqual });
         }
@@ -585,7 +572,6 @@ const assert = Object.assign(ok, {
     },
 });
 
-// assert.strict mirrors assert with strict semantics for the loose methods.
 const strict = Object.assign(function strictOk(...args) { return ok(...args); }, assert, {
     equal: assert.strictEqual,
     notEqual: assert.notStrictEqual,

@@ -1,16 +1,5 @@
 name: Cut Release
 
-# One-dispatch patch releases: creates the vX.Y.Z tag, publishes the GitHub
-# release (notes now, binaries attached by the release workflow), and
-# dispatches "Release Rust Server" on the new tag.
-#
-# Why the explicit dispatch: a tag created with GITHUB_TOKEN does not fire
-# tag-push triggered workflows (GitHub's anti-recursion rule), but
-# workflow_dispatch is exempt from that rule. The release workflow's own
-# release job runs on any tag ref, and Docker publication chains off its
-# completion as usual. npm publication stays gated on protected tag *pushes*
-# and is intentionally NOT triggered by this path; crates.io publication
-# (push-gated in release.yml) is likewise skipped.
 
 on:
   workflow_dispatch:

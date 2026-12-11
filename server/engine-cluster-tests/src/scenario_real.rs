@@ -1,5 +1,3 @@
-//! Real-I/O scenario driver: the controller alone may crash or bounce hosts.
-//! Observer and host exchange serialized messages, never sled/engine handles.
 use super::*;
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -170,7 +168,6 @@ pub(super) fn run_scenario(sc: &Scenario) -> ScenarioResult {
             let opened = opened.clone();
             let crash_flag = crash_flag.borrow().clone();
             async move {
-                // Turmoil gives each named host its own persistent simulated FS.
                 let db = sled::Config::new().path("/scenario-db")
                     .flush_every_ms(None).simulated_power_loss(crash_flag).open()?;
                 let generation = opened.fetch_add(1, Ordering::SeqCst) + 1;
@@ -246,8 +243,6 @@ pub(super) fn run_scenario(sc: &Scenario) -> ScenarioResult {
         }
     }
 
-    // Drop host-owned sled handles while Turmoil still supplies their FS
-    // context. This is teardown of the finished simulation, not recovery.
     for (name, flag) in crash_flags {
         flag.borrow().store(true, Ordering::Release);
         sim.crash(name);
@@ -314,7 +309,6 @@ async fn publish(
             error: "invalid JS snapshot head".into(),
         };
     };
-    // A failed pre-CAS read cannot be a lost CAS acknowledgement.
     let expect = match client.resolve("main").await {
         Ok(expect) => expect,
         Err(error) => {
@@ -444,7 +438,6 @@ async fn run_client(sc: &Scenario, control: Rc<RefCell<Control>>) -> ScenarioRes
             op_start = tokio::time::Instant::now() + Duration::from_millis(sc.workload.every_ms);
         }
     };
-    // Recovery is controller-driven: no soft shutdown or cross-host DB opener.
     if sc.recovery.heal_all {
         for a in 0..HOSTS.len() {
             for b in a + 1..HOSTS.len() {
@@ -489,8 +482,6 @@ async fn run_client(sc: &Scenario, control: Rc<RefCell<Control>>) -> ScenarioRes
     }
     tokio::time::sleep(Duration::from_millis(600)).await;
 
-    // Read the old acknowledged content after a real owner bounce, before any
-    // new JS executes. A recovered head alone is not recovered snapshot bytes.
     let owner_crashed = crashed.contains(&op_node);
     let mut recovered_bytes = !owner_crashed
         || (!acked.is_empty() && model.values().any(|bytes| !bytes.is_empty()));

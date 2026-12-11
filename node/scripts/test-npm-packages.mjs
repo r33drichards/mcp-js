@@ -29,8 +29,6 @@ assert.equal(packages.size, 3, 'The registry fixture requires the SDK and both n
 const { version } = packages.get(sdkPackage).manifest;
 for (const { manifest } of packages.values()) assert.equal(manifest.version, version);
 
-// Serve the exact release archives over a loopback registry. A file install
-// cannot exercise npm and Bun's optional dependency metadata selection.
 const downloaded = new Set();
 const server = createServer((req, res) => {
   const path = decodeURIComponent(req.url);

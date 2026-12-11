@@ -1,11 +1,3 @@
-//! Learner (non-voting member) tests.
-//!
-//! A learner replicates the log but is excluded from election and commit
-//! quorums. This is what makes ephemeral nodes safe: a learner joining or
-//! dying must never affect the cluster's ability to elect a leader or commit
-//! writes. The decisive test here is that killing a learner does not block
-//! the leader's writes — which it would if the learner were a voter.
-
 use server::cluster::{ClusterConfig, ClusterNode, Role};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -57,8 +49,6 @@ async fn learner_replicates_but_does_not_break_quorum() {
     let p2 = 47012;
     let addr2 = format!("127.0.0.1:{}", p2);
 
-    // node1: the sole voter. Starts with no peers, so it elects itself (a
-    // one-voter majority) and becomes the stable leader / "main writer".
     let node1 = ClusterNode::new_authenticated(
         base_config("node1", p1),
         temp_sled("voter"),
@@ -66,7 +56,6 @@ async fn learner_replicates_but_does_not_break_quorum() {
     )
     .unwrap();
 
-    // node2: a learner that knows the leader and runs in learner mode.
     let mut cfg2 = base_config("node2", p2);
     cfg2.peers = vec![format!("127.0.0.1:{}", p1)];
     cfg2.peer_addrs
@@ -87,20 +76,16 @@ async fn learner_replicates_but_does_not_break_quorum() {
         "the sole voter should become leader"
     );
 
-    // Register the learner with the leader.
     node1
         .add_peer("node2".to_string(), addr2.clone(), true)
         .await
         .expect("leader adds learner");
 
-    // A write commits via the voter quorum (just the leader) and replicates
-    // to the learner.
     node1
         .put("k1".to_string(), "v1".to_string())
         .await
         .expect("write commits with a single voter");
 
-    // The learner should receive the replicated entry within a few heartbeats.
     let mut replicated = false;
     for _ in 0..40 {
         if node2.get("k1").await.unwrap().as_deref() == Some("v1") {
@@ -111,15 +96,10 @@ async fn learner_replicates_but_does_not_break_quorum() {
     }
     assert!(replicated, "learner should replicate committed entries");
 
-    // The learner must never win leadership.
     let st2 = node2.status().await;
     assert_eq!(st2.role, Role::Follower, "a learner stays a follower");
     assert!(st2.is_learner, "node2 reports itself as a learner");
 
-    // The decisive check: kill the learner, then write again. With the learner
-    // excluded from the commit quorum, the leader still commits. (If the
-    // learner were a voter, losing it would break the 2-node majority and this
-    // write would time out.)
     node2.shutdown();
     sleep(Duration::from_millis(200)).await;
 

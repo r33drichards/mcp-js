@@ -1,5 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-
 test(() => {
   const thisValues = [
     undefined,

@@ -85,7 +85,6 @@ await runtime.runJs("console.log(42)");
 engine.dispose();
 `);
   run(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '--noEmit', '--strict', '--skipLibCheck', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', 'consumer.ts']);
-  // Hide source outputs: loading must use only the installed tarball, not the checkout.
   const hidden = [];
   const backup = mkdtempSync(join(root, '.package-test-'));
   try {
@@ -106,7 +105,6 @@ engine.dispose();
     }
   } finally {
     for (const [source, destination] of hidden.reverse()) renameSync(destination, source);
-    // Keep backups if restoration fails rather than deleting checkout outputs.
     rmSync(backup, { recursive: true });
   }
 } finally {

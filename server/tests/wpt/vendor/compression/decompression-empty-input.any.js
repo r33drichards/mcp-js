@@ -1,5 +1,3 @@
-// META: global=window,worker
-
 'use strict';
 
 const emptyValues = [

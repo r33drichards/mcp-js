@@ -1,12 +1,3 @@
-//! Integration tests for the `node:crypto` compat module.
-//!
-//! Locks in the subset that lets npm packages load and run — uuid@11's
-//! exact imports (randomFillSync / createHash / randomUUID), digest and
-//! HMAC vectors against the RustCrypto-backed ops, randomness helpers, and
-//! timingSafeEqual — while `SubtleCrypto` stays WebCrypto-conformant (MD5
-//! exists only on the node surface). JS validates itself and throws on any
-//! mismatch; tests assert the execution finished without error.
-
 use std::sync::{Arc, Once};
 
 use server::engine::execution::ExecutionRegistry;
@@ -83,7 +74,6 @@ async fn hash_vectors_and_encodings() {
             if (got !== want) throw new Error(alg + ': ' + got);
         }
 
-        // Chained updates and non-utf8 input encodings hash the same bytes.
         if (createHash('sha256').update('a').update('bc').digest('hex') !== vectors.sha256) {
             throw new Error('chained update mismatch');
         }
@@ -94,7 +84,6 @@ async fn hash_vectors_and_encodings() {
             throw new Error('Buffer input mismatch');
         }
 
-        // Output encodings: default Buffer, base64, and the one-shot helper.
         const buf = createHash('sha256').update('abc').digest();
         if (!Buffer.isBuffer(buf) || buf.length !== 32) throw new Error('digest() should be a 32-byte Buffer');
         const b64 = createHash('sha256').update('abc').digest('base64');
@@ -102,7 +91,6 @@ async fn hash_vectors_and_encodings() {
         if (hash('sha256', 'abc') !== vectors.sha256) throw new Error('one-shot hash mismatch');
         if (!Buffer.isBuffer(hash('sha256', 'abc', 'buffer'))) throw new Error('hash(..., "buffer")');
 
-        // copy() forks the pending state.
         const h = createHash('sha256').update('a');
         const c = h.copy();
         h.update('bc');
@@ -111,9 +99,6 @@ async fn hash_vectors_and_encodings() {
             throw new Error('copy() mismatch');
         }
 
-        // MD5 is implemented in the shim (RFC 1321), not the host ops: pin
-        // the empty message, a multi-block input, and both sides of the
-        // 56-byte padding boundary.
         const md5Vectors = [
             ['', 'd41d8cd98f00b204e9800998ecf8427e'],
             ['The quick brown fox jumps over the lazy dog', '9e107d9d372bb6826bd81d3542a419d6'],
@@ -125,7 +110,6 @@ async fn hash_vectors_and_encodings() {
             if (got !== want) throw new Error('md5(' + input.length + ' bytes): ' + got);
         }
 
-        // Finalization and unknown algorithms fail the Node way.
         const done = createHash('sha256').update('abc');
         done.digest();
         try { done.digest(); throw new Error('second digest should throw'); }
@@ -152,11 +136,9 @@ async fn hmac_vectors() {
         const md5 = createHmac('md5', 'key').update(msg).digest('hex');
         if (md5 !== '80070713463e7749b90c2dc24911e275') throw new Error('hmac-md5: ' + md5);
 
-        // Keys longer than the 64-byte block are hashed first (RFC 2104).
         const longKey = createHmac('md5', 'k'.repeat(100)).update('data').digest('hex');
         if (longKey !== '38a034384b6cbf08275f34dc859e6d6b') throw new Error('hmac-md5 long key: ' + longKey);
 
-        // Buffer keys sign identically to their string form.
         const viaBuffer = createHmac('sha256', Buffer.from('key')).update(msg).digest('hex');
         if (viaBuffer !== sha256) throw new Error('Buffer key mismatch');
 
@@ -181,7 +163,6 @@ async fn randomness_helpers() {
         if (bytes.every((b) => b === 0)) throw new Error('randomBytes returned zeros');
         if (randomBytes(0).length !== 0) throw new Error('randomBytes(0)');
 
-        // offset/size fill only the requested byte range.
         const buf = Buffer.alloc(16);
         if (randomFillSync(buf, 4, 8) !== buf) throw new Error('randomFillSync should return its buffer');
         for (let i = 0; i < 4; i++) {
@@ -189,7 +170,6 @@ async fn randomness_helpers() {
         }
         if (buf.subarray(4, 12).every((b) => b === 0)) throw new Error('randomFillSync left range zeroed');
 
-        // Plain typed arrays are accepted (the exact uuid@11 rng call).
         const pool = new Uint8Array(256);
         if (randomFillSync(pool) !== pool) throw new Error('randomFillSync(Uint8Array)');
         if (pool.every((b) => b === 0)) throw new Error('pool not filled');
@@ -208,7 +188,6 @@ async fn randomness_helpers() {
         try { randomInt(5, 5); throw new Error('empty range should throw'); }
         catch (e) { if (e.code !== 'ERR_OUT_OF_RANGE') throw e; }
 
-        // Callback forms complete asynchronously with (null, result).
         const cbBytes = await new Promise((resolve, reject) => {
             randomBytes(8, (err, b) => err ? reject(err) : resolve(b));
         });
@@ -260,7 +239,6 @@ async fn webcrypto_aliases_and_bare_specifier() {
         const arr = new Uint8Array(8);
         if (crypto.getRandomValues(arr) !== arr) throw new Error('getRandomValues alias');
 
-        // node digest and SubtleCrypto digest agree on the same input.
         const viaSubtle = new Uint8Array(
             await crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')));
         const viaNode = crypto.createHash('sha256').update('abc').digest();
@@ -269,7 +247,6 @@ async fn webcrypto_aliases_and_bare_specifier() {
             throw new Error('subtle/node digest mismatch');
         }
 
-        // MD5 stays node-only: the WebCrypto surface must keep rejecting it.
         let rejected = false;
         try { await crypto.subtle.digest('MD5', new Uint8Array(1)); }
         catch (e) { rejected = e.name === 'NotSupportedError'; }
@@ -281,8 +258,6 @@ async fn webcrypto_aliases_and_bare_specifier() {
 
 #[tokio::test]
 async fn uuid_v11_import_shape() {
-    // The exact named imports uuid@11 links against — this failing is the
-    // "Unknown node builtin module: 'crypto'" report, one layer down.
     expect_ok(
         r#"
         import { randomFillSync, createHash, randomUUID } from 'node:crypto';

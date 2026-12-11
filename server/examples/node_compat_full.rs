@@ -166,8 +166,6 @@ impl NodeCliInvocation {
                 "--experimental-import-meta-resolve" | "--interactive" | "-i" => {
                     Self::require_no_value(flag, value)?;
                 }
-                // V8 heap-tuning flags only size the isolate; the embedded
-                // engine keeps its own limit, so accept and ignore them.
                 "--max-old-space-size" | "--max-semi-space-size" | "--stack-size" => {
                     Self::option_value(args, &mut index, flag, value)?;
                 }
@@ -352,8 +350,6 @@ fn rewrite_script_dynamic_imports(body: &str, helper: &str) -> Option<String> {
 }
 
 fn rewrite_dynamic_imports(body: &str) -> Option<String> {
-    // Like commonjs_dynamic_import_prelude, the helper arrives as a CJS
-    // wrapper parameter so the body's directive prologue stays first.
     rewrite_script_dynamic_imports(body, "__nodeCompatImportWithLoaders")
 }
 
@@ -444,9 +440,6 @@ fn rewrite_esm_loader_dynamic_imports(body: &str) -> Option<String> {
 }
 
 fn commonjs_dynamic_import_prelude(path: &str, body: &str) -> Option<(String, String)> {
-    // The helper reaches the compiled body as a CJS wrapper parameter, not a
-    // prepended statement: anything inserted before the source would break a
-    // leading 'use strict' directive prologue.
     let body = rewrite_script_dynamic_imports(body, "__nodeCompatImport")?;
     let parent_url = test_module_specifier(path).ok()?;
     let prelude = format!(
@@ -2310,8 +2303,6 @@ fn run_node_compat_cli_with_stdin(
         .map_err(|error| error.to_string())?;
     let policy = Arc::new(PolicyChain::new(vec![], EvalMode::All));
     let fetch = FetchConfig::new_with_chain(policy.clone());
-    // Grandchildren get the same wall-clock cap as shard children so a
-    // stay-alive-forever fixture can't outlive its test.
     let mut subprocess = SubprocessConfig::new(policy);
     if let Some(timeout) = std::env::var("NODE_COMPAT_TIMEOUT_SECONDS")
         .ok()
@@ -2474,8 +2465,6 @@ fn isolated_fs_policy(root: &Path) -> Result<(tempfile::TempDir, Arc<PolicyChain
     isolated_fs_policy_with_read_roots(root, &[])
 }
 
-/// Writable access under `root`; read-only operations additionally allowed
-/// under each of `read_roots` (the corpus, so fixtures are readable).
 fn isolated_fs_policy_with_read_roots(
     root: &Path,
     read_roots: &[&Path],
@@ -2492,8 +2481,6 @@ fn isolated_fs_policy_with_read_roots(
         source.push_str(&format!(
             "\nallow if {{\n    read_operations[input.operation]\n    startswith(input.path, {read_root_json})\n}}\n",
         ));
-        // Copying a fixture into the writable sandbox reads the corpus and
-        // writes only under the isolated root.
         source.push_str(&format!(
             "\nallow if {{\n    input.operation == \"copyFile\"\n    startswith(input.path, {read_root_json})\n    startswith(input.destination, {})\n}}\n",
             serde_json::to_string(&root).unwrap(),
@@ -2521,8 +2508,6 @@ fn run(
     node_executable: &Path,
 ) -> Outcome {
     INIT.call_once(server::engine::initialize_v8);
-    // Internals are deliberately not exposed in the sandboxed runtime, so a
-    // test that declares it needs them can never apply here.
     if test_flags(body)
         .iter()
         .any(|flag| flag == "--expose-internals")
@@ -2557,9 +2542,6 @@ fn run(
         Ok(config) => config,
         Err(error) => return Outcome::Runtime(error),
     };
-    // A child that never exits must not wedge the shard: the isolate's
-    // watchdog cannot interrupt a synchronous outputSync wait, so the cap
-    // kills the child instead.
     let subprocess = SubprocessConfig::new(policy).with_timeout(timeout);
     let (tmpdir_esm, tmpdir_commonjs) = test_tmpdir_modules(test_tmp.path());
     let mut virtual_modules = (*modules.esm).clone();
@@ -2587,9 +2569,6 @@ fn run(
         Err(error) => return Outcome::Runtime(error),
     };
     let net_tcp = NetTcpConfig::default();
-    // The watchdog must cancel pending TCP ops alongside terminating the
-    // isolate: a pending accept keeps the event loop alive and
-    // terminate_execution alone cannot wake it.
     let net_shutdown = net_tcp.shutdown.clone();
     let config = ExecutionConfig::new(256 * 1024 * 1024)
         .console_tree(tree.clone())
@@ -2620,9 +2599,6 @@ fn run(
             }
         })
     };
-    // __mcpV8NodeCompatCli unlocks worker_threads: shard mode has the same
-    // subprocess capability and execPath as the self-hosted CLI, so Workers
-    // re-exec this binary with --node-compat-cli exactly as CLI mode does.
     let source = format!(
         "globalThis.__mcpV8NodeCompatCli=true;globalThis.__NODE_TEST_CORPUS_HOST__={};globalThis.__NODE_TEST_EXEC_PATH__={};globalThis.__NODE_TEST_FLAGS__={};globalThis.__NODE_TEST_TMPDIR__={};\n{}",
         serde_json::to_string(corpus.to_str().unwrap()).unwrap(),
@@ -2652,8 +2628,6 @@ fn run(
     }
     if let Err(e) = res {
         let d = e.to_string();
-        // ESM bodies have no CommonJS catch wrapper, so common.skip()
-        // surfaces as this sentinel error instead of a skipped report.
         if d.contains("__NODE_TEST_SKIP__") {
             return Outcome::Skip("skipped via common.skip".to_owned());
         }
@@ -2707,10 +2681,6 @@ fn shard_main() -> Result<(), Box<dyn std::error::Error>> {
     if n == 0 || i >= n {
         return Err("invalid shard".into());
     }
-    // Children must never inherit shard mode: a corpus test that re-executes
-    // this binary without --node-compat-cli would re-enter shard_main and
-    // truncate the results file mid-run.
-    // SAFETY: no other thread is reading the environment yet.
     unsafe {
         std::env::remove_var("NODE_COMPAT_RESULTS");
         std::env::remove_var("NODE_COMPAT_SUMMARY");
@@ -2741,7 +2711,6 @@ fn shard_main() -> Result<(), Box<dyn std::error::Error>> {
         &inventory.source.commit,
         &inventory.source.node_version,
     );
-    // Optional substring filter for targeted subset runs.
     let only = std::env::var("NODE_COMPAT_ONLY").ok();
     for t in inventory
         .tests
@@ -2998,7 +2967,6 @@ mod tests {
             test_flags(
                 "// Flags: --no-experimental-require-module --title='node test'
 \
-                 // Flags: --no-warnings
 'use strict';
 ",
             ),

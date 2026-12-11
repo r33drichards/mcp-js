@@ -12,8 +12,6 @@ const CUTOFF: usize = 22;
 
 type Inner = [u8; CUTOFF];
 
-/// A buffer that may either be inline or remote and protected
-/// by an Arc
 #[derive(Clone)]
 pub struct IVec(IVecInner);
 
@@ -41,42 +39,6 @@ const fn is_inline_candidate(length: usize) -> bool {
 }
 
 impl IVec {
-    /// Create a subslice of this `IVec` that shares
-    /// the same backing data and reference counter.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `self.len() - offset >= len`.
-    ///
-    /// # Examples
-    /// ```
-    /// # use sled::IVec;
-    /// let iv = IVec::from(vec![1]);
-    /// let subslice = iv.subslice(0, 1);
-    /// assert_eq!(&subslice, &[1]);
-    /// let subslice = subslice.subslice(0, 1);
-    /// assert_eq!(&subslice, &[1]);
-    /// let subslice = subslice.subslice(1, 0);
-    /// assert_eq!(&subslice, &[]);
-    /// let subslice = subslice.subslice(0, 0);
-    /// assert_eq!(&subslice, &[]);
-    ///
-    /// let iv2 = IVec::from(vec![1, 2, 3]);
-    /// let subslice = iv2.subslice(3, 0);
-    /// assert_eq!(&subslice, &[]);
-    /// let subslice = iv2.subslice(2, 1);
-    /// assert_eq!(&subslice, &[3]);
-    /// let subslice = iv2.subslice(1, 2);
-    /// assert_eq!(&subslice, &[2, 3]);
-    /// let subslice = iv2.subslice(0, 3);
-    /// assert_eq!(&subslice, &[1, 2, 3]);
-    /// let subslice = subslice.subslice(1, 2);
-    /// assert_eq!(&subslice, &[2, 3]);
-    /// let subslice = subslice.subslice(1, 1);
-    /// assert_eq!(&subslice, &[3]);
-    /// let subslice = subslice.subslice(1, 0);
-    /// assert_eq!(&subslice, &[]);
-    /// ```
     pub fn subslice(&self, slice_offset: usize, len: usize) -> Self {
         assert!(self.len().checked_sub(slice_offset).unwrap() >= len);
 
@@ -87,7 +49,6 @@ impl IVec {
                 len,
             },
             IVecInner::Inline(_, old_inner) => {
-                // old length already checked above in assertion
                 let mut new_inner = Inner::default();
                 new_inner[..len].copy_from_slice(
                     &old_inner[slice_offset..slice_offset + len],
@@ -192,9 +153,6 @@ impl From<Vec<u8>> for IVec {
         if is_inline_candidate(v.len()) {
             Self::inline(&v)
         } else {
-            // rely on the Arc From specialization
-            // for Vec<T>, which may improve
-            // over time
             Self::remote(Arc::from(v))
         }
     }

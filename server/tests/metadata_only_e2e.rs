@@ -1,11 +1,3 @@
-/// End-to-end tests for metadata-only mode (`--metadata-only`).
-///
-/// A metadata-only node serves Raft replication of session metadata (session
-/// log, heap tags, fs labels) and nothing else: no V8 engine, no MCP
-/// transport, no REST API, no policies. Each test spawns the real server
-/// binary and observes the Raft HTTP surface on `--cluster-port`, which in
-/// this mode is the node's entire surface.
-
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -14,7 +6,6 @@ use tokio::process::{Child, Command};
 
 const CLUSTER_TOKEN: &str = "metadata-e2e-cluster-token";
 
-/// Reserve a free localhost port (released before the server binds it).
 async fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind to an ephemeral port");
     listener.local_addr().unwrap().port()
@@ -38,8 +29,6 @@ fn spawn_server(args: &[&str]) -> Child {
         .expect("spawn server binary")
 }
 
-/// Poll `/raft/status` on a cluster port until the node reports the expected
-/// role, returning the final status JSON.
 async fn wait_for_role(port: u16, role: &str) -> serde_json::Value {
     let url = format!("http://127.0.0.1:{port}/raft/status");
     let client = reqwest::Client::new();
@@ -73,12 +62,9 @@ async fn metadata_only_node_leads_and_replicates_data() {
         "--session-db-path", &db_path,
     ]);
 
-    // A single voter elects itself leader.
     let status = wait_for_role(port, "Leader").await;
     assert_eq!(status["node_id"], "meta1");
 
-    // The replicated data API works: a put commits (single-voter majority)
-    // and reads back.
     let client = reqwest::Client::new();
     let put = client
         .post(format!("http://127.0.0.1:{port}/data/put"))
@@ -114,8 +100,6 @@ async fn full_node_joins_metadata_leader_as_learner() {
     let meta_advertise = format!("127.0.0.1:{meta_port}");
     let meta_db = meta_dir.path().join("sessions").to_string_lossy().to_string();
 
-    // The metadata-only node is the sole voter: the stable anchor for the
-    // cluster's session/heap metadata.
     let _meta = spawn_server(&[
         "--metadata-only",
         "--cluster-port", &meta_port_str,
@@ -126,8 +110,6 @@ async fn full_node_joins_metadata_leader_as_learner() {
     ]);
     wait_for_role(meta_port, "Leader").await;
 
-    // A full (JS-executing) node joins as a non-voting learner, so its churn
-    // never affects the metadata quorum.
     let worker_cluster_str = worker_cluster_port.to_string();
     let worker_http_str = worker_http_port.to_string();
     let worker_advertise = format!("127.0.0.1:{worker_cluster_port}");
@@ -148,7 +130,6 @@ async fn full_node_joins_metadata_leader_as_learner() {
     ]);
     wait_for_role(worker_cluster_port, "Follower").await;
 
-    // The leader classifies the worker as a learner.
     let client = reqwest::Client::new();
     let mut saw_learner = false;
     for _ in 0..100 {
@@ -170,9 +151,6 @@ async fn full_node_joins_metadata_leader_as_learner() {
     }
     assert!(saw_learner, "leader never classified worker1 as a learner");
 
-    // A write submitted to the worker forwards to the metadata leader,
-    // commits there, and replicates back to the worker. Retry until the
-    // worker has learned the leader's address from a heartbeat.
     let mut forwarded = false;
     for _ in 0..100 {
         let put = client
@@ -221,10 +199,6 @@ async fn full_node_joins_metadata_leader_as_learner() {
     assert!(replicated, "committed write never replicated to the learner");
 }
 
-/// Run the binary and capture its exit status and stderr (for validation
-/// failures, which exit before any server starts). Bounded by a timeout so a
-/// regression that starts serving instead of failing cannot hang the suite;
-/// `kill_on_drop` reaps the child if the timeout fires.
 async fn run_expecting_failure(args: &[&str]) -> (bool, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_server"))
         .args(args)
@@ -235,8 +209,6 @@ async fn run_expecting_failure(args: &[&str]) -> (bool, String) {
         .spawn()
         .expect("spawn server binary");
 
-    // Drain stderr concurrently so a chatty child cannot fill the pipe and
-    // deadlock before exiting.
     let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
     let stderr_task = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
@@ -303,9 +275,6 @@ async fn metadata_only_conflicts_with_mcp_transports_and_js_config() {
 
 #[tokio::test]
 async fn metadata_only_rejects_conflicting_config_file_values() {
-    // Config-file values are folded in as clap per-arg defaults, which do not
-    // trigger the declared conflicts — the runtime check in main.rs must
-    // reject them instead.
     let dir = temp_dir("config-conflict");
     let config_path = dir.path().join("server.toml");
     std::fs::write(&config_path, "http_port = 39903\n").expect("write config file");

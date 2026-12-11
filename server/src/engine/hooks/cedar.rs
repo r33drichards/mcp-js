@@ -51,8 +51,6 @@ impl CedarHookEvaluator {
         .map_err(|e| format!("Invalid Cedar hook request: {e}"))?;
         let response =
             Authorizer::new().is_authorized(&request, &self.policies, &Entities::empty());
-        // Cedar normally skips an errored policy. An errored forbid must
-        // never let a matching permit open the gate.
         if let Some(error) = response.diagnostics().errors().next() {
             return Err(format!("Cedar hook evaluation failed: {error}"));
         }
@@ -74,8 +72,6 @@ fn entity(kind: &str, id: &str) -> Result<EntityUid, String> {
 }
 
 fn cedar_value(value: &Value) -> Result<RestrictedExpression, String> {
-    // Construct literal values directly so JSON keys such as __entity and
-    // __extn cannot be interpreted as Cedar JSON escapes.
     match value {
         Value::Null => Ok(RestrictedExpression::new_entity_uid(entity(
             "Json", "null",
@@ -86,7 +82,6 @@ fn cedar_value(value: &Value) -> Result<RestrictedExpression, String> {
             if let Some(integer) = value.as_i64() {
                 Ok(RestrictedExpression::new_long(integer))
             } else if value.is_f64() {
-                // Context construction checks Cedar's fixed-point range and precision.
                 Ok(RestrictedExpression::new_decimal(value.to_string()))
             } else {
                 Err("Invalid Cedar hook context: integer outside the signed 64-bit range".into())

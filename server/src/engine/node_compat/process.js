@@ -1,4 +1,3 @@
-// node:process — minimal process object for the sandboxed runtime.
 const startTime = Date.now();
 const invocation = globalThis.__mcpV8ProcessConfig || {};
 const configuredExecPath = String(invocation.execPath || Deno.core.ops.op_process_exec_path?.() || '/usr/bin/node');

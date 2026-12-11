@@ -1,10 +1,3 @@
-/// Integration tests for the policy-gated WebSocket client.
-///
-/// Uses a local axum WebSocket echo server plus local Rego policies, runs JS
-/// through the real Engine, and asserts against both the JS-observable
-/// behavior (thrown errors fail the execution) and the server-side handshake
-/// records (header injection, secret non-leakage).
-
 use std::sync::{Arc, Once};
 
 use axum::{
@@ -77,7 +70,6 @@ async fn start_echo_server() -> EchoServer {
             protocols: header_str("sec-websocket-protocol"),
         });
 
-        // Accept the first offered subprotocol, if any.
         let ws = match header_str("sec-websocket-protocol")
             .and_then(|list| list.split(',').next().map(|p| p.trim().to_string()))
         {
@@ -101,11 +93,6 @@ async fn start_echo_server() -> EchoServer {
                     }
                 }
                 Message::Close(_) => {
-                    // tungstenite auto-queues the close reply (echoing the
-                    // code); keep polling until the stream ends so the reply
-                    // is flushed before the socket drops. Breaking here
-                    // would drop the reply and the client would see a TCP
-                    // reset instead of a clean close.
                     continue;
                 }
                 _ => {}
@@ -242,7 +229,6 @@ async fn websocket_echo_round_trip_with_subprotocol_and_clean_close() {
 async fn websocket_connect_denied_by_policy_fires_error_and_unclean_close() {
     ensure_v8();
     let server = start_echo_server().await;
-    // Policy allows only a host the test never connects to.
     let engine = build_engine(WebSocketConfig::new_with_chain(chain_from_rego(
         r#"
 package mcp.websocket
@@ -273,7 +259,6 @@ allow if {
 
     run_js(&engine, code).await.expect("denied connect should surface as events, not a crash");
 
-    // The policy check happens before any network I/O.
     assert!(server.handshakes().await.is_empty());
 }
 
@@ -326,7 +311,6 @@ async fn websocket_handshake_receives_injected_header_for_matching_host() {
 async fn websocket_secret_never_sent_to_non_matching_host() {
     ensure_v8();
     let server = start_echo_server().await;
-    // Rule scoped to a different host: the local echo server must never see it.
     let rule = HeaderRule::static_header(
         "api.example.com".to_string(),
         vec![],
@@ -373,8 +357,6 @@ async fn websocket_send_blob_with_nul_bytes_round_trips() {
     let server = start_echo_server().await;
     let engine = build_engine(WebSocketConfig::new_with_chain(allow_all_chain()));
 
-    // Mirrors WPT Send-binary-blob.any.js: a Blob of NUL bytes must survive
-    // the round trip with its size intact.
     let code = format!(
         r#"
         const ws = new WebSocket("{url}");
@@ -407,7 +389,6 @@ async fn websocket_send_blob_with_nul_bytes_round_trips() {
 #[tokio::test]
 async fn websocket_global_absent_without_policy_config() {
     ensure_v8();
-    // Engine with no websocket config: the class must not exist at all.
     let tmp = std::env::temp_dir().join(format!(
         "mcp-ws-absent-test-{}-{}",
         std::process::id(),
@@ -436,8 +417,6 @@ async fn websocket_constructor_validation_matches_spec() {
     ensure_v8();
     let engine = build_engine(WebSocketConfig::new_with_chain(allow_all_chain()));
 
-    // A closed loopback port fails promptly; a broadcast address can remain
-    // pending until the execution timeout on some hosts.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -457,7 +436,6 @@ async fn websocket_constructor_validation_matches_spec() {
         assertThrowsDom(() => new WebSocket("ws://example.com/", ["a", "a"]), "SyntaxError", "duplicate protocol");
         assertThrowsDom(() => new WebSocket("ws://example.com/", ["bad protocol"]), "SyntaxError", "invalid protocol token");
 
-        // http(s) map onto ws(s) without connecting anywhere real.
         const ws = new WebSocket("http://127.0.0.1:__PORT__/");
         if (ws.url !== "ws://127.0.0.1:__PORT__/") throw new Error("http should map to ws: " + ws.url);
         if (ws.readyState !== WebSocket.CONNECTING) throw new Error("should start CONNECTING");

@@ -1,5 +1,3 @@
-// META: title=Blob bytes()
-// META: script=../support/Blob.js
 'use strict';
 
 promise_test(async () => {

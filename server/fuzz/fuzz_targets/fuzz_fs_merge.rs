@@ -1,12 +1,4 @@
 #![no_main]
-//! Differential fuzzing of the two snapshot-merge implementations.
-//!
-//! `merge_manifests` (flat, Mercurial-style) and `merge_trees` (lazy,
-//! hash-pruned recursive walk) implement the same per-path 3-way rule and must
-//! agree exactly: same merged file set and same conflicts. Manifests are built
-//! from small name/content pools so the three sides frequently share paths and
-//! entries, hitting every branch of the rule (identical, one-side-changed,
-//! diverged, add/add, modify/delete).
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
@@ -87,7 +79,6 @@ fuzz_target!(|input: MergeInput| {
 
     let flat = merge_manifests(base.as_ref(), &ours, &theirs, prefer);
 
-    // ── Local invariants of the flat merge ──────────────────────────────
     if prefer != Prefer::None {
         assert!(flat.conflicts.is_empty(), "prefer must resolve all conflicts");
     }
@@ -108,12 +99,10 @@ fuzz_target!(|input: MergeInput| {
         assert_ne!(c.ours, c.theirs, "a conflict requires diverged sides");
     }
 
-    // Merging identical sides is the identity, regardless of base.
     let same = merge_manifests(base.as_ref(), &ours, &ours, prefer);
     assert!(same.conflicts.is_empty());
     assert_eq!(same.merged.entries, ours.entries);
 
-    // The rule is symmetric in ours/theirs when no side is preferred.
     if prefer == Prefer::None {
         let swapped = merge_manifests(base.as_ref(), &theirs, &ours, prefer);
         assert_eq!(swapped.merged.entries, flat.merged.entries, "merge must be symmetric");
@@ -128,7 +117,6 @@ fuzz_target!(|input: MergeInput| {
         );
     }
 
-    // ── Differential: the lazy tree merge must agree with the flat merge ──
     futures::executor::block_on(async {
         let store = FsStore::in_memory();
         let base_root = match &base {

@@ -41,14 +41,13 @@
 +        if !fs::exists(&blob_dir) {
 +            fs::create_dir_all(&blob_dir)?;
          }
-@@ -575,3 +580,16 @@
+@@ -575,3 +580,15 @@
  
 -        self.try_lock(options.open(&self.db_path())?)
 +        let file = self.try_lock(options.open(&self.db_path())?)?;
 +
 +        #[cfg(feature = "turmoil-fs")]
 +        {
-+            // Persist newly created blob and journal names before a durable write is acknowledged.
 +            fs::sync_dir(&blob_dir)?;
 +            let mut dir = self.get_path();
 +            loop {
@@ -59,31 +58,28 @@
 +
 +        Ok(file)
      }
-@@ -579,4 +597,8 @@
+@@ -579,4 +596,5 @@
      fn try_lock(&self, file: File) -> Result<File> {
-+        // The experimental Turmoil backend has no OS descriptor/lock API.
-+        // Its supported slice is one live opener per host/path; lock contention
-+        // is not modeled. Production retains the original fs2 locking below.
          #[cfg(all(
              not(miri),
 +            not(feature = "turmoil-fs"),
              any(windows, target_os = "linux", target_os = "macos")
-@@ -680,2 +702,4 @@
+@@ -680,2 +698,4 @@
          io_fail!(self, "write_config post");
 +        #[cfg(feature = "turmoil-fs")]
 +        f.sync_all()?;
          Ok(())
-@@ -775,3 +799,3 @@
+@@ -775,3 +795,3 @@
          let path = self.db_path();
 -        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
 +        let f = crate::fs::OpenOptions::new().write(true).open(path).unwrap();
          f.set_len(new_len).expect("should be able to truncate");
-@@ -850,3 +874,3 @@
+@@ -850,3 +870,3 @@
  
 -        if !snap_dir.exists() {
 +        if !fs::exists(snap_dir) {
              fs::create_dir_all(snap_dir)?;
-@@ -854,3 +878,3 @@
+@@ -854,3 +874,3 @@
  
 -        Ok(snap_dir.read_dir()?.filter_map(filter).collect())
 +        Ok(fs::read_dir(snap_dir)?.filter_map(filter).collect())

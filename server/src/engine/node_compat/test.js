@@ -1,14 +1,7 @@
-// node:test - sequential test and suite execution for the isolate runtime.
-// The API preserves Node's registration model, nested hooks, async callbacks,
-// and promise return values. Concurrency options are accepted but execution is
-// intentionally serialized because one isolate owns one event loop.
-
 function deferred() {
     let resolve;
     let reject;
     const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-    // Node tests commonly ignore the returned thenable; the runner owns
-    // failure reporting, so attach a handler without changing await behavior.
     promise.catch(() => {});
     return { promise, resolve, reject };
 }

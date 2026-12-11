@@ -1,11 +1,5 @@
-// META: global=window,worker
-// META: script=../resources/recording-streams.js
-// META: script=../resources/test-utils.js
 'use strict';
 
-// Here we just test that the strategies are correctly passed to the readable and writable sides. We assume that
-// ReadableStream and WritableStream will correctly apply the strategies when they are being used by a TransformStream
-// and so it isn't necessary to repeat their tests here.
 
 test(() => {
   const ts = new TransformStream({}, { highWaterMark: 17 });
@@ -74,7 +68,6 @@ promise_test(t => {
       return t.step(() => {
         assert_equals(controller.desiredSize, 0, 'desiredSize should be 0');
         controller.enqueue(undefined);
-        // The first chunk enqueued is consumed by the pending read().
         assert_equals(controller.desiredSize, 0, 'desiredSize should still be 0');
         controller.enqueue(undefined);
         assert_equals(controller.desiredSize, -1, 'desiredSize should be -1');
@@ -128,7 +121,6 @@ promise_test(t => {
 promise_test(t => {
   const ts = new TransformStream({
     transform(chunk, controller) {
-      // This assert has the important side-effect of catching the error, so transform() does not throw.
       assert_throws_js(RangeError, () => controller.enqueue(chunk), 'enqueue should throw');
     }
   }, undefined, {

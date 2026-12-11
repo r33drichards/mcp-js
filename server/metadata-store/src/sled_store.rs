@@ -35,7 +35,6 @@ impl MetadataStore for SledStore {
         reverse: bool,
         limit: Option<usize>,
     ) -> Result<Vec<Row>> {
-        // open_tree creates the tree. A read of an unknown name must be side-effect free.
         if !self.0.tree_names().iter().any(|name| name.as_ref() == tree.as_bytes()) {
             return Ok(Vec::new());
         }

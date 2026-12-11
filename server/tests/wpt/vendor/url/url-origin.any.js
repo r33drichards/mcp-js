@@ -5,7 +5,6 @@ promise_test(() => Promise.all([
 
 function runURLTests(urlTests) {
   for (const expected of urlTests) {
-    // Skip comments and tests without "origin" expectation
     if (typeof expected === "string" || !("origin" in expected))
       continue;
 

@@ -1,11 +1,3 @@
-// node:dns — pass-through resolver. Real name resolution happens host-side
-// when a policy-gated transport (fetch / WebSocket / node:http2) dials the
-// authority, so lookup() answers with the hostname itself as the "address".
-// Callers that dial whatever lookup returned (the @grpc/grpc-js pattern)
-// end up handing the hostname straight back to the transport, which keeps
-// TLS SNI and host-scoped policy/header-injection rules intact — and no
-// separate DNS side channel is exposed to the isolate.
-
 import { isIP } from 'node:net';
 
 export const NODATA = 'ENODATA';
@@ -133,7 +125,6 @@ export function lookupService(address, port, callback) {
 }
 
 export function resolveTxt(_hostname, callback) {
-    // No TXT records: gRPC service-config lookups fall back to defaults.
     Promise.resolve().then(() => callback(null, []));
 }
 

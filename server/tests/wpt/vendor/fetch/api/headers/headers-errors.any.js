@@ -1,6 +1,3 @@
-// META: title=Headers errors
-// META: global=window,worker
-
 "use strict";
 
 test(function() {

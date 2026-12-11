@@ -1,5 +1,3 @@
-//! Storage selected by the configured, verified JWT issuer and subject.
-//! Unauthenticated and embedded runtimes retain their existing key layout.
 use crate::cli::{Cli, StoreKind};
 use crate::cluster::ClusterNode;
 use std::path::{Path, PathBuf};
@@ -55,7 +53,6 @@ impl OwnerStorage {
         if self.prefix.is_empty() {
             return name.to_owned();
         }
-        // Keep configured DynamoDB namespaces within its 128-byte limit.
         let scoped = self.key(name);
         format!("owners-v1-{}", blake3::hash(scoped.as_bytes()).to_hex())
     }
@@ -92,7 +89,6 @@ impl OwnerStorage {
         path.map(str::to_owned)
     }
 
-    /// Derive the same directory grants used by storage bootstrap.
     pub fn apply_sandbox_paths(&self, cli: &mut Cli) {
         cli.fs_dir = self.fs_dir(cli.fs_store, cli.fs_dir.as_deref(), &cli.session_db_path);
         cli.heap_dir = self.heap_dir(cli.heap_store, cli.heap_dir.as_deref());
@@ -102,8 +98,6 @@ impl OwnerStorage {
     }
 }
 
-/// Application reads, scans and atomic companion writes use the same Raft
-/// keyspace. Consensus, membership and scheduler keys keep their own layout.
 #[derive(Clone)]
 pub(crate) struct ClusterStorage {
     node: Arc<ClusterNode>,

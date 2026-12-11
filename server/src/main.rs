@@ -5,7 +5,6 @@ use rmcp::transport::streamable_http_server::{
 };
 use rmcp::{ServerHandler, ServiceExt, transport::stdio};
 use tracing_subscriber::{self};
-// Legacy HTTP+SSE server transport, vendored from rmcp 0.1.5 (dropped in 1.x).
 use cluster::{ClusterConfig, ClusterNode};
 use rmcp_legacy::transport::sse_server::{SseServer, SseServerConfig};
 use serde::{
@@ -66,7 +65,6 @@ fn main() -> Result<()> {
         anyhow::bail!("scheduled-only worker requires --http-port and forbids SSE/stdio execution");
     }
 
-    // ── --print-openapi: dump spec and exit ─────────────────────────────
     if !worker_mode && cli.print_openapi {
         let spec = api::ApiDoc::openapi();
         println!(
@@ -77,14 +75,12 @@ fn main() -> Result<()> {
     }
 
     if !worker_mode && !cli.metadata_only {
-        // Check every existing root before claiming any fresh directories.
         let roots = owner.local_roots(&cli);
         for root in &roots {
             owner.check_local_root(root)?;
         }
     }
 
-    // The OS sandbox must be installed before Tokio or V8 spawn threads.
     if !worker_mode && cli.sandbox_manifest.is_some() {
         sandbox::apply(&cli)?;
     }
@@ -106,8 +102,6 @@ fn configure_execution_worker(
     cli: &mut Cli,
     environment: &ChildEnvironment,
 ) -> Result<Option<McpRequestHeaders>> {
-    // Preserve the parent's default fs-blob location before replacing the
-    // metadata directory with this worker's disposable directory.
     if cli.fs_store == StoreKind::Dir && cli.fs_dir.is_none() {
         cli.fs_dir = Some(format!("{}/fs-blobs", cli.session_db_path));
     }
@@ -198,19 +192,7 @@ async fn async_main(
         cli.max_concurrent_executions
     );
 
-    // Cluster membership attaches to the engine (session log / heap tags / fs
-    // labels via `with_cluster`), which is independent of the MCP transport, so
-    // a stdio node can join a cluster. This enables the per-thread "learner"
-    // pattern: an orchestrator (e.g. codex) spawns one stdio mcp-v8 per thread
-    // that joins the cluster as a learner (`--join --join-as-learner`), keyed
-    // to a stable session id (`--session-id`), giving that thread a stateful,
-    // resumable heap+fs backed by shared storage (`--heap-store s3
-    // --fs-store s3`) and leader-replicated session metadata.
 
-    // The clap-level --metadata-only conflicts only fire for values that are
-    // "present" (command line or MCP_V8_* env var); --config file values are
-    // folded in as per-arg defaults, which clap does not count. Re-check here
-    // so the combination is rejected no matter where the setting came from.
     if cli.metadata_only {
         let conflicting: Vec<&str> = [
             ("--http-port", cli.http_port.is_some()),
@@ -241,10 +223,8 @@ async fn async_main(
         }
     }
 
-    // Parse peer list (supports both "host:port" and "id@host:port" formats).
     let (peer_addrs_list, peer_addrs_map) = ClusterConfig::parse_peers(&cli.peers);
 
-    // Start cluster node if cluster_port is specified.
     let cluster_node: Option<Arc<ClusterNode>> = if let Some(cluster_port) = cli.cluster_port {
         let cluster_token = cli
             .cluster_token
@@ -284,7 +264,6 @@ async fn async_main(
             cluster_port
         );
 
-        // If --join is specified, register with an existing cluster member.
         if let Some(ref seed_addr) = cli.join {
             let my_addr = cli
                 .advertise_addr
@@ -311,11 +290,6 @@ async fn async_main(
         None
     };
 
-    // ── Metadata-only mode ───────────────────────────────────────────────
-    // The node is purely a leader/replica for the cluster's replicated
-    // metadata (session log, heap tags, fs labels). No V8 engine is built, no
-    // MCP transport or REST sidecar is started, and policies never apply —
-    // the Raft HTTP server on --cluster-port is the entire surface.
     if cli.metadata_only {
         let node =
             cluster_node.expect("--metadata-only requires --cluster-port (enforced at parse time)");
@@ -331,7 +305,6 @@ async fn async_main(
         return Ok(());
     }
 
-    // ── WASM configuration ─────────────────────────────────────────────
     let wasm_default_max_bytes = parse_memory_size(&cli.wasm_default_max_memory)
         .map_err(|e| anyhow::anyhow!("Invalid --wasm-default-max-memory: {}", e))?;
     tracing::info!(
@@ -360,17 +333,12 @@ async fn async_main(
     let heap_enabled = cli.heap_enabled();
     let fs_enabled = cli.fs_enabled();
 
-    // Forking seeds a session from another's snapshot, which only exists when
-    // per-session state is persisted.
     if cli.session_fork_from.is_some() && !(heap_enabled || fs_enabled) {
         anyhow::bail!(
             "--session-fork-from requires heap and/or fs persistence (set --heap-store and/or --fs-store)"
         );
     }
 
-    // Heap snapshots run in a V8 SnapshotCreator isolate, which disables
-    // WebAssembly. Reject heap + WASM at startup rather than failing at the
-    // first execution with "WebAssembly is not an object".
     if heap_enabled && !wasm_modules.is_empty() {
         use clap::CommandFactory;
         Cli::command()
@@ -403,12 +371,7 @@ async fn async_main(
             .exit();
     }
 
-    // ── Build session verifier (if --jwks-url) ─────────────────────────
     let session_verifier: Option<Arc<SessionVerifier>> = if let Some(ref jwks_url) = cli.jwks_url {
-        // Validate here as well as in Clap: config-file values are installed as
-        // defaults, and Clap does not apply cross-argument requirements to
-        // defaults. Authenticated mode must never start without recipient
-        // binding, a single owner, and an operator-selected algorithm.
         let expected_issuer = cli
             .jwks_issuer
             .as_deref()
@@ -455,8 +418,6 @@ async fn async_main(
         }
     }
 
-    // Storage, session replication/forking, heap tags, filesystem snapshots,
-    // and the execution registry are constructed by the canonical library.
     let runtime_builder = bootstrap::build_storage_engine_for_owner(
         bootstrap::StorageBootstrapConfig {
             heap_store: cli.heap_store,
@@ -483,7 +444,6 @@ async fn async_main(
     )
     .await?;
 
-    // ── Policy and capability configuration ──────────────────────────────
     let policy_config: PolicyBootstrapConfig = if let Some(ref json_or_path) = cli.policies_json {
         let json_str = if json_or_path.trim_start().starts_with('{') {
             json_or_path.clone()
@@ -543,7 +503,6 @@ async fn async_main(
     let has_mcp_tools_authorization = policy_config.mcp_tools.is_some();
     let runtime_builder = runtime_builder.with_policy_config(policy_config, capability_config)?;
 
-    // ── MCP server modules ────────────────────────────────────────────────
     let mcp_server_configs = load_mcp_server_configs(&cli.mcp_servers, &cli.mcp_config)?;
     let has_upstream_mcp_servers = !mcp_server_configs.is_empty();
     if has_upstream_mcp_servers {
@@ -578,9 +537,6 @@ async fn async_main(
         }
     }
 
-    // ── Embedded runtime features ────────────────────────────────────────
-    // Resolve CLI file references before handing one typed configuration to
-    // the canonical library bootstrap.
     let instructions_override = cli
         .instructions
         .as_deref()
@@ -661,14 +617,10 @@ async fn async_main(
             .await
             .map_err(anyhow::Error::msg)?;
     }
-    // Initialize once; HTTP and every MCP session share revisions and capacity.
     if !execution_worker && !server::scheduled_worker::configured() {
         let _ = server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?;
     }
 
-    // ── Start transport ─────────────────────────────────────────────────
-    // McpService (session-capable) is used whenever any per-session state axis
-    // is on (heap and/or fs); StatelessMcpService only when neither is.
     let bind_host = cli.bind_host.clone();
     let transport_result: Result<()> = if let Some(port) = cli.http_port {
         tracing::info!("Starting Streamable HTTP transport on port {}", port);
@@ -684,9 +636,6 @@ async fn async_main(
         } else {
             tracing::info!("Origin header allowlist: {}", allowed_origins.join(", "));
         }
-        // One TaskManager for the whole transport: services are created per
-        // session — and per request for session-less (2026-07-28) clients —
-        // so SEP-2663 task state must outlive any single service instance.
         let tasks = rmcp::task_manager::TaskManager::new();
         if runtime.session_capable() {
             let verifier = session_verifier.clone();
@@ -716,8 +665,6 @@ async fn async_main(
             .await
         }
     } else if let Some(port) = cli.sse_port {
-        // Legacy HTTP+SSE transport, served by the vendored rmcp 0.1.5 SSE
-        // server. No MCP tasks support here — use --http-port for tasks.
         tracing::info!(
             "Starting legacy HTTP+SSE transport on port {} (no MCP tasks; use --http-port for tasks)",
             port
@@ -781,10 +728,6 @@ async fn async_main(
     Ok(())
 }
 
-// Resolve the listen address for the HTTP transports from `--bind-host`
-// (env MCP_V8_BIND_HOST). Defaults to all IPv4 interfaces (0.0.0.0); set "::"
-// for a dual-stack IPv6 listener, required to be reachable over private
-// networks (e.g. Railway) that resolve service hostnames to IPv6.
 fn resolve_bind_addr(host: &str, port: u16) -> Result<std::net::SocketAddr> {
     let ip: std::net::IpAddr = host
         .parse()
@@ -792,9 +735,6 @@ fn resolve_bind_addr(host: &str, port: u16) -> Result<std::net::SocketAddr> {
     Ok(std::net::SocketAddr::new(ip, port))
 }
 
-/// Host and browser-Origin policy shared by every route on an HTTP listener.
-/// Keeping this outside the transport-specific services prevents sibling REST,
-/// function, upload, and legacy SSE routes from bypassing the same boundary.
 #[derive(Clone)]
 struct RequestSecurityPolicy {
     allowed_hosts: Arc<[String]>,
@@ -811,7 +751,6 @@ impl RequestSecurityPolicy {
 }
 
 fn host_and_port(authority: &axum::http::uri::Authority) -> Option<(&str, Option<u16>)> {
-    // HTTP Host and :authority contain only a host and an optional numeric port.
     let host = authority.host();
     let suffix = authority.as_str().strip_prefix(host)?;
     if host.is_empty() {
@@ -837,7 +776,6 @@ fn authority_matches_allowed_host(authority: &axum::http::uri::Authority, allowe
     let Some((host, port)) = host_and_port(authority) else {
         return false;
     };
-    // CLI defaults use a bare IPv6 address. HTTP brackets the same address.
     if let Ok(address) = allowed.parse::<std::net::Ipv6Addr>() {
         return bracketed_ipv6(host) == Some(address);
     }
@@ -857,8 +795,6 @@ fn request_host_is_allowed(request: &axum::extract::Request, allowed_hosts: &[St
         return true;
     }
 
-    // HTTP/1 carries the authority in Host, while HTTP/2 can carry it in the
-    // request URI. If both representations are present, both must be allowed.
     let mut saw_authority = false;
     let mut host_values = request.headers().get_all(axum::http::header::HOST).iter();
     let host_header = host_values.next();
@@ -901,8 +837,6 @@ fn request_origin_is_allowed(request: &axum::extract::Request, allowed_origins: 
 
     let mut values = request.headers().get_all(axum::http::header::ORIGIN).iter();
     let Some(origin) = values.next() else {
-        // Non-browser clients generally omit Origin and retain their existing
-        // behavior when browser-Origin validation is configured.
         return true;
     };
     if values.next().is_some() {
@@ -1183,7 +1117,6 @@ mod request_security_tests {
 }
 
 
-// ── Streamable HTTP transport (--http-port) ─────────────────────────────
 
 async fn start_streamable_http<S, F>(
     runtime: Arc<Engine>,
@@ -1202,14 +1135,6 @@ where
     let ct = CancellationToken::new();
     let auth_allowed_origins = allowed_origins.clone();
 
-    // The Streamable HTTP transport is a tower service mounted at /mcp. With
-    // `legacy_session_mode` (the default) it serves BOTH legacy stateful
-    // sessions (protocol < 2026-07-28, `Mcp-Session-Id` header) and
-    // session-less per-request-negotiated POSTs (protocol 2026-07-28, per
-    // SEP-2567/SEP-2575) on the same endpoint. The MCP tasks extension
-    // (SEP-2663) backs task execution of `run_js` (see `mcp.rs`). A fresh
-    // service is created per session — and per request for session-less
-    // clients.
     let factory_runtime = runtime.clone();
     let mcp_service = StreamableHttpService::new(
         move || Ok(make_service(factory_runtime.clone())),
@@ -1219,7 +1144,6 @@ where
             .with_allowed_origins(allowed_origins.clone()),
     );
 
-    // Serve OpenAPI JSON spec at /api-doc/openapi.json
     let openapi_spec = api::ApiDoc::openapi();
     let openapi_json = serde_json::to_string(&openapi_spec).unwrap_or_default();
     let openapi_route = axum::Router::new().route(
@@ -1235,11 +1159,7 @@ where
         }),
     );
 
-    // Mount the MCP service at /mcp alongside the plain HTTP API. Both run
-    // arbitrary JS, so when JWKS enforcement is active they sit behind the
-    // bearer-auth layer; the openapi spec route stays public.
     let app = if server::scheduled_worker::configured() {
-        // Dedicated mode: the scheduled credential has no legacy API/MCP path.
         apply_auth_enforcement_with_origins(
             api::scheduled_router(runtime.clone()).map_err(anyhow::Error::msg)?,
             &verifier,
@@ -1254,8 +1174,6 @@ where
             .merge(openapi_route)
             .merge(api::artifact_upload_router(runtime.clone()))
     };
-    // Install this after every merge so no sibling route can bypass the
-    // listener-wide Host/Origin boundary or consume a rejected request body.
     let app = apply_request_security(app, allowed_hosts, allowed_origins);
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -1274,11 +1192,6 @@ where
     Ok(())
 }
 
-// ── Legacy HTTP+SSE transport (--sse-port) ──────────────────────────────
-//
-// Served by the vendored rmcp 0.1.5 SSE server, which rmcp 1.x removed. One
-// `SseService` handles both stateful and stateless modes; it does not advertise
-// MCP tasks (use the Streamable HTTP transport for those).
 
 async fn start_sse_server(
     runtime: Arc<Engine>,
@@ -1300,7 +1213,6 @@ async fn start_sse_server(
 
     let (sse_server, sse_router) = SseServer::new(config);
 
-    // Serve OpenAPI JSON spec at /api-doc/openapi.json
     let openapi_json = serde_json::to_string(&api::ApiDoc::openapi()).unwrap_or_default();
     let openapi_route = axum::Router::new().route(
         "/api-doc/openapi.json",
@@ -1320,8 +1232,6 @@ async fn start_sse_server(
     let app = apply_auth_enforcement(protected, &verifier)
         .merge(openapi_route)
         .merge(api::artifact_upload_router(runtime.clone()));
-    // Legacy SSE shares the same outer boundary as Streamable HTTP, including
-    // /message and the REST/function routers merged beside it.
     let app = apply_request_security(app, allowed_hosts, allowed_origins);
 
     let listener = tokio::net::TcpListener::bind(sse_server.config.bind).await?;
@@ -1352,10 +1262,7 @@ async fn start_sse_server(
     Ok(())
 }
 
-// ── WASM module loading ──────────────────────────────────────────────────
 
-/// Parse `--wasm-module name=/path` flags and optional `--wasm-config` JSON file,
-/// read `.wasm` bytes from disk, and return validated `WasmModule` entries.
 fn load_wasm_modules(
     cli_modules: &[String],
     config_path: &Option<String>,
@@ -1363,7 +1270,6 @@ fn load_wasm_modules(
 ) -> Result<Vec<WasmModule>> {
     let mut modules = Vec::new();
 
-    // Parse CLI --wasm-module flags (format: name=/path/to/file.wasm[:max_memory])
     for entry in cli_modules {
         let (name, rest) = entry.split_once('=').ok_or_else(|| {
             anyhow::anyhow!(
@@ -1375,8 +1281,6 @@ fn load_wasm_modules(
         let rest = rest.trim();
         validate_wasm_name(&name)?;
 
-        // Split path and optional :max_memory suffix.
-        // Scan from the right for ':' that isn't part of a Windows drive letter (e.g. C:\).
         let (path, max_memory_bytes) = match rest.rfind(':') {
             Some(pos)
                 if pos > 0
@@ -1389,7 +1293,6 @@ fn load_wasm_modules(
                     match parse_memory_size(suffix) {
                         Ok(size) => (&rest[..pos], Some(size)),
                         Err(_) => {
-                            // Not a valid size suffix — treat entire rest as path
                             (rest, None)
                         }
                     }
@@ -1408,10 +1311,6 @@ fn load_wasm_modules(
         });
     }
 
-    // Parse --wasm-config: inline JSON (as injected by the `wasm` section of a
-    // --config file) or a path to a JSON file.
-    // String value: {"name": "/path/to/file.wasm"}
-    // Object value: {"name": {"path": "/path/to/file.wasm", "max_memory_bytes": 16777216}}
     if let Some(config_path) = config_path {
         let config_str = if config_path.trim_start().starts_with('{') {
             config_path.clone()
@@ -1486,8 +1385,6 @@ fn load_wasm_modules(
         }
     }
 
-    // Apply --wasm-stub-description overrides (format: name=description text).
-    // These take precedence over a description set inline in --wasm-config.
     for entry in stub_descriptions {
         let (name, desc) = entry.split_once('=').ok_or_else(|| {
             anyhow::anyhow!(
@@ -1506,7 +1403,6 @@ fn load_wasm_modules(
         module.description = Some(desc.to_string());
     }
 
-    // Check for duplicate names
     let mut seen = std::collections::HashSet::new();
     for m in &modules {
         if !seen.insert(&m.name) {
@@ -1517,9 +1413,6 @@ fn load_wasm_modules(
     Ok(modules)
 }
 
-/// Resolve a CLI value that may be either inline text or a `@path` file
-/// reference. A leading `@` means "read the rest as a file path"; `@@` escapes
-/// to a literal value beginning with `@`. Any other value is returned verbatim.
 fn resolve_text_or_file(value: &str, flag: &str) -> Result<String> {
     match value.strip_prefix('@') {
         Some(rest) if rest.starts_with('@') => Ok(rest.to_string()),
@@ -1529,8 +1422,6 @@ fn resolve_text_or_file(value: &str, flag: &str) -> Result<String> {
     }
 }
 
-/// Parse a human-readable memory size string into bytes.
-/// Supports raw bytes ("1048576") and suffixes: k/K (KiB), m/M (MiB), g/G (GiB).
 fn parse_memory_size(s: &str) -> Result<usize> {
     let s = s.trim();
     if s.is_empty() {
@@ -1549,7 +1440,6 @@ fn parse_memory_size(s: &str) -> Result<usize> {
         .ok_or_else(|| anyhow::anyhow!("Memory size overflow: '{}'", s))
 }
 
-/// Validate that a WASM module name is a valid JS identifier.
 fn validate_wasm_name(name: &str) -> Result<()> {
     if name.is_empty() {
         anyhow::bail!("WASM module name cannot be empty");
@@ -1574,7 +1464,6 @@ fn validate_wasm_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-// ── Fetch header injection rule loading ──────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1590,8 +1479,6 @@ struct FetchHeaderConfigRule {
     headers: Option<StaticHeadersConfig>,
     #[serde(default)]
     auth: Option<FetchHeaderAuthConfig>,
-    /// Static form only: whether an injected header overwrites a same-named
-    /// header the sandbox already set. Defaults to `true` (overwrite).
     #[serde(default, rename = "override")]
     override_existing: Option<bool>,
 }
@@ -1704,7 +1591,6 @@ impl FetchHeaderConfigRule {
     }
 }
 
-/// Load fetch header injection rules from CLI flags and/or a JSON config file.
 fn load_fetch_header_rules(
     cli_rules: &[String],
     config_path: &Option<String>,
@@ -1715,8 +1601,6 @@ fn load_fetch_header_rules(
         rules.push(parse_fetch_header_cli(entry)?);
     }
 
-    // Inline JSON (as injected by the `fetch_headers` section of a --config
-    // file) or a path to a JSON file.
     if let Some(path) = config_path {
         let content = if path.trim_start().starts_with('[') {
             path.clone()
@@ -1737,9 +1621,6 @@ fn load_fetch_header_rules(
     Ok(rules)
 }
 
-/// Parse a `--fetch-header` CLI string into a `HeaderRule`.
-/// Format: host=<host>,header=<name>,value=<val>[,scheme=https][,port=443][,methods=GET;POST]
-/// Or:     host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[,scope=<scope>][,scheme=https][,port=443][,methods=GET;POST][,refresh_buffer_secs=30]
 fn parse_fetch_header_cli(s: &str) -> Result<server::engine::fetch::HeaderRule> {
     let mut host = None;
     let mut scheme = None;
@@ -1862,17 +1743,13 @@ fn parse_fetch_header_cli(s: &str) -> Result<server::engine::fetch::HeaderRule> 
     .map_err(Into::into)
 }
 
-// ── MCP server module loading ────────────────────────────────────────────
 
-/// Parse `--mcp-server` flags and optional `--mcp-config` JSON file into
-/// `McpServerConfig` entries.
 fn load_mcp_server_configs(
     cli_servers: &[String],
     config_path: &Option<String>,
 ) -> Result<Vec<McpServerConfig>> {
     let mut configs = Vec::new();
 
-    // Parse CLI --mcp-server flags
     for entry in cli_servers {
         let (name, rest) = entry.split_once('=').ok_or_else(|| {
             anyhow::anyhow!(
@@ -1883,7 +1760,6 @@ fn load_mcp_server_configs(
         let name = name.trim().to_string();
 
         if let Some(cmd_args) = rest.strip_prefix("stdio:") {
-            // stdio:command:arg1:arg2
             let parts: Vec<&str> = cmd_args.split(':').collect();
             if parts.is_empty() || parts[0].is_empty() {
                 anyhow::bail!("--mcp-server stdio transport requires a command");
@@ -1922,8 +1798,6 @@ fn load_mcp_server_configs(
         }
     }
 
-    // Parse --mcp-config: inline JSON (as injected by the `mcp_servers` section
-    // of a --config file) or a path to a JSON file.
     if let Some(config_path) = config_path {
         let inline_json = config_path
             .trim_start()
@@ -1942,7 +1816,6 @@ fn load_mcp_server_configs(
         configs.extend(file_configs);
     }
 
-    // Check for duplicate names
     let mut seen = std::collections::HashSet::new();
     for c in &configs {
         if !seen.insert(&c.name) {
@@ -1963,12 +1836,6 @@ mod tests {
     use clap::Parser;
     use server::engine::mcp_client::McpServerTransport;
 
-    // ── Systematic structured-flag drift guard ──────────────────────────
-    // Every flag registered in `cli::structured_args()` has its --help generated
-    // from a Grammar; each must also round-trip its documented shape through the
-    // real parser below. The two registries must list the same flags, so a
-    // structured flag cannot ship generated help without a parser round-trip
-    // (or vice versa) — that mismatch fails `every_structured_arg_has_grammar_and_parses`.
 
     fn check_fetch_headers() -> anyhow::Result<()> {
         parse_fetch_header_cli("host=api.example.com,header=Authorization,value=Bearer x")?;
@@ -2006,7 +1873,6 @@ mod tests {
     fn check_wasm_modules() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("module.wasm");
-        // load_wasm_modules only reads the bytes here; contents are not validated.
         std::fs::write(&path, b"\0asm")?;
         let path = path.display();
 
@@ -2051,8 +1917,6 @@ mod tests {
         Ok(())
     }
 
-    /// Parser round-trip per structured flag. Must list the same arg ids as
-    /// `cli::structured_args()` (enforced by the test below).
     fn structured_arg_checks() -> Vec<(&'static str, fn() -> anyhow::Result<()>)> {
         vec![
             ("fetch_headers", check_fetch_headers),
@@ -2072,8 +1936,6 @@ mod tests {
         let grammar_ids: BTreeSet<&str> =
             server::cli::Cli::structured_arg_ids().into_iter().collect();
 
-        // Help registry (cli.rs) and parse-check registry (here) must cover the
-        // exact same flags — so neither side can grow without the other.
         assert_eq!(
             check_ids, grammar_ids,
             "structured-arg registries disagree; every flag needs BOTH a Grammar (cli.rs) and a parse-check (main.rs)"
@@ -2089,10 +1951,6 @@ mod tests {
         }
     }
 
-    // ── Inline JSON acceptance ───────────────────────────────────────────
-    // The structured sections of a --config file (`wasm`, `mcp_servers`,
-    // `fetch_headers`) are re-serialized to JSON and routed through these
-    // loaders, so each must accept inline JSON as well as a file path.
 
     #[test]
     fn load_wasm_modules_accepts_inline_json() {
@@ -2229,7 +2087,6 @@ mod tests {
         assert_eq!(rule.methods(), &["GET".to_string(), "POST".to_string()]);
         assert_eq!(rule.scheme(), "https");
         assert_eq!(rule.port(), 443);
-        // Static rules overwrite a caller-set header of the same name by default.
         assert!(rule.override_existing);
     }
 
@@ -2352,8 +2209,6 @@ mod tests {
 
         let message = err.to_string();
         assert!(message.contains("Unknown key 'bogus'"));
-        // The accepted-key list in the error is generated from the canonical
-        // table, so every key the parser accepts is advertised on failure.
         assert!(message.contains(&super::FetchHeaderKey::expected()));
     }
 

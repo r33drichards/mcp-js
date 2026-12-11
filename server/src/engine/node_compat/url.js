@@ -1,6 +1,3 @@
-// node:url — the WHATWG surface (URL/URLSearchParams re-exported from the
-// web globals) plus the path <-> file-URL helpers. The legacy
-// url.parse()/format() API is intentionally absent.
 import path from 'node:path';
 
 export const URL = globalThis.URL;
@@ -15,7 +12,6 @@ export function domainToASCII(domain) {
 }
 
 export function domainToUnicode(domain) {
-    // Without a punycode decoder we return the ASCII form.
     return domainToASCII(domain);
 }
 
@@ -75,9 +71,6 @@ export function urlToHttpOptions(url) {
     };
 }
 
-// ── legacy url API (url.parse / format / resolve) ───────────────────────
-// A WHATWG-backed approximation of the legacy parser: covers absolute URLs
-// and the host-less path form (`/foo?bar`) the http corpus feeds it.
 
 function legacyObject(u, slashes) {
     const query = u.search ? u.search.slice(1) : null;
@@ -111,8 +104,6 @@ export function parse(input, _parseQueryString, _slashesDenoteHost) {
         const u = new globalThis.URL(input);
         return legacyObject(u, input.includes('//'));
     } catch {
-        // Host-less form: parse relative to a throwaway base and blank out
-        // the host fields.
         try {
             const u = new globalThis.URL(input, 'placeholder://placeholder-host');
             const query = u.search ? u.search.slice(1) : null;

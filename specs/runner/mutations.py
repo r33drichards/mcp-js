@@ -25,7 +25,6 @@ for name, old, new, test in mutations:
     assert source.count(old)==1, f'{name}: mutation site drifted'
     with tempfile.TemporaryDirectory(prefix='scheduler-mutation-') as directory:
         target=pathlib.Path(directory)
-        # Preserve the audit crate's complete source and its local dependency.
         for crate in ['server/cluster-tests', 'server/metadata-store']:
             shutil.copytree(ROOT/crate, target/crate, ignore=shutil.ignore_patterns('target', '.git'))
         for file in ['server/src/cluster.rs','server/src/cluster_regressions.rs','server/src/raft_metadata.rs','server/tests/cluster_learner.rs','server/tests/cluster_simulation.rs']:

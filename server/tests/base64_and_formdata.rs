@@ -1,5 +1,3 @@
-/// Tests for atob/btoa base64 globals and FormData/Blob/File polyfills.
-
 use std::sync::{Arc, Once};
 use server::engine::{initialize_v8, Engine};
 use server::engine::execution::ExecutionRegistry;
@@ -24,8 +22,6 @@ fn create_test_engine() -> Engine {
         .with_execution_registry(Arc::new(registry))
 }
 
-/// Run stateless run_js via the shared dispatcher and return its JSON body
-/// (`{output, error?}`), matching the old `StatelessMcpService::run_js` shape.
 async fn run_js(
     engine: &Engine,
     code: Option<String>,
@@ -51,7 +47,6 @@ fn assert_output_contains(value: &serde_json::Value, expected: &str) {
     assert!(output.contains(expected), "Expected output to contain '{}', got: {}", expected, output);
 }
 
-// ── btoa tests ──────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_btoa_basic() {
@@ -77,7 +72,6 @@ async fn test_btoa_binary_chars() {
     ensure_v8();
     let engine = Engine::from_engine(create_test_engine());
 
-    // Test with bytes 0-255 (Latin1 range)
     let resp = run_js(&engine, Some(r#"console.log(btoa('\x00\x01\xff'))"#.to_string()), None, None, None).await;
     let value = parse_response(resp);
     assert_output_contains(&value, "AAH/");
@@ -96,7 +90,6 @@ async fn test_btoa_rejects_non_latin1() {
     assert_output_contains(&value, "Latin1");
 }
 
-// ── atob tests ──────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_atob_basic() {
@@ -142,7 +135,6 @@ async fn test_btoa_atob_roundtrip() {
     assert_output_contains(&value, "ROUNDTRIP_OK");
 }
 
-// ── Blob tests ──────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_blob_basic() {
@@ -185,7 +177,6 @@ async fn test_blob_slice() {
     assert_output_contains(&value, "hello");
 }
 
-// ── File tests ──────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_file_basic() {
@@ -199,7 +190,6 @@ async fn test_file_basic() {
     assert_output_contains(&value, "test.txt|7|text/plain|true");
 }
 
-// ── FormData tests ──────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_formdata_append_get() {

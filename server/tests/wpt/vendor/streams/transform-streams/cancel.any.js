@@ -1,5 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
 'use strict';
 
 const thrownError = new Error('bad things are happening!');
@@ -129,7 +127,7 @@ promise_test(async t => {
     },
     cancel: t.unreached_func('cancel should not be called')
   });
-  await flushAsyncEvents(); // ensure stream is started
+  await flushAsyncEvents();
   await ts.writable.close();
   assert_true(flushCalled, 'flush() was called');
   await cancelPromise;
@@ -152,7 +150,7 @@ promise_test(async t => {
     },
     flush: t.unreached_func('flush should not be called')
   });
-  await flushAsyncEvents(); // ensure stream is started
+  await flushAsyncEvents();
   await ts.writable.abort(abortReason);
   assert_equals(cancelCalls, 1);
   await cancelPromise;
@@ -174,7 +172,7 @@ promise_test(async t => {
     },
     flush: t.unreached_func('flush should not be called')
   });
-  await flushAsyncEvents(); // ensure stream is started
+  await flushAsyncEvents();
   await ts.readable.cancel(cancelReason);
   assert_true(cancelCalled, 'cancel() was called');
   await closePromise;
@@ -197,7 +195,7 @@ promise_test(async t => {
     },
     flush: t.unreached_func('flush should not be called')
   });
-  await flushAsyncEvents(); // ensure stream is started
+  await flushAsyncEvents();
   await promise_rejects_exactly(t, abortReason, ts.readable.cancel(cancelReason));
   assert_equals(cancelCalls, 1);
   await promise_rejects_exactly(t, abortReason, abortPromise);

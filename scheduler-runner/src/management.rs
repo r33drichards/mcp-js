@@ -1,5 +1,3 @@
-//! Opt-in operator transports. All commands are serialized by the runner loop.
-//! Neither a transport timeout nor a dropped response cancels an accepted command.
 use crate::{
     Replicated,
     cluster::{ClusterNode, Role},
@@ -36,7 +34,6 @@ use tokio::sync::{mpsc, oneshot};
 pub struct Config {
     pub addr: std::net::SocketAddr,
     pub bearer_env: String,
-    /// Optional, separate credential for human-attested recovery.
     pub recovery_bearer_env: Option<String>,
 }
 #[derive(Debug, Deserialize)]
@@ -101,7 +98,6 @@ fn parse_command(value: Value) -> Result<Command, ()> {
     serde_json::from_value(value).map_err(|_| ())
 }
 
-/// Shared with stdin; remote adapters replace internal errors with safe categories.
 pub async fn execute(
     command: Command,
     node: &Arc<ClusterNode>,
@@ -153,7 +149,6 @@ pub struct Transport {
     recovery: Option<Arc<str>>,
     tx: mpsc::Sender<Call>,
 }
-// Hash to fixed-size values before comparison; credential bytes never appear in errors.
 fn same(a: &str, b: &str) -> bool {
     use sha2::{Digest, Sha256};
     use subtle::ConstantTimeEq;
@@ -184,8 +179,6 @@ impl Transport {
         {
             return Err("management credentials must be separate from each other and worker/admission/cluster credentials".into());
         }
-        // Keep operator authority on loopback even with authenticated Raft.
-        // Authenticated TLS proxies may connect locally.
         if !config.addr.ip().is_loopback() {
             return Err("management listener must bind a loopback address".into());
         }
@@ -230,7 +223,6 @@ impl Transport {
             ));
         }
         let (reply, rx) = oneshot::channel();
-        // Bounded admission; reject before enqueue instead of retaining unbounded requests.
         self.tx.try_send((command, reply)).map_err(|_| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -243,8 +235,6 @@ impl Transport {
                 StatusCode::CONFLICT,
                 json!({"error":"no_acquired_owner","accepted":false}),
             )),
-            // The core returns strings for both validation and uncertain storage errors.
-            // Do not leak source/store details or claim a failed command did not commit.
             _ => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error":"operation_failed","outcome":"uncertain","retry_safe":false}),
@@ -283,7 +273,6 @@ async fn authenticate(State(state): State<Transport>, request: Request, next: Ne
         )
             .into_response();
     }
-    // Management has no browser flow. Reject all cross-origin/browser submissions.
     if request.headers().contains_key("origin") {
         return (
             StatusCode::FORBIDDEN,

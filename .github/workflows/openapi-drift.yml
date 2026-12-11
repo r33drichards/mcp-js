@@ -9,7 +9,6 @@ on:
 jobs:
   generated-docs-drift:
     name: Check openapi.json is up to date
-    # Main branch protection expects this check name on pull requests.
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 20

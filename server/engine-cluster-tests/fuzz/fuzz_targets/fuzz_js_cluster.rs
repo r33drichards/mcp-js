@@ -1,8 +1,3 @@
-//! Fuzz target combining generated JavaScript execution with the cluster
-//! fault model: input bytes seed the turmoil scheduler, generate JS payloads,
-//! and select partition/repair actions around label pushes. Committed heads
-//! must never regress, a partitioned push must never succeed, and after
-//! repairing all links every node must converge on the last committed head.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -125,7 +120,6 @@ async fn run_js_to_fs(engine: &Engine, code: &str) -> Option<String> {
     None
 }
 
-/// Turn bytes into a printable ASCII payload safe to embed in a JS string.
 fn safe_payload(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -138,8 +132,6 @@ fn js_write_file(n: usize, payload: &str) -> String {
     format!("(async () => {{\n  await fs.writeFile(\"/data/fuzz-{n}.txt\", \"{payload}\");\n}})()")
 }
 
-/// A partitioned push must not move the head; a repaired push commits and
-/// every node converges on it.
 async fn push_and_check(
     store: &LabelStore,
     isolated_store: Option<&LabelStore>,
@@ -147,11 +139,6 @@ async fn push_and_check(
     ca_id: CaId,
     label: &str,
 ) -> bool {
-    // Repeat pushes must build on the current head; a blind expect=None
-    // would falsely conflict with the label this target created earlier.
-    // When the leader is fully isolated, the must-fail push goes through the
-    // isolated leader's own store: with no quorum it cannot commit, and after
-    // a survivor re-election it is a stale leader that must refuse.
     let (push_store, expect) = if expect_success {
         let expect = store.resolve(label).await.ok().flatten();
         (store, expect)
@@ -166,12 +153,6 @@ async fn push_and_check(
     if expect_success {
         assert!(applied, "{label}: push must succeed (got {cas:?})");
     } else {
-        // The isolated leader may legitimately answer Ok(true): it has not
-        // learned that it lost quorum, and a re-push of a label it already
-        // committed before the partition is an idempotent no-op. Ok(true)
-        // there means accepted locally / already present, never committed
-        // with quorum. The real invariant is that the write never becomes
-        // newly visible: the head on the isolated leader must not move.
         let after = push_store.resolve(label).await.ok().flatten();
         assert!(
             after == expect,
@@ -181,9 +162,6 @@ async fn push_and_check(
     applied
 }
 
-/// After a storage failure the cluster re-elects from the survivors; pushes
-/// retry until the new leader serves them. Expect always tracks the current
-/// head so a retry never conflicts with an earlier successful push.
 async fn push_with_retry(store: &LabelStore, label: &str, ca_id: CaId) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -207,8 +185,6 @@ async fn converge_all(
 ) {
     for name in ["n0", "n1", "n2"] {
         if exclude.contains(&name.to_string()) {
-            // A node stopped by an injected storage failure keeps its durable
-            // state; it is checked separately, not converged.
             continue;
         }
         let s = Arc::new(LabelStore::in_memory().with_cluster(nodes[name].clone()));
@@ -247,9 +223,6 @@ fuzz_target!(|data: &[u8]| {
         .enable_random_order()
         .min_message_latency(Duration::from_millis(1))
         .max_message_latency(Duration::from_millis(3))
-        // JS runs poll for up to 10s of sim time each; 12 actions plus pushes
-        // and convergence can outgrow a short clock, and a torn-down sim fails
-        // outstanding RPCs spuriously.
         .simulation_duration(Duration::from_secs(300))
         .build();
     for (i, name) in ["n0", "n1", "n2"].into_iter().enumerate() {
@@ -336,23 +309,15 @@ fuzz_target!(|data: &[u8]| {
         let leader_store =
             Arc::new(LabelStore::in_memory().with_cluster(nodes[leader].clone()));
 
-        // The observer host hosts the client code: turmoil attributes sockets
-        // to the opening host, so partitioning the observer from the leader is
-        // part of every partition action.
         let mut leader_isolated = false;
         let mut committed: Option<CaId> = None;
-        // Nodes stopped by an injected storage failure, with the head they
-        // durably hold (frozen at failure time).
         let mut failed: Vec<(String, Option<CaId>)> = Vec::new();
         let mut runs = 0usize;
 
         for (i, action) in actions.iter().enumerate() {
             let (opcode, pick) = (action >> 4, action & 0x0f);
             match opcode {
-                // Run generated JS and push the resulting head from the follower.
                 0 => {
-                    // The tail can be shorter than the action-indexed payload
-                    // offsets imply, so clamp both ends before slicing.
                     let start = (8 + i * 3).min(data_owned.len());
                     let payload =
                         safe_payload(&data_owned[start..(start + 3).min(data_owned.len())]);
@@ -385,19 +350,10 @@ fuzz_target!(|data: &[u8]| {
                         }
                     }
                 }
-                // Partition a pair chosen from the input.
                 1 => {
                     let (a, b) = pair(pick, leader, follower);
                     turmoil::partition(a, b);
                     if a == leader || b == leader {
-                        // Cutting ONE leader link is not an isolation: with
-                        // the other follower link intact the leader still
-                        // holds a 2/3 majority and its CAS commits (that is
-                        // crash d271ccaf: pair ("observer", leader) names the
-                        // client host, so the pair call itself never touched a
-                        // follower link). A leader-involving partition cuts
-                        // the leader from BOTH other nodes, so "partitioned
-                        // push must not move the head" is a real invariant.
                         for n in ["n0", "n1", "n2"] {
                             if n != leader {
                                 turmoil::partition(leader, n);
@@ -406,13 +362,10 @@ fuzz_target!(|data: &[u8]| {
                         leader_isolated = true;
                     }
                 }
-                // Repair a pair chosen from the input.
                 2 => {
                     let (a, b) = pair(pick, leader, follower);
                     turmoil::repair(a, b);
                     if a == leader || b == leader {
-                        // Mirror the partition action: restore every
-                        // leader-to-node link and end the isolation.
                         for n in ["n0", "n1", "n2"] {
                             if n != leader {
                                 turmoil::repair(leader, n);
@@ -421,24 +374,18 @@ fuzz_target!(|data: &[u8]| {
                         leader_isolated = false;
                     }
                 }
-                // Invariant: the committed head is visible on every node.
                 3 => {
                     if let Some(head) = committed {
                         let names: Vec<String> = failed.iter().map(|(n, _)| n.clone()).collect();
                         converge_all(&nodes, "push", head, &names).await;
                     }
                 }
-                // Inject an fs fault: the leader's next durable write fails
-                // and the node stops itself. The committed head must stay
-                // durable and the survivors must keep committing.
                 4 => {
                     if failed.iter().all(|(n, _)| n != leader) {
                         failed.push((leader.to_string(), committed.clone()));
                         nodes[leader].sim_storage_failure(true);
                     }
                 }
-                // Run raw arbitrary JS; failures are tolerated, only panics
-                // inside the engine count as crashes.
                 _ => {
                     let start = (8 + i * 2).min(data_owned.len());
                     let code = String::from_utf8_lossy(
@@ -449,7 +396,6 @@ fuzz_target!(|data: &[u8]| {
             }
         }
 
-        // Final repair and convergence on the last committed head.
         for a in ["n0", "n1", "n2"] {
             for b in ["n0", "n1", "n2"] {
                 if a != b {
@@ -461,9 +407,6 @@ fuzz_target!(|data: &[u8]| {
             let names: Vec<String> = failed.iter().map(|(n, _)| n.clone()).collect();
             converge_all(&nodes, "push", head, &names).await;
         } else {
-            // No successful push happened; a final push must succeed. A
-            // definite conflict (Ok(false)) is a real bug; a transport Err can
-            // mean the simulation clock ran out, which is not a cluster fault.
             let payload = safe_payload(&data_owned[data_owned.len().saturating_sub(4)..]);
             let code = js_write_file(runs + 1000, &payload);
             if let Some(ca_hex) = run_js_to_fs(&leader_engine, &code).await {
@@ -480,8 +423,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        // A node stopped by an injected storage failure must hold exactly the
-        // head it had at failure time: durable, frozen, never fabricated.
         for (name, expected) in &failed {
             let got = LabelStore::in_memory()
                 .with_cluster(nodes[name].clone())

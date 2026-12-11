@@ -4,7 +4,6 @@ use std::ptr;
 
 use crate::PageId;
 
-/// A simple doubly linked list for use in the `Lru`
 #[derive(Debug)]
 pub(crate) struct Node {
     inner: PageId,
@@ -29,10 +28,6 @@ impl Node {
     }
 }
 
-/// A simple non-cyclical doubly linked
-/// list where items can be efficiently
-/// removed from the middle, for the purposes
-/// of backing an LRU cache.
 pub struct DoublyLinkedList {
     head: *mut Node,
     tail: *mut Node,
@@ -46,12 +41,8 @@ impl Drop for DoublyLinkedList {
             unsafe {
                 let node = Box::from_raw(cursor);
 
-                // don't need to check for cycles
-                // because this Dll is non-cyclical
                 cursor = node.prev;
 
-                // this happens without the manual drop,
-                // but we keep it for explicitness
                 drop(node);
             }
         }

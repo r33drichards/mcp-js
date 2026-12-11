@@ -1,17 +1,9 @@
 use super::*;
 
-// This is the most writers in a single IO buffer
-// that we have space to accommodate in the counter
-// for writers in the IO buffer header.
 pub(in crate::pagecache) const MAX_WRITERS: Header = 127;
 
 pub(in crate::pagecache) type Header = u64;
 
-// salt: 31 bits
-// maxed: 1 bit
-// seal: 1 bit
-// n_writers: 7 bits
-// offset: 24 bits
 
 pub(crate) const fn is_maxed(v: Header) -> bool {
     v & (1 << 32) == 1 << 32

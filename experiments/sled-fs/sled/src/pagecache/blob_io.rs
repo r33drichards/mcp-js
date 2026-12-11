@@ -91,9 +91,6 @@ pub(crate) fn write_blob<T: Serialize>(
     f.write_all(kind_buf)?;
     io_fail!(config, "write_blob write buf");
     f.write_all(&data)?;
-    // A durable journal record must never point to an unsynced blob.
-    // Keep the original std backend behavior; the simulated filesystem
-    // models file contents and directory entries as separate writes.
     #[cfg(feature = "turmoil-fs")]
     {
         f.sync_all()?;
@@ -157,6 +154,5 @@ pub(crate) fn remove_blob(id: Lsn, config: &Config) -> Result<()> {
         trace!("successfully removed blob at {:?}", path);
     }
 
-    // TODO return a future
     Ok(())
 }

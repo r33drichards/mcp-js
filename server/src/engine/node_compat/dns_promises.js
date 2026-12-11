@@ -1,5 +1,3 @@
-// node:dns/promises - the exact promises namespace exported by node:dns.
-
 import { promises } from 'node:dns';
 
 export default promises;

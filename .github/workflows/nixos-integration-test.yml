@@ -3,17 +3,6 @@ name: NixOS Integration Test
 on:
   push:
     branches: [ main ]
-    # These five VM tests exercise the server package (src = server/), the
-    # NixOS module under nix/, and their own test definitions. Pushes that
-    # touch none of those (docs-only, other workflows, site changes) cannot
-    # change the outcome, so they no longer spend five VM jobs each.
-    # Modeled on the path scoping already used by the Scheduler and HTTP
-    # functions NixOS workflows. Run manually via workflow_dispatch when in
-    # doubt.
-    #
-    # WARNING: when adding a check to the matrix below, add its test file
-    # here too, or it will never run on push. The weekly schedule below is
-    # the backstop: it runs the full matrix regardless of paths.
     paths:
       - 'server/**'
       - 'tests/nixos/cluster.nix'
@@ -28,17 +17,12 @@ on:
       - '.github/workflows/nixos-integration-test.yml'
       - '.github/actions/use-nix-cache/**'
   workflow_dispatch:
-  # Weekly full run regardless of paths, so a long stretch of unrelated
-  # pushes cannot leave these tests unverified.
   schedule:
     - cron: '17 6 * * 1'
 
 permissions:
   contents: read
 
-# A newer push to main supersedes an in-flight push run, as in the
-# sibling NixOS workflows. The group is scoped by event so a push can
-# never cancel the weekly scheduled run or a manual dispatch.
 concurrency:
   group: nixos-integration-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true

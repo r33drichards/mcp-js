@@ -1,5 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-
 test(() => {
   const argument = { "value": "i32" };
   const global = new WebAssembly.Global(argument);

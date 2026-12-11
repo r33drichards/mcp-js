@@ -1,13 +1,8 @@
-//! This module exists because `lazy_static` causes TSAN to
-//! be very unhappy. We rely heavily on TSAN for finding
-//! races, so we don't use `lazy_static`.
-
 use std::sync::atomic::{
     AtomicBool, AtomicPtr,
     Ordering::{Acquire, SeqCst},
 };
 
-/// A lazily initialized value
 pub struct Lazy<T, F> {
     value: AtomicPtr<T>,
     init_mu: AtomicBool,
@@ -15,7 +10,6 @@ pub struct Lazy<T, F> {
 }
 
 impl<T, F> Lazy<T, F> {
-    /// Create a new Lazy
     pub const fn new(init: F) -> Self
     where
         F: Sized,
@@ -57,17 +51,10 @@ where
             }
         }
 
-        // compare_and_swap returns the last value on success,
-        // or the current value on failure. We want to keep
-        // looping as long as it returns true, so we don't need
-        // any explicit conversion here.
         while self.init_mu.compare_and_swap(false, true, SeqCst) {}
 
         {
             let value_ptr = self.value.load(Acquire);
-            // we need to check this again because
-            // maybe some other thread completed
-            // the initialization already.
             if !value_ptr.is_null() {
                 let unlock = self.init_mu.swap(false, SeqCst);
                 assert!(unlock);

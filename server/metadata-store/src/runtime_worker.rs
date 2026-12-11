@@ -1,4 +1,3 @@
-//! Separate metadata reactor and bounded blob workers. Deadlines start at enqueue.
 use crate::{MetadataStore, Result, blob::BlobStorage};
 use std::{
     future::Future,
@@ -53,8 +52,6 @@ impl MetadataWorker {
                         if ready.send(Ok(blobs)).is_err() {
                             return Ok(());
                         }
-                        // Continuously drive the reactor, including S3 clients created
-                        // by the factory, without waiting for blob requests in this queue.
                         while let Some(job) = rx.recv().await {
                             job(store.clone()).await;
                         }

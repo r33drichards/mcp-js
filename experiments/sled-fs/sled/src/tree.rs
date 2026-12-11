@@ -34,55 +34,6 @@ impl IntoIterator for &'_ Tree {
     }
 }
 
-/// A flash-sympathetic persistent lock-free B+ tree.
-///
-/// A `Tree` represents a single logical keyspace / namespace / bucket.
-///
-/// Separate `Trees` may be opened to separate concerns using
-/// `Db::open_tree`.
-///
-/// `Db` implements `Deref<Target = Tree>` such that a `Db` acts
-/// like the "default" `Tree`. This is the only `Tree` that cannot
-/// be deleted via `Db::drop_tree`.
-///
-/// # Examples
-///
-/// ```
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use sled::IVec;
-///
-/// # let _ = std::fs::remove_dir_all("db");
-/// let db: sled::Db = sled::open("db")?;
-/// db.insert(b"yo!", b"v1".to_vec());
-/// assert_eq!(db.get(b"yo!"), Ok(Some(IVec::from(b"v1"))));
-///
-/// // Atomic compare-and-swap.
-/// db.compare_and_swap(
-///     b"yo!",      // key
-///     Some(b"v1"), // old value, None for not present
-///     Some(b"v2"), // new value, None for delete
-/// )?;
-///
-/// // Iterates over key-value pairs, starting at the given key.
-/// let scan_key: &[u8] = b"a non-present key before yo!";
-/// let mut iter = db.range(scan_key..);
-/// assert_eq!(
-///     iter.next().unwrap(),
-///     Ok((IVec::from(b"yo!"), IVec::from(b"v2")))
-/// );
-/// assert_eq!(iter.next(), None);
-///
-/// db.remove(b"yo!");
-/// assert_eq!(db.get(b"yo!"), Ok(None));
-///
-/// let other_tree: sled::Tree = db.open_tree(b"cool db facts")?;
-/// other_tree.insert(
-///     b"k1",
-///     &b"a Db acts like a Tree due to implementing Deref<Target = Tree>"[..]
-/// )?;
-/// # let _ = std::fs::remove_dir_all("db");
-/// # Ok(()) }
-/// ```
 #[derive(Clone)]
 pub struct Tree(pub(crate) Arc<TreeInner>);
 
@@ -97,8 +48,6 @@ pub struct TreeInner {
 
 impl Drop for TreeInner {
     fn drop(&mut self) {
-        // Flush the underlying system in a loop until we
-        // have flushed all dirty data.
         loop {
             match self.context.pagecache.flush() {
                 Ok(0) => return,
@@ -137,19 +86,6 @@ impl Tree {
         self.insert(key, value)
     }
 
-    /// Insert a key to a new value, returning the last value if it
-    /// was set.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// assert_eq!(db.insert(&[1, 2, 3], vec![0]), Ok(None));
-    /// assert_eq!(db.insert(&[1, 2, 3], vec![1]), Ok(Some(sled::IVec::from(&[0]))));
-    /// # Ok(()) }
-    /// ```
     pub fn insert<K, V>(&self, key: K, value: V) -> Result<Option<IVec>>
     where
         K: AsRef<[u8]>,
@@ -188,7 +124,6 @@ impl Tree {
         let (encoded_key, last_value) = node_view.node_kv_pair(key.as_ref());
 
         if value == last_value {
-            // short-circuit a no-op set or delete
             return Ok(Ok(value))
         }
 
@@ -206,7 +141,6 @@ impl Tree {
         )?;
 
         if link.is_ok() {
-            // success
             if let Some(res) = subscriber_reservation.take() {
                 let event = if let Some(value) = value.take() {
                     subscriber::Event::Insert {
@@ -229,112 +163,6 @@ impl Tree {
         }
     }
 
-    /// Perform a multi-key serializable transaction.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use sled::{transaction::TransactionResult, Config};
-    /// # fn main() -> TransactionResult<()> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// // Use write-only transactions as a writebatch:
-    /// db.transaction(|tx_db| {
-    ///     tx_db.insert(b"k1", b"cats")?;
-    ///     tx_db.insert(b"k2", b"dogs")?;
-    ///     Ok(())
-    /// })?;
-    ///
-    /// // Atomically swap two items:
-    /// db.transaction(|tx_db| {
-    ///     let v1_option = tx_db.remove(b"k1")?;
-    ///     let v1 = v1_option.unwrap();
-    ///     let v2_option = tx_db.remove(b"k2")?;
-    ///     let v2 = v2_option.unwrap();
-    ///
-    ///     tx_db.insert(b"k1", v2)?;
-    ///     tx_db.insert(b"k2", v1)?;
-    ///
-    ///     Ok(())
-    /// })?;
-    ///
-    /// assert_eq!(&db.get(b"k1")?.unwrap(), b"dogs");
-    /// assert_eq!(&db.get(b"k2")?.unwrap(), b"cats");
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// A transaction may return information from
-    /// an intentionally-cancelled transaction by using
-    /// the abort function inside the closure in
-    /// combination with the try operator.
-    ///
-    /// ```
-    /// use sled::{transaction::{abort, TransactionError, TransactionResult}, Config};
-    ///
-    /// #[derive(Debug, PartialEq)]
-    /// struct MyBullshitError;
-    ///
-    /// fn main() -> TransactionResult<(), MyBullshitError> {
-    ///     let config = Config::new().temporary(true);
-    ///     let db = config.open()?;
-    ///
-    ///     // Use write-only transactions as a writebatch:
-    ///     let res = db.transaction(|tx_db| {
-    ///         tx_db.insert(b"k1", b"cats")?;
-    ///         tx_db.insert(b"k2", b"dogs")?;
-    ///         // aborting will cause all writes to roll-back.
-    ///         if true {
-    ///             abort(MyBullshitError)?;
-    ///         }
-    ///         Ok(42)
-    ///     }).unwrap_err();
-    ///
-    ///     assert_eq!(res, TransactionError::Abort(MyBullshitError));
-    ///     assert_eq!(db.get(b"k1")?, None);
-    ///     assert_eq!(db.get(b"k2")?, None);
-    ///
-    ///     Ok(())
-    /// }
-    /// ```
-    ///
-    ///
-    /// Transactions also work on tuples of `Tree`s,
-    /// preserving serializable ACID semantics!
-    /// In this example, we treat two trees like a
-    /// work queue, atomically apply updates to
-    /// data and move them from the unprocessed `Tree`
-    /// to the processed `Tree`.
-    ///
-    /// ```
-    /// # use sled::transaction::TransactionResult;
-    /// # fn main() -> TransactionResult<()> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// use sled::Transactional;
-    ///
-    /// let unprocessed = db.open_tree(b"unprocessed items")?;
-    /// let processed = db.open_tree(b"processed items")?;
-    ///
-    /// // An update somehow gets into the tree, which we
-    /// // later trigger the atomic processing of.
-    /// unprocessed.insert(b"k3", b"ligers")?;
-    ///
-    /// // Atomically process the new item and move it
-    /// // between `Tree`s.
-    /// (&unprocessed, &processed)
-    ///     .transaction(|(tx_unprocessed, tx_processed)| {
-    ///         let unprocessed_item = tx_unprocessed.remove(b"k3")?.unwrap();
-    ///         let mut processed_item = b"yappin' ".to_vec();
-    ///         processed_item.extend_from_slice(&unprocessed_item);
-    ///         tx_processed.insert(b"k3", processed_item)?;
-    ///         Ok(())
-    ///     })?;
-    ///
-    /// assert_eq!(unprocessed.get(b"k3").unwrap(), None);
-    /// assert_eq!(&processed.get(b"k3").unwrap().unwrap(), b"yappin' ligers");
-    /// # Ok(()) }
-    /// ```
     pub fn transaction<F, A, E>(
         &self,
         f: F,
@@ -347,32 +175,6 @@ impl Tree {
         Transactional::transaction(&self, f)
     }
 
-    /// Create a new batched update that can be
-    /// atomically applied.
-    ///
-    /// It is possible to apply a `Batch` in a transaction
-    /// as well, which is the way you can apply a `Batch`
-    /// to multiple `Tree`s atomically.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// db.insert("key_0", "val_0")?;
-    ///
-    /// let mut batch = sled::Batch::default();
-    /// batch.insert("key_a", "val_a");
-    /// batch.insert("key_b", "val_b");
-    /// batch.insert("key_c", "val_c");
-    /// batch.remove("key_0");
-    ///
-    /// db.apply_batch(batch)?;
-    /// // key_0 no longer exists, and key_a, key_b, and key_c
-    /// // now do exist.
-    /// # Ok(()) }
-    /// ```
     pub fn apply_batch(&self, batch: Batch) -> Result<()> {
         let _cc = concurrency_control::write();
         let mut guard = pin();
@@ -394,25 +196,9 @@ impl Tree {
             }
         }
 
-        // when the peg drops, it ensures all updates
-        // written to the log since its creation are
-        // recovered atomically
         peg.seal_batch()
     }
 
-    /// Retrieve a value from the `Tree` if it exists.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// db.insert(&[0], vec![0])?;
-    /// assert_eq!(db.get(&[0]), Ok(Some(sled::IVec::from(vec![0]))));
-    /// assert_eq!(db.get(&[1]), Ok(None));
-    /// # Ok(()) }
-    /// ```
     pub fn get<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<IVec>> {
         let mut guard = pin();
         let _cc = concurrency_control::read();
@@ -448,19 +234,6 @@ impl Tree {
         self.remove(key)
     }
 
-    /// Delete a value, returning the old value if it existed.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// db.insert(&[1], vec![1]);
-    /// assert_eq!(db.remove(&[1]), Ok(Some(sled::IVec::from(vec![1]))));
-    /// assert_eq!(db.remove(&[1]), Ok(None));
-    /// # Ok(()) }
-    /// ```
     pub fn remove<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<IVec>> {
         let mut guard = pin();
         let _cc = concurrency_control::read();
@@ -473,56 +246,6 @@ impl Tree {
         }
     }
 
-    /// Compare and swap. Capable of unique creation, conditional modification,
-    /// or deletion. If old is `None`, this will only set the value if it
-    /// doesn't exist yet. If new is `None`, will delete the value if old is
-    /// correct. If both old and new are `Some`, will modify the value if
-    /// old is correct.
-    ///
-    /// It returns `Ok(Ok(()))` if operation finishes successfully.
-    ///
-    /// If it fails it returns:
-    ///     - `Ok(Err(CompareAndSwapError(current, proposed)))` if operation
-    ///       failed to setup a new value. `CompareAndSwapError` contains
-    ///       current and proposed values.
-    ///     - `Err(Error::Unsupported)` if the database is opened in read-only
-    ///       mode.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// // unique creation
-    /// assert_eq!(
-    ///     db.compare_and_swap(&[1], None as Option<&[u8]>, Some(&[10])),
-    ///     Ok(Ok(()))
-    /// );
-    ///
-    /// // conditional modification
-    /// assert_eq!(
-    ///     db.compare_and_swap(&[1], Some(&[10]), Some(&[20])),
-    ///     Ok(Ok(()))
-    /// );
-    ///
-    /// // failed conditional modification -- the current value is returned in
-    /// // the error variant
-    /// let operation = db.compare_and_swap(&[1], Some(&[30]), Some(&[40]));
-    /// assert!(operation.is_ok()); // the operation succeeded
-    /// let modification = operation.unwrap();
-    /// assert!(modification.is_err());
-    /// let actual_value = modification.unwrap_err();
-    /// assert_eq!(actual_value.current.map(|ivec| ivec.to_vec()), Some(vec![20]));
-    ///
-    /// // conditional deletion
-    /// assert_eq!(
-    ///     db.compare_and_swap(&[1], Some(&[20]), None as Option<&[u8]>),
-    ///     Ok(Ok(()))
-    /// );
-    /// assert_eq!(db.get(&[1]), Ok(None));
-    /// # Ok(()) }
-    /// ```
     #[allow(clippy::needless_pass_by_value)]
     pub fn compare_and_swap<K, OV, NV>(
         &self,
@@ -543,8 +266,6 @@ impl Tree {
 
         let new = new.map(Into::into);
 
-        // we need to retry caps until old != cur, since just because
-        // cap fails it doesn't mean our value was changed.
         loop {
             let View { pid, node_view, .. } =
                 self.view_for_key(key.as_ref(), &guard)?;
@@ -594,51 +315,6 @@ impl Tree {
         }
     }
 
-    /// Fetch the value, apply a function to it and return the result.
-    ///
-    /// # Note
-    ///
-    /// This may call the function multiple times if the value has been
-    /// changed from other threads in the meantime.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use sled::{Config, Error, IVec};
-    /// use std::convert::TryInto;
-    ///
-    /// let config = Config::new().temporary(true);
-    /// let db = config.open()?;
-    ///
-    /// fn u64_to_ivec(number: u64) -> IVec {
-    ///     IVec::from(number.to_be_bytes().to_vec())
-    /// }
-    ///
-    /// let zero = u64_to_ivec(0);
-    /// let one = u64_to_ivec(1);
-    /// let two = u64_to_ivec(2);
-    /// let three = u64_to_ivec(3);
-    ///
-    /// fn increment(old: Option<&[u8]>) -> Option<Vec<u8>> {
-    ///     let number = match old {
-    ///         Some(bytes) => {
-    ///             let array: [u8; 8] = bytes.try_into().unwrap();
-    ///             let number = u64::from_be_bytes(array);
-    ///             number + 1
-    ///         }
-    ///         None => 0,
-    ///     };
-    ///
-    ///     Some(number.to_be_bytes().to_vec())
-    /// }
-    ///
-    /// assert_eq!(db.update_and_fetch("counter", increment), Ok(Some(zero)));
-    /// assert_eq!(db.update_and_fetch("counter", increment), Ok(Some(one)));
-    /// assert_eq!(db.update_and_fetch("counter", increment), Ok(Some(two)));
-    /// assert_eq!(db.update_and_fetch("counter", increment), Ok(Some(three)));
-    /// # Ok(()) }
-    /// ```
     pub fn update_and_fetch<K, V, F>(
         &self,
         key: K,
@@ -668,50 +344,6 @@ impl Tree {
         }
     }
 
-    /// Fetch the value, apply a function to it and return the previous value.
-    ///
-    /// # Note
-    ///
-    /// This may call the function multiple times if the value has been
-    /// changed from other threads in the meantime.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use sled::{Config, Error, IVec};
-    /// use std::convert::TryInto;
-    ///
-    /// let config = Config::new().temporary(true);
-    /// let db = config.open()?;
-    ///
-    /// fn u64_to_ivec(number: u64) -> IVec {
-    ///     IVec::from(number.to_be_bytes().to_vec())
-    /// }
-    ///
-    /// let zero = u64_to_ivec(0);
-    /// let one = u64_to_ivec(1);
-    /// let two = u64_to_ivec(2);
-    ///
-    /// fn increment(old: Option<&[u8]>) -> Option<Vec<u8>> {
-    ///     let number = match old {
-    ///         Some(bytes) => {
-    ///             let array: [u8; 8] = bytes.try_into().unwrap();
-    ///             let number = u64::from_be_bytes(array);
-    ///             number + 1
-    ///         }
-    ///         None => 0,
-    ///     };
-    ///
-    ///     Some(number.to_be_bytes().to_vec())
-    /// }
-    ///
-    /// assert_eq!(db.fetch_and_update("counter", increment), Ok(None));
-    /// assert_eq!(db.fetch_and_update("counter", increment), Ok(Some(zero)));
-    /// assert_eq!(db.fetch_and_update("counter", increment), Ok(Some(one)));
-    /// assert_eq!(db.fetch_and_update("counter", increment), Ok(Some(two)));
-    /// # Ok(()) }
-    /// ```
     pub fn fetch_and_update<K, V, F>(
         &self,
         key: K,
@@ -737,79 +369,14 @@ impl Tree {
         }
     }
 
-    /// Subscribe to `Event`s that happen to keys that have
-    /// the specified prefix. Events for particular keys are
-    /// guaranteed to be witnessed in the same order by all
-    /// threads, but threads may witness different interleavings
-    /// of `Event`s across different keys. If subscribers don't
-    /// keep up with new writes, they will cause new writes
-    /// to block. There is a buffer of 1024 items per
-    /// `Subscriber`. This can be used to build reactive
-    /// and replicated systems.
-    ///
-    /// `Subscriber` implements both `Iterator<Item = Event>`
-    /// and `Future<Output=Option<Event>>`
-    ///
-    /// # Examples
-    ///
-    /// Synchronous, blocking subscriber:
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// // watch all events by subscribing to the empty prefix
-    /// let mut subscriber = db.watch_prefix(vec![]);
-    ///
-    /// let tree_2 = db.clone();
-    /// let thread = std::thread::spawn(move || {
-    ///     db.insert(vec![0], vec![1])
-    /// });
-    ///
-    /// // `Subscription` implements `Iterator<Item=Event>`
-    /// for event in subscriber.take(1) {
-    ///     match event {
-    ///         sled::Event::Insert{ key, value } => assert_eq!(key.as_ref(), &[0]),
-    ///         sled::Event::Remove {key } => {}
-    ///     }
-    /// }
-    ///
-    /// # thread.join().unwrap();
-    /// # Ok(()) }
-    /// ```
-    /// Aynchronous, non-blocking subscriber:
-    ///
-    /// `Subscription` implements `Future<Output=Option<Event>>`.
-    ///
-    /// `while let Some(event) = (&mut subscriber).await { /* use it */ }`
     pub fn watch_prefix<P: AsRef<[u8]>>(&self, prefix: P) -> Subscriber {
         self.subscribers.register(prefix.as_ref())
     }
 
-    /// Synchronously flushes all dirty IO buffers and calls
-    /// fsync. If this succeeds, it is guaranteed that all
-    /// previous writes will be recovered if the system
-    /// crashes. Returns the number of bytes flushed during
-    /// this call.
-    ///
-    /// Flushing can take quite a lot of time, and you should
-    /// measure the performance impact of using it on
-    /// realistic sustained workloads running on realistic
-    /// hardware.
     pub fn flush(&self) -> Result<usize> {
         self.context.pagecache.flush()
     }
 
-    /// Asynchronously flushes all dirty IO buffers
-    /// and calls fsync. If this succeeds, it is
-    /// guaranteed that all previous writes will
-    /// be recovered if the system crashes. Returns
-    /// the number of bytes flushed during this call.
-    ///
-    /// Flushing can take quite a lot of time, and you
-    /// should measure the performance impact of
-    /// using it on realistic sustained workloads
-    /// running on realistic hardware.
-    // this clippy check is mis-firing on async code.
     #[allow(clippy::used_underscore_binding)]
     pub async fn flush_async(&self) -> Result<usize> {
         let pagecache = self.context.pagecache.clone();
@@ -825,59 +392,10 @@ impl Tree {
         }
     }
 
-    /// Returns `true` if the `Tree` contains a value for
-    /// the specified key.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// db.insert(&[0], vec![0])?;
-    /// assert!(db.contains_key(&[0])?);
-    /// assert!(!db.contains_key(&[1])?);
-    /// # Ok(()) }
-    /// ```
     pub fn contains_key<K: AsRef<[u8]>>(&self, key: K) -> Result<bool> {
         self.get(key).map(|v| v.is_some())
     }
 
-    /// Retrieve the key and value before the provided key,
-    /// if one exists.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use sled::IVec;
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// for i in 0..10 {
-    ///     db.insert(&[i], vec![i])
-    ///         .expect("should write successfully");
-    /// }
-    ///
-    /// assert_eq!(db.get_lt(&[]), Ok(None));
-    /// assert_eq!(db.get_lt(&[0]), Ok(None));
-    /// assert_eq!(
-    ///     db.get_lt(&[1]),
-    ///     Ok(Some((IVec::from(&[0]), IVec::from(&[0]))))
-    /// );
-    /// assert_eq!(
-    ///     db.get_lt(&[9]),
-    ///     Ok(Some((IVec::from(&[8]), IVec::from(&[8]))))
-    /// );
-    /// assert_eq!(
-    ///     db.get_lt(&[10]),
-    ///     Ok(Some((IVec::from(&[9]), IVec::from(&[9]))))
-    /// );
-    /// assert_eq!(
-    ///     db.get_lt(&[255]),
-    ///     Ok(Some((IVec::from(&[9]), IVec::from(&[9]))))
-    /// );
-    /// # Ok(()) }
-    /// ```
     pub fn get_lt<K>(&self, key: K) -> Result<Option<(IVec, IVec)>>
     where
         K: AsRef<[u8]>,
@@ -886,52 +404,6 @@ impl Tree {
         self.range(..key).next_back().transpose()
     }
 
-    /// Retrieve the next key and value from the `Tree` after the
-    /// provided key.
-    ///
-    /// # Note
-    /// The order follows the Ord implementation for `Vec<u8>`:
-    ///
-    /// `[] < [0] < [255] < [255, 0] < [255, 255] ...`
-    ///
-    /// To retain the ordering of numerical types use big endian reprensentation
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use sled::IVec;
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// for i in 0..10 {
-    ///     db.insert(&[i], vec![i])?;
-    /// }
-    ///
-    /// assert_eq!(
-    ///     db.get_gt(&[]),
-    ///     Ok(Some((IVec::from(&[0]), IVec::from(&[0]))))
-    /// );
-    /// assert_eq!(
-    ///     db.get_gt(&[0]),
-    ///     Ok(Some((IVec::from(&[1]), IVec::from(&[1]))))
-    /// );
-    /// assert_eq!(
-    ///     db.get_gt(&[1]),
-    ///     Ok(Some((IVec::from(&[2]), IVec::from(&[2]))))
-    /// );
-    /// assert_eq!(
-    ///     db.get_gt(&[8]),
-    ///     Ok(Some((IVec::from(&[9]), IVec::from(&[9]))))
-    /// );
-    /// assert_eq!(db.get_gt(&[9]), Ok(None));
-    ///
-    /// db.insert(500u16.to_be_bytes(), vec![10]);
-    /// assert_eq!(
-    ///     db.get_gt(&499u16.to_be_bytes()),
-    ///     Ok(Some((IVec::from(&500u16.to_be_bytes()), IVec::from(&[10]))))
-    /// );
-    /// # Ok(()) }
-    /// ```
     pub fn get_gt<K>(&self, key: K) -> Result<Option<(IVec, IVec)>>
     where
         K: AsRef<[u8]>,
@@ -942,62 +414,6 @@ impl Tree {
             .transpose()
     }
 
-    /// Merge state directly into a given key's value using the
-    /// configured merge operator. This allows state to be written
-    /// into a value directly, without any read-modify-write steps.
-    /// Merge operators can be used to implement arbitrary data
-    /// structures.
-    ///
-    /// Calling `merge` will return an `Unsupported` error if it
-    /// is called without first setting a merge operator function.
-    ///
-    /// Merge operators are shared by all instances of a particular
-    /// `Tree`. Different merge operators may be set on different
-    /// `Tree`s.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// use sled::IVec;
-    ///
-    /// fn concatenate_merge(
-    ///   _key: &[u8],               // the key being merged
-    ///   old_value: Option<&[u8]>,  // the previous value, if one existed
-    ///   merged_bytes: &[u8]        // the new bytes being merged in
-    /// ) -> Option<Vec<u8>> {       // set the new value, return None to delete
-    ///   let mut ret = old_value
-    ///     .map(|ov| ov.to_vec())
-    ///     .unwrap_or_else(|| vec![]);
-    ///
-    ///   ret.extend_from_slice(merged_bytes);
-    ///
-    ///   Some(ret)
-    /// }
-    ///
-    /// db.set_merge_operator(concatenate_merge);
-    ///
-    /// let k = b"k1";
-    ///
-    /// db.insert(k, vec![0]);
-    /// db.merge(k, vec![1]);
-    /// db.merge(k, vec![2]);
-    /// assert_eq!(db.get(k), Ok(Some(IVec::from(vec![0, 1, 2]))));
-    ///
-    /// // Replace previously merged data. The merge function will not be called.
-    /// db.insert(k, vec![3]);
-    /// assert_eq!(db.get(k), Ok(Some(IVec::from(vec![3]))));
-    ///
-    /// // Merges on non-present values will cause the merge function to be called
-    /// // with `old_value == None`. If the merge function returns something (which it
-    /// // does, in this case) a new value will be inserted.
-    /// db.remove(k);
-    /// db.merge(k, vec![4]);
-    /// assert_eq!(db.get(k), Ok(Some(IVec::from(vec![4]))));
-    /// # Ok(()) }
-    /// ```
     pub fn merge<K, V>(&self, key: K, value: V) -> Result<Option<IVec>>
     where
         K: AsRef<[u8]>,
@@ -1072,62 +488,6 @@ impl Tree {
         }
     }
 
-    /// Sets a merge operator for use with the `merge` function.
-    ///
-    /// Merge state directly into a given key's value using the
-    /// configured merge operator. This allows state to be written
-    /// into a value directly, without any read-modify-write steps.
-    /// Merge operators can be used to implement arbitrary data
-    /// structures.
-    ///
-    /// # Panics
-    ///
-    /// Calling `merge` will panic if no merge operator has been
-    /// configured.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// use sled::IVec;
-    ///
-    /// fn concatenate_merge(
-    ///   _key: &[u8],               // the key being merged
-    ///   old_value: Option<&[u8]>,  // the previous value, if one existed
-    ///   merged_bytes: &[u8]        // the new bytes being merged in
-    /// ) -> Option<Vec<u8>> {       // set the new value, return None to delete
-    ///   let mut ret = old_value
-    ///     .map(|ov| ov.to_vec())
-    ///     .unwrap_or_else(|| vec![]);
-    ///
-    ///   ret.extend_from_slice(merged_bytes);
-    ///
-    ///   Some(ret)
-    /// }
-    ///
-    /// db.set_merge_operator(concatenate_merge);
-    ///
-    /// let k = b"k1";
-    ///
-    /// db.insert(k, vec![0]);
-    /// db.merge(k, vec![1]);
-    /// db.merge(k, vec![2]);
-    /// assert_eq!(db.get(k), Ok(Some(IVec::from(vec![0, 1, 2]))));
-    ///
-    /// // Replace previously merged data. The merge function will not be called.
-    /// db.insert(k, vec![3]);
-    /// assert_eq!(db.get(k), Ok(Some(IVec::from(vec![3]))));
-    ///
-    /// // Merges on non-present values will cause the merge function to be called
-    /// // with `old_value == None`. If the merge function returns something (which it
-    /// // does, in this case) a new value will be inserted.
-    /// db.remove(k);
-    /// db.merge(k, vec![4]);
-    /// assert_eq!(db.get(k), Ok(Some(IVec::from(vec![4]))));
-    /// # Ok(()) }
-    /// ```
     pub fn set_merge_operator(
         &self,
         merge_operator: impl MergeOperator + 'static,
@@ -1136,69 +496,10 @@ impl Tree {
         *mo_write = Some(Box::new(merge_operator));
     }
 
-    /// Create a double-ended iterator over the tuples of keys and
-    /// values in this tree.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// use sled::IVec;
-    /// db.insert(&[1], vec![10]);
-    /// db.insert(&[2], vec![20]);
-    /// db.insert(&[3], vec![30]);
-    /// let mut iter = db.iter();
-    /// assert_eq!(
-    ///     iter.next().unwrap(),
-    ///     Ok((IVec::from(&[1]), IVec::from(&[10])))
-    /// );
-    /// assert_eq!(
-    ///     iter.next().unwrap(),
-    ///     Ok((IVec::from(&[2]), IVec::from(&[20])))
-    /// );
-    /// assert_eq!(
-    ///     iter.next().unwrap(),
-    ///     Ok((IVec::from(&[3]), IVec::from(&[30])))
-    /// );
-    /// assert_eq!(iter.next(), None);
-    /// # Ok(()) }
-    /// ```
     pub fn iter(&self) -> Iter {
         self.range::<Vec<u8>, _>(..)
     }
 
-    /// Create a double-ended iterator over tuples of keys and values,
-    /// where the keys fall within the specified range.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// use sled::IVec;
-    /// db.insert(&[0], vec![0])?;
-    /// db.insert(&[1], vec![10])?;
-    /// db.insert(&[2], vec![20])?;
-    /// db.insert(&[3], vec![30])?;
-    /// db.insert(&[4], vec![40])?;
-    /// db.insert(&[5], vec![50])?;
-    ///
-    /// let start: &[u8] = &[2];
-    /// let end: &[u8] = &[4];
-    /// let mut r = db.range(start..end);
-    /// assert_eq!(r.next().unwrap(), Ok((IVec::from(&[2]), IVec::from(&[20]))));
-    /// assert_eq!(r.next().unwrap(), Ok((IVec::from(&[3]), IVec::from(&[30]))));
-    /// assert_eq!(r.next(), None);
-    ///
-    /// let mut r = db.range(start..end).rev();
-    /// assert_eq!(r.next().unwrap(), Ok((IVec::from(&[3]), IVec::from(&[30]))));
-    /// assert_eq!(r.next().unwrap(), Ok((IVec::from(&[2]), IVec::from(&[20]))));
-    /// assert_eq!(r.next(), None);
-    /// # Ok(()) }
-    /// ```
     pub fn range<K, R>(&self, range: R) -> Iter
     where
         K: AsRef<[u8]>,
@@ -1233,44 +534,6 @@ impl Tree {
         }
     }
 
-    /// Create an iterator over tuples of keys and values,
-    /// where the all the keys starts with the given prefix.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// use sled::IVec;
-    /// db.insert(&[0, 0, 0], vec![0, 0, 0])?;
-    /// db.insert(&[0, 0, 1], vec![0, 0, 1])?;
-    /// db.insert(&[0, 0, 2], vec![0, 0, 2])?;
-    /// db.insert(&[0, 0, 3], vec![0, 0, 3])?;
-    /// db.insert(&[0, 1, 0], vec![0, 1, 0])?;
-    /// db.insert(&[0, 1, 1], vec![0, 1, 1])?;
-    ///
-    /// let prefix: &[u8] = &[0, 0];
-    /// let mut r = db.scan_prefix(prefix);
-    /// assert_eq!(
-    ///     r.next(),
-    ///     Some(Ok((IVec::from(&[0, 0, 0]), IVec::from(&[0, 0, 0]))))
-    /// );
-    /// assert_eq!(
-    ///     r.next(),
-    ///     Some(Ok((IVec::from(&[0, 0, 1]), IVec::from(&[0, 0, 1]))))
-    /// );
-    /// assert_eq!(
-    ///     r.next(),
-    ///     Some(Ok((IVec::from(&[0, 0, 2]), IVec::from(&[0, 0, 2]))))
-    /// );
-    /// assert_eq!(
-    ///     r.next(),
-    ///     Some(Ok((IVec::from(&[0, 0, 3]), IVec::from(&[0, 0, 3]))))
-    /// );
-    /// assert_eq!(r.next(), None);
-    /// # Ok(()) }
-    /// ```
     pub fn scan_prefix<P>(&self, prefix: P) -> Iter
     where
         P: AsRef<[u8]>,
@@ -1288,42 +551,14 @@ impl Tree {
         self.range(prefix..)
     }
 
-    /// Returns the first key and value in the `Tree`, or
-    /// `None` if the `Tree` is empty.
     pub fn first(&self) -> Result<Option<(IVec, IVec)>> {
         self.iter().next().transpose()
     }
 
-    /// Returns the last key and value in the `Tree`, or
-    /// `None` if the `Tree` is empty.
     pub fn last(&self) -> Result<Option<(IVec, IVec)>> {
         self.iter().next_back().transpose()
     }
 
-    /// Atomically removes the maximum item in the `Tree` instance.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// db.insert(&[0], vec![0])?;
-    /// db.insert(&[1], vec![10])?;
-    /// db.insert(&[2], vec![20])?;
-    /// db.insert(&[3], vec![30])?;
-    /// db.insert(&[4], vec![40])?;
-    /// db.insert(&[5], vec![50])?;
-    ///
-    /// assert_eq!(&db.pop_max()?.unwrap().0, &[5]);
-    /// assert_eq!(&db.pop_max()?.unwrap().0, &[4]);
-    /// assert_eq!(&db.pop_max()?.unwrap().0, &[3]);
-    /// assert_eq!(&db.pop_max()?.unwrap().0, &[2]);
-    /// assert_eq!(&db.pop_max()?.unwrap().0, &[1]);
-    /// assert_eq!(&db.pop_max()?.unwrap().0, &[0]);
-    /// assert_eq!(db.pop_max()?, None);
-    /// # Ok(()) }
-    /// ```
     pub fn pop_max(&self) -> Result<Option<(IVec, IVec)>> {
         loop {
             if let Some(first_res) = self.iter().next_back() {
@@ -1338,37 +573,12 @@ impl Tree {
                 {
                     return Ok(Some(first));
                 }
-            // try again
             } else {
                 return Ok(None);
             }
         }
     }
 
-    /// Atomically removes the minimum item in the `Tree` instance.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// db.insert(&[0], vec![0])?;
-    /// db.insert(&[1], vec![10])?;
-    /// db.insert(&[2], vec![20])?;
-    /// db.insert(&[3], vec![30])?;
-    /// db.insert(&[4], vec![40])?;
-    /// db.insert(&[5], vec![50])?;
-    ///
-    /// assert_eq!(&db.pop_min()?.unwrap().0, &[0]);
-    /// assert_eq!(&db.pop_min()?.unwrap().0, &[1]);
-    /// assert_eq!(&db.pop_min()?.unwrap().0, &[2]);
-    /// assert_eq!(&db.pop_min()?.unwrap().0, &[3]);
-    /// assert_eq!(&db.pop_min()?.unwrap().0, &[4]);
-    /// assert_eq!(&db.pop_min()?.unwrap().0, &[5]);
-    /// assert_eq!(db.pop_min()?, None);
-    /// # Ok(()) }
-    /// ```
     pub fn pop_min(&self) -> Result<Option<(IVec, IVec)>> {
         loop {
             if let Some(first_res) = self.iter().next() {
@@ -1383,40 +593,20 @@ impl Tree {
                 {
                     return Ok(Some(first));
                 }
-            // try again
             } else {
                 return Ok(None);
             }
         }
     }
 
-    /// Returns the number of elements in this tree.
-    ///
-    /// Beware: performs a full O(n) scan under the hood.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// # let config = sled::Config::new().temporary(true);
-    /// # let db = config.open()?;
-    /// db.insert(b"a", vec![0]);
-    /// db.insert(b"b", vec![1]);
-    /// assert_eq!(db.len(), 2);
-    /// # Ok(()) }
-    /// ```
     pub fn len(&self) -> usize {
         self.iter().count()
     }
 
-    /// Returns `true` if the `Tree` contains no elements.
     pub fn is_empty(&self) -> bool {
         self.iter().next().is_none()
     }
 
-    /// Clears the `Tree`, removing all values.
-    ///
-    /// Note that this is not atomic.
     pub fn clear(&self) -> Result<()> {
         for k in self.iter().keys() {
             let key = k?;
@@ -1425,16 +615,10 @@ impl Tree {
         Ok(())
     }
 
-    /// Returns the name of the tree.
     pub fn name(&self) -> IVec {
         self.tree_id.clone()
     }
 
-    /// Returns the CRC32 of all keys and values
-    /// in this Tree.
-    ///
-    /// This is O(N) and locks the underlying tree
-    /// for the duration of the entire scan.
     pub fn checksum(&self) -> Result<u32> {
         let mut hasher = crc32fast::Hasher::new();
         let mut iter = self.iter();
@@ -1455,14 +639,11 @@ impl Tree {
         guard: &'g Guard,
     ) -> Result<()> {
         trace!("splitting node {}", view.pid);
-        // split node
         let (mut lhs, rhs) = view.deref().clone().split();
         let rhs_lo = rhs.lo.clone();
 
-        // install right side
         let (rhs_pid, rhs_ptr) = self.context.pagecache.allocate(rhs, guard)?;
 
-        // replace node, pointing next to installed right
         lhs.next = Some(NonZeroU64::new(rhs_pid).unwrap());
         let replace = self.context.pagecache.replace(
             view.pid,
@@ -1472,8 +653,6 @@ impl Tree {
         )?;
         M.tree_child_split_attempt();
         if replace.is_err() {
-            // if we failed, don't follow through with the
-            // parent split or root hoist.
             let _new_stack = self
                 .context
                 .pagecache
@@ -1483,17 +662,12 @@ impl Tree {
         }
         M.tree_child_split_success();
 
-        // either install parent split or hoist root
         if let Some(parent_view) = parent_view {
             M.tree_parent_split_attempt();
             let mut parent: Node = parent_view.deref().clone();
             let split_applied = parent.parent_split(&rhs_lo, rhs_pid);
 
             if !split_applied {
-                // due to deep races, it's possible for the
-                // parent to already have a node for this lo key.
-                // if this is the case, we can skip the parent split
-                // because it's probably going to fail anyway.
                 return Ok(());
             }
 
@@ -1506,9 +680,6 @@ impl Tree {
             if replace.is_ok() {
                 M.tree_parent_split_success();
             } else {
-                // Parent splits are an optimization
-                // so we don't need to care if we
-                // failed.
             }
         } else {
             let _ = self.root_hoist(root_pid, rhs_pid, rhs_lo, guard)?;
@@ -1525,7 +696,6 @@ impl Tree {
         guard: &Guard,
     ) -> Result<bool> {
         M.tree_root_split_attempt();
-        // hoist new root, pointing to lhs & rhs
 
         let new_root = Node::new_hoisted_root(from, at, to);
 
@@ -1545,10 +715,6 @@ impl Tree {
             debug!("root hoist from {} to {} successful", from, new_root_pid);
             M.tree_root_split_success();
 
-            // we spin in a cas loop because it's possible
-            // 2 threads are at this point, and we don't want
-            // to cause roots to diverge between meta and
-            // our version.
             while self.root.compare_and_swap(from, new_root_pid, SeqCst) != from
             {
             }
@@ -1576,7 +742,6 @@ impl Tree {
     ) -> Result<Option<View<'g>>> {
         loop {
             let node_view_opt = self.context.pagecache.get(pid, guard)?;
-            // if let Some((tree_ptr, ref leaf, size)) = &frag_opt {
             if let Some(node_view) = &node_view_opt {
                 let size = node_view.0.log_size();
                 let view = View { node_view: *node_view, pid, size };
@@ -1591,13 +756,6 @@ impl Tree {
         }
     }
 
-    // Returns the traversal path, completing any observed
-    // partially complete splits or merges along the way.
-    //
-    // We intentionally leave the cyclometric complexity
-    // high because attempts to split it up have made
-    // the inherent complexity of the operation more
-    // challenging to understand.
     #[allow(clippy::cognitive_complexity)]
     pub(crate) fn view_for_key<'g, K>(
         &self,
@@ -1639,7 +797,6 @@ impl Tree {
 
         for _ in 0..MAX_LOOPS {
             if cursor == u64::max_value() {
-                // this collection has been explicitly removed
                 return Err(Error::CollectionNotFound(self.tree_id.clone()));
             }
 
@@ -1651,13 +808,10 @@ impl Tree {
                 retry!();
             };
 
-            // When we encounter a merge intention, we collaboratively help out
             if view.merging_child.is_some() {
                 self.merge_node(&view, view.merging_child.unwrap().get(), guard)?;
                 retry!();
             } else if view.merging {
-                // we missed the parent merge intention due to a benign race,
-                // so go around again and try to help out if necessary
                 retry!();
             }
 
@@ -1666,7 +820,6 @@ impl Tree {
                 key.as_ref() >= view.hi.as_ref() && !view.hi.is_empty();
 
             if overshot {
-                // merge interfered, reload root and retry
                 retry!();
             }
 
@@ -1676,7 +829,6 @@ impl Tree {
             }
 
             if undershot {
-                // half-complete split detect & completion
                 cursor = view.next.expect(
                     "if our hi bound is not Inf (inity), \
                      we should have a right sibling",
@@ -1686,7 +838,6 @@ impl Tree {
                 } else if parent_view.is_none() && view.lo.is_empty() {
                     assert!(unsplit_parent.is_none());
                     assert_eq!(view.pid, root_pid);
-                    // we have found a partially-split root
                     if self.root_hoist(
                         root_pid,
                         view.next.unwrap().get(),
@@ -1699,17 +850,11 @@ impl Tree {
                 }
                 continue;
             } else if let Some(unsplit_parent) = unsplit_parent.take() {
-                // we have found the proper page for
-                // our cooperative parent split
                 let mut parent: Node = unsplit_parent.deref().clone();
                 let split_applied =
                     parent.parent_split(view.lo.as_ref(), cursor);
 
                 if !split_applied {
-                    // due to deep races, it's possible for the
-                    // parent to already have a node for this lo key.
-                    // if this is the case, we can skip the parent split
-                    // because it's probably going to fail anyway.
                     retry!();
                 }
 
@@ -1725,13 +870,6 @@ impl Tree {
                 }
             }
 
-            // detect whether a node is mergeable, and begin
-            // the merge process.
-            // NB we can never begin merging a node that is
-            // the leftmost child of an index, because it
-            // would be merged into a different index, which
-            // would add considerable complexity to this already
-            // fairly complex implementation.
             if view.should_merge() && !took_leftmost_branch {
                 if let Some(ref mut parent) = parent_view {
                     assert!(parent.merging_child.is_none());
@@ -1776,16 +914,12 @@ impl Tree {
         child_pid: PageId,
         guard: &'g Guard,
     ) -> Result<Option<View<'g>>> {
-        // Get the child node and try to install a `MergeCap` frag.
-        // In case we succeed, we break, otherwise we try from the start.
         loop {
             let mut child_view = if let Some(child_view) =
                 self.view_for_pid(child_pid, guard)?
             {
                 child_view
             } else {
-                // the child was already freed, meaning
-                // somebody completed this whole loop already
                 return Ok(None);
             };
 
@@ -1921,16 +1055,9 @@ impl Tree {
 
         let mut merge_index = child_index - 1;
 
-        // we assume caller only merges when
-        // the node to be merged is not the
-        // leftmost child.
         let mut cursor_pid = index.pointers[merge_index];
 
-        // searching for the left sibling to merge the target page into
         loop {
-            // The only way this child could have been freed is if the original
-            // merge has already been handled. Only in that case can this child
-            // have been freed
             trace!(
                 "cursor_pid is {} while looking for left sibling",
                 cursor_pid
@@ -1963,7 +1090,6 @@ impl Tree {
                 continue;
             };
 
-            // This means that `cursor_node` is the node we want to replace
             if cursor_view.next.map(NonZeroU64::get) == Some(child_pid) {
                 trace!(
                     "found left sibling pid {} points to merging node pid {}",
@@ -2009,7 +1135,6 @@ impl Tree {
                     }
                 }
             } else if cursor_view.hi >= child_view.lo {
-                // we overshot the node being merged,
                 trace!(
                     "cursor pid {} has hi key {:?}, which is \
                      >= merging child pid {}'s lo key of {:?}, breaking",
@@ -2020,7 +1145,6 @@ impl Tree {
                 );
                 break;
             } else {
-                // In case we didn't find the child, we get the next cursor node
                 if let Some(next) = cursor_view.next {
                     trace!(
                         "traversing from cursor pid {} to right sibling pid {}",
@@ -2059,11 +1183,9 @@ impl Tree {
             guard,
         )? {
             Ok(_) => {
-                // we freed it
                 trace!("freed merged pid {}", child_pid);
             }
             Err(None) => {
-                // someone else freed it
                 trace!("someone else freed merged pid {}", child_pid);
             }
             Err(Some(_)) => {
@@ -2071,8 +1193,6 @@ impl Tree {
                     "someone was able to reuse freed merged pid {}",
                     child_pid
                 );
-                // it was reused somehow after we
-                // observed it as in the merging state
                 panic!(
                     "somehow the merging child was reused \
                      before all threads that witnessed its previous \
@@ -2085,9 +1205,6 @@ impl Tree {
         Ok(())
     }
 
-    // Remove all pages for this tree from the underlying
-    // PageCache. This will leave orphans behind if
-    // the tree crashes during gc.
     pub(crate) fn gc_pages(
         &self,
         mut leftmost_chain: Vec<PageId>,
@@ -2127,7 +1244,6 @@ impl Tree {
 
     #[doc(hidden)]
     pub fn verify_integrity(&self) -> Result<()> {
-        // verification happens in Debug impl
         let _out = format!("{:?}", self);
         Ok(())
     }
@@ -2206,7 +1322,6 @@ impl Debug for Tree {
             if let Some(next_pid) = node.next {
                 pid = next_pid.get();
             } else {
-                // we've traversed our level, time to bump down
                 let left_get_res = self.view_for_pid(left_most, &guard);
                 let left_node = if let Ok(Some(ref view)) = left_get_res {
                     view
@@ -2236,8 +1351,6 @@ impl Debug for Tree {
                         }
                     }
                     Data::Leaf(_items) => {
-                        // we've reached the end of our tree, all leafs are on
-                        // the lowest level.
                         break;
                     }
                 }
@@ -2248,14 +1361,6 @@ impl Debug for Tree {
     }
 }
 
-/// Compare and swap result.
-///
-/// It returns `Ok(Ok(()))` if operation finishes successfully and
-///     - `Ok(Err(CompareAndSwapError(current, proposed)))` if operation failed
-///       to setup a new value. `CompareAndSwapError` contains current and
-///       proposed values.
-///     - `Err(Error::Unsupported)` if the database is opened in read-only mode.
-///       otherwise.
 pub type CompareAndSwapResult =
     Result<std::result::Result<(), CompareAndSwapError>>;
 
@@ -2265,12 +1370,9 @@ impl From<Error> for CompareAndSwapResult {
     }
 }
 
-/// Compare and swap error.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CompareAndSwapError {
-    /// The current value which caused your CAS to fail.
     pub current: Option<IVec>,
-    /// Returned value that was proposed unsuccessfully.
     pub proposed: Option<IVec>,
 }
 

@@ -1,8 +1,5 @@
-// META: global=window,worker
-
 'use strict';
 
-// Repro for Blink bug https://crbug.com/1255762.
 promise_test(async () => {
   const rs = new ReadableStream({
     type: 'bytes',

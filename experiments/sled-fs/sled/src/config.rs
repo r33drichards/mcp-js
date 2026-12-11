@@ -13,25 +13,12 @@ use crate::fs::{self, File};
 
 const DEFAULT_PATH: &str = "default.sled";
 
-/// The high-level database mode, according to
-/// the trade-offs of the RUM conjecture.
 #[derive(Debug, Clone, Copy)]
 pub enum Mode {
-    /// In this mode, the database will make
-    /// decisions that favor using less space
-    /// instead of supporting the highest possible
-    /// write throughput. This mode will also
-    /// rewrite data more frequently as it
-    /// strives to reduce fragmentation.
     LowSpace,
-    /// In this mode, the database will try
-    /// to maximize write throughput while
-    /// potentially using more disk space.
     HighThroughput,
 }
 
-/// A persisted configuration about high-level
-/// storage file information
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
 struct StorageParameters {
     pub segment_size: usize,
@@ -162,16 +149,6 @@ impl StorageParameters {
     }
 }
 
-/// Top-level configuration for the system.
-///
-/// # Examples
-///
-/// ```
-/// let _config = sled::Config::default()
-///     .path("/path/to/data".to_owned())
-///     .cache_capacity(10_000_000_000)
-///     .flush_every_ms(Some(1000));
-/// ```
 #[derive(Default, Debug, Clone)]
 pub struct Config(Arc<Inner>);
 
@@ -215,26 +192,23 @@ pub struct Inner {
     #[cfg(feature = "turmoil-fs")]
     pub(crate) power_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "event_log")]
-    /// an event log for concurrent debugging
     pub event_log: Arc<event_log::EventLog>,
 }
 
 impl Default for Inner {
     fn default() -> Self {
         Self {
-            // generally useful
             path: PathBuf::from(DEFAULT_PATH),
             tmp_path: Config::gen_temp_path(),
             create_new: false,
-            cache_capacity: 1024 * 1024 * 1024, // 1gb
+            cache_capacity: 1024 * 1024 * 1024,
             mode: Mode::LowSpace,
             use_compression: false,
             compression_factor: 5,
             temporary: false,
             version: crate_version(),
 
-            // useful in testing
-            segment_size: 512 * 1024, // 512kb in bytes
+            segment_size: 512 * 1024,
             print_profile_on_drop: false,
             flush_every_ms: Some(500),
             idgen_persist_interval: 1_000_000,
@@ -248,7 +222,6 @@ impl Default for Inner {
 }
 
 impl Inner {
-    // Get the path of the database
     #[doc(hidden)]
     pub fn get_path(&self) -> PathBuf {
         if self.temporary && self.path == PathBuf::from(DEFAULT_PATH) {
@@ -312,21 +285,16 @@ macro_rules! builder {
 }
 
 impl Config {
-    /// Returns a default `Config`
     pub fn new() -> Config {
         Config::default()
     }
 
-    /// Set the path of the database (builder).
     pub fn path<P: AsRef<Path>>(mut self, path: P) -> Config {
         let m = Arc::get_mut(&mut self.0).unwrap();
         m.path = path.as_ref().to_path_buf();
         self
     }
 
-    /// A testing-only method for reducing the io-buffer size
-    /// to trigger correctness-critical behavior more often
-    /// by shrinking the buffer size. Don't rely on this.
     #[doc(hidden)]
     pub fn segment_size(mut self, segment_size: usize) -> Config {
         if Arc::strong_count(&self.0) != 1 {
@@ -341,9 +309,7 @@ impl Config {
         self
     }
 
-    /// Opens a `Db` based on the provided config.
     pub fn open(&self) -> Result<Db> {
-        // only validate, setup directory, and open file once
         self.validate()?;
 
         let mut config = self.clone();
@@ -351,7 +317,6 @@ impl Config {
 
         let file = config.open_file()?;
 
-        // seal config in a Config
         let config = RunningConfig { inner: config, file: Arc::new(file) };
 
         Db::start_inner(config)
@@ -407,11 +372,6 @@ impl Config {
         self
     }
 
-    /// Install a controller-owned flag for this database incarnation.
-    ///
-    /// Set it immediately before crashing the simulated host, so sled's
-    /// destructors cannot turn pending writes into durable ones. Reopen with
-    /// a new, clear flag after the crash.
     #[cfg(feature = "turmoil-fs")]
     pub fn simulated_power_loss(
         mut self,
@@ -435,18 +395,9 @@ impl Config {
         self
     }
 
-    /// Finalize the configuration.
-    ///
-    /// # Panics
-    ///
-    /// This function will panic if it is not possible
-    /// to open the files for performing database IO,
-    /// or if the provided configuration fails some
-    /// basic sanity checks.
     #[doc(hidden)]
     #[deprecated(since = "0.29.0", note = "use Config::open instead")]
     pub fn build(mut self) -> RunningConfig {
-        // only validate, setup directory, and open file once
         self.validate().unwrap();
 
         self.limit_cache_max_memory();
@@ -455,7 +406,6 @@ impl Config {
             panic!("open file at {:?}: {}", self.db_path(), e);
         });
 
-        // seal config in a Config
         RunningConfig { inner: self, file: Arc::new(file) }
     }
 
@@ -481,7 +431,6 @@ impl Config {
         let salt = (pid << 16) + now + seed;
 
         if cfg!(target_os = "linux") {
-            // use shared memory for temporary linux files
             format!("/dev/shm/pagecache.tmp.{}", salt).into()
         } else {
             std::env::temp_dir().join(format!("pagecache.tmp.{}", salt))
@@ -535,7 +484,6 @@ impl Config {
         )
     );
 
-    // panics if config options are outside of advised range
     fn validate(&self) -> Result<()> {
         #[cfg(feature = "turmoil-fs")]
         {
@@ -585,7 +533,6 @@ impl Config {
 
         self.verify_config()?;
 
-        // open the data file
         let mut options = fs::OpenOptions::new();
 
         let _ = options.create(true);
@@ -600,7 +547,6 @@ impl Config {
 
         #[cfg(feature = "turmoil-fs")]
         {
-            // Persist newly created blob and journal names before a durable write is acknowledged.
             fs::sync_dir(&blob_dir)?;
             let mut dir = self.get_path();
             loop {
@@ -613,9 +559,6 @@ impl Config {
     }
 
     fn try_lock(&self, file: File) -> Result<File> {
-        // The experimental Turmoil backend has no OS descriptor/lock API.
-        // Its supported slice is one live opener per host/path; lock contention
-        // is not modeled. Production retains the original fs2 locking below.
         #[cfg(all(
             not(miri),
             not(feature = "turmoil-fs"),
@@ -625,11 +568,6 @@ impl Config {
             use fs2::FileExt;
 
             let try_lock = if cfg!(feature = "testing") {
-                // we block here because during testing
-                // there are many filesystem race condition
-                // that happen, causing locks to be held
-                // for long periods of time, so we should
-                // block to wait on reopening files.
                 file.lock_exclusive()
             } else {
                 file.try_lock_exclusive()
@@ -766,8 +704,6 @@ impl Config {
         StorageParameters::deserialize(&buf).map(Some)
     }
 
-    /// Return the global error if one was encountered during
-    /// an asynchronous IO operation.
     #[doc(hidden)]
     pub fn global_error(&self) -> Result<()> {
         #[cfg(feature = "turmoil-fs")]
@@ -815,7 +751,6 @@ impl Config {
     #[cfg(feature = "failpoints")]
     #[cfg(feature = "event_log")]
     #[doc(hidden)]
-    // truncate the underlying file for corruption testing purposes.
     pub fn truncate_corrupt(&self, new_len: u64) {
         self.event_log.reset();
         let path = self.db_path();
@@ -824,8 +759,6 @@ impl Config {
     }
 }
 
-/// A Configuration that has an associated opened
-/// file.
 #[allow(clippy::module_name_repetitions)]
 #[derive(Debug, Clone)]
 pub struct RunningConfig {
@@ -857,14 +790,12 @@ impl Drop for Inner {
             return;
         }
 
-        // Our files are temporary, so nuke them.
         debug!("removing temporary storage file {:?}", self.get_path());
         let _res = fs::remove_dir_all(&self.get_path());
     }
 }
 
 impl RunningConfig {
-    // returns the snapshot file paths for this system
     #[doc(hidden)]
     pub fn get_snapshot_files(&self) -> io::Result<Vec<PathBuf>> {
         let path = self.get_path().join("snap.");

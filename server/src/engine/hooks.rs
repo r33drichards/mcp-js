@@ -1,54 +1,3 @@
-//! Composable pre/post hooks around policy-gated operations.
-//!
-//! A [`HookChain`] generalizes the OPA policy gate: each operation runs an
-//! ordered list of **pre hooks** (which see the operation input and may deny
-//! it or mutate it) and **post hooks** (which see the input and output and may
-//! deny the result or mutate the output). Policies are pre hooks: a configured
-//! [`PolicyChain`] is appended as the *last* pre hook, so it always evaluates
-//! the effective (post-mutation) input — a mutating hook can never rewrite an
-//! input *after* the policy approved a different one.
-//!
-//! Hook backends mirror policy sources, plus a JavaScript one:
-//! - `file://` URLs ending in `.js` run a JavaScript hook in a bare,
-//!   capability-free V8 isolate (see [`LocalJsHookEvaluator`])
-//! - `file://` URLs ending in `.cedar` evaluate a local Cedar policy set
-//! - other `file://` URLs evaluate a Rego rule locally via `regorus`
-//! - `http://` / `https://` URLs query an OPA-style REST endpoint
-//!   (`POST {base}/v1/data/{path}` with `{"input": ...}`, result unwrapped
-//!   from `{"result": ...}`)
-//!
-//! ## Hook result contract
-//!
-//! A hook rule (or remote endpoint) evaluates to either:
-//! - a bare boolean — `true` allows, `false` denies (pure policy behavior), or
-//! - an object:
-//!   - `allow` (bool, default `true`) — deny the operation when `false`
-//!   - `reason` (string, optional) — human-readable denial reason
-//!   - `input` (object, pre hooks only) — replacement operation input
-//!   - `output` (object, post hooks only) — replacement operation output
-//!
-//! A Rego rule that is *undefined* for a given input abstains (allow, no
-//! mutation), so partial rules compose naturally:
-//!
-//! ```rego
-//! package mcp.fetch
-//!
-//! # Rewrite http:// to https:// before the policy sees it.
-//! pre := {"input": object.union(input, {"url": u})} if {
-//!     startswith(input.url, "http://")
-//!     u := concat("", ["https://", substring(input.url, 7, -1)])
-//! }
-//! ```
-//!
-//! Pre hooks receive the (current, possibly already-mutated) operation input
-//! as their Rego `input` document — the same shape policies see. Post hooks
-//! receive `{"input": <operation input>, "output": <current output>}`.
-//!
-//! Whether a mutation is *applied* is per-operation: operations whose
-//! executor cannot honor a rewritten input are built gate-only
-//! ([`HookCaps::input_mutation`] = false) and fail closed if a hook attempts
-//! one.
-
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
@@ -65,89 +14,39 @@ use super::opa::{OperationPolicies, PolicyChain, build_policy_chain};
 mod cedar;
 use cedar::CedarHookEvaluator;
 
-// ── Configuration ────────────────────────────────────────────────────────
 
-/// A single hook source in `--policies-json` (`pre` / `post` arrays).
 #[derive(Debug, Clone, Deserialize)]
 pub struct HookSource {
-    /// URL of the hook:
-    /// - `http://` / `https://` → OPA-style REST endpoint
-    /// - `file://` ending in `.js` → local JavaScript hook (see
-    ///   [`LocalJsHookEvaluator`])
-    /// - `file://` ending in `.cedar` → local Cedar authorization hook
-    /// - `file://` otherwise → local `.rego` file or directory of `.rego` files
     pub url: String,
-    /// (Remote only) REST API data path, e.g. `"mcp/fetch/pre"`. Defaults to
-    /// the operation's policy path with `/pre` or `/post` appended.
     pub policy_path: Option<String>,
-    /// (Rego) eval rule, e.g. `"data.mcp.fetch.pre"` — defaults to the
-    /// operation's policy rule with the trailing `.allow` replaced by `.pre`
-    /// or `.post`. (JS) the global function name to call — defaults to
-    /// `"pre"` / `"post"`.
     pub rule: Option<String>,
-    /// (JS only) per-call timeout in milliseconds; a hook still running when
-    /// it expires is terminated and the operation fails. Default 5000.
     pub timeout_ms: Option<u64>,
-    /// (JS only) host capabilities granted to the hook's isolate, expressed
-    /// with the same APIs the sandboxed guest sees: `"fs"` (the `fs.*`
-    /// wrapper) and `"fetch"` (the `fetch()` wrapper). Default: none — the
-    /// hook is pure computation. Capability-bearing hooks may be `async`.
-    ///
-    /// Hook-issued operations are **ungated**: they run through no hook chain
-    /// and no policy, both because the hook file is operator-trusted config
-    /// (the same trust as the policy files themselves) and because gating
-    /// them would recurse into the very chain the hook runs inside.
     pub capabilities: Option<Vec<String>>,
 }
 
-/// One entry in a layered `stack`: a hook source, or a built-in security or
-/// execution marker — `"@inject"` (fetch header injection), `"@policy"` (the
-/// operation's `policies` chain), `"@execute"` (the real executor; required
-/// and last). Injection and policy must be the final gates, in that order,
-/// with no configured layer between them and execution.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum StackEntry {
     Builtin(String),
-    /// A **virtual executor** replacing `"@execute"`: this source *is* the
-    /// innermost layer. JS only; called as `handle(input)` with no `next`,
-    /// and must return the operation's output document. Full-mode
-    /// operations only (fetch, subprocess, mcp_tools).
     Execute {
         execute: HookSource,
     },
     Source(HookSource),
 }
 
-/// What the operation's executor supports; enforced at build/run time.
 #[derive(Debug, Clone, Copy)]
 pub struct HookCaps {
-    /// The operation applies a mutated input to its execution. When `false`,
-    /// a pre hook that returns a replacement input fails the operation
-    /// (fail closed) instead of being silently ignored.
     pub input_mutation: bool,
-    /// The operation runs post hooks over its output. When `false`,
-    /// configuring `post` hooks for the operation is a startup error.
     pub post: bool,
 }
 
-// ── Outcomes ─────────────────────────────────────────────────────────────
 
-/// Result of running the pre-hook chain.
 #[derive(Debug)]
 pub enum PreOutcome {
-    /// Proceed with this (possibly mutated) input.
     Allow(Value),
-    /// Denied. The string is a message fragment like `"denied by policy"` or
-    /// `"denied by pre hook (reason)"`, for the call site to embed in its
-    /// operation-specific error.
     Deny(String),
 }
 
-/// Result of running pre hooks while retaining the input safe to expose to
-/// post hooks. The effective input includes native credential injection for
-/// policy evaluation and execution. With a post hook, capture the request
-/// immediately before native credential injection.
 #[derive(Debug)]
 pub(crate) enum PreOutcomeWithPostInput {
     Allow {
@@ -157,16 +56,12 @@ pub(crate) enum PreOutcomeWithPostInput {
     Deny(String),
 }
 
-/// Result of running the post-hook chain.
 #[derive(Debug)]
 pub enum PostOutcome {
-    /// Return this (possibly mutated) output.
     Allow(Value),
-    /// Denied; same message-fragment convention as [`PreOutcome::Deny`].
     Deny(String),
 }
 
-// ── Parsed hook result ───────────────────────────────────────────────────
 
 #[derive(Debug, PartialEq)]
 enum Phase {
@@ -195,7 +90,6 @@ struct HookResult {
     replacement: Option<Value>,
 }
 
-/// Parse the raw JSON a hook evaluated to into a [`HookResult`].
 fn parse_hook_result(raw: Value, phase: &Phase) -> Result<HookResult, String> {
     match raw {
         Value::Bool(allow) => Ok(HookResult {
@@ -224,9 +118,6 @@ fn parse_hook_result(raw: Value, phase: &Phase) -> Result<HookResult, String> {
                     ));
                 }
             };
-            // Reject the wrong-phase replacement key loudly: an `output` in a
-            // pre hook (or `input` in a post hook) is a config mistake, not
-            // something to silently drop.
             let wrong_key = match phase {
                 Phase::Pre => "output",
                 Phase::Post => "input",
@@ -263,10 +154,7 @@ fn parse_hook_result(raw: Value, phase: &Phase) -> Result<HookResult, String> {
     }
 }
 
-// ── Local (regorus) hook evaluator ───────────────────────────────────────
 
-/// Evaluates a Rego rule from local files, returning the rule's raw value.
-/// Mirrors `opa::LocalPolicyEvaluator` but does not coerce to a boolean.
 #[derive(Debug)]
 pub struct LocalHookEvaluator {
     engine: Mutex<regorus::Engine>,
@@ -317,11 +205,7 @@ impl LocalHookEvaluator {
         })
     }
 
-    /// Evaluate the rule against `payload`. Returns `Ok(None)` when the rule
-    /// is undefined for this input (the hook abstains).
     fn evaluate(&self, payload: &Value) -> Result<Option<Value>, String> {
-        // regorus::Engine is !Send; evaluation is CPU-bound and fast, so it
-        // runs synchronously under the lock (same pattern as the policy path).
         let mut engine = self
             .engine
             .lock()
@@ -346,13 +230,10 @@ impl LocalHookEvaluator {
     }
 }
 
-// ── Remote (OPA REST) hook evaluator ─────────────────────────────────────
 
-/// Queries an OPA-style REST endpoint and returns the raw `result` document.
 #[derive(Debug)]
 pub struct RemoteHookEvaluator {
     client: reqwest::Client,
-    /// Full URL, e.g. `http://opa:8181/v1/data/mcp/fetch/pre`.
     url: String,
 }
 
@@ -375,8 +256,6 @@ impl RemoteHookEvaluator {
         Self { client, url }
     }
 
-    /// Evaluate the remote hook. `Ok(None)` when the endpoint returns no
-    /// `result` (the hook abstains).
     async fn evaluate(&self, payload: &Value) -> Result<Option<Value>, String> {
         let body = serde_json::json!({ "input": payload });
         let resp = self
@@ -403,47 +282,7 @@ impl RemoteHookEvaluator {
     }
 }
 
-// ── Local (JavaScript) hook evaluator ────────────────────────────────────
 
-/// Evaluates a JavaScript hook file in a dedicated, bare V8 isolate.
-///
-/// The file is executed once to define its hook functions in the global
-/// scope; each call then invokes one of them:
-///
-/// ```js
-/// function pre(input) {
-///     if (input.url.startsWith("http://")) {
-///         return { input: { ...input, url: "https://" + input.url.slice(7) } };
-///     }
-///     // no return value (undefined) = abstain
-/// }
-///
-/// function post(input, output) {
-///     if (output.status >= 500) return { allow: false, reason: "upstream error" };
-/// }
-/// ```
-///
-/// Return semantics match Rego hooks: `undefined`/`null` abstains, a bool
-/// allows/denies, and `{allow, reason, input|output}` denies or rewrites.
-/// A hook may be `async` (or return a Promise): the worker drives the
-/// isolate's event loop until it settles, still bounded by the timeout.
-///
-/// The isolate is created lazily on a dedicated worker thread (never on an
-/// executing sandbox's isolate thread) and kept warm across calls, so
-/// top-level state in the hook file persists — deliberately, for counters
-/// and caches. By default it has **no host capabilities** — no `fetch`, no
-/// `fs`, no ops; a JS hook is pure computation over its arguments. The
-/// source's `capabilities` list opts into pieces of the guest environment,
-/// with the same JS API the sandbox sees: `"fs"` installs the `fs.*`
-/// wrapper, `"fetch"` installs `fetch()` (plus `atob`/`btoa`). Hook-issued
-/// operations run through no hook chain and no policy: the hook file is
-/// operator-trusted config, and gating them would recurse into the chain
-/// the hook runs inside.
-///
-/// A call that exceeds the timeout fails the operation (fail closed):
-/// running script is terminated via V8's thread-safe handle, and a call
-/// parked on a pending host op (a hung `fetch`) is abandoned by the
-/// worker's own event-loop timeout.
 #[derive(Debug)]
 pub struct LocalJsHookEvaluator {
     path: String,
@@ -466,14 +305,10 @@ impl std::fmt::Debug for JsWorker {
     }
 }
 
-/// How a JS worker invocation calls the target function.
 #[derive(Clone, Copy, PartialEq)]
 enum JsCallMode {
-    /// Pre/post hook contract: `fn(...args)`.
     Hook,
-    /// Stack layer contract: `fn(input, next)`.
     Layer,
-    /// Virtual executor contract: `fn(input)` — no `next`, nothing below.
     Executor,
 }
 
@@ -481,16 +316,11 @@ struct JsCall {
     args: Vec<Value>,
     respond: tokio::sync::oneshot::Sender<Result<Option<Value>, String>>,
     mode: JsCallMode,
-    /// Layer calls only: `next` bridged over this channel.
     next: Option<tokio::sync::mpsc::UnboundedSender<NextRequest>>,
 }
 
-/// One `next(input)` call from a JS layer: the rewritten input and the slot
-/// the driver answers into (the inner layers' output, or an error).
 pub type NextRequest = (Value, tokio::sync::oneshot::Sender<Result<Value, String>>);
 
-/// OpState-resident sender for the layer call currently executing in a hook
-/// isolate; `op_hook_next` uses it to reach the driver.
 #[derive(Clone)]
 struct NextSender(tokio::sync::mpsc::UnboundedSender<NextRequest>);
 
@@ -525,7 +355,6 @@ async fn op_hook_next(
 
 deno_core::extension!(hook_layer_ext, ops = [op_hook_next]);
 
-/// Capabilities a JS hook isolate can be granted.
 const JS_HOOK_CAPABILITIES: &[&str] = &["fs", "fetch"];
 
 impl LocalJsHookEvaluator {
@@ -558,8 +387,6 @@ impl LocalJsHookEvaluator {
         })
     }
 
-    /// Get the warm worker, spawning it on first use. Spawning is lazy so
-    /// evaluators can be constructed before V8 platform initialization.
     fn worker(&self) -> Result<JsWorker, String> {
         let mut guard = self
             .worker
@@ -598,8 +425,6 @@ impl LocalJsHookEvaluator {
         guard.as_ref().unwrap().clone()
     }
 
-    /// Call the hook function with `args`. `Ok(None)` when the function
-    /// returns `undefined` or `null` (the hook abstains).
     async fn evaluate(&self, args: Vec<Value>) -> Result<Option<Value>, String> {
         let worker = self.worker()?;
         let (respond, rx) = tokio::sync::oneshot::channel();
@@ -612,10 +437,6 @@ impl LocalJsHookEvaluator {
                 next: None,
             })
             .map_err(|_| format!("JS hook '{}' worker is no longer running", self.path))?;
-        // The worker's own event-loop timeout fires at `self.timeout` for a
-        // call parked on host ops; the grace period here lets that cleaner
-        // path win. A pure-JS spin blocks the worker thread outright, so this
-        // caller-side terminate is what unsticks it.
         let grace = self.timeout + std::time::Duration::from_millis(500);
         match tokio::time::timeout(grace, rx).await {
             Ok(Ok(result)) => result,
@@ -624,7 +445,6 @@ impl LocalJsHookEvaluator {
                 self.path
             )),
             Err(_) => {
-                // Fail closed and unstick the worker for subsequent calls.
                 worker.isolate_handle.terminate_execution();
                 Err(format!(
                     "JS hook '{}' timed out after {:?}",
@@ -634,9 +454,6 @@ impl LocalJsHookEvaluator {
         }
     }
 
-    /// Call the evaluator as a **virtual executor**: `function(input)` with
-    /// no `next` — this file *is* the innermost layer. Must return the
-    /// operation's output document.
     async fn evaluate_executor(&self, input: Value) -> Result<Value, String> {
         let worker = self.worker()?;
         let (respond, rx) = tokio::sync::oneshot::channel();
@@ -675,10 +492,6 @@ impl LocalJsHookEvaluator {
         })
     }
 
-    /// Start a layered-stack call: `function(input, next)` runs on the
-    /// worker, and every `next(input')` the layer makes arrives on the
-    /// returned channel for the driver to answer. The driver owns the
-    /// deadline (see [`HookChain::run_stack`]).
     fn begin_layer_call(
         &self,
         input: Value,
@@ -706,10 +519,6 @@ impl LocalJsHookEvaluator {
     }
 }
 
-/// Worker-thread body: create the isolate with the granted capabilities,
-/// evaluate the hook file once, then serve calls until every sender is
-/// dropped. All JS execution happens under a current-thread tokio runtime —
-/// deno_core's op machinery (deno_unsync) requires one to drive async ops.
 fn js_hook_worker(
     source: String,
     path: String,
@@ -747,9 +556,6 @@ fn js_hook_worker(
     });
     let handle = runtime.v8_isolate().thread_safe_handle();
 
-    // Grant capabilities with the same wrappers the guest sandbox gets, but
-    // over permissive chains: hook-issued operations are ungated (see the
-    // struct docs — trusted config code, and gating would recurse).
     let setup: Result<(), String> = rt.block_on(async {
         if has("fs") {
             let fs = super::fs::FsConfig::new(Arc::new(PolicyChain::allow_all()))?;
@@ -795,8 +601,6 @@ fn js_hook_worker(
         if call.next.is_some() {
             runtime.op_state().borrow_mut().take::<NextSender>();
         }
-        // A timed-out call leaves the isolate in the terminated state (the
-        // flag outlives the aborted script); clear it so later calls work.
         if result.is_err() {
             runtime.v8_isolate().cancel_terminate_execution();
         }
@@ -814,7 +618,6 @@ async fn js_hook_call(
 ) -> Result<Option<Value>, String> {
     use deno_core::v8;
 
-    // Hand the arguments over as a global, then call the function by name.
     {
         deno_core::scope!(scope, runtime);
         let global = scope.get_current_context().global(scope);
@@ -827,10 +630,6 @@ async fn js_hook_call(
 
     let fname = serde_json::to_string(function)
         .map_err(|e| format!("JS hook '{}': invalid function name: {}", path, e))?;
-    // A layer is called as `fn(input, next)`; next() reaches the driver via
-    // `op_hook_next` and resolves to the inner layers' output. A rejected
-    // next (inner deny/failure) is an ordinary exception the layer may catch
-    // — that's what makes retry/fallback expressible.
     let script = if mode == JsCallMode::Layer {
         format!(
             r#"(function() {{
@@ -872,9 +671,6 @@ async fn js_hook_call(
         .execute_script("<js-hook-call>", script)
         .map_err(|e| format!("JS hook '{}' failed: {}", path, e))?;
 
-    // An async hook returns a Promise: drive the event loop until it
-    // settles, bounded by the timeout (a pure-JS spin never reaches here —
-    // the caller's terminate handles that case).
     let is_promise = {
         deno_core::scope!(scope, runtime);
         v8::Local::new(scope, &result).is_promise()
@@ -891,8 +687,6 @@ async fn js_hook_call(
     deno_core::scope!(scope, runtime);
     let local = v8::Local::new(scope, settled);
     if local.is_undefined() || local.is_null() {
-        // Layers: null propagates (gate-mode next() resolves to null; full
-        // mode rejects a null final output at the top of the stack).
         return Ok(None);
     }
     deno_core::serde_v8::from_v8::<Value>(scope, local)
@@ -900,11 +694,6 @@ async fn js_hook_call(
         .map_err(|e| format!("JS hook '{}' returned an unserializable value: {}", path, e))
 }
 
-/// Fail closed if a pre hook changed the `operation` discriminator in the
-/// effective input. The executor performs the operation it was invoked for
-/// regardless of the JSON field, so a rewritten `operation` could only
-/// desynchronize what later hooks — and the policy, which runs last — are
-/// evaluating from what will actually run.
 pub fn verify_operation(effective: &Value, expected: &str, op: &str) -> Result<(), String> {
     match effective.get("operation").and_then(|v| v.as_str()) {
         Some(o) if o == expected => Ok(()),
@@ -915,10 +704,7 @@ pub fn verify_operation(effective: &Value, expected: &str, op: &str) -> Result<(
     }
 }
 
-// ── Hook ─────────────────────────────────────────────────────────────────
 
-/// A single hook in a chain. `Policy` wraps a whole [`PolicyChain`] as a
-/// deny-only pre hook — this is how policies *are* pre hooks.
 #[derive(Debug)]
 pub enum Hook {
     Local(LocalHookEvaluator),
@@ -926,19 +712,10 @@ pub enum Hook {
     LocalJs(LocalJsHookEvaluator),
     Remote(RemoteHookEvaluator),
     Policy(Arc<PolicyChain>),
-    /// Native fetch credential injection as a pre hook. Positioned after the
-    /// configured pre hooks and before the policy, so it keys off the
-    /// *effective* destination (a hook rewrite can never carry credentials
-    /// to a host its rule doesn't match), the policy validates the headers
-    /// that will actually be sent, and user hooks never see operator
-    /// credentials at all.
     FetchHeaderInject(Vec<super::fetch::HeaderRule>),
 }
 
 impl Hook {
-    /// Run this hook in `phase` over `payload`, threading `current` (the
-    /// value the hook may replace). Returns the possibly-replaced value or a
-    /// deny message fragment.
     async fn run(
         &self,
         phase: &Phase,
@@ -949,8 +726,6 @@ impl Hook {
     ) -> Result<Result<Value, String>, String> {
         let raw = match self {
             Hook::Policy(chain) => {
-                // A policy evaluates the current effective input and never
-                // mutates. Its deny keeps the historical message fragment.
                 debug_assert_eq!(*phase, Phase::Pre);
                 return if chain.evaluate(payload).await? {
                     Ok(Ok(current))
@@ -1009,8 +784,6 @@ impl Hook {
                 });
             }
             Hook::LocalJs(eval) => {
-                // JS hooks take positional arguments: pre(input) and
-                // post(input, output), unwrapped from the combined payload.
                 let args = match phase {
                     Phase::Pre => vec![payload.clone()],
                     Phase::Post => vec![
@@ -1024,7 +797,6 @@ impl Hook {
         };
 
         let Some(raw) = raw else {
-            // Undefined rule / absent result: the hook abstains.
             return Ok(Ok(current));
         };
 
@@ -1054,31 +826,15 @@ impl Hook {
     }
 }
 
-// ── Layered stacks (v2) ──────────────────────────────────────────────────
 
-/// One layer in a layered stack. The executor is not a variant: it is the
-/// implicit innermost position (index == stack length), supplied by the
-/// operation at run time.
 #[derive(Debug)]
 pub enum Layer {
-    /// A gate/rewrite layer with pre-hook semantics (Rego, Cedar, remote OPA, the
-    /// policy chain, native injection): abstain or rewrite wraps `next`,
-    /// deny stops the descent.
     Gate(Hook),
-    /// A full JavaScript layer: `function(input, next)`, which may call
-    /// `next` zero (short-circuit), one, or many (retry/fallback) times.
     Js(LocalJsHookEvaluator),
-    /// Position reserved by `"@inject"` until `with_header_rules` fills it;
-    /// a slot never filled (no rules configured) is a pass-through.
     InjectSlot,
-    /// A config-supplied virtual executor at the innermost position: called
-    /// as `handle(input)` (no `next`), replaces the operation's real
-    /// executor entirely.
     VirtualJs(LocalJsHookEvaluator),
 }
 
-/// The operation's real executor, as seen by the layer driver: called at the
-/// innermost position, possibly more than once (a layer may retry).
 pub type StackExecutor = Arc<
     dyn Fn(
             Value,
@@ -1088,25 +844,17 @@ pub type StackExecutor = Arc<
         + Sync,
 >;
 
-// ── HookChain ────────────────────────────────────────────────────────────
 
-/// Ordered pre and post hooks for one operation.
 #[derive(Debug)]
 pub struct HookChain {
-    /// Operation name, for error messages ("fetch", "filesystem", …).
     op: String,
     pre: Vec<Hook>,
     post: Vec<Hook>,
-    /// Whether the operation's executor applies mutated inputs.
     input_mutation: bool,
-    /// Layered stack (v2). Non-empty means the operation runs through
-    /// [`HookChain::run_stack`] with the executor innermost; `pre`/`post`
-    /// are unused in that mode (build-time mutual exclusion).
     stack: Vec<Layer>,
 }
 
 impl HookChain {
-    /// A chain with no hooks at all: allows everything, mutates nothing.
     pub fn permissive(op: impl Into<String>) -> Self {
         Self {
             op: op.into(),
@@ -1117,8 +865,6 @@ impl HookChain {
         }
     }
 
-    /// Wrap an existing [`PolicyChain`] as the sole pre hook — the
-    /// compatibility path for callers holding a bare policy chain.
     pub fn from_policy(op: impl Into<String>, chain: Arc<PolicyChain>) -> Self {
         Self {
             op: op.into(),
@@ -1129,8 +875,6 @@ impl HookChain {
         }
     }
 
-    /// Whether any post hooks are configured (lets call sites skip building
-    /// the output document when there is nothing to run).
     pub fn has_post(&self) -> bool {
         !self.post.is_empty()
     }
@@ -1150,10 +894,6 @@ impl HookChain {
         })
     }
 
-    /// Insert a system pre hook immediately before the trailing policy hook
-    /// (or at the end when no policy is configured). This is how built-in
-    /// boundary behavior — fetch credential injection — takes its place in
-    /// the chain: after every configured pre hook, before the policy.
     pub fn insert_pre_before_policy(&mut self, hook: Hook) {
         let at = if matches!(self.pre.last(), Some(Hook::Policy(_))) {
             self.pre.len() - 1
@@ -1163,15 +903,10 @@ impl HookChain {
         self.pre.insert(at, hook);
     }
 
-    /// Whether this chain runs in layered-stack mode.
     pub fn has_stack(&self) -> bool {
         !self.stack.is_empty()
     }
 
-    /// Fill (or place) the fetch header-injection layer in a stack: the
-    /// terminal `"@inject"` slot when the config reserved one, otherwise
-    /// immediately before the final policy gate (or innermost, before the
-    /// executor).
     pub fn attach_stack_header_rules(&mut self, rules: Vec<super::fetch::HeaderRule>) {
         if let Some(slot) = self
             .stack
@@ -1194,11 +929,6 @@ impl HookChain {
         self.stack.insert(at, Layer::Gate(Hook::FetchHeaderInject(rules)));
     }
 
-    /// Run the layered stack: each layer wraps the rest, and `executor` is
-    /// the implicit innermost layer (called at index == stack length,
-    /// possibly more than once if a layer retries). `normalize` re-derives
-    /// computed input fields after every rewrite, and the `operation`
-    /// discriminator is pinned at every descent.
     pub async fn run_stack(
         &self,
         input: Value,
@@ -1213,14 +943,6 @@ impl HookChain {
         self.call_layer(0, input, normalize, executor, identity).await
     }
 
-    /// Run a layered stack in **gate mode**, for operations whose executor
-    /// produces no layered output document (filesystem, run_js_file, and the
-    /// gate-only operations). Layers run with full `next` mechanics, but the
-    /// terminal position captures the effective input and resolves `next` to
-    /// `null`; the caller then executes with the captured input. Fail-closed
-    /// rules: a synthetic (non-null) output is rejected, the terminal may be
-    /// reached at most once, a stack that never reaches it is an error, and
-    /// operations without input-mutation support reject a rewritten input.
     pub async fn run_stack_gate(
         &self,
         input: Value,
@@ -1274,10 +996,6 @@ impl HookChain {
         Ok(effective)
     }
 
-    /// Run a layered stack in **full mode** (operations with a layered
-    /// output document — fetch, subprocess, mcp_tools): the final output
-    /// must be an object; a stack whose outermost layer returns nothing is
-    /// an error rather than a silent null response.
     pub async fn run_stack_full(
         &self,
         input: Value,
@@ -1306,19 +1024,15 @@ impl HookChain {
     {
         Box::pin(async move {
             let Some(layer) = self.stack.get(idx) else {
-                // Innermost position: the real executor.
                 return executor(input).await;
             };
             let executor = &executor;
             match layer {
                 Layer::InjectSlot => {
-                    // "@inject" configured but no header rules attached.
                     self.call_layer(idx + 1, input, normalize, executor.clone(), identity)
                         .await
                 }
                 Layer::VirtualJs(eval) => {
-                    // Innermost by validation: the real executor is never
-                    // reached; this file produces the output document.
                     let output = eval.evaluate_executor(input).await?;
                     if !output.is_object() {
                         return Err(format!(
@@ -1349,9 +1063,6 @@ impl HookChain {
                 Layer::Js(eval) => {
                     let (mut respond_rx, mut next_rx, worker) =
                         eval.begin_layer_call(input)?;
-                    // One deadline over the whole layer call, next() time
-                    // included; on expiry, terminate any running script and
-                    // fail the operation closed.
                     let deadline =
                         tokio::time::sleep(eval.timeout + std::time::Duration::from_millis(500));
                     tokio::pin!(deadline);
@@ -1393,16 +1104,10 @@ impl HookChain {
         })
     }
 
-    /// Run the pre-hook chain over `input`.
     pub async fn run_pre(&self, input: Value) -> Result<PreOutcome, String> {
         self.run_pre_with(input, |_| Ok(())).await
     }
 
-    /// Run the pre-hook chain, applying `normalize` to the input after every
-    /// mutation. Operations with derived input fields (e.g. fetch's
-    /// `url_parsed`, run_js_file's canonicalized path) use this to keep those
-    /// fields consistent — and to keep the policy, which runs last, from ever
-    /// seeing a stale derivation.
     pub async fn run_pre_with<F>(&self, input: Value, normalize: F) -> Result<PreOutcome, String>
     where
         F: Fn(&mut Value) -> Result<(), String>,
@@ -1415,10 +1120,6 @@ impl HookChain {
         }
     }
 
-    /// Run pre hooks and retain the normalized input from immediately before
-    /// native fetch credential injection. Policies and the executor receive
-    /// `effective`. A post hook receives the saved pre-injection value, or
-    /// the effective request when this chain performed no injection.
     pub(crate) async fn run_pre_with_post_input<F>(
         &self,
         input: Value,
@@ -1457,10 +1158,6 @@ impl HookChain {
         })
     }
 
-    /// Run the post-hook chain over `output`, in the context of the operation
-    /// `input` selected by the caller. Hooks see
-    /// `{"input": input, "output": <current output>}`. Fetch supplies its
-    /// normalized pre-injection input so native credentials remain private.
     pub async fn run_post(&self, input: &Value, output: Value) -> Result<PostOutcome, String> {
         let mut current = output;
         for hook in &self.post {
@@ -1477,14 +1174,9 @@ impl HookChain {
     }
 }
 
-// ── Builder ──────────────────────────────────────────────────────────────
 
-/// Default per-call timeout for JS hooks.
 const JS_HOOK_DEFAULT_TIMEOUT_MS: u64 = 5000;
 
-/// Default per-call timeout for JS stack layers. Wall clock includes time a
-/// layer spends awaiting `next()` (the inner layers and the real executor),
-/// so the default is far larger than the pure-compute hook default.
 const JS_LAYER_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 fn build_hook(
@@ -1514,8 +1206,6 @@ fn build_hook(
     } else if let Some(file_path) = source.url.strip_prefix("file://") {
         let path = Path::new(file_path);
         if is_js {
-            // JS hook: `rule` names the global function, defaulting to the
-            // phase name ("pre" / "post").
             let function = source.rule.clone().unwrap_or_else(|| {
                 match phase {
                     Phase::Pre => "pre",
@@ -1555,9 +1245,6 @@ fn build_hook(
     }
 }
 
-/// Derive the default remote path / local rule for a hook phase from the
-/// operation's policy defaults: `mcp/fetch` → `mcp/fetch/pre`,
-/// `data.mcp.fetch.allow` → `data.mcp.fetch.pre`.
 fn phase_defaults(
     default_remote_path: &str,
     default_local_rule: &str,
@@ -1575,13 +1262,6 @@ fn phase_defaults(
     (remote, local)
 }
 
-/// Build the full [`HookChain`] for one operation from its `--policies-json`
-/// entry: configured pre hooks in order, then the policy chain (if any
-/// policies are configured) as the final pre hook, then post hooks.
-///
-/// `default_remote_path` / `default_local_rule` are the operation's *policy*
-/// defaults (e.g. `"mcp/fetch"` / `"data.mcp.fetch.allow"`); hook defaults
-/// are derived from them per phase.
 pub fn build_hook_chain(
     op: &str,
     config: &OperationPolicies,
@@ -1613,8 +1293,6 @@ pub fn build_hook_chain(
         pre.push(build_hook(source, &pre_remote, &pre_rule, &Phase::Pre)?);
     }
 
-    // Policies are pre hooks — the last ones, so they gate the effective
-    // input that will actually execute.
     if !config.policies.is_empty() {
         let chain = build_policy_chain(config, default_remote_path, default_local_rule)?;
         pre.push(Hook::Policy(Arc::new(chain)));
@@ -1636,19 +1314,6 @@ pub fn build_hook_chain(
     })
 }
 
-/// Build a layered stack chain from `config.stack` (fetch only for now).
-///
-/// Rules: `"@execute"` is required, unique, and last (the executor is the
-/// innermost layer — nothing can run "after" it); `"@policy"` places the
-/// `policies` chain (auto-appended before `@execute` when policies are
-/// configured but not placed); `"@inject"` reserves the header-injection
-/// slot filled by `FetchConfig::with_header_rules`. Place configured layers
-/// before header injection and policy evaluation. When both are present,
-/// injection precedes policy. JS sources use the layered `handle(input, next)`
-/// contract. Rego, Cedar, and remote sources join as
-/// gate/rewrite layers with pre-hook semantics. The same JS file may appear
-/// only once per stack: layer calls through one file share a serialized
-/// worker, so a nested self-call would deadlock.
 fn build_stack_chain(
     op: &str,
     config: &OperationPolicies,
@@ -1672,8 +1337,6 @@ fn build_stack_chain(
         }
         match entry {
             StackEntry::Execute { execute } => {
-                // Full-mode operations only: gate-mode operations have no
-                // layered output document a virtual executor could produce.
                 if !matches!(op, "fetch" | "subprocess" | "mcp_tools") {
                     return Err(format!(
                         "stack for '{}': a virtual executor requires a layered output \
@@ -1815,9 +1478,6 @@ fn build_stack_chain(
         ));
     }
     if !saw_policy && !config.policies.is_empty() {
-        // Policies configured but not placed: keep the chain-mode guarantee
-        // and gate the effective input right before execution (before a
-        // virtual executor, when one terminates the stack).
         let chain = build_policy_chain(config, default_remote_path, default_local_rule)?;
         let at = if matches!(layers.last(), Some(Layer::VirtualJs(_))) {
             layers.len() - 1
@@ -1835,7 +1495,6 @@ fn build_stack_chain(
     })
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -2074,7 +1733,6 @@ mod tests {
         }
     }
 
-    // ── Pre hook basics ──────────────────────────────────────────────────
 
     #[tokio::test]
     async fn pre_hook_bool_true_allows() {
@@ -2145,7 +1803,6 @@ pre := {"allow": false, "reason": "quota exceeded"} if {
             PreOutcome::Deny(msg) => assert_eq!(msg, "denied by pre hook (quota exceeded)"),
             other => panic!("expected deny, got {:?}", other),
         }
-        // Rule undefined for this input → the hook abstains.
         match chain.run_pre(serde_json::json!({"big": false})).await.unwrap() {
             PreOutcome::Allow(_) => {}
             other => panic!("expected allow, got {:?}", other),
@@ -2222,12 +1879,9 @@ pre := {"input": object.union(input, {"steps": array.concat(input.steps, ["b"])}
         }
     }
 
-    // ── Policies as pre hooks ────────────────────────────────────────────
 
     #[tokio::test]
     async fn policy_runs_after_mutating_pre_hooks() {
-        // The hook rewrites method POST→GET; the policy only allows GET.
-        // Because the policy is the final pre hook, the mutated input passes.
         let dir = tempfile::tempdir().unwrap();
         let hook = write_rego(
             dir.path(),
@@ -2266,7 +1920,6 @@ allow if { input.method == "GET" }
         )
         .unwrap();
 
-        // POST is rewritten to GET before the policy sees it → allowed.
         match chain
             .run_pre(serde_json::json!({"method": "POST"}))
             .await
@@ -2276,7 +1929,6 @@ allow if { input.method == "GET" }
             other => panic!("expected allow, got {:?}", other),
         }
 
-        // DELETE is untouched by the hook → the policy denies it.
         match chain
             .run_pre(serde_json::json!({"method": "DELETE"}))
             .await
@@ -2316,7 +1968,6 @@ allow if { input.method == "GET" }
         }
     }
 
-    // ── Mutation capability enforcement ──────────────────────────────────
 
     #[tokio::test]
     async fn mutation_fails_closed_on_gate_only_op() {
@@ -2360,7 +2011,6 @@ pre := {"input": object.union(input, {"rewritten": true})}
         assert!(err.contains("post hooks are not supported"), "got: {err}");
     }
 
-    // ── Post hooks ───────────────────────────────────────────────────────
 
     #[tokio::test]
     async fn post_hook_mutates_output() {
@@ -2398,7 +2048,6 @@ post := {"output": object.union(input.output, {"redacted": true})} if {
             other => panic!("expected allow, got {:?}", other),
         }
 
-        // No secret → rule undefined → output untouched.
         match chain
             .run_post(&input, serde_json::json!({"public": 1}))
             .await
@@ -2485,7 +2134,6 @@ post := {"output": object.union(input.output, {"n": input.output.n * 10})}
         )
         .unwrap();
 
-        // (0 + 1) * 10 = 10: order matters, so composition is observable.
         match chain
             .run_post(&serde_json::json!({}), serde_json::json!({"n": 0}))
             .await
@@ -2496,7 +2144,6 @@ post := {"output": object.union(input.output, {"n": input.output.n * 10})}
         }
     }
 
-    // ── Normalization ────────────────────────────────────────────────────
 
     #[tokio::test]
     async fn normalizer_runs_after_each_mutation() {
@@ -2511,7 +2158,6 @@ pre := {"input": object.union(input, {"url": "http://example.com/x"})} if {
 }
 "#,
         );
-        // The policy checks the derived field, which only the normalizer sets.
         let policy = write_rego(
             dir.path(),
             "p.rego",
@@ -2560,7 +2206,6 @@ allow if { input.host == "example.com" }
         }
     }
 
-    // ── Result parsing edge cases ────────────────────────────────────────
 
     #[tokio::test]
     async fn pre_hook_setting_output_is_an_error() {
@@ -2601,7 +2246,6 @@ pre := {"output": {"oops": true}}
         assert!(err.contains("boolean or an object"), "got: {err}");
     }
 
-    // ── Builder defaults ─────────────────────────────────────────────────
 
     #[test]
     fn phase_defaults_derive_from_policy_defaults() {
@@ -2628,7 +2272,7 @@ pre := {"output": {"oops": true}}
                 vec![HookSource {
                     url: format!("file://{}", path.display()),
                     policy_path: None,
-                    rule: None, // → data.mcp.test.pre
+                    rule: None,
                     timeout_ms: None,
                     capabilities: None,
                 }],
@@ -2668,7 +2312,6 @@ pre := {"output": {"oops": true}}
         assert!(err.contains("Unsupported hook URL scheme"), "got: {err}");
     }
 
-    // ── Shipped example stays valid ──────────────────────────────────────
 
     #[tokio::test]
     async fn shipped_fetch_hooks_example_works() {
@@ -2681,14 +2324,14 @@ pre := {"output": {"oops": true}}
                 vec![HookSource {
                     url: format!("file://{}", example.display()),
                     policy_path: None,
-                    rule: None, // → data.mcp.fetch.pre
+                    rule: None,
                     timeout_ms: None,
                     capabilities: None,
                 }],
                 vec![HookSource {
                     url: format!("file://{}", example.display()),
                     policy_path: None,
-                    rule: None, // → data.mcp.fetch.post
+                    rule: None,
                     timeout_ms: None,
                     capabilities: None,
                 }],
@@ -2699,7 +2342,6 @@ pre := {"output": {"oops": true}}
         )
         .unwrap();
 
-        // http:// is upgraded to https://.
         let input = serde_json::json!({
             "url": "http://example.com/x",
             "url_parsed": {"query": ""},
@@ -2709,7 +2351,6 @@ pre := {"output": {"oops": true}}
             other => panic!("expected allow, got {:?}", other),
         }
 
-        // Credentials in the query string are refused.
         let input = serde_json::json!({
             "url": "http://example.com/x?api_key=123",
             "url_parsed": {"query": "api_key=123"},
@@ -2721,7 +2362,6 @@ pre := {"output": {"oops": true}}
             other => panic!("expected deny, got {:?}", other),
         }
 
-        // The sensitive response header is stripped; others survive.
         let input = serde_json::json!({"url": "https://example.com/x"});
         let output = serde_json::json!({
             "status": 200,
@@ -2736,7 +2376,6 @@ pre := {"output": {"oops": true}}
         }
     }
 
-    // ── JavaScript hooks ─────────────────────────────────────────────────
 
     static V8_INIT: std::sync::Once = std::sync::Once::new();
 
@@ -2777,7 +2416,6 @@ function pre(input) {
     if (input.url.startsWith("http://")) {
         return { input: { ...input, url: "https://" + input.url.slice(7) } };
     }
-    // undefined = abstain
 }
 "#,
         );
@@ -2806,7 +2444,6 @@ function pre(input) {
             PreOutcome::Deny(msg) => assert_eq!(msg, "denied by pre hook (TRACE forbidden)"),
             other => panic!("expected deny, got {:?}", other),
         }
-        // Abstain: input passes through untouched.
         let input = serde_json::json!({"url": "https://ok.example/x", "method": "GET"});
         match chain.run_pre(input.clone()).await.unwrap() {
             PreOutcome::Allow(v) => assert_eq!(v, input),
@@ -2953,7 +2590,6 @@ function pre(input) {
             .unwrap_err();
         assert!(err.contains("timed out"), "got: {err}");
 
-        // The isolate was terminated and resumed; the next call works.
         match chain.run_pre(serde_json::json!({"spin": false})).await.unwrap() {
             PreOutcome::Allow(_) => {}
             other => panic!("expected allow after recovery, got {:?}", other),
@@ -3005,7 +2641,6 @@ async function pre(input) {
 const LOG = {log:?};
 async function pre(input) {{
     await fs.appendFile(LOG, input.operation + " " + input.path + "\n");
-    // abstain: observe, don't gate
 }}
 "#,
                 log = log_path.to_string_lossy(),
@@ -3091,8 +2726,6 @@ async function pre(input) {{
             CAPS_FULL,
         )
         .unwrap();
-        // A read op is not audited (no fs access), so this exercises the
-        // example's eval + call path without touching its log location.
         match chain
             .run_pre(serde_json::json!({"operation": "readFile", "path": "/x"}))
             .await
@@ -3121,7 +2754,6 @@ async function pre(input) {{
         )
         .unwrap();
 
-        // http:// is upgraded to https://.
         let input = serde_json::json!({
             "url": "http://example.com/x",
             "url_parsed": {"query": ""},
@@ -3131,7 +2763,6 @@ async function pre(input) {{
             other => panic!("expected allow, got {:?}", other),
         }
 
-        // Credentials in the query string are refused.
         let input = serde_json::json!({
             "url": "https://example.com/x?api_key=123",
             "url_parsed": {"query": "api_key=123"},
@@ -3143,7 +2774,6 @@ async function pre(input) {{
             other => panic!("expected deny, got {:?}", other),
         }
 
-        // The sensitive response header is stripped; others survive.
         let input = serde_json::json!({"url": "https://example.com/x"});
         let output = serde_json::json!({
             "status": 200,
@@ -3158,7 +2788,6 @@ async function pre(input) {{
         }
     }
 
-    // ── stack validation ─────────────────────────────────────────────────
 
     fn stack_config(entries: Vec<StackEntry>) -> OperationPolicies {
         OperationPolicies {
@@ -3205,7 +2834,6 @@ async function pre(input) {{
 
     #[test]
     fn stack_is_fetch_only_and_excludes_pre_post() {
-        // Stacks build for every operation; "@inject" stays fetch-only.
         assert!(build_hook_chain(
             "filesystem",
             &stack_config(vec![builtin("@execute")]),
@@ -3394,7 +3022,6 @@ async function pre(input) {{
         ));
     }
 
-    // ── virtual executors ────────────────────────────────────────────────
 
     fn virtual_execute(path: &std::path::Path) -> StackEntry {
         StackEntry::Execute {
@@ -3407,7 +3034,6 @@ async function pre(input) {{
         let dir = tempfile::tempdir().unwrap();
         let path = write_js(dir.path(), "exec.js", "function handle(input) { return {}; }\n");
 
-        // Gate-mode operations keep their real executor.
         let err = build_hook_chain(
             "filesystem",
             &stack_config(vec![virtual_execute(&path)]),
@@ -3418,7 +3044,6 @@ async function pre(input) {{
         .unwrap_err();
         assert!(err.contains("gate-mode stacks"), "got: {err}");
 
-        // Only JS sources can produce an output document.
         let rego = write_rego(dir.path(), "exec.rego", "package x\nallow = true\n");
         let err = build_hook_chain(
             "fetch",
@@ -3438,7 +3063,6 @@ async function pre(input) {{
         .unwrap_err();
         assert!(err.contains("must be a JavaScript"), "got: {err}");
 
-        // The executor is innermost: nothing may follow it.
         let layer = write_js(dir.path(), "layer.js", "function handle(i, n) { return n(i); }\n");
         let err = build_hook_chain(
             "fetch",
@@ -3454,7 +3078,6 @@ async function pre(input) {{
         assert!(err.contains("must be the last entry"), "got: {err}");
     }
 
-    /// A real executor that must never run: virtual executors replace it.
     fn unreachable_executor() -> StackExecutor {
         Arc::new(|_input: Value| {
             Box::pin(async { Err("real executor reached — virtual executor should have replaced it".to_string()) })
@@ -3514,7 +3137,6 @@ function handle(input) {
         ensure_v8();
         let dir = tempfile::tempdir().unwrap();
 
-        // Returning undefined is "no output", not a silent null response.
         let exec = write_js(dir.path(), "exec.js", "function handle(input) {}\n");
         let chain = build_hook_chain(
             "fetch",
@@ -3534,7 +3156,6 @@ function handle(input) {
             .unwrap_err();
         assert!(err.contains("returned no output"), "got: {err}");
 
-        // A non-object result is rejected as well.
         let exec2 = write_js(dir.path(), "exec2.js", "function handle(input) { return 42; }\n");
         let chain = build_hook_chain(
             "fetch",
@@ -3592,7 +3213,6 @@ allow if {
         )
         .unwrap();
 
-        // The auto-placed policy gates BEFORE the virtual executor runs.
         let err = chain
             .run_stack_full(
                 serde_json::json!({"operation": "fetch", "url": "https://blocked.example"}),
@@ -3614,7 +3234,6 @@ allow if {
         assert_eq!(out["status"], 200);
     }
 
-    // ── gate-mode stacks ─────────────────────────────────────────────────
 
     const CAPS_GATE: HookCaps = HookCaps {
         input_mutation: false,
@@ -3680,7 +3299,6 @@ async function handle(input, next) { return null; }
             .run_stack_gate(serde_json::json!({"operation": "readFile", "path": "/x"}), |_| Ok(()))
             .await
             .unwrap_err();
-        // A null return with no next() reads as "layer returned no output".
         assert!(
             err.contains("returned no output") || err.contains("without reaching"),
             "got: {err}"
@@ -3696,7 +3314,6 @@ async function handle(input, next) {
     return next({ ...input, path: "/rewritten" });
 }
 "#;
-        // Mutation-capable op: the rewrite is captured.
         let chain = build_hook_chain(
             "filesystem",
             &stack_with_js(dir.path(), body),
@@ -3711,7 +3328,6 @@ async function handle(input, next) {
             .unwrap();
         assert_eq!(eff["path"], "/rewritten");
 
-        // Gate-only op: the same rewrite fails closed.
         let body_ws = r#"
 async function handle(input, next) {
     return next({ ...input, url: "wss://elsewhere" });
@@ -3735,7 +3351,6 @@ async function handle(input, next) {
         assert!(err.contains("does not support"), "got: {err}");
     }
 
-    // ── verify_operation ─────────────────────────────────────────────────
 
     #[test]
     fn verify_operation_accepts_match_and_rejects_spoof() {
@@ -3751,13 +3366,11 @@ async function handle(input, next) {
         assert!(err.contains("got None"), "got: {err}");
     }
 
-    // ── Remote hooks (OPA-style HTTP endpoint) ───────────────────────────
 
     #[tokio::test]
     async fn remote_hook_mutates_and_denies() {
         use axum::{Json, Router, routing::post};
 
-        // A tiny OPA-shaped endpoint: rewrites method HEAD→GET, denies TRACE.
         async fn pre_handler(Json(body): Json<Value>) -> Json<Value> {
             let input = &body["input"];
             let result = match input["method"].as_str() {
@@ -3785,7 +3398,7 @@ async function handle(input, next) {
                 vec![],
                 vec![HookSource {
                     url: format!("http://{}", addr),
-                    policy_path: None, // → mcp/test/pre
+                    policy_path: None,
                     rule: None,
                     timeout_ms: None,
                     capabilities: None,

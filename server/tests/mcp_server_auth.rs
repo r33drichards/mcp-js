@@ -1,5 +1,3 @@
-//! Configuration compatibility tests for downstream HTTP MCP servers.
-
 use server::engine::mcp_client::{McpServerAuth, McpServerConfig, McpServerTransport};
 
 #[test]

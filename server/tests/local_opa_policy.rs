@@ -1,9 +1,3 @@
-/// Integration tests for local OPA Rego policy evaluation via --policies-json.
-///
-/// Uses local `.rego` files to gate `fetch()` calls without a remote OPA server.
-/// Verifies that policies correctly allow/deny based on input and that the
-/// evaluation mode (all/any) works end-to-end.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Once};
 
@@ -29,9 +23,7 @@ fn ensure_v8() {
     });
 }
 
-// ── Mock echo server ─────────────────────────────────────────────────────
 
-/// Start a mock target server that echoes request info as JSON.
 async fn start_echo_mock() -> String {
     let app = Router::new().route(
         "/",
@@ -64,7 +56,6 @@ async fn start_echo_mock() -> String {
     format!("http://127.0.0.1:{}", port)
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────
 
 fn write_rego(dir: &std::path::Path, name: &str, content: &str) -> std::path::PathBuf {
     let path = dir.join(name);
@@ -121,7 +112,6 @@ async fn run_fetch(engine: &Engine, url: &str, method: &str) -> Result<String, S
     Err("timeout waiting for execution".to_string())
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_local_rego_allows_get() {
@@ -195,12 +185,9 @@ allow if {
 
 #[tokio::test]
 async fn test_local_rego_uses_existing_policy_file() {
-    // Uses the real policies/fetch.rego that ships with the project.
     ensure_v8();
     let echo_url = start_echo_mock().await;
 
-    // The project's fetch.rego allows GET to certain domains, but
-    // 127.0.0.1 is NOT in the allowlist — so this should be denied.
     let policy_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../policies/fetch.rego");
 
@@ -223,7 +210,6 @@ async fn test_local_rego_uses_existing_policy_file() {
     );
     let engine = Engine::from_engine(build_engine_with_chain(chain));
 
-    // 127.0.0.1 is not in the allowlist → denied
     let result = run_fetch(&engine, &echo_url, "GET").await;
     assert!(result.is_err(), "127.0.0.1 should be denied by the real policy. Got: {:?}", result);
 }
@@ -234,13 +220,11 @@ async fn test_policy_chain_all_mode_both_must_allow() {
     let echo_url = start_echo_mock().await;
 
     let dir = tempfile::tempdir().unwrap();
-    // Policy 1: allows GET
     write_rego(dir.path(), "get_only.rego", r#"
 package mcp.fetch
 default allow = false
 allow if { input.method == "GET" }
 "#);
-    // Policy 2: denies everything (default allow = false, no rules)
     let dir2 = tempfile::tempdir().unwrap();
     write_rego(dir2.path(), "deny_all.rego", r#"
 package mcp.fetch
@@ -248,7 +232,7 @@ default allow = false
 "#);
 
     let op = OperationPolicies {
-        mode: EvalMode::All, // BOTH must allow
+        mode: EvalMode::All,
         policies: vec![
             PolicySource {
                 url: format!("file://{}", dir.path().join("get_only.rego").display()),
@@ -268,7 +252,6 @@ default allow = false
     );
     let engine = Engine::from_engine(build_engine_with_chain(chain));
 
-    // First allows GET, second denies everything → denied
     let result = run_fetch(&engine, &echo_url, "GET").await;
     assert!(result.is_err(), "ALL mode: should deny when second policy denies. Got: {:?}", result);
 }
@@ -279,12 +262,10 @@ async fn test_policy_chain_any_mode_one_suffices() {
     let echo_url = start_echo_mock().await;
 
     let dir = tempfile::tempdir().unwrap();
-    // Policy 1: denies everything
     write_rego(dir.path(), "deny_all.rego", r#"
 package mcp.fetch
 default allow = false
 "#);
-    // Policy 2: allows GET
     let dir2 = tempfile::tempdir().unwrap();
     write_rego(dir2.path(), "allow_get.rego", r#"
 package mcp.fetch
@@ -293,7 +274,7 @@ allow if { input.method == "GET" }
 "#);
 
     let op = OperationPolicies {
-        mode: EvalMode::Any, // ANY can allow
+        mode: EvalMode::Any,
         policies: vec![
             PolicySource {
                 url: format!("file://{}", dir.path().join("deny_all.rego").display()),
@@ -313,11 +294,9 @@ allow if { input.method == "GET" }
     );
     let engine = Engine::from_engine(build_engine_with_chain(chain));
 
-    // First denies, second allows GET → allowed (Any mode)
     let result = run_fetch(&engine, &echo_url, "GET").await;
     assert!(result.is_ok(), "ANY mode: should allow when second policy allows. Got: {:?}", result);
 
-    // Both deny POST → denied
     let result = run_fetch(&engine, &echo_url, "POST").await;
     assert!(result.is_err(), "ANY mode: should deny when all policies deny. Got: {:?}", result);
 }
@@ -328,7 +307,6 @@ async fn test_directory_of_rego_files() {
     let echo_url = start_echo_mock().await;
 
     let dir = tempfile::tempdir().unwrap();
-    // Two files in same package — rules combine (OR within same package)
     write_rego(dir.path(), "a_get.rego", r#"
 package mcp.fetch
 default allow = false
@@ -353,11 +331,9 @@ allow if { input.method == "HEAD" }
     );
     let engine = Engine::from_engine(build_engine_with_chain(chain));
 
-    // GET is allowed by a_get.rego
     let result = run_fetch(&engine, &echo_url, "GET").await;
     assert!(result.is_ok(), "GET should be allowed by directory policy. Got: {:?}", result);
 
-    // POST is not allowed by either file
     let result = run_fetch(&engine, &echo_url, "POST").await;
     assert!(result.is_err(), "POST should be denied by directory policy. Got: {:?}", result);
 }

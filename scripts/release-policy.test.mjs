@@ -12,8 +12,6 @@ const workflow = name => readFileSync(join(root, '.github/workflows', name), 'ut
 const sha = 'a'.repeat(40);
 const workflowSha = 'b'.repeat(40);
 
-// Execute the actual checked-in workflow shell, with only network/mutating
-// commands replaced. Tests never contact GitHub, Docker Hub, or a registry.
 function stepScript(file, name) {
   const text = workflow(file);
   const start = text.indexOf(`      - name: ${name}\n`);

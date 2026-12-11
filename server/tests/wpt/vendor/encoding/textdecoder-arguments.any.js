@@ -1,15 +1,10 @@
-// META: global=window,dedicatedworker
-// META: title=Encoding API: TextDecoder decode() optional arguments
-
 test(t => {
   const decoder = new TextDecoder();
 
-  // Just passing nothing.
   assert_equals(
     decoder.decode(undefined), '',
     'Undefined as first arg should decode to empty string');
 
-  // Flushing an incomplete sequence.
   decoder.decode(new Uint8Array([0xc9]), {stream: true});
   assert_equals(
     decoder.decode(undefined), '\uFFFD',
@@ -20,12 +15,10 @@ test(t => {
 test(t => {
   const decoder = new TextDecoder();
 
-  // Just passing nothing.
   assert_equals(
     decoder.decode(undefined, undefined), '',
     'Undefined as first arg should decode to empty string');
 
-  // Flushing an incomplete sequence.
   decoder.decode(new Uint8Array([0xc9]), {stream: true});
   assert_equals(
     decoder.decode(undefined, undefined), '\uFFFD',
@@ -36,12 +29,10 @@ test(t => {
 test(t => {
   const decoder = new TextDecoder();
 
-  // Just passing nothing.
   assert_equals(
     decoder.decode(undefined, {}), '',
     'Undefined as first arg should decode to empty string');
 
-  // Flushing an incomplete sequence.
   decoder.decode(new Uint8Array([0xc9]), {stream: true});
   assert_equals(
     decoder.decode(undefined, {}), '\uFFFD',

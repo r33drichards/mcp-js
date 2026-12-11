@@ -1,4 +1,3 @@
-// META: title=Blob slice overflow
 'use strict';
 
 var text = '';

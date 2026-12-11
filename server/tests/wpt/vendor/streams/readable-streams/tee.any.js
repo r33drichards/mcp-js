@@ -1,8 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/rs-utils.js
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
-// META: script=../resources/rs-test-templates.js
 'use strict';
 
 test(() => {
@@ -175,12 +170,10 @@ promise_test(t => {
   const error = new Error();
   error.name = 'distinctive';
 
-  // Ensure neither branch is waiting in ReadableStreamDefaultReaderRead().
   controller.enqueue();
   controller.enqueue();
 
   return delay(0).then(() => {
-    // This error will have to be detected via [[closedPromise]].
     controller.error(error);
 
     const reader1 = branch1.getReader();
@@ -327,13 +320,11 @@ promise_test(async t => {
 
 test(t => {
 
-  // Copy original global.
   const oldReadableStream = ReadableStream;
   const getReader = ReadableStream.prototype.getReader;
 
   const origRS = new ReadableStream();
 
-  // Replace the global ReadableStream constructor with one that doesn't work.
   ReadableStream = function() {
     throw new Error('global ReadableStream constructor called');
   };
@@ -341,10 +332,8 @@ test(t => {
     ReadableStream = oldReadableStream;
   });
 
-  // This will probably fail if the global ReadableStream constructor was used.
   const [rs1, rs2] = origRS.tee();
 
-  // These will definitely fail if the global ReadableStream constructor was used.
   assert_not_equals(getReader.call(rs1), undefined, 'getReader should work on rs1');
   assert_not_equals(getReader.call(rs2), undefined, 'getReader should work on rs2');
 
@@ -354,8 +343,6 @@ promise_test(t => {
 
   const rs = recordingReadableStream({}, { highWaterMark: 0 });
 
-  // Create two branches, each with a HWM of 1. This should result in one
-  // chunk being pulled, not two.
   rs.tee();
   return flushAsyncEvents().then(() => {
     assert_array_equals(rs.events, ['pull'], 'pull should only be called once');

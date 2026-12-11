@@ -92,7 +92,6 @@ async fn cancellation_fences_late_launch_and_keeps_ambiguous_consumption_unknown
         };
         let permit = reservation.as_ref().map(Admission::permit);
         if boundary == "consumed" {
-            // A crash/lost receipt after consumption cannot establish no launch.
             drop(
                 worker
                     .consume(reservation.clone().unwrap(), permit.clone().unwrap())
@@ -261,7 +260,7 @@ async fn admission_and_launch_bindings_duplicates_and_flush_failures() {
     wrong.worker_incarnation = "other".into();
     assert!(worker.consume(request.clone(), wrong).is_err());
     worker.inject_flush_failure();
-    assert!(worker.consume(request, permit).is_err()); // No Launch value escapes.
+    assert!(worker.consume(request, permit).is_err());
     let other = tempfile::tempdir().unwrap();
     let duplicate_worker = Worker::new(worker_config(other.path())).unwrap();
     let duplicate = duplicate_worker.reserve(dispatch.clone()).unwrap();
@@ -297,7 +296,6 @@ async fn abandoned_or_wrong_attempt_cannot_be_admitted() {
         .await
         .unwrap();
     assert!(net.drive(active.admit(request, now(1))).await.is_err());
-    // Reacquisition in the same Raft term also advances the separate ownership epoch.
     let recovered = owner(&mut net).await;
     assert!(recovered.epoch() > active.epoch());
 }
@@ -323,7 +321,7 @@ async fn replay_admission(trace: &Value) -> std::result::Result<(), String> {
         let w = state["event"]["worker"].as_u64().unwrap().saturating_sub(1) as usize;
         match op {
             "claim" => dispatch = Some(claimed(&mut net, active.as_mut().unwrap()).await),
-            "send" | "duplicate" | "drop" => (), // Explicit delivery choices; transport carries the same bound Dispatch.
+            "send" | "duplicate" | "drop" => (),
             "reserve" => {
                 requests[w] = Some(
                     workers[w]
@@ -364,7 +362,7 @@ async fn replay_admission(trace: &Value) -> std::result::Result<(), String> {
                 assert!(matches!(poll!(future.as_mut()), Poll::Pending));
                 if op == "lost_ack" {
                     net.replicate().await;
-                } // quorum loss leaves only an uncommitted proposal
+                }
                 drop(future);
                 active = None;
             }
@@ -637,7 +635,7 @@ async fn consumed_permission_dropped_before_launch_is_never_recreated() {
         .drive(active.admit(request.clone(), now(1)))
         .await
         .unwrap();
-    drop(worker.consume(request.clone(), permit.clone()).unwrap()); // Crash window before engine submission.
+    drop(worker.consume(request.clone(), permit.clone()).unwrap());
     drop(worker);
     let restarted = Worker::new(config).unwrap();
     assert!(restarted.reserve(dispatch).is_err());
@@ -847,8 +845,6 @@ async fn only_bound_definite_rejection_crosses_both_http_hops_as_not_launched() 
             tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let dir = tempfile::tempdir().unwrap();
         let mut config = worker_config(dir.path());
-        // A refused first runner must not prevent a healthy quorum endpoint
-        // from issuing the bound rejection below.
         let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let refused_url = format!("http://{}", refused.local_addr().unwrap());
         drop(refused);
@@ -912,7 +908,6 @@ async fn admission_disconnect_after_request_does_not_try_another_endpoint() {
         let (mut socket, _) = first.accept().await.unwrap();
         let mut bytes = [0; 4096];
         assert!(socket.read(&mut bytes).await.unwrap() > 0);
-        // The endpoint might have committed admission before losing its ACK.
     });
     let dir = tempfile::tempdir().unwrap();
     let mut config = worker_config(dir.path());

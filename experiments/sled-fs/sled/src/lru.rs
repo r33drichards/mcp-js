@@ -78,26 +78,20 @@ impl AccessQueue {
                 }
                 return filled;
             } else {
-                // install new writer
                 let new = Box::into_raw(Box::new(AccessBlock::default()));
                 debug_delay();
                 let prev =
                     self.writing.compare_and_swap(head, new, Ordering::Release);
                 if prev != head {
-                    // we lost the CAS, free the new item that was
-                    // never published to other threads
                     unsafe {
                         drop(Box::from_raw(new));
                     }
                     continue;
                 }
 
-                // push the now-full item to the full list for future
-                // consumption
                 let mut ret;
                 let mut full_list_ptr = self.full_list.load(Ordering::Acquire);
                 while {
-                    // we loop because maybe other threads are pushing stuff too
                     block.next.store(full_list_ptr, Ordering::Release);
                     debug_delay();
                     ret = self.full_list.compare_and_swap(
@@ -170,9 +164,6 @@ impl<'a> Iterator for CacheAccessIter<'a> {
 
             let mut next = 0;
             while next == 0 {
-                // we spin here because there's a race between bumping
-                // the offset and setting the value to something other
-                // than 0 (and 0 is an invalid value)
                 debug_delay();
                 next = current_block.block[self.current_offset]
                     .load(Ordering::Acquire);
@@ -205,7 +196,6 @@ impl CacheAccess {
     }
 }
 
-/// A simple LRU cache.
 pub struct Lru {
     shards: Vec<(AccessQueue, FastLock<Shard>)>,
 }
@@ -213,7 +203,6 @@ pub struct Lru {
 unsafe impl Sync for Lru {}
 
 impl Lru {
-    /// Instantiates a new `Lru` cache.
     pub(crate) fn new(cache_capacity: u64) -> Self {
         assert!(
             cache_capacity >= 256,
@@ -230,15 +219,6 @@ impl Lru {
         Self { shards }
     }
 
-    /// Called when an item is accessed. Returns a Vec of items to be
-    /// evicted. Uses flat-combining to avoid blocking on what can
-    /// be an asynchronous operation.
-    ///
-    /// layout:
-    ///   items:   1 2 3 4 5 6 7 8 9 10
-    ///   shards:  1 0 1 0 1 0 1 0 1 0
-    ///   shard 0:   2   4   6   8   10
-    ///   shard 1: 1   3   5   7   9
     pub(crate) fn accessed(
         &self,
         id: PageId,
@@ -253,14 +233,12 @@ impl Lru {
         let filled = stack.push(CacheAccess::new(item_pos, item_size));
 
         if filled {
-            // only try to acquire this if
             if let Some(mut shard) = shard_mu.try_lock() {
                 let accesses = stack.take(guard);
                 for item in accesses {
                     let (item_pos, item_size) = item.decompose();
                     let to_evict =
                         shard.accessed(safe_usize(item_pos), item_size);
-                    // map shard internal offsets to global items ids
                     for pos in to_evict {
                         let item = (pos * shards) + shard_idx;
                         ret.push(item);
@@ -303,7 +281,6 @@ impl Shard {
         }
     }
 
-    /// `PageId`s in the shard list are indexes of the entries.
     fn accessed(&mut self, pos: usize, size: u64) -> Vec<PageId> {
         if pos >= self.entries.len() {
             self.entries.resize(pos + 1, Entry::default());
@@ -326,7 +303,6 @@ impl Shard {
         let mut to_evict = vec![];
         while self.size > self.capacity {
             if self.list.len() == 1 {
-                // don't evict what we just added
                 break;
             }
 

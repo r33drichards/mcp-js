@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker
-// META: title=Encoding API: Basics
-
 test(function() {
     assert_equals((new TextEncoder).encoding, 'utf-8', 'default encoding is utf-8');
     assert_equals((new TextDecoder).encoding, 'utf-8', 'default encoding is utf-8');
@@ -19,9 +16,6 @@ function testDecodeSample(encoding, string, bytes) {
   }, 'Decode sample: ' + encoding);
 }
 
-// z (ASCII U+007A), cent (Latin-1 U+00A2), CJK water (BMP U+6C34),
-// G-Clef (non-BMP U+1D11E), PUA (BMP U+F8FF), PUA (non-BMP U+10FFFD)
-// byte-swapped BOM (non-character U+FFFE)
 var sample = 'z\xA2\u6C34\uD834\uDD1E\uF8FF\uDBFF\uDFFD\uFFFE';
 
 test(function() {

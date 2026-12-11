@@ -1,6 +1,3 @@
-//! Engine-level fs_merge: 3-way merge through the store, returning either a new
-//! snapshot CA id or a structured conflict list.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -108,7 +105,6 @@ async fn invoke_merge(
     serde_json::from_str(&response).unwrap()
 }
 
-/// Build a snapshot from `(path, bytes)` and return its CA id (hex).
 async fn snap(store: &FsStore, files: &[(&str, &[u8])]) -> String {
     let mut m = SessionMount::empty(store.clone());
     for (p, b) in files {
@@ -202,7 +198,6 @@ async fn divergent_path_reports_structured_conflict() {
             assert_eq!(conflicts.len(), 1);
             let c = &conflicts[0];
             assert_eq!(c.path, "a");
-            // All three sides present, ours != theirs.
             assert!(c.base.is_some() && c.ours.is_some() && c.theirs.is_some());
             assert_ne!(c.ours, c.theirs);
         }
@@ -251,8 +246,6 @@ async fn text_edits_to_different_lines_auto_merge_through_engine() {
     let ours = snap(&h.store, &[("notes.txt", b"ALPHA\nbeta\ngamma\n")]).await;
     let theirs = snap(&h.store, &[("notes.txt", b"alpha\nbeta\nGAMMA\n")]).await;
 
-    // Same path changed on both sides, but on different lines -> line-level
-    // 3-way resolves it with no conflict.
     let merged = match h
         .engine
         .fs_merge(ours.clone(), theirs.clone(), Some(base), Prefer::None)
@@ -300,7 +293,6 @@ async fn two_way_merge_without_base_conflicts_on_divergence() {
     let ours = snap(&h.store, &[("a", b"a1"), ("x", b"x")]).await;
     let theirs = snap(&h.store, &[("a", b"a2"), ("y", b"y")]).await;
 
-    // No base: divergent 'a' conflicts.
     match h.engine.fs_merge(ours.clone(), theirs.clone(), None, Prefer::None).await.unwrap() {
         FsMergeResult::Conflict { conflicts } => {
             assert_eq!(conflicts.len(), 1);
@@ -309,7 +301,6 @@ async fn two_way_merge_without_base_conflicts_on_divergence() {
         }
         other => panic!("expected conflict, got {other:?}"),
     }
-    // prefer=theirs keeps both disjoint additions plus theirs' 'a'.
     let merged = match h.engine.fs_merge(ours.clone(), theirs.clone(), None, Prefer::Theirs).await.unwrap() {
         FsMergeResult::Merged { ca_id } => ca_id,
         other => panic!("expected merge, got {other:?}"),

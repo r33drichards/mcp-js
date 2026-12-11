@@ -1,13 +1,3 @@
-// WHATWG WebSocket API over the policy-gated websocket ops
-// (op_ws_connect / op_ws_send / op_ws_recv / op_ws_close / op_ws_drop).
-//
-// Only injected when a `websocket` policy chain is configured, mirroring
-// fetch. Handshake headers are not settable or readable from JS (matching
-// the browser API), which is what lets server-side header injection keep
-// credentials out of the isolate.
-//
-// Injected on fresh runtimes and baked into heap snapshots (like the fetch
-// wrapper); deno_core rebinds the captured op references on snapshot restore.
 (function () {
     'use strict';
 
@@ -20,10 +10,6 @@
 
     var CONNECTING = 0, OPEN = 1, CLOSING = 2, CLOSED = 3;
 
-    // Live sockets for this execution. A run's event loop stays alive while
-    // any socket is open (matching Deno/Node semantics: close your sockets to
-    // let the turn finish). __mcpV8WebSocketCloseAll force-drops everything —
-    // used by test harnesses; calling it only affects your own sockets.
     var liveSockets = new Set();
     Object.defineProperty(globalThis, '__mcpV8WebSocketCloseAll', {
         value: function () {
@@ -34,7 +20,6 @@
         writable: false, enumerable: false, configurable: true,
     });
 
-    // ── CloseEvent (not provided by the events layer) ───────────────────
     if (typeof globalThis.CloseEvent !== 'function') {
         class CloseEvent extends Event {
             constructor(type, eventInitDict) {
@@ -58,7 +43,6 @@
         globalThis.CloseEvent = CloseEvent;
     }
 
-    // ── Helpers ─────────────────────────────────────────────────────────
 
     function b64FromBytes(bytes) {
         var bin = '';
@@ -76,18 +60,15 @@
         return out;
     }
 
-    // RFC 6455 requires each subprotocol to be an RFC 2616 token.
     var TOKEN_RE = /^[!#$%&'*+\-.0-9A-Z^_`a-z|~]+$/;
 
     function parseAndValidateUrl(url) {
-        // Per spec, the URL is parsed against the API base URL; in this
-        // runtime that exists only when a harness defines `location`.
         var base;
         try {
             if (typeof location !== 'undefined' && location && location.href) {
                 base = String(location.href);
             }
-        } catch (_e) { /* no usable base */ }
+        } catch (_e) {   }
         var parsed;
         try {
             parsed = base === undefined
@@ -98,7 +79,6 @@
                 "Failed to construct 'WebSocket': The URL '" + url + "' is invalid.",
                 'SyntaxError');
         }
-        // Modern spec: http(s) is accepted and mapped onto ws(s).
         var scheme = parsed.protocol.replace(/:$/, '');
         if (scheme === 'http') parsed.protocol = 'ws:';
         else if (scheme === 'https') parsed.protocol = 'wss:';
@@ -150,7 +130,6 @@
         return n;
     }
 
-    // ── WebSocket ───────────────────────────────────────────────────────
 
     class WebSocket extends EventTarget {
         constructor(url, protocols) {
@@ -184,7 +163,6 @@
 
         get binaryType() { return this._binaryType; }
         set binaryType(value) {
-            // WebIDL enum attribute: invalid assignments are ignored.
             if (value === 'blob' || value === 'arraybuffer') this._binaryType = value;
         }
 
@@ -199,7 +177,7 @@
                     "Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.",
                     'InvalidStateError');
             }
-            if (this._readyState !== OPEN) return; // discarded per spec
+            if (this._readyState !== OPEN) return;
             var self = this;
             function dispatchFrame(kind, payload, size) {
                 self._bufferedAmount += size;
@@ -207,15 +185,10 @@
                     function () { self._bufferedAmount -= size; },
                     function (_e) {
                         self._bufferedAmount -= size;
-                        // A send on a socket the peer tore down surfaces as
-                        // the close handshake from the recv loop.
                     });
             }
 
             if (typeof Blob !== 'undefined' && data instanceof Blob) {
-                // Per spec a Blob send is async: bufferedAmount grows by
-                // blob.size immediately, the bytes are read via the public
-                // arrayBuffer() (works for any Blob implementation).
                 var blobSize = data.size;
                 this._bufferedAmount += blobSize;
                 data.arrayBuffer().then(function (buf) {
@@ -259,7 +232,6 @@
             }
             if (this._readyState === CLOSING || this._readyState === CLOSED) return;
             if (this._readyState === CONNECTING) {
-                // Fail the connection once the handshake settles.
                 this._readyState = CLOSING;
                 this._abortedDuringConnect = true;
                 return;
@@ -269,7 +241,6 @@
                 function () {}, function (_e) {});
         }
 
-        // Internal: drop the native connection without a close handshake.
         _forceDrop() {
             if (this._rid !== null) {
                 try { opDrop(this._rid); } catch (_e) {}
@@ -289,13 +260,10 @@
             }
             this._rid = result.rid;
             if (this._readyState === CLOSED) {
-                // Force-dropped while the handshake was in flight: release
-                // the native connection silently, no events.
                 try { opDrop(this._rid); } catch (_e) {}
                 return;
             }
             if (this._abortedDuringConnect) {
-                // close() was called while CONNECTING: fail the connection.
                 opClose(this._rid, 0, '').then(function () {}, function (_e) {});
                 this._settleClosed(1006, '', false);
                 return;
@@ -330,12 +298,11 @@
                 try {
                     event = JSON.parse(await opRecv(this._rid));
                 } catch (_e) {
-                    // The connection was force-dropped (e.g. __mcpV8WebSocketCloseAll).
                     if (this._readyState !== CLOSED) this._settleClosed(1006, '', false);
                     return;
                 }
                 if (event.kind === 'text' || event.kind === 'binary') {
-                    if (this._readyState !== OPEN) continue; // discard after close()
+                    if (this._readyState !== OPEN) continue;
                     var data;
                     if (event.kind === 'text') {
                         data = event.data;
@@ -350,12 +317,10 @@
                         origin: this._url.replace(/^(wss?:\/\/[^/]*).*$/, '$1'),
                     }));
                 } else if (event.kind === 'close') {
-                    // Already force-dropped (op cancelled): exit silently so
-                    // no late close event fires after harness/user teardown.
                     if (this._readyState === CLOSED) return;
                     this._settleClosed(event.code, event.reason, event.wasClean);
                     return;
-                } else { // "error"
+                } else {
                     this._dispatch(new ErrorEvent('error', { message: event.message || '' }));
                     this._settleClosed(1006, '', false);
                     return;
@@ -380,8 +345,6 @@
         }
     }
 
-    // Handler (onopen/...) accessors, dispatched after listeners added
-    // before the assignment but interleaved via _dispatch above.
     for (var type of ['open', 'message', 'error', 'close']) {
         (function (type) {
             Object.defineProperty(WebSocket.prototype, 'on' + type, {

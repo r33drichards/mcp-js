@@ -49,7 +49,6 @@ test('npm pack JSON supports npm <=11 arrays and npm 12 keyed objects', () => {
 });
 
 test('native gate rejects absent, text, wrong architecture and executable files', () => {
-  // Synthetic headers test only the parser, never native execution or package validation.
   const header = Buffer.alloc(64);
   header.write('7f454c46', 0, 'hex');
   header[4] = 2; header[5] = 1;

@@ -1,16 +1,5 @@
-// META: global=window,worker
-// META: script=../resources/recording-streams.js
-// META: script=../resources/rs-utils.js
-// META: script=../resources/test-utils.js
 'use strict';
 
-// The size() function of readableStrategy can re-entrantly call back into the TransformStream implementation. This
-// makes it risky to cache state across the call to ReadableStreamDefaultControllerEnqueue. These tests attempt to catch
-// such errors. They are separated from the other strategy tests because no real user code should ever do anything like
-// this.
-//
-// There is no such issue with writableStrategy size() because it is never called from within TransformStream
-// algorithms.
 
 const error1 = new Error('error1');
 error1.name = 'error1';
@@ -46,11 +35,8 @@ promise_test(() => {
     }
   }, undefined, {
     size() {
-      // The readable queue is empty.
       controller.terminate();
-      // The readable state has gone from "readable" to "closed".
       return 1;
-      // This chunk will be enqueued, but will be impossible to read because the state is already "closed".
     },
     highWaterMark: Infinity
   });
@@ -58,8 +44,6 @@ promise_test(() => {
   return writer.write('a')
       .then(() => readableStreamToArray(ts.readable))
       .then(array => assert_array_equals(array, [], 'array should contain no chunks'));
-  // The chunk 'a' is still in readable's queue. readable is closed so 'a' cannot be read. writable's queue is empty and
-  // it is still writable.
 }, 'terminate() inside size() should work');
 
 promise_test(t => {
@@ -133,16 +117,12 @@ promise_test(() => {
     },
     highWaterMark: 1
   });
-  // Allow promise returned by start() to resolve so that enqueue() will happen synchronously.
   return delay(0).then(() => {
     controller.enqueue('a');
     assert_not_equals(pipeToPromise, undefined);
 
-    // Some pipeTo() implementations need an additional chunk enqueued in order for the first one to be processed. See
-    // https://github.com/whatwg/streams/issues/794 for background.
     controller.enqueue('a');
 
-    // Give pipeTo() a chance to process the queued chunks.
     return delay(0);
   }).then(() => {
     assert_array_equals(ws.events, ['write', 'a', 'write', 'a'], 'ws should contain two chunks');
@@ -164,9 +144,6 @@ promise_test(() => {
     }
   }, undefined, {
     size() {
-      // This is triggered by controller.enqueue(). The queue is empty and there are no pending reads. pull() is called
-      // synchronously, allowing transform() to proceed asynchronously. This results in a second call to enqueue(),
-      // which resolves this pending read() without calling size() again.
       readPromise = reader.read();
       ++calls;
       return 1;
@@ -190,7 +167,6 @@ promise_test(() => {
     return readPromise;
   }).then(({ value, done }) => {
     assert_false(done, 'done should be false');
-    // See https://github.com/whatwg/streams/issues/794 for why this chunk is not 'a'.
     assert_equals(value, 'b', 'chunk should have been read');
     assert_equals(calls, 1, 'calls should still be 1');
     return writePromise;
@@ -212,9 +188,7 @@ promise_test(() => {
     highWaterMark: Infinity
   });
   writer = ts.writable.getWriter();
-  // Give pull() a chance to be called.
   return delay(0).then(() => {
-    // This write results in a synchronous call to transform(), enqueue(), and size().
     const writePromise2 = writer.write('b');
     assert_equals(calls, 1, 'size() should have been called once');
     return Promise.all([writePromise1, writePromise2, writer.close()]);
@@ -247,17 +221,13 @@ promise_test(() => {
     highWaterMark: Infinity
   });
   writer = ts.writable.getWriter();
-  // Give pull() a chance to be called.
   return delay(0).then(() => {
-    // This enqueue results in synchronous calls to size(), write(), transform() and enqueue().
     controller.enqueue('b');
     assert_equals(calls, 2, 'size() should have been called twice');
     return Promise.all([writePromise, writer.close()]);
   }).then(() => {
     return readableStreamToArray(ts.readable);
   }).then(array => {
-    // Because one call to enqueue() is nested inside the other, they finish in the opposite order that they were
-    // called, so the chunks end up reverse order.
     assert_array_equals(array, ['a', 'b'], 'both chunks should have been enqueued');
     assert_equals(calls, 2, 'calls should still be 2');
   });
@@ -280,8 +250,6 @@ promise_test(() => {
   });
   writer = ts.writable.getWriter();
   const reader = ts.readable.getReader();
-  // Wait for the promise returned by start() to be resolved so that the call to close() will result in a synchronous
-  // call to TransformStreamDefaultSink.
   return delay(0).then(() => {
     controller.enqueue('a');
     return reader.read();
@@ -310,8 +278,6 @@ promise_test(t => {
     highWaterMark: 1
   });
   const reader = ts.readable.getReader();
-  // Wait for the promise returned by start() to be resolved so that the call to abort() will result in a synchronous
-  // call to TransformStreamDefaultSink.
   return delay(0).then(() => {
     controller.enqueue('a');
     return reader.read();

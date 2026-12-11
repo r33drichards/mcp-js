@@ -1,10 +1,3 @@
-//! Disposable process boundary for untrusted V8 execution.
-//!
-//! The long-lived server owns admission, metadata, console pages, and
-//! artifacts. Each guest execution is sent to a fresh copy of the server over
-//! stdio MCP. A V8 fatal OOM therefore terminates only that copy. Worker calls
-//! are deliberately never retried.
-
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -29,10 +22,6 @@ const CRASH_WINDOW: Duration = Duration::from_secs(60);
 const PRINCIPAL_CRASH_LIMIT: usize = 3;
 const GLOBAL_CRASH_LIMIT: usize = 8;
 
-/// Process-start data consumed before tracing or Tokio create threads. Values
-/// are removed from the environment so guest subprocesses and upstream MCP
-/// servers cannot accidentally inherit the internal worker mode or request
-/// context.
 pub struct ChildEnvironment {
     pub data_dir: PathBuf,
     pub headers: Option<Value>,
@@ -66,9 +55,6 @@ pub fn take_child_environment() -> Result<Option<ChildEnvironment>, String> {
         })
         .transpose()?;
 
-    // SAFETY: main calls this before tracing initialization, Tokio, V8, or any
-    // application-created thread exists, so no concurrent environment access
-    // is possible.
     unsafe {
         std::env::remove_var(WORKER_MODE_ENV);
         std::env::remove_var(WORKER_DATA_DIR_ENV);
@@ -137,7 +123,6 @@ impl CrashBudget {
     }
 }
 
-/// The supervisor delegates execution. Its child serves a private stdio protocol.
 #[derive(Clone)]
 pub(super) enum ExecutionProcess {
     Embedded,
@@ -145,7 +130,6 @@ pub(super) enum ExecutionProcess {
     Worker,
 }
 
-/// Launch information shared by every execution submitted to this server.
 #[derive(Clone)]
 pub struct ExecutionWorkerConfig {
     command: String,
@@ -316,7 +300,6 @@ impl ExecutionWorkerConfig {
             }
         };
         if let Ok(store) = artifact_store {
-            // Output writes update the parent's recency when copied below.
             for meta in body["artifacts"].as_array().into_iter().flatten() {
                 if let Some(key) = meta["key"].as_str() {
                     seeded_artifacts.remove(key);
@@ -363,7 +346,7 @@ async fn seed_artifacts(
     };
     for key in store.worker_seed_keys()? {
         let Some(artifact) = store.read_with_recency(&key, |_| false)? else {
-            continue; // It was evicted after listing.
+            continue;
         };
         let result = client
             .call_tool(

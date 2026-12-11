@@ -1,7 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/assertions.js
-// META: script=/wasm/jsapi/wasm-module-builder.js
-
 test(() => {
   const tag = new WebAssembly.Tag({ parameters: ["i32"] });
   const exn = new WebAssembly.Exception(tag, [42]);

@@ -1,6 +1,3 @@
-// META: title=Headers basic
-// META: global=window,worker
-
 "use strict";
 
 var headers = new Headers();
@@ -9,7 +6,6 @@ var methods = ["append",
                 "get",
                 "has",
                 "set",
-                //Headers is iterable
                 "entries",
                 "keys",
                 "values"

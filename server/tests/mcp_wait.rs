@@ -1,4 +1,3 @@
-//! Request-scoped hosts must not freeze V8 before snapshot persistence finishes.
 use serde_json::{Value, json};
 use server::engine::ffi_config::{
     BlobStoreBuilder, EngineConfigBuilder, ExecutionLimitsBuilder, FilesystemAccessBuilder,
@@ -65,7 +64,6 @@ async fn wait_settles_execution_and_filesystem_before_reply() {
     assert!(written["output"].as_str().unwrap().contains("written"));
     assert_eq!(written["output_truncated"], false);
     assert_eq!(written["fs"].as_str().unwrap().len(), 64);
-    // The session pointer must be durable before the caller freezes/exits.
     first.shutdown().await;
     drop(first);
     let reopened = engine(dir.path());
@@ -76,7 +74,6 @@ async fn wait_settles_execution_and_filesystem_before_reply() {
     .await;
     assert_eq!(read["status"], "completed", "{read}");
     assert!(read["output"].as_str().unwrap().contains("persisted"));
-    // Persistence belongs to the policy-approved virtual workspace, not host /tmp.
     let outside = call(
         &reopened,
         json!({"wait":true,"code":"await fs.writeFile('/tmp/not-a-workspace-file', 'denied');"}),
@@ -118,7 +115,6 @@ async fn wait_settles_execution_and_filesystem_before_reply() {
     assert_eq!(large["status"], "completed", "{large}");
     assert!(large["output"].as_str().unwrap().len() <= 1024 * 1024);
     assert_eq!(large["output_truncated"], true);
-    // Omission keeps the old execution-id-only async response contract.
     let asynchronous = call(
         &reopened,
         json!({"code":"await new Promise(r => setTimeout(r, 100)); console.log('async');"}),

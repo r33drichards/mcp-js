@@ -1,44 +1,3 @@
-//! Reproduction: heap persistence + a large session working set crashes the
-//! whole server process at snapshot time, killing every session.
-//!
-//! Symptom (reported from the pi-irc deployment, image built from `main`):
-//! with `--heap-store dir` (heap persistence on) alongside `--fs-store dir`, a
-//! `run_js` that performs a large `isomorphic-git` clone into the session
-//! filesystem makes the engine abort when it serializes the post-run V8 heap
-//! snapshot. The abort is a V8 `SnapshotCreator` fatal, printed as:
-//!
-//! ```text
-//! Unknown external reference 0x....
-//! <unresolved>
-//! ```
-//!
-//! Because this is a C++ `abort()` inside `runtime.snapshot()`
-//! (`server/src/engine/mod.rs`, `let snapshot_data = runtime.snapshot();`), it
-//! is NOT caught by the surrounding `catch_unwind`: the process dies, so every
-//! other session on the server dies with it. A small clone snapshots fine, so
-//! the trigger is the size/shape of the live heap reachable at snapshot time,
-//! not the clone itself.
-//!
-//! Expected (what this test asserts): a session that overruns snapshotting must
-//! surface a per-execution error (e.g. an OOM or "snapshot failed" result) and
-//! leave the server process and OTHER sessions alive — never take the process
-//! down. Confirmed workaround today: run with heap persistence off
-//! (`--heap-store none`) and filesystem snapshots on, which turns the crash
-//! into a graceful `Out of memory: V8 heap limit exceeded` result.
-//!
-//! This test is red on `main` today: the server process exits during the clone.
-//!
-//! It needs network access (imports `isomorphic-git` from esm.sh and clones a
-//! public GitHub repo) and takes ~1 minute, so it is gated behind an env var.
-//! Run it with:
-//!
-//! ```bash
-//! RUN_SNAPSHOT_CRASH_REPRO=1 cargo test --test heap_snapshot_large_session_crash -- --nocapture
-//! ```
-//!
-//! Override the repo with `SNAPSHOT_CRASH_REPO_URL` (default: the confirmed
-//! trigger `https://github.com/trycua/cua`).
-
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -53,7 +12,6 @@ fn find_available_port() -> u16 {
         .port()
 }
 
-/// A temp dir that cleans itself up, and a helper to write policy files into it.
 struct Workspace {
     dir: std::path::PathBuf,
 }
@@ -92,8 +50,6 @@ impl Drop for Workspace {
     }
 }
 
-/// Policies that let the sandbox import isomorphic-git from esm.sh, fetch from
-/// GitHub, and read/write its session filesystem — the pi-irc clone setup.
 fn write_policies(ws: &Workspace) -> std::path::PathBuf {
     let fetch = ws.write(
         "policies/fetch.rego",
@@ -165,7 +121,6 @@ async fn spawn_server(port: u16, ws: &Workspace, config: &std::path::Path) -> Ch
     panic!("server did not become ready");
 }
 
-/// Submit code for a session; return the execution id.
 async fn submit(client: &Client, base: &str, session: &str, code: &str) -> String {
     let resp = client
         .post(format!("{base}/api/exec"))
@@ -180,7 +135,6 @@ async fn submit(client: &Client, base: &str, session: &str, code: &str) -> Strin
         .to_string()
 }
 
-/// True while the server answers HTTP (i.e. the process is alive).
 async fn server_alive(client: &Client, base: &str) -> bool {
     client
         .get(format!("{base}/api/executions"))
@@ -210,8 +164,6 @@ async fn large_clone_with_heap_persistence_must_not_crash_the_process() {
     let mut server = spawn_server(port, &ws, &config).await;
     let client = Client::new();
 
-    // A second, tiny session proves the blast radius: it exists before the
-    // crash and must still be serviceable afterwards.
     let bystander = submit(
         &client,
         &base,
@@ -220,9 +172,6 @@ async fn large_clone_with_heap_persistence_must_not_crash_the_process() {
     )
     .await;
 
-    // The trigger: clone a large repo into the session filesystem, holding the
-    // isomorphic-git http machinery live, then let the run end so the engine
-    // serializes the heap snapshot.
     let clone_code = format!(
         r#"
         const git = (await import("https://esm.sh/isomorphic-git@1.27.1")).default;
@@ -234,8 +183,6 @@ async fn large_clone_with_heap_persistence_must_not_crash_the_process() {
     );
     let clone_id = submit(&client, &base, "cloner", &clone_code).await;
 
-    // Poll the clone execution to a terminal state. If the process crashes, the
-    // HTTP endpoint stops answering — detect that and fail with the diagnosis.
     let mut terminal: Option<Value> = None;
     for _ in 0..1200 {
         sleep(Duration::from_millis(250)).await;
@@ -247,8 +194,6 @@ async fn large_clone_with_heap_persistence_must_not_crash_the_process() {
         {
             Ok(resp) => resp,
             Err(_) => {
-                // The server stopped answering mid-clone. Confirm the process
-                // is actually gone, then fail with the reproduction verdict.
                 sleep(Duration::from_millis(500)).await;
                 let still_up = server_alive(&client, &base).await;
                 let exited = server.try_wait().ok().flatten();
@@ -278,23 +223,17 @@ async fn large_clone_with_heap_persistence_must_not_crash_the_process() {
     let clone_result = terminal.expect("clone execution never reached a terminal state");
     let status = clone_result["status"].as_str().unwrap_or("");
 
-    // The server must still be alive and the bystander session still usable.
     assert!(
         server_alive(&client, &base).await,
         "server must stay alive after the large clone; clone status was {status:?}, \
          result {clone_result}"
     );
 
-    // The clone execution must be a clean terminal state: either it completed,
-    // or it failed gracefully (e.g. OOM). What must never happen is a process
-    // crash, which the branch above already asserts against.
     assert!(
         matches!(status, "completed" | "failed" | "timed_out" | "cancelled"),
         "unexpected clone status {status:?}: {clone_result}"
     );
 
-    // The bystander session, created before the clone, must still resolve and
-    // its next run must still work — proving the crash did not wipe sessions.
     let _ = bystander;
     let bystander2 = submit(
         &client,

@@ -1,8 +1,3 @@
-// META: script=constants.sub.js
-// META: variant=?default
-// META: variant=?wpt_flags=h2
-// META: variant=?wss
-
 var test = async_test("Create WebSocket - Pass a valid URL - Connection should be closed");
 
 var wsocket = CreateWebSocket(false, false);

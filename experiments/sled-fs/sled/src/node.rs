@@ -181,14 +181,6 @@ impl Node {
             let left_max = &keys.last().unwrap();
 
             let splitpoint_length = if suffix_truncation {
-                // we can only perform suffix truncation when
-                // choosing the split points for leaf nodes.
-                // split points bubble up into indexes, but
-                // an important invariant is that for indexes
-                // the first item always matches the lo key,
-                // otherwise ranges would be permanently
-                // inaccessible by falling into the gap
-                // during a split.
                 right_min
                     .iter()
                     .zip(left_max.iter())
@@ -225,7 +217,6 @@ impl Node {
                 let k: IVec = if new_prefix_len == old_prefix.len() {
                     k.clone()
                 } else {
-                    // shave off additional prefixed bytes
                     prefix::reencode(old_prefix, &k, new_prefix_len)
                 };
                 right_keys_data.push(k);
@@ -318,9 +309,6 @@ impl Node {
 
         self.prefix_len = u8::try_from(new_prefix_len).unwrap();
 
-        // intentionally make this the end to make
-        // any issues pop out with setting it
-        // correctly after the split.
         self.next = None;
 
         if self.hi.is_empty() {
@@ -358,9 +346,6 @@ impl Node {
         ) where
             T: Debug + Clone + PartialOrd,
         {
-            // When merging, the prefix should only shrink or
-            // stay the same length. Here we figure out if
-            // we need to add previous prefixed bytes.
 
             for (k, v) in right_keys.iter().zip(right_values.iter()) {
                 let k = if new_prefix_len == old_prefix.len() {
@@ -465,8 +450,6 @@ impl Node {
     ) -> Option<(IVec, IVec)> {
         assert!(!self.data.is_index());
 
-        // This encoding happens this way because
-        // keys cannot be lower than the node's lo key.
         let predecessor_key = match bound {
             Bound::Unbounded => self.prefix_encode(&self.lo),
             Bound::Included(b) | Bound::Excluded(b) => {
@@ -488,8 +471,6 @@ impl Node {
         for (idx, k) in leaf.keys[start..].iter().enumerate() {
             match bound {
                 Bound::Excluded(b) if b[self.prefix_len as usize..] == **k => {
-                    // keep going because we wanted to exclude
-                    // this key.
                     continue;
                 }
                 _ => {}
@@ -507,9 +488,6 @@ impl Node {
     ) -> Option<(IVec, IVec)> {
         assert!(!self.data.is_index());
 
-        // This encoding happens this way because
-        // the rightmost (unbounded) node has
-        // a hi key represented by the empty slice
         let successor_key = match bound {
             Bound::Unbounded => {
                 if self.hi.is_empty() {
@@ -520,10 +498,6 @@ impl Node {
             }
             Bound::Included(b) => Some(IVec::from(self.prefix_encode(b))),
             Bound::Excluded(b) => {
-                // we use manual prefix encoding here because
-                // there is an assertion in `prefix_encode`
-                // that asserts the key is within the node,
-                // and maybe `b` is above the node.
                 let encoded = &b[self.prefix_len as usize..];
                 Some(IVec::from(encoded))
             }
@@ -550,8 +524,6 @@ impl Node {
                     if b.len() >= self.prefix_len as usize
                         && b[self.prefix_len as usize..] == **k =>
                 {
-                    // keep going because we wanted to exclude
-                    // this key.
                     continue;
                 }
                 _ => {}
@@ -563,7 +535,6 @@ impl Node {
         None
     }
 
-    /// `leaf_pair_for_key` finds an existing value pair for a given key.
     pub(crate) fn leaf_pair_for_key(
         &self,
         key: &[u8],
@@ -580,8 +551,6 @@ impl Node {
         search.map(|idx| (&leaf.keys[idx], &leaf.values[idx]))
     }
 
-    /// `node_kv_pair` returns either existing (node/key, value) pair or
-    /// (node/key, none) where a node/key is node level encoded key.
     pub fn node_kv_pair(&self, key: &[u8]) -> (IVec, Option<IVec>) {
         assert!(key >= self.lo.as_ref());
         if !self.hi.is_empty() {

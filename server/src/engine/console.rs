@@ -1,9 +1,3 @@
-//! Console output capture for the JavaScript runtime.
-//!
-//! Intercepts `console.log`, `console.info`, `console.warn`, and `console.error`
-//! calls and buffers output in fixed-size pages. Server registries put each
-//! page in the S3/filesystem blob backend and retain its ordered reference in the metadata database.
-
 use std::cell::RefCell;
 use std::sync::{
     Arc,
@@ -17,19 +11,11 @@ use tokio::sync::mpsc;
 
 use super::execution::ExecutionRegistry;
 
-// ── Configuration ────────────────────────────────────────────────────────
 
-/// Page size for buffered payload writes. When the in-memory buffer reaches
-/// this size, a full page is persisted. Remaining bytes are flushed on
-/// execution end.
 pub const BLOB_PAGE_SIZE: usize = 256 * 1024;
-/// Maximum console bytes accepted from one execution, including the
-/// truncation marker reserved below.
 pub const MAX_CONSOLE_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const CONSOLE_TRUNCATION_MARKER: &[u8] = b"\n[console output truncated at 16 MiB]\n";
 const INLINE_PAGE_SIZE: usize = 4096;
-// The V8 worker can be blocked inside a synchronous console op. Use wall-clock
-// time so a stalled owner cannot hold the worker even if simulated time stops.
 const HOST_CONSOLE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const HOST_CONSOLE_ACK_DEADLINE_ERROR: &str = "console owner acknowledgement deadline exceeded";
 
@@ -58,8 +44,6 @@ impl ProcessExitState {
     }
 }
 
-/// Per-execution console output state, stored in deno_core's `OpState`.
-/// Buffers console output bytes and persists them in fixed-size pages.
 pub struct ConsoleLogState {
     tree: Option<mcp_metadata_store::RuntimeTree>,
     host_writer: Option<HostConsoleWriter>,
@@ -74,9 +58,6 @@ pub struct ConsoleLogState {
     stderr_buffer: RefCell<Vec<u8>>,
 }
 
-// Safety: ConsoleLogState is only accessed from a single V8 thread.
-// The RefCell ensures runtime borrow checking. AtomicU64 is inherently
-// thread-safe. mcp_metadata_store::RuntimeTree is Send+Sync.
 unsafe impl Send for ConsoleLogState {}
 unsafe impl Sync for ConsoleLogState {}
 
@@ -112,8 +93,6 @@ impl ConsoleLogState {
         state
     }
 
-    /// Host-owned console: pages are routed through the owning host's pump
-    /// instead of being written from the V8 thread.
     pub fn new_with_host(writer: HostConsoleWriter) -> Self {
         Self {
             tree: None,
@@ -197,7 +176,6 @@ impl ConsoleLogState {
         }
     }
 
-    /// Append bytes to the stdout buffer, persisting full pages.
     pub fn write(&self, data: &[u8]) {
         self.write_buffer(self.tree.as_ref(), &self.seq, &self.buffer, data, &self.error);
     }
@@ -267,7 +245,6 @@ impl ConsoleLogState {
         }
     }
 
-    /// Flush any remaining buffered bytes (call on execution end).
     pub fn flush(&self) -> Result<(), String> {
         self.flush_buffer(self.tree.as_ref(), &self.seq, &self.buffer, &self.error);
         if let Some(tree) = &self.stderr_tree {
@@ -285,7 +262,6 @@ impl ConsoleLogState {
     }
 }
 
-/// DB-free worker client. The owner-host pump alone opens and writes console trees.
 #[derive(Clone)]
 pub struct HostConsoleWriter {
     tx: mpsc::UnboundedSender<ConsolePage>,
@@ -321,7 +297,6 @@ impl HostConsoleBridge {
                 let result = if !alive.load(Ordering::SeqCst) {
                     Err("console owner generation revoked".to_string())
                 } else if Instant::now() >= page.deadline {
-                    // A queued write may outlive the worker's acknowledgement wait.
                     Err(HOST_CONSOLE_ACK_DEADLINE_ERROR.to_string())
                 } else {
                     registry.write_console_page(&page.execution_id, page.seq, &page.bytes)
@@ -369,11 +344,7 @@ impl HostConsoleWriter {
     }
 }
 
-// ── Op definition ────────────────────────────────────────────────────────
 
-/// Sync op: writes formatted console output bytes into the buffered WAL.
-/// Called from JS via `Deno.core.ops.op_console_write(msg, level)`.
-/// level: 0=log, 1=info, 2=warn, 3=error
 #[op2(fast)]
 fn op_console_write(state: &mut OpState, #[string] msg: &str, #[smi] level: i32) {
     state.borrow::<ConsoleLogState>().write_message(msg, level);
@@ -402,7 +373,6 @@ fn op_process_exit(scope: &mut v8::PinScope<'_, '_>, state: &mut OpState, #[smi]
     }
 }
 
-// ── Extension registration ───────────────────────────────────────────────
 
 deno_core::extension!(
     console_ext,
@@ -414,30 +384,11 @@ deno_core::extension!(
     ],
 );
 
-/// Create the console extension for use in `RuntimeOptions::extensions`.
 pub fn create_extension() -> deno_core::Extension {
     console_ext::init()
 }
 
-// ── Neutralize dangerous built-in ops ────────────────────────────────────
 
-/// Replace dangerous built-in deno_core ops with safe pure-JS alternatives.
-///
-/// Implemented entirely in JavaScript to avoid registering an additional
-/// deno_core extension. This matters because `JsRuntimeForSnapshot`'s
-/// `prepare_for_snapshot()` calls `std::mem::forget(self)`, which leaks the
-/// internal `extensions: Vec<&'static str>` — each extra extension adds to
-/// that leak. Pure-JS neutralization avoids the problem entirely.
-///
-/// Must be called after the runtime is created but before any user code runs.
-/// 1. Replaces `Deno.core.ops.op_panic` with a JS function that throws
-/// 2. Replaces `Deno.core.ops.op_print` with a JS function that routes
-///    through `op_console_write` (if available) or silently discards
-/// 3. Replaces `Deno.core` with a flat copy (null prototype) that overrides
-///    `print` — severing the prototype chain to the original frozen core
-///    whose `print` held a closure reference to the native `op_print`
-/// 4. Makes `Deno.core` non-configurable to prevent user code from
-///    reversing the replacement
 pub fn neutralize_dangerous_ops(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
         .execute_script("<sandbox-setup>", SANDBOX_SETUP_JS.to_string())
@@ -447,38 +398,23 @@ pub fn neutralize_dangerous_ops(runtime: &mut JsRuntime) -> Result<(), String> {
 
 const SANDBOX_SETUP_JS: &str = r#"
 (function() {
-    // Replace op_panic: throw a JS Error instead of calling Rust panic!().
     Deno.core.ops.op_panic = function(msg) {
         throw new Error("panic: " + msg);
     };
 
-    // Replace op_print: route through console capture if available, else discard.
-    // This prevents direct writes to stdout/stderr which would corrupt the
-    // JSON-RPC protocol stream.
     var safePrint = function(msg, isErr) {
         if (typeof Deno.core.ops.op_console_write === 'function') {
             Deno.core.ops.op_console_write(isErr ? "[WARN] " + msg : msg, isErr ? 2 : 0);
         }
-        // If no console capture, silently discard (safer than writing to stdout)
     };
     Deno.core.ops.op_print = safePrint;
 
-    // CRITICAL FIX: Deno.core is frozen by deno_core bootstrap, so we cannot
-    // modify Deno.core.print in-place. The old approach used Object.create()
-    // to inherit from origCore and shadow `print`, but this left the original
-    // native print accessible via Object.getPrototypeOf(Deno.core).print,
-    // which captures the native op_print in a bootstrap closure — bypassing
-    // neutralization and writing directly to stdout (corrupting JSON-RPC).
-    //
-    // Fix: copy all own properties from origCore to a plain object (no
-    // prototype chain), overriding `print` with the safe version.
     var origCore = Deno.core;
     var newCore = Object.create(null);
 
-    // Copy all own properties (including symbols) from the original core.
     var names = Object.getOwnPropertyNames(origCore);
     for (var i = 0; i < names.length; i++) {
-        if (names[i] === 'print') continue; // override below
+        if (names[i] === 'print') continue;
         try {
             var desc = Object.getOwnPropertyDescriptor(origCore, names[i]);
             if (desc) {
@@ -500,7 +436,6 @@ const SANDBOX_SETUP_JS: &str = r#"
         }
     }
 
-    // Override print with the safe version (non-configurable, non-writable).
     Object.defineProperty(newCore, 'print', {
         value: safePrint,
         writable: false,
@@ -508,9 +443,6 @@ const SANDBOX_SETUP_JS: &str = r#"
         enumerable: true,
     });
 
-    // Replace Deno.core with the new object that has NO prototype chain
-    // back to the original frozen core. Use configurable: false so user
-    // code cannot reverse this replacement.
     Object.defineProperty(globalThis.Deno, 'core', {
         value: newCore,
         writable: false,
@@ -518,19 +450,6 @@ const SANDBOX_SETUP_JS: &str = r#"
         enumerable: true,
     });
 
-    // CRITICAL FIX (issue #279): globalThis.__bootstrap.core still references
-    // the ORIGINAL frozen Deno.core object captured at bootstrap, whose
-    // print is a closure over the native op_print Rust function. Replacing
-    // Deno.core above does NOT affect __bootstrap.core, so untrusted code can
-    // call globalThis.__bootstrap.core.print(...) to write arbitrary raw bytes
-    // to stdout/stderr — on the default stdio transport that injects forged
-    // JSON-RPC messages into the protocol stream (CWE-693).
-    //
-    // deno_core's own bootstrap has already completed by the time this runs,
-    // so __bootstrap is no longer needed. We cannot redefine print on the
-    // frozen __bootstrap.core, so replace globalThis.__bootstrap with a copy
-    // whose core.print is the safe version (same technique used for Deno.core).
-    // If anything goes wrong, fall back to deleting __bootstrap entirely.
     try {
         var origBootstrap = globalThis.__bootstrap;
         if (origBootstrap && typeof origBootstrap === 'object') {
@@ -538,7 +457,7 @@ const SANDBOX_SETUP_JS: &str = r#"
             var bNames = Object.getOwnPropertyNames(origBootstrap);
             for (var i = 0; i < bNames.length; i++) {
                 var n = bNames[i];
-                if (n === 'core') continue; // rebuilt below
+                if (n === 'core') continue;
                 try {
                     var d = Object.getOwnPropertyDescriptor(origBootstrap, n);
                     if (d) Object.defineProperty(newBootstrap, n, d);
@@ -546,8 +465,6 @@ const SANDBOX_SETUP_JS: &str = r#"
                     try { newBootstrap[n] = origBootstrap[n]; } catch (_) {}
                 }
             }
-            // Rebuild core with the safe print (no prototype chain to the
-            // original frozen core).
             var origBCore = origBootstrap.core;
             if (origBCore && typeof origBCore === 'object') {
                 var newBCore = Object.create(null);
@@ -569,26 +486,16 @@ const SANDBOX_SETUP_JS: &str = r#"
                 });
             }
             Object.defineProperty(globalThis, '__bootstrap', {
-                // configurable: true is intentional — it lets the opt-in
-                // --harden-remove-bootstrap mitigation still delete the
-                // property later (agentic_glue_boundary expects full removal).
-                // Safety does NOT depend on locking this property: the
-                // ORIGINAL frozen core is already unreachable through it.
-                // writable: false still blocks casual reassignment.
                 value: newBootstrap, writable: false, configurable: true, enumerable: true,
             });
         }
     } catch (e) {
-        // Last resort: remove __bootstrap entirely.
         try { delete globalThis.__bootstrap; } catch (_) {}
     }
 })();
 "#;
 
-// ── Inject console JS wrapper into the global scope ──────────────────────
 
-/// Inject the `globalThis.console` JS wrapper. Must be called after the
-/// runtime is created (with the console extension) but before user code runs.
 pub fn inject_console(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
         .execute_script("<console-setup>", CONSOLE_JS_WRAPPER.to_string())
@@ -596,7 +503,6 @@ pub fn inject_console(runtime: &mut JsRuntime) -> Result<(), String> {
     Ok(())
 }
 
-/// Overload for JsRuntimeForSnapshot (stateful mode).
 pub fn inject_console_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
@@ -606,19 +512,12 @@ pub fn inject_console_snapshot(
     Ok(())
 }
 
-/// JavaScript wrapper that overrides `globalThis.console` to route output
-/// through `op_console_write`.
-///
-/// Shaped like the Console Standard's namespace object: prototype chain is
-/// console -> (empty object) -> Object.prototype, @@toStringTag "console",
-/// and the full method set. The inspector is depth- and length-capped so
-/// logging huge arrays/typed arrays stays O(cap), not O(n).
 const CONSOLE_JS_WRAPPER: &str = r#"
 (function() {
-    var MAX_ITEMS = 100;      // array/map/set elements shown
-    var MAX_PROPS = 50;       // object properties shown
+    var MAX_ITEMS = 100;
+    var MAX_PROPS = 50;
     var MAX_DEPTH = 4;
-    var MAX_STRING = 10000;   // per-string cap inside structures
+    var MAX_STRING = 10000;
 
     function inspect(value, depth, seen) {
         switch (typeof value) {
@@ -707,8 +606,6 @@ const CONSOLE_JS_WRAPPER: &str = r#"
         }
     }
 
-    // Console Standard "Formatter": %s %d %i %f %o %O %c %% in a leading
-    // format string consume subsequent args.
     function formatArgs(args) {
         var out = [];
         var start = 0;
@@ -816,9 +713,6 @@ const CONSOLE_JS_WRAPPER: &str = r#"
         },
     };
 
-    // Namespace-object shape: console -> {} -> Object.prototype, with
-    // @@toStringTag "console" so Object.prototype.toString says
-    // "[object console]".
     var consoleProto = Object.create(Object.prototype);
     var consoleObj = Object.create(consoleProto);
     for (var name in methods) {
@@ -839,33 +733,12 @@ const CONSOLE_JS_WRAPPER: &str = r#"
 })();
 "#;
 
-// ── Post-setup sandbox hardening ─────────────────────────────────────────
 
-/// Final hardening pass that locks down the sandbox after all extensions and
-/// JS wrappers have been injected, but before user code runs.
-///
-/// Must be called AFTER inject_console, neutralize_dangerous_ops, inject_fetch,
-/// inject_fs, inject_mcp, and inject_timers — otherwise it will freeze ops
-/// before they are set up, breaking the runtime.
-///
-/// Each mitigation is **opt-in** and OFF by default: with a default
-/// `HardeningConfig` this is a no-op and the runtime is left unhardened. Enable
-/// mitigations individually via the `--harden-*` CLI flags. Whatever is enabled
-/// is applied in an order that keeps op-neutralization before the
-/// `Object.freeze` that would otherwise lock those ops in place.
-///
-/// Mitigations (each gated by its `HardeningConfig` field):
-/// - `neutralize_proxy_details`: `op_get_proxy_details` → `undefined` (else it bypasses `Proxy` handlers)
-/// - `neutralize_introspection`: `op_memory_usage`/`op_is_terminal` neutralized (host info leaks)
-/// - `freeze_ops`: `Object.freeze(Deno.core.ops)` (no op interception/replacement)
-/// - `remove_bootstrap`: delete `__bootstrap` (event-loop hooks, primordials, internals)
-/// - `remove_shared_memory`: delete `SharedArrayBuffer`/`Atomics` (Spectre timer prerequisite; also the primitives emscripten wasm-threads need)
 pub fn harden_runtime(runtime: &mut JsRuntime, config: HardeningConfig) -> Result<(), String> {
     if config.is_noop() {
         return Ok(());
     }
     let mut js = String::from("(function() {\n");
-    // Op neutralization must run BEFORE Object.freeze (freeze locks the ops object).
     if config.neutralize_proxy_details {
         js.push_str("  Deno.core.ops.op_get_proxy_details = function() { return undefined; };\n");
     }
@@ -877,16 +750,9 @@ pub fn harden_runtime(runtime: &mut JsRuntime, config: HardeningConfig) -> Resul
         js.push_str("  Object.freeze(Deno.core.ops);\n");
     }
     if config.remove_bootstrap {
-        // __bootstrap exposes event-loop hooks (setMacrotaskCallback,
-        // setPromiseHooks, …), primordials (pristine Function constructor), and
-        // internal registration objects. deno_core's own bootstrap has already
-        // completed, so deleting it here is safe.
         js.push_str("  delete globalThis.__bootstrap;\n");
     }
     if config.remove_shared_memory {
-        // SharedArrayBuffer is the prerequisite for a high-resolution Spectre
-        // timer (and for emscripten wasm-threads). V8 flags cannot disable it
-        // (stable spec feature), so remove from JS.
         js.push_str("  delete globalThis.SharedArrayBuffer;\n");
         js.push_str("  delete globalThis.Atomics;\n");
     }
@@ -897,31 +763,16 @@ pub fn harden_runtime(runtime: &mut JsRuntime, config: HardeningConfig) -> Resul
     Ok(())
 }
 
-/// Per-mitigation sandbox-hardening switches. All fields default to `false`
-/// (OFF) — mcp-v8 runs UNHARDENED unless mitigations are explicitly enabled (see
-/// the `--harden-*` CLI flags). Each field maps to one mitigation from the
-/// original combined hardening pass (commit a1d644d).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HardeningConfig {
-    /// Freeze `Deno.core.ops` so no op can be replaced/intercepted (e.g. a
-    /// persistent trojan op surviving in stateful/snapshot mode).
     pub freeze_ops: bool,
-    /// Neutralize `op_get_proxy_details` (otherwise it bypasses `Proxy` handlers
-    /// and can read a proxied target).
     pub neutralize_proxy_details: bool,
-    /// Neutralize `op_memory_usage` + `op_is_terminal` (host info leaks).
     pub neutralize_introspection: bool,
-    /// Remove `globalThis.__bootstrap` (event-loop hooks, primordials such as a
-    /// pristine `Function` constructor, and internal registries).
     pub remove_bootstrap: bool,
-    /// Remove `globalThis.SharedArrayBuffer` + `globalThis.Atomics` — the
-    /// high-resolution Spectre-timer prerequisite (and the shared-memory
-    /// primitives emscripten wasm-threads require).
     pub remove_shared_memory: bool,
 }
 
 impl HardeningConfig {
-    /// Every mitigation enabled (the original combined hardening behavior).
     pub fn all() -> Self {
         Self {
             freeze_ops: true,
@@ -932,13 +783,11 @@ impl HardeningConfig {
         }
     }
 
-    /// True when no mitigation is enabled — `harden_runtime` is a no-op.
     pub fn is_noop(&self) -> bool {
         *self == Self::default()
     }
 }
 
-// ── Base64 globals (atob / btoa) ────────────────────────────────────────
 
 pub fn inject_base64(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
@@ -958,8 +807,6 @@ const BASE64_JS: &str = r#"
 (function() {
     var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
-    // DOMException is installed later in the injection sequence, so look
-    // it up at throw time; fall back to a local error type if absent.
     function InvalidCharacterError(message) {
         if (typeof globalThis.DOMException === 'function') {
             return new globalThis.DOMException(message, 'InvalidCharacterError');
@@ -993,9 +840,6 @@ const BASE64_JS: &str = r#"
     };
 
     globalThis.atob = function atob(input) {
-        // Forgiving-base64 decode (WHATWG Infra): strip ASCII whitespace;
-        // when the length is a multiple of four, up to two trailing '='
-        // may be removed; any other '=' or a length % 4 of 1 is an error.
         var str = String(input).replace(/[\t\n\f\r ]/g, '');
         if (str.length % 4 === 0) {
             str = str.replace(/={1,2}$/, '');
@@ -1026,7 +870,6 @@ const BASE64_JS: &str = r#"
 })();
 "#;
 
-// ── Blob / File / FormData globals ──────────────────────────────────────
 
 pub fn inject_web_apis(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
@@ -1046,20 +889,10 @@ pub fn inject_web_apis_snapshot(
 
 const WEB_APIS_JS: &str = r#"
 (function() {
-    // TextEncoder / TextDecoder are installed by the web_compat encoding
-    // layer (src/engine/web_compat/encoding.js), which owns the full WHATWG
-    // label table via encoding_rs ops.
 
-    // A Blob's bytes live in `_data` as a latin1 byte-string: one code unit per
-    // byte, each in 0x00-0xFF. `arrayBuffer()`/`bytes()` read it back with
-    // `charCodeAt(i) & 0xff` and FormData._serialize splices it in verbatim, so
-    // every producer must hand over bytes in that form. Strings are UTF-8
-    // encoded on the way in (per the WHATWG constructor) and BufferSource parts
-    // are copied byte-for-byte — a Blob built from binary must survive intact,
-    // which is why parts are never stringified.
     const _latin1FromBytes = function(bytes) {
         let out = '';
-        const CHUNK = 0x8000;  // stay under String.fromCharCode's argument limit
+        const CHUNK = 0x8000;
         for (let i = 0; i < bytes.length; i += CHUNK) {
             out += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
         }
@@ -1077,8 +910,6 @@ const WEB_APIS_JS: &str = r#"
         }
         return _latin1FromBytes(new TextEncoder().encode(String(part)));
     };
-    // Build a Blob directly from bytes already in latin1 form, skipping the
-    // constructor's encoding step (which would double-encode them).
     const _blobFromLatin1 = function(data, type) {
         const b = new Blob([], { type: type });
         b._data = data;
@@ -1104,7 +935,6 @@ const WEB_APIS_JS: &str = r#"
         return Promise.resolve(new TextDecoder().decode(_bytesFromLatin1(this._data)));
     };
     Blob.prototype.slice = function(start, end, contentType) {
-        // `_data` is one code unit per byte, so a string slice is a byte slice.
         return _blobFromLatin1(this._data.slice(start, end), contentType || this.type);
     };
     Blob.prototype.arrayBuffer = function() {
@@ -1156,10 +986,6 @@ const WEB_APIS_JS: &str = r#"
     FormData.prototype.forEach = function(cb) {
         for (const e of this._entries) { cb(e.value, e.name, this); }
     };
-    // Returns `body` as a latin1 byte-string (see the Blob comment above), not
-    // as text: file parts are spliced in from `Blob._data` byte-for-byte, so
-    // UTF-8 encoding the result would corrupt every binary upload. Callers must
-    // put it on the wire with `charCodeAt(i) & 0xff`, not a TextEncoder.
     FormData.prototype._serialize = function() {
         const boundary = '----FormData' + Math.random().toString(36).slice(2) + Date.now().toString(36);
         const parts = [];
@@ -1191,10 +1017,7 @@ const WEB_APIS_JS: &str = r#"
 })();
 "#;
 
-// ── Flush helper ─────────────────────────────────────────────────────────
 
-/// Flush any remaining console output from the runtime's OpState.
-/// Call this after V8 execution completes but before the runtime is dropped.
 pub fn flush_console(runtime: &mut JsRuntime) -> Result<(), String> {
     let state = runtime.op_state();
     let state = state.borrow();
@@ -1204,7 +1027,6 @@ pub fn flush_console(runtime: &mut JsRuntime) -> Result<(), String> {
     Ok(())
 }
 
-/// Flush helper for JsRuntimeForSnapshot (stateful mode).
 pub fn flush_console_snapshot(runtime: &mut deno_core::JsRuntimeForSnapshot) -> Result<(), String> {
     let state = runtime.op_state();
     let state = state.borrow();

@@ -39,10 +39,6 @@ class PageText(HTMLParser):
 
 
 class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
-    # Serve requests concurrently: Chrome fetches page resources in parallel,
-    # and a single-threaded server deadlocks the page load (and therefore
-    # --dump-dom under --virtual-time-budget) when one large response — e.g.
-    # the landing-page video — occupies the only server thread.
     allow_reuse_address = True
     daemon_threads = True
 
@@ -139,8 +135,6 @@ def main() -> int:
             page_text.feed(dom)
             text = "".join(page_text.parts)
             for expected in expected_strings:
-                # Keep raw HTML checks for link targets, while also accepting
-                # text split across markup (e.g. highlighted engine.dispose).
                 if expected not in dom and expected not in text:
                     failures.append(f"{path}: missing {expected!r}")
 

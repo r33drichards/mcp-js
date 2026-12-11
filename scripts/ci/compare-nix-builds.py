@@ -18,7 +18,6 @@ args = parser.parse_args()
 repo = Path.cwd()
 out = args.results.resolve()
 out.mkdir(parents=True, exist_ok=True)
-# Keep GC symlinks out of the uploaded evidence tree (test binaries are large).
 roots = out.parent / (out.name + '-gc-roots')
 roots.mkdir(parents=True, exist_ok=True)
 expected = json.loads((repo / 'scripts/ci/expected-nix-comparison-tests.json').read_text())
@@ -142,7 +141,6 @@ def runtime_results(text):
 original_file = repo / 'server/src/lib.rs'
 original_bytes = original_file.read_bytes()
 try:
-    # Same bootstrap output on both branches; plugin compilation is separate.
     boot = build('bootstrap-runtime-and-sources', ['nix'], '.#benchmark-nix', '.#benchmark-source-roots', '.#benchmark-config')
     runtime = select(boot, 'bin/nix')
     os.environ['PATH'] = str(runtime / 'bin') + os.pathsep + os.environ['PATH']
@@ -189,7 +187,6 @@ try:
     report['exact_warm_same_outputs'] = True
     report['original_outputs'] = original
     before = set(command('original-closure', [str(runtime / 'bin/nix-store'), '--query', '--requisites', str(tests)]).splitlines())
-    # Always execute, even if the test-artifact derivation came from a cache.
     test_text = command('runtime-tests', [str(runner / 'bin/run-benchmark-tests')])
     test_text += (out / 'runtime-tests.stderr.log').read_text(errors='replace')
     runtime_results(test_text)
@@ -201,7 +198,6 @@ try:
     report['artifact_sizes'] = command('artifact-sizes', nix + [
         'path-info', '--json', '--closure-size', *size_paths], json_output=True)
     if args.measure_source_rebuild:
-        # Test reuse when only application source changes, not dependencies/config.
         original_file.write_bytes(original_bytes + b'\n// CI build-cache comparison: source-only invalidation.\n')
         changed = build('source-only-rebuild', nix, '.#benchmark-tests', '.#benchmark-runner')
         root_outputs(changed, 'changed', runtime / 'bin')
@@ -215,7 +211,6 @@ try:
             raise RuntimeError('Changed-source warm build did not retain identical outputs')
         report['source_change_invalidated'] = True
         report['changed_outputs'] = changed
-        # Keep the evidence, not the second full target tree, across CI jobs.
         removed_roots = []
         for root in roots.glob('changed-*'):
             root.unlink()

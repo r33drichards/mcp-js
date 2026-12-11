@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/assertions.js
-
 test(() => {
   assert_function_name(WebAssembly.Tag, "Tag", "WebAssembly.Tag");
 }, "name");

@@ -1,4 +1,3 @@
-// META: global=window,worker
 'use strict';
 
 test(() => {
@@ -110,11 +109,8 @@ promise_test(() => {
 
 promise_test(t => {
   let thisObject = null;
-  // Calls to Sink methods after the first are implicitly ignored. Only the first value that is passed to the resolver
-  // is used.
   class Sink {
     start() {
-      // Called twice
       t.step(() => {
         assert_equals(this, thisObject, 'start should be called as a method');
       });
@@ -168,13 +164,11 @@ promise_test(t => {
     close: functionWithOverloads,
     abort: functionWithOverloads
   };
-  // Test start(), write(), close().
   const ws1 = new WritableStream(underlyingSink);
   const writer1 = ws1.getWriter();
   writer1.write('a');
   writer1.close();
 
-  // Test abort().
   const abortError = new Error();
   abortError.name = 'abort error';
 
@@ -182,9 +176,6 @@ promise_test(t => {
   const writer2 = ws2.getWriter();
   writer2.abort(abortError);
 
-  // Test abort() with a close underlying sink method present. (Historical; see
-  // https://github.com/whatwg/streams/issues/620#issuecomment-263483953 for what used to be
-  // tested here. But more coverage can't hurt.)
   const ws3 = new WritableStream({
     start: functionWithOverloads,
     write: functionWithOverloads,
@@ -219,8 +210,6 @@ promise_test(() => {
   assert_equals(undefined, writer1.releaseLock(), 'releaseLock() should return undefined');
   const writer2 = ws.getWriter();
   assert_equals(undefined, writer1.releaseLock(), 'no-op releaseLock() should return undefined');
-  // Calling releaseLock() on writer1 should not interfere with writer2. If it did, then the ready promise would be
-  // rejected.
   return writer2.ready;
 }, 'redundant releaseLock() is no-op');
 
@@ -229,14 +218,12 @@ promise_test(() => {
   const ws = new WritableStream();
   const writer = ws.getWriter();
   return writer.ready.then(() => {
-    // Force the ready promise back to a pending state.
     const writerPromise = writer.write('dummy');
     const readyPromise = writer.ready.catch(() => events.push('ready'));
     const closedPromise = writer.closed.catch(() => events.push('closed'));
     writer.releaseLock();
     return Promise.all([readyPromise, closedPromise]).then(() => {
       assert_array_equals(events, ['ready', 'closed'], 'ready promise should fire before closed promise');
-      // Stop the writer promise hanging around after the test has finished.
       return Promise.all([
         writerPromise,
         ws.abort()

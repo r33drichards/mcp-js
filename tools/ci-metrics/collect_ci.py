@@ -175,7 +175,6 @@ def collect(work, start, end):
     run_cache, check_cache, job_cache = [work / kind for kind in ("runs", "checks", "jobs")]
     for directory in (run_cache, check_cache, job_cache):
         directory.mkdir(exist_ok=True)
-    # GitHub permits reruns for 30 days and a workflow can wait and execute for up to 35 days.
     lookback = start - timedelta(days=65)
     windows = []
     upper = end
@@ -192,7 +191,6 @@ def collect(work, start, end):
         assert len({run["id"] for run in all_runs}) == len(all_runs)
         start_utc = at_utc(start)
         triggered = Counter(run["created_at"] >= start_utc for run in all_runs)
-        # A completed run's jobs could not start after its last API update.
         runs = {
             run["id"]: run for run in all_runs
             if run["updated_at"] >= start_utc or run["status"] != "completed"
@@ -211,8 +209,6 @@ def collect(work, start, end):
                 if run and job["suite_id"] == run["check_suite_id"]:
                     by_run[job["run_id"]].append(job)
 
-        # Requests with an ambiguous start, multiple attempts, or a missing check record
-        # need the Actions job payload. Audit a sample of the remaining check records.
         exact_ids, audit_ids = [], []
         for run_id, run in runs.items():
             checks = by_run[run_id]

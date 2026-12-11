@@ -1,9 +1,3 @@
-//! Integration tests for the node: builtins that have no vendorable
-//! upstream coverage: module/createRequire, timers + timers/promises,
-//! https and fs/promises stubs, stream/web re-exports, and the registry ↔
-//! builtinModules sync. (timers, console, and crypto conformance runs in
-//! the vendored Node core suite, tests/node_compat.rs.)
-
 use std::{
     collections::HashSet,
     sync::{Arc, Once},
@@ -285,8 +279,6 @@ async fn node_compat_prelude_skips_when_inspector_disabled() {
     .await;
 }
 
-/// module.builtinModules must list exactly the registry, so the eagerly
-/// imported map in module.js can't drift from node_compat.rs.
 #[tokio::test]
 async fn builtin_modules_matches_registry() {
     ensure_v8();
@@ -308,7 +300,6 @@ async fn builtin_modules_matches_registry() {
             throw new Error('builtinModules drift: ' + JSON.stringify(actual) +
                 ' vs registry ' + JSON.stringify(want));
         }}
-        // Every listed builtin must actually import.
         for (const name of builtinModules) {{
             await import('node:' + name);
         }}
@@ -421,7 +412,6 @@ async fn async_local_storage_propagates_through_await_and_timers() {
         if (withDefault.getStore() !== 42) throw new Error('defaultValue');
         if (withDefault.name !== 'meaning') throw new Error('name option');
 
-        // Synchronous run/exit nesting.
         const sync = als.run('outer', () => {
             if (als.getStore() !== 'outer') throw new Error('run store');
             const inner = als.run('inner', () => als.getStore());
@@ -434,7 +424,6 @@ async fn async_local_storage_propagates_through_await_and_timers() {
             throw new Error('run restores context');
         }
 
-        // Await propagation: the store survives crossing microtasks.
         const awaited = await als.run('async-store', async () => {
             await Promise.resolve();
             await new Promise((resolve) => setTimeout(resolve, 1));
@@ -444,7 +433,6 @@ async fn async_local_storage_propagates_through_await_and_timers() {
             throw new Error('store lost across await: ' + awaited);
         }
 
-        // Timer propagation.
         const timed = await new Promise((resolve) => {
             als.run('timer-store', () => {
                 setTimeout(() => resolve(als.getStore()), 1);
@@ -452,7 +440,6 @@ async fn async_local_storage_propagates_through_await_and_timers() {
         });
         if (timed !== 'timer-store') throw new Error('store lost in setTimeout: ' + timed);
 
-        // AsyncResource scope entry.
         const resource = als.run('resource-store', () => new AsyncResource('TEST'));
         const inScope = resource.runInAsyncScope(() => als.getStore());
         if (inScope !== 'resource-store') throw new Error('AsyncResource scope store');
@@ -460,7 +447,6 @@ async fn async_local_storage_propagates_through_await_and_timers() {
             throw new Error('AsyncResource ids are fresh');
         }
 
-        // createHook validation matches Node.
         for (const name of ['init', 'before', 'after', 'destroy', 'promiseResolve']) {
             for (const bad of [null, -1, 1, {}, []]) {
                 try {
@@ -476,7 +462,6 @@ async fn async_local_storage_propagates_through_await_and_timers() {
             }
         }
 
-        // Hook lifecycle events for AsyncResource scopes.
         const events = [];
         const hook = createHook({
             init(id, type) { if (type === 'HOOKED') events.push('init'); },
@@ -849,7 +834,6 @@ async fn timers_module_and_promises() {
 
         if (timers.promises !== timersPromises) throw new Error('timers.promises identity');
 
-        // Module timers return Node-style handles wired to the shared registry.
         const handle = timers.setTimeout(() => { throw new Error('cleared timer fired'); }, 5);
         if (typeof handle.unref !== 'function' || typeof handle.ref !== 'function') {
             throw new Error('Timeout handle shape');
@@ -859,7 +843,6 @@ async fn timers_module_and_promises() {
         const v = await sleep(5, 'value');
         if (v !== 'value') throw new Error('promisified setTimeout value: ' + v);
 
-        // Abort pre- and post-schedule.
         const pre = new AbortController();
         pre.abort();
         await sleep(5, 'x', { signal: pre.signal }).then(
@@ -920,8 +903,6 @@ async fn fs_promises_stub_shape() {
         if (fsPromises !== fs.promises) throw new Error('fs.promises identity');
         if (constants.F_OK !== 0 || constants.R_OK !== 4) throw new Error('constants');
 
-        // Rejecting stubs carry the Node-style code and point at the
-        // policy-gated capability.
         await readFile('/etc/passwd').then(
             () => { throw new Error('readFile should reject'); },
             (e) => {
@@ -947,7 +928,6 @@ async fn stream_web_reexports_globals() {
         if (streamWeb.WritableStream !== globalThis.WritableStream) throw new Error('WritableStream identity');
         if (typeof TextEncoderStream !== 'function') throw new Error('TextEncoderStream');
 
-        // The re-exported classes are the live ones: run a roundtrip.
         const upper = new TransformStream({
             transform(chunk, controller) { controller.enqueue(chunk.toUpperCase()); },
         });

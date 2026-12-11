@@ -1,9 +1,5 @@
 use crate::{pagecache::*, *};
 
-/// A pending log reservation which can be aborted or completed.
-/// NB the holder should quickly call `complete` or `abort` as
-/// taking too long to decide will cause the underlying IO
-/// buffer to become blocked.
 #[derive(Debug)]
 pub struct Reservation<'a> {
     pub(super) log: &'a Log,
@@ -18,7 +14,6 @@ pub struct Reservation<'a> {
 
 impl<'a> Drop for Reservation<'a> {
     fn drop(&mut self) {
-        // We auto-abort if the user never uses a reservation.
         if !self.flushed {
             if let Err(e) = self.flush(false) {
                 self.log.config.set_global_error(e);
@@ -28,12 +23,8 @@ impl<'a> Drop for Reservation<'a> {
 }
 
 impl<'a> Reservation<'a> {
-    /// Cancel the reservation, placing a failed flush on disk, returning
-    /// the (cancelled) log sequence number and file offset.
     pub fn abort(mut self) -> Result<(Lsn, DiskPtr)> {
         if self.pointer.is_blob() && !self.is_blob_rewrite {
-            // we don't want to remove this blob if something
-            // else may still be using it.
 
             trace!(
                 "removing blob for aborted reservation at lsn {}",
@@ -46,38 +37,22 @@ impl<'a> Reservation<'a> {
         self.flush(false)
     }
 
-    /// Complete the reservation, placing the buffer on disk. returns
-    /// the log sequence number of the write, and the file offset.
     pub fn complete(mut self) -> Result<(Lsn, DiskPtr)> {
         self.flush(true)
     }
 
-    /// Get the log sequence number for this update.
     pub const fn lsn(&self) -> Lsn {
         self.lsn
     }
 
-    /// Get the underlying storage location for the written value.
-    /// Note that an blob write still has a pointer in the
-    /// log at the provided lid location.
     pub const fn pointer(&self) -> DiskPtr {
         self.pointer
     }
 
-    /// Returns the length of the on-log reservation.
     pub(crate) fn reservation_len(&self) -> usize {
         self.buf.len()
     }
 
-    /// Refills the reservation buffer with new data.
-    /// Must supply a buffer of an identical length
-    /// as the one initially provided. Don't use this
-    /// on messages subject to compression etc...
-    ///
-    /// # Panics
-    ///
-    /// Will panic if the reservation is not the correct
-    /// size to hold a serialized Lsn.
     #[doc(hidden)]
     pub fn mark_writebatch(self, peg_lsn: Lsn) -> Result<(Lsn, DiskPtr)> {
         trace!(
@@ -89,8 +64,6 @@ impl<'a> Reservation<'a> {
         );
 
         if self.lsn == peg_lsn {
-            // this can happen because high-level tree updates
-            // may result in no work happening.
             self.abort()
         } else {
             self.buf[4] = MessageKind::BatchManifest.into();
@@ -117,8 +90,6 @@ impl<'a> Reservation<'a> {
         self.flushed = true;
 
         if !valid {
-            // don't actually zero the message, still check its hash
-            // on recovery to find corruption.
             self.buf[4] = MessageKind::Canceled.into();
         }
 

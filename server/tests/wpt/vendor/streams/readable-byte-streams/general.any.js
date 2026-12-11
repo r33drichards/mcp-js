@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/rs-utils.js
-// META: script=../resources/test-utils.js
 'use strict';
 
 const error1 = new Error('error1');
@@ -12,9 +9,7 @@ test(() => {
 
 
 test(() => {
-  // Constructing ReadableStream with an empty underlying byte source object as parameter shouldn't throw.
   new ReadableStream({ type: 'bytes' }).getReader({ mode: 'byob' });
-  // Constructor must perform ToString(type).
   new ReadableStream({ type: { toString() {return 'bytes';} } })
     .getReader({ mode: 'byob' });
   new ReadableStream({ type: { toString: null, valueOf() {return 'bytes';} } })
@@ -249,7 +244,6 @@ promise_test(async t => {
 
   const reader2 = rs.getReader({mode: 'byob'});
 
-  // Should be a no-op
   reader1.releaseLock();
 
   const result = await reader2.read(new Uint8Array([0, 0, 0]));
@@ -324,7 +318,6 @@ promise_test(() => {
   });
 }, 'ReadableStream with byte source: Automatic pull() after start() and read()');
 
-// View buffers are detached after pull() returns, so record the information at the time that pull() was called.
 function extractViewInfo(view) {
   return {
     constructor: view.constructor,
@@ -771,7 +764,6 @@ promise_test(() => {
   const p1 = reader.read();
   const p2 = reader.read();
 
-  // Respond to the first pull call.
   controller.enqueue(new Uint8Array(1));
 
   assert_equals(pullCount, 0, 'pullCount after the enqueue() outside pull');
@@ -1470,7 +1462,6 @@ promise_test(() => {
     type: 'bytes'
   });
 
-  // Wait for completion of the start method to be reflected.
   return Promise.resolve().then(() => {
     const reader = stream.getReader({ mode: 'byob' });
 
@@ -1572,8 +1563,6 @@ test(() => {
     type: 'bytes'
   });
 
-  // Enqueue a chunk so that the stream doesn't get closed. This is to check duplicate close() calls are rejected
-  // even if the stream has not yet entered the closed state.
   const view = new Uint8Array(1);
   controller.enqueue(view);
   controller.close();
@@ -1591,8 +1580,6 @@ test(() => {
     type: 'bytes'
   });
 
-  // Enqueue a chunk so that the stream doesn't get closed. This is to check enqueue() after close() is  rejected
-  // even if the stream has not yet entered the closed state.
   const view = new Uint8Array(1);
   controller.enqueue(view);
   controller.close();
@@ -1779,7 +1766,6 @@ promise_test(() => {
 
     controller.enqueue(new Uint8Array(2));
 
-    // Since the queue has data no less than HWM, no more pull.
     assert_equals(pullCount, 1);
 
     assert_false(result.done);
@@ -2234,7 +2220,6 @@ promise_test(async t => {
 }, 'pull() resolving should not resolve read()');
 
 promise_test(() => {
-  // Tests https://github.com/whatwg/streams/issues/686
 
   let controller;
   const rs = new ReadableStream({
@@ -2373,7 +2358,6 @@ promise_test(async t => {
   const readPromise = reader.read(new Uint8Array([4, 5, 6]));
   await pullCalledPromise;
 
-  // Transfer the original BYOB request's buffer, and respond with a new view on that buffer
   const transferredView = transferArrayBufferView(controller.byobRequest.view);
   const newView = transferredView.subarray(0, 1);
   newView[0] = 42;
@@ -2413,7 +2397,6 @@ promise_test(async t => {
   const readPromise = reader.read(new Uint8Array([4, 5, 6]));
   await pullCalledPromise;
 
-  // Transfer the original BYOB request's buffer, and respond with an empty view on that buffer
   const transferredView = transferArrayBufferView(controller.byobRequest.view);
   const newView = transferredView.subarray(0, 0);
 
@@ -2455,7 +2438,6 @@ promise_test(async t => {
   const byobRequest1 = controller.byobRequest;
   assert_equals(byobRequest1.view.byteLength, 10, 'first byobRequest.view.byteLength');
 
-  // enqueue() must discard the auto-allocated BYOB request
   controller.enqueue(new Uint8Array([1, 2, 3]));
   assert_equals(byobRequest1.view, null, 'first byobRequest must be invalidated after enqueue()');
 
@@ -2468,7 +2450,6 @@ promise_test(async t => {
 
   reader1.releaseLock();
 
-  // read(view) should work after discarding the auto-allocated BYOB request
   const reader2 = rs.getReader({ mode: 'byob' });
   const read2 = reader2.read(new Uint8Array([4, 5, 6]));
   assert_equals(pullCount, 2, 'pull() must have been invoked twice');
@@ -2507,7 +2488,6 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array([1, 2, 3]), 'first byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader({ mode: 'byob' });
   const read2 = reader2.read(new Uint8Array([4, 5, 6]));
@@ -2516,7 +2496,6 @@ promise_test(async t => {
   assert_array_equals([...new Uint8Array(byobRequest1.view.buffer)], [1, 2, 3], 'byobRequest.view.buffer should be unchanged');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // respond() should fulfill the *second* read() request
   byobRequest1.view[0] = 11;
   byobRequest1.respond(1);
   const byobRequest2 = controller.byobRequest;
@@ -2544,7 +2523,6 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array([1, 2, 3]), 'first byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader({ mode: 'byob' });
   const read2 = reader2.read(new Uint16Array(1));
@@ -2553,16 +2531,13 @@ promise_test(async t => {
   assert_array_equals([...new Uint8Array(byobRequest1.view.buffer)], [1, 2, 3], 'byobRequest.view.buffer should be unchanged');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // respond(1) should partially fill the second read(), but not yet fulfill it
   byobRequest1.view[0] = 0x11;
   byobRequest1.respond(1);
 
-  // second BYOB request should use remaining buffer from the second read()
   const byobRequest2 = controller.byobRequest;
   assert_not_equals(byobRequest2, null, 'second byobRequest should exist');
   assert_typed_array_equals(byobRequest2.view, new Uint8Array([0x11, 0]).subarray(1, 2), 'second byobRequest.view');
 
-  // second respond(1) should fill the read request and fulfill it
   byobRequest2.view[0] = 0x22;
   byobRequest2.respond(1);
   const result2 = await read2;
@@ -2592,7 +2567,6 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array([1, 2, 3]), 'first byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader({ mode: 'byob' });
   const read2 = reader2.read(new Uint8Array([4, 5]));
@@ -2601,7 +2575,6 @@ promise_test(async t => {
   assert_array_equals([...new Uint8Array(byobRequest1.view.buffer)], [1, 2, 3], 'byobRequest.view.buffer should be unchanged');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // respond(3) should fulfill the second read(), and put 1 remaining byte in the queue
   byobRequest1.view[0] = 6;
   byobRequest1.view[1] = 7;
   byobRequest1.view[2] = 8;
@@ -2613,7 +2586,6 @@ promise_test(async t => {
   assert_false(result2.done, 'second result.done');
   assert_typed_array_equals(result2.value, new Uint8Array([6, 7]), 'second result.value');
 
-  // third read() should fulfill with the remaining byte
   const result3 = await reader2.read(new Uint8Array([0, 0, 0]));
   assert_false(result3.done, 'third result.done');
   assert_typed_array_equals(result3.value, new Uint8Array([8, 0, 0]).subarray(0, 1), 'third result.value');
@@ -2637,14 +2609,12 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array([1, 2, 3]), 'first byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader({ mode: 'byob' });
   const read2 = reader2.read(new Uint8Array([4, 5, 6]));
   assert_not_equals(controller.byobRequest, null, 'byobRequest should not be invalidated after releaseLock()');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // respondWithNewView() should fulfill the *second* read() request
   byobRequest1.view[0] = 11;
   byobRequest1.view[1] = 12;
   byobRequest1.respondWithNewView(byobRequest1.view.subarray(0, 2));
@@ -2673,14 +2643,12 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array([1, 2, 3]), 'first byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader({ mode: 'byob' });
   const read2 = reader2.read(new Uint8Array([4, 5, 6]));
   assert_not_equals(controller.byobRequest, null, 'byobRequest should not be invalidated after releaseLock()');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // enqueue() should fulfill the *second* read() request
   controller.enqueue(new Uint8Array([11, 12]));
   const byobRequest2 = controller.byobRequest;
   assert_equals(byobRequest2, null, 'byobRequest should be null after enqueue()');
@@ -2707,14 +2675,12 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array([1, 2, 3]), 'first byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader({ mode: 'byob' });
   const read2 = reader2.read(new Uint8Array([4, 5, 6]));
   assert_not_equals(controller.byobRequest, null, 'byobRequest should not be invalidated after releaseLock()');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // close() followed by respond(0) should fulfill the second read()
   controller.close();
   byobRequest1.respond(0);
   const byobRequest2 = controller.byobRequest;
@@ -2743,14 +2709,12 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array(4), 'first byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader();
   const read2 = reader2.read();
   assert_not_equals(controller.byobRequest, null, 'byobRequest should not be invalidated after releaseLock()');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // respond() should fulfill the *second* read() request
   byobRequest1.view[0] = 11;
   byobRequest1.respond(1);
   const byobRequest2 = controller.byobRequest;
@@ -2779,14 +2743,12 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array(4), 'first byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader();
   const read2 = reader2.read();
   assert_not_equals(controller.byobRequest, null, 'byobRequest should not be invalidated after releaseLock()');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // enqueue() should fulfill the *second* read() request
   controller.enqueue(new Uint8Array([11]));
   const byobRequest2 = controller.byobRequest;
   assert_equals(byobRequest2, null, 'byobRequest should be null after enqueue()');
@@ -2814,14 +2776,12 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array(4), 'first byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader({ mode: 'byob' });
   const read2 = reader2.read(new Uint8Array([4, 5, 6]));
   assert_not_equals(controller.byobRequest, null, 'byobRequest should not be invalidated after releaseLock()');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // respond() should fulfill the *second* read() request
   byobRequest1.view[0] = 11;
   byobRequest1.respond(1);
   const byobRequest2 = controller.byobRequest;
@@ -2850,14 +2810,12 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array(4), 'first byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader({ mode: 'byob' });
   const read2 = reader2.read(new Uint8Array([4, 5, 6]));
   assert_not_equals(controller.byobRequest, null, 'byobRequest should not be invalidated after releaseLock()');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // enqueue() should fulfill the *second* read() request
   controller.enqueue(new Uint8Array([11]));
   const byobRequest2 = controller.byobRequest;
   assert_equals(byobRequest2, null, 'byobRequest should be null after enqueue()');
@@ -2884,14 +2842,12 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array([0, 0]), 'first byobRequest.view');
 
-  // respond(1) should partially fill the first read(), but not yet fulfill it
   byobRequest1.view[0] = 0x11;
   byobRequest1.respond(1);
   const byobRequest2 = controller.byobRequest;
   assert_not_equals(byobRequest2, null, 'second byobRequest should exist');
   assert_typed_array_equals(byobRequest2.view, new Uint8Array([0x11, 0]).subarray(1, 2), 'second byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader({ mode: 'byob' });
   const read2 = reader2.read(new Uint16Array(1));
@@ -2900,7 +2856,6 @@ promise_test(async t => {
   assert_typed_array_equals(byobRequest2.view, new Uint8Array([0x11, 0]).subarray(1, 2), 'byobRequest.view should be unchanged');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // second respond(1) should fill the read request and fulfill it
   byobRequest2.view[0] = 0x22;
   byobRequest2.respond(1);
   assert_equals(controller.byobRequest, null, 'byobRequest should be invalidated after second respond()');
@@ -2932,14 +2887,12 @@ promise_test(async t => {
   assert_not_equals(byobRequest1, null, 'first byobRequest should exist');
   assert_typed_array_equals(byobRequest1.view, new Uint8Array([0, 0]), 'first byobRequest.view');
 
-  // respond(1) should partially fill the first read(), but not yet fulfill it
   byobRequest1.view[0] = 0x11;
   byobRequest1.respond(1);
   const byobRequest2 = controller.byobRequest;
   assert_not_equals(byobRequest2, null, 'second byobRequest should exist');
   assert_typed_array_equals(byobRequest2.view, new Uint8Array([0x11, 0]).subarray(1, 2), 'second byobRequest.view');
 
-  // releaseLock() should reject the pending read, but *not* invalidate the BYOB request
   reader1.releaseLock();
   const reader2 = rs.getReader();
   const read2 = reader2.read();
@@ -2948,7 +2901,6 @@ promise_test(async t => {
   assert_typed_array_equals(byobRequest2.view, new Uint8Array([0x11, 0]).subarray(1, 2), 'byobRequest.view should be unchanged');
   await promise_rejects_js(t, TypeError, read1, 'pending read must reject after releaseLock()');
 
-  // enqueue() should fulfill the read request and put remaining byte in the queue
   controller.enqueue(new Uint8Array([0x22]));
   assert_equals(controller.byobRequest, null, 'byobRequest should be invalidated after second respond()');
 
@@ -2964,7 +2916,6 @@ promise_test(async t => {
    'second reader, enqueue()');
 
 promise_test(async t => {
-  // Tests https://github.com/nodejs/node/issues/41886
   const stream = new ReadableStream({
     type: 'bytes',
     autoAllocateChunkSize: 10,

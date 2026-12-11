@@ -1,4 +1,3 @@
-//! Three-node Raft simulations over turmoil TCP.
 #[path = "support/peer_sim.rs"]
 mod peer_sim;
 use peer_sim::{run_cluster, run_cluster_with_restart, PORT};
@@ -139,7 +138,6 @@ fn majority_replaces_isolated_leader_and_recovers_after_repair() {
 
 #[test]
 fn fuzz_input_drives_full_peer_network() {
-    // Identical entry point to the libFuzzer target, with faulted and healthy seeds.
     for input in [
         &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7, 6, 2, 3][..],
         &[7, 0, 0, 0, 0, 0, 0, 0, 4, 5, 7, 6, 2, 3][..],
@@ -154,19 +152,15 @@ fn follower_forwards_client_write_over_simulated_tcp() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let nodes = shared.borrow().clone();
         assert_eq!(nodes.len(), 3, "missing simulation host");
-        // Pick an actual follower: leadership ordering is scheduler-seeded.
         let mut statuses = Vec::new();
         for name in ["n0", "n1", "n2"] { statuses.push((name, nodes[name].status().await)); }
         let pick = statuses.iter().find(|(_, s)| s.role == Role::Follower)
             .map(|(n, _)| *n)
             .expect("at least one follower must exist");
-        // A client write aimed at a follower must be forwarded to the leader
-        // over simulated TCP and commit everywhere.
         let req = PutRequest { key: "fuzz/forwarded".into(), value: "via-follower".into(), extra: Vec::new() };
         let addr = format!("{pick}:{PORT}");
         let ack: Option<serde_json::Value> = peer_sim::exchange(&addr, "/data/put", &req).await;
         ack.expect("follower must forward the write over simulated TCP");
-        // Followers apply the commit index on a subsequent heartbeat, so poll.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         for name in ["n0", "n1", "n2"] {
             loop {
@@ -187,7 +181,6 @@ fn node_restart_preserves_committed_data() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let nodes = shared.borrow().clone();
         assert_eq!(nodes.len(), 3, "missing simulation host");
-        // Baseline commit before the crash.
         let mut statuses = Vec::new();
         for name in ["n0", "n1", "n2"] { statuses.push((name, nodes[name].status().await)); }
         let leader_name = statuses.iter().find(|(_, s)| s.role == Role::Leader)
@@ -197,24 +190,18 @@ fn node_restart_preserves_committed_data() {
         let term_before = statuses.iter().find(|(n, _)| *n == leader_name)
             .map(|(_, s)| s.term).expect("leader term");
 
-        // Crash the follower (any non-leader node). Drop our node handles
-        // first: they pin the old incarnation's sled file lock.
         let victim = statuses.iter().find(|(_, s)| s.role == Role::Follower)
             .map(|(n, _)| *n).expect("at least one follower");
         drop(nodes);
         drop(statuses);
         restarts.borrow()[victim].send(()).expect("restart trigger");
-        // Give the host time to tear down and rebuild.
         tokio::time::sleep(Duration::from_millis(120)).await;
 
-        // Fresh handle: the shared map now holds the restarted node.
         let nodes2 = shared.borrow().clone();
         let restarted = &nodes2[victim];
-        // The restarted node must have recovered its durable term.
         assert!(restarted.status().await.term >= term_before,
             "{victim}: restarted node lost durable term");
 
-        // The cluster still accepts writes and the restarted node converges.
         nodes2[leader_name].put("fuzz/crash-key".into(), "after-crash".into()).await
             .expect("post-crash put must commit");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);

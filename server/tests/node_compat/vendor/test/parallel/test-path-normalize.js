@@ -41,8 +41,6 @@ assert.strictEqual(
 );
 assert.strictEqual(path.win32.normalize('foo/bar\\baz'), 'foo\\bar\\baz');
 
-// Tests related to CVE-2024-36139. Path traversal should not result in changing
-// the root directory on Windows.
 assert.strictEqual(path.win32.normalize('test/../C:/Windows'), '.\\C:\\Windows');
 assert.strictEqual(path.win32.normalize('test/../C:Windows'), '.\\C:Windows');
 assert.strictEqual(path.win32.normalize('./upload/../C:/Windows'), '.\\C:\\Windows');

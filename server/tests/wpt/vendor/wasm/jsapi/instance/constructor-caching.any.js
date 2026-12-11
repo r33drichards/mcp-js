@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/wasm-module-builder.js
-
 function getExports() {
   const builder = new WasmModuleBuilder();
   builder

@@ -1,11 +1,3 @@
-// node:cluster — primary/worker process model over the loopback-only TCP
-// capability. fork() re-executes the current entrypoint through the
-// self-hosted Node-compatibility CLI (like worker_threads does) and the
-// IPC channel is a newline-delimited JSON stream over a 127.0.0.1 socket
-// the primary listens on. Shared server ports are NOT implemented — each
-// worker binds its own — but lifecycle (fork/online/listening/message/
-// disconnect/exit), worker.send both ways, and kill/destroy are real.
-
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import process from 'node:process';
@@ -55,7 +47,6 @@ cluster.disconnect = function disconnect(callback) {
     }
 };
 
-// ── framed JSON over a socket ───────────────────────────────────────────
 
 function attachJsonStream(socket, onMessage) {
     let pending = Buffer.alloc(0);
@@ -88,7 +79,6 @@ function writeJson(socket, value) {
     }
 }
 
-// ── worker handle (both sides) ──────────────────────────────────────────
 
 class Worker extends EventEmitter {
     constructor(options = {}) {
@@ -143,7 +133,6 @@ class Worker extends EventEmitter {
     }
 }
 
-// ── primary side ────────────────────────────────────────────────────────
 
 let ipcServer = null;
 let ipcServerPort = 0;
@@ -275,7 +264,6 @@ cluster.fork = function fork(env) {
     return worker;
 };
 
-// ── worker side ─────────────────────────────────────────────────────────
 
 if (cluster.isWorker) {
     const worker = new Worker({ id: Number(uniqueId), state: 'online', process });
@@ -306,19 +294,16 @@ if (cluster.isWorker) {
             process.emit('disconnect');
         });
         channel.on('error', () => {});
-        // Route process.send through the cluster channel, like Node's
-        // worker IPC.
         process.connected = true;
         process.send = (message, handle, options, callback) =>
             worker.send(message, handle, options, callback);
         process.disconnect = () => worker.disconnect();
-        // net/dgram report successful binds to the primary.
         try {
             Object.defineProperty(globalThis, '__mcpV8ClusterOnListening', {
                 value: (address) => writeJson(channel, { t: 'listening', address }),
                 writable: false, enumerable: false, configurable: false,
             });
-        } catch { /* already defined */ }
+        } catch {   }
     }
 }
 

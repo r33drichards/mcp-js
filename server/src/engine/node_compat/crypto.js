@@ -1,17 +1,3 @@
-// node:crypto — purpose-written subset over the sandbox crypto ops
-// (OS CSPRNG + RustCrypto digests; server/src/engine/crypto.rs). Sized for
-// what npm packages actually import on the client path: uuid needs
-// randomFillSync/randomUUID/createHash, content hashing needs
-// createHash/createHmac, token comparison needs timingSafeEqual.
-//
-// Deliberate divergences from Node:
-// - Hash/Hmac are one-shot behind the scenes: update() buffers chunks and
-//   the digest runs host-side at digest() time. They are plain classes, not
-//   Transform streams (no write/end/pipe).
-// - Only digest/HMAC/randomness exist. Ciphers, sign/verify, key objects,
-//   and KDFs are not exported at all, so `import { createSign } from
-//   'node:crypto'` fails at link time and feature detection stays honest.
-
 import { Buffer } from 'node:buffer';
 
 function ops() {
@@ -29,11 +15,7 @@ function nodeError(Ctor, code, message) {
     return err;
 }
 
-// ── bytes helpers ────────────────────────────────────────────────────────
 
-// Node name (openssl-style) → the wire name the digest op speaks. MD5 is
-// not a WebCrypto algorithm and the host ops stay WebCrypto-conformant, so
-// it maps to the in-shim implementation below instead.
 const HASH_NAMES = {
     'md5': 'MD5',
     'sha1': 'SHA-1', 'sha-1': 'SHA-1',
@@ -55,7 +37,6 @@ function normalizeHashName(algorithm) {
     return wire;
 }
 
-// data as accepted by update()/hash(): string (with encoding) or view.
 function dataToBytes(data, encoding, method) {
     if (typeof data === 'string') {
         return new Uint8Array(Buffer.from(data, encoding || 'utf8'));
@@ -87,11 +68,6 @@ function encodeDigest(bytes, encoding) {
     return buf.toString(encoding);
 }
 
-// ── MD5 (RFC 1321) ───────────────────────────────────────────────────────
-// Kept in JS because MD5 is node-only surface (uuid v3, etag-style content
-// hashing): the digest ops speak WebCrypto algorithm names, and teaching
-// them MD5 would put a non-WebCrypto algorithm one string away from
-// SubtleCrypto. Test-vector-locked in server/tests/node_crypto.rs.
 
 const MD5_K = new Uint32Array([
     0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
@@ -119,7 +95,6 @@ const MD5_S = [
 ];
 
 function md5Bytes(input) {
-    // Pad to 56 mod 64, then a 64-bit little-endian bit length.
     const padded = new Uint8Array((((input.length + 8) >> 6) << 6) + 64);
     padded.set(input);
     padded[input.length] = 0x80;
@@ -157,7 +132,6 @@ function md5Bytes(input) {
     return out;
 }
 
-// HMAC-MD5 via the standard construction (block size 64).
 function hmacMd5Bytes(key, data) {
     if (key.length > 64) key = md5Bytes(key);
     const inner = new Uint8Array(64 + data.length);
@@ -176,7 +150,6 @@ function digestBytes(wireName, data) {
     return wireName === 'MD5' ? md5Bytes(data) : ops().digest(wireName, data);
 }
 
-// ── hashing ──────────────────────────────────────────────────────────────
 
 export class Hash {
     #algorithm;
@@ -260,7 +233,6 @@ export function createHmac(algorithm, key, options) {
     return new Hmac(algorithm, key, options);
 }
 
-// One-shot convenience (Node ≥21.7); what new code reaches for first.
 export function hash(algorithm, data, outputEncoding) {
     const bytes = dataToBytes(data, 'utf8', 'crypto.hash');
     return encodeDigest(
@@ -272,10 +244,7 @@ export function getHashes() {
     return ['md5', 'sha1', 'sha256', 'sha384', 'sha512'];
 }
 
-// ── randomness ───────────────────────────────────────────────────────────
 
-// Fill `view`'s bytes from the CSPRNG. The op fills a plain Uint8Array
-// which is then copied in, so Buffer subclasses and DataViews work too.
 function fillBytes(view, byteOffset, byteLength) {
     const bytes = new Uint8Array(byteLength);
     ops().getRandomValues(bytes);
@@ -380,8 +349,6 @@ export function randomUUID(options) {
             throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE',
                 'The "options" argument must be of type object');
         }
-        // Entropy caching is a Node batching optimization; the only valid
-        // values are still enforced so feature probes behave.
         if (options.disableEntropyCache !== undefined &&
             typeof options.disableEntropyCache !== 'boolean') {
             throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE',
@@ -391,7 +358,7 @@ export function randomUUID(options) {
     return ops().randomUUID();
 }
 
-const MAX_RANDOM_RANGE = 281474976710655; // 2**48 - 1: fits 6 CSPRNG bytes.
+const MAX_RANDOM_RANGE = 281474976710655;
 
 function formatRangeReceived(value) {
     const string = String(value);
@@ -439,7 +406,6 @@ export function randomInt(min, max, callback) {
             'The "callback" argument must be of type function. Received ' +
             formatReceived(callback));
     }
-    // Rejection sampling over 48-bit draws to avoid modulo bias.
     const excess = 2 ** 48 % range;
     const limit = 2 ** 48 - excess;
     const bytes = new Uint8Array(6);
@@ -457,7 +423,6 @@ export function randomInt(min, max, callback) {
     return value;
 }
 
-// ── comparison ───────────────────────────────────────────────────────────
 
 export function timingSafeEqual(a, b) {
     if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) {
@@ -475,7 +440,6 @@ export function timingSafeEqual(a, b) {
     return diff === 0;
 }
 
-// ── Web Crypto aliases ───────────────────────────────────────────────────
 
 export const webcrypto = globalThis.crypto;
 export const subtle = globalThis.crypto.subtle;
@@ -484,8 +448,6 @@ export function getRandomValues(typedArray) {
     return globalThis.crypto.getRandomValues(typedArray);
 }
 
-// OpenSSL engine/padding constants don't apply to this backend; the object
-// exists so `crypto.constants` property reads don't throw.
 export const constants = Object.freeze({});
 
 const crypto = {

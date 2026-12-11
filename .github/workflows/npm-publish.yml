@@ -17,8 +17,6 @@ on:
         required: false
         type: string
 
-# Manual runs on main validate packages; dispatch on an existing tag attaches
-# assets. Tag pushes also run the environment-gated npm publisher.
 permissions:
   contents: read
 
@@ -121,9 +119,6 @@ jobs:
         if: steps.select.outputs.selected == 'true' && matrix.id == 'node'
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/node-sdk-gnu
-        # The default Nix shell supplies RUSTY_V8_ARCHIVE for this platform.
-        # Its upstream Linux archive supports cdylibs; the crates.io source
-        # distribution does not include ICU data for a source build.
         run: |
           nix develop --command bash -euc '
             test -s "$RUSTY_V8_ARCHIVE"

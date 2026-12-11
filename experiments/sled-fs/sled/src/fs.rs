@@ -1,5 +1,3 @@
-//! Compile-time filesystem boundary. The default backend is the original std I/O.
-//! The experimental backend must only run synchronously inside a Turmoil host.
 #[cfg(not(feature = "turmoil-fs"))]
 pub(crate) use std::fs::*;
 #[cfg(feature = "turmoil-fs")]
@@ -10,7 +8,6 @@ pub(crate) fn exists(path: &std::path::Path) -> bool {
     path.exists()
 }
 
-// Preserve sled's Linux writeback behavior exactly for the production backend.
 #[cfg(all(target_os = "linux", not(feature = "turmoil-fs")))]
 #[allow(unsafe_code)]
 pub(crate) fn sync_range(
@@ -42,8 +39,6 @@ pub(crate) fn sync_range(
     }
 }
 
-// Turmoil has no raw fd / sync_file_range. Model a successful log write as
-// a whole-file sync; this is intentionally stronger than Linux writeback.
 #[cfg(any(not(target_os = "linux"), feature = "turmoil-fs"))]
 pub(crate) fn sync_range(file: &File, _: u64, _: usize) -> std::io::Result<()> {
     file.sync_all()

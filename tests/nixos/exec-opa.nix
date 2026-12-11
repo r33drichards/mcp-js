@@ -1,18 +1,12 @@
 { pkgs, mcp-js, ... }:
 
 let
-  # ── Rego policy ──────────────────────────────────────────────────────
-  #
-  # Deno.Command (command_output): allow "echo" and "cat".
-  # child_process.exec (exec):    allow commands starting with "echo" or "cat".
-  # Everything else is denied.
 
   regoPolicy = pkgs.writeText "subprocess-policy.rego" ''
     package mcp.subprocess
 
     default allow = false
 
-    # ── Deno.Command (command_output) ─────────────────────────────────
     allowed_commands := {"echo", "cat"}
 
     allow if {
@@ -20,7 +14,6 @@ let
         allowed_commands[input.command]
     }
 
-    # ── child_process.exec ────────────────────────────────────────────
     allowed_exec_patterns := {"echo", "cat"}
 
     allow if {
@@ -38,7 +31,6 @@ in
     machine = { ... }: {
       imports = [ ../../nix/module.nix ];
 
-      # ── mcp-js server (stateless, with subprocess policy) ───────────
       services.mcp-js = {
         enable = true;
         package = mcp-js;
@@ -102,7 +94,6 @@ in
 
         raise Exception("Execution " + exec_id + " did not complete within 30s")
 
-    # ── Test 1: Deno.Command – allowed command (echo) ──────────────────
 
     with subtest("Deno.Command should allow echo"):
         result = exec_js("""
@@ -114,7 +105,6 @@ in
         assert result["output"] == "hello world", \
             "Expected 'hello world', got: " + str(result)
 
-    # ── Test 2: Deno.Command – allowed command (cat) ───────────────────
 
     with subtest("Deno.Command should allow cat"):
         result = exec_js("""
@@ -127,7 +117,6 @@ in
         assert result["output"] == "ok", \
             "Expected 'ok', got: " + str(result)
 
-    # ── Test 3: Deno.Command – denied command (ls) ─────────────────────
 
     with subtest("Deno.Command should deny ls"):
         result = exec_js("""
@@ -141,7 +130,6 @@ in
         assert "denied by policy" in result["output"], \
             "Expected denied by policy error, got: " + str(result)
 
-    # ── Test 4: Deno.Command – denied command (rm) ─────────────────────
 
     with subtest("Deno.Command should deny rm"):
         result = exec_js("""
@@ -155,7 +143,6 @@ in
         assert "denied by policy" in result["output"], \
             "Expected denied by policy error, got: " + str(result)
 
-    # ── Test 5: child_process.exec – allowed command ───────────────────
 
     with subtest("child_process.exec should allow echo"):
         result = exec_js("""
@@ -166,7 +153,6 @@ in
         assert result["output"] == "hello from exec", \
             "Expected 'hello from exec', got: " + str(result)
 
-    # ── Test 6: child_process.exec – allowed cat command ───────────────
 
     with subtest("child_process.exec should allow cat"):
         result = exec_js("""
@@ -177,7 +163,6 @@ in
         assert result["output"] == "ok", \
             "Expected 'ok', got: " + str(result)
 
-    # ── Test 7: child_process.exec – denied command ────────────────────
 
     with subtest("child_process.exec should deny ls"):
         result = exec_js("""
@@ -190,7 +175,6 @@ in
         assert "denied by policy" in result["output"], \
             "Expected denied by policy error, got: " + str(result)
 
-    # ── Test 8: child_process.exec – denied dangerous command ──────────
 
     with subtest("child_process.exec should deny rm -rf"):
         result = exec_js("""
@@ -203,7 +187,6 @@ in
         assert "denied by policy" in result["output"], \
             "Expected denied by policy error, got: " + str(result)
 
-    # ── Test 9: Deno.Command – verify exit code ────────────────────────
 
     with subtest("Deno.Command should return correct exit code"):
         result = exec_js("""
@@ -216,7 +199,6 @@ in
         assert body["code"] == 0, "Expected exit code 0, got: " + str(body)
         assert body["success"] == True, "Expected success=true, got: " + str(body)
 
-    # ── Test 10: child_process.exec – with cwd option ──────────────────
 
     with subtest("child_process.exec should respect cwd option"):
         result = exec_js("""
@@ -227,7 +209,6 @@ in
         assert result["output"] == "from-cwd", \
             "Expected 'from-cwd', got: " + str(result)
 
-    # ── Test 11: Deno.Command and child_process are available ──────────
 
     with subtest("subprocess APIs should be available when policy is configured"):
         result = exec_js("""
@@ -243,7 +224,6 @@ in
         assert body["childProcess"] == "function", \
             "Expected child_process.exec to be function, got: " + str(body)
 
-    # ── Test 12: Deno.Command with stdout and stderr ───────────────────
 
     with subtest("Deno.Command should capture stdout correctly"):
         result = exec_js("""

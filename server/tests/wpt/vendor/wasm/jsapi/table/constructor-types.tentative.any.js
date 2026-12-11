@@ -1,7 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/assertions.js
-// META: script=/wasm/jsapi/table/assertions.js
-
 test(() => {
   const argument = { "element": "anyfunc", "initial": 0, "minimum": 0 };
   assert_throws_js(TypeError, () => new WebAssembly.Table(argument));

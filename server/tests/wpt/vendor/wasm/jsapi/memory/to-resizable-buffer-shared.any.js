@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/wasm-module-builder.js
-
 test(() => {
   const memory = new WebAssembly.Memory({ initial: 0, maximum: 4, shared: true });
   const buffer1 = memory.buffer;

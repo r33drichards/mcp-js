@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# Vendor a curated subset of Node.js core tests (test/parallel) into
-# server/tests/node_compat/vendor/. Files are fetched from the nodejs/node
-# repository at the pinned tag below (MIT license; LICENSE is vendored
-# alongside). Chosen families: path, process, querystring, events, timers,
-# buffer, console, crypto, perf_hooks, zlib — the least host-coupled suites, matching the node: compat modules
-# served by the engine (see src/engine/node_compat.rs). Files that reach
-# into node-private surface (require('internal/...'), internalBinding,
-# process.on('exit') assertions, child_process, fixtures) don't fit the
-# harness and are not vendored.
 set -euo pipefail
 
 TAG=v22.14.0

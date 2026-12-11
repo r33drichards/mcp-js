@@ -9,43 +9,21 @@ use super::{
     MessageKind,
 };
 
-/// A snapshot of the state required to quickly restart
-/// the `PageCache` and `SegmentAccountant`.
 #[derive(PartialEq, Debug, Default)]
 #[cfg_attr(test, derive(Clone))]
 pub struct Snapshot {
-    /// The last read message lsn
     pub stable_lsn: Option<Lsn>,
-    /// The last read message lid
     pub active_segment: Option<LogOffset>,
-    /// the mapping from pages to (lsn, lid)
     pub pt: Vec<PageState>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PageState {
-    /// Present signifies a page that has some data.
-    ///
-    /// It has two parts. The base and the fragments.
-    /// `base` is separated to guarantee that it will
-    /// always have at least one because it is
-    /// correct by construction.
-    /// The third element in each tuple is the on-log
-    /// size for the corresponding write. If things
-    /// are pretty large, they spill into the blobs
-    /// directory, but still get a small pointer that
-    /// gets written into the log. The sizes are used
-    /// for the garbage collection statistics on
-    /// segments. The lsn and the DiskPtr can be used
-    /// for actually reading the item off the disk,
-    /// and the size tells us how much storage it uses
-    /// on the disk.
     Present {
         base: (Lsn, DiskPtr, u64),
         frags: Vec<(Lsn, DiskPtr, u64)>,
     },
 
-    /// This is a free page.
     Free(Lsn, DiskPtr),
     Uninitialized,
 }
@@ -160,9 +138,6 @@ impl Snapshot {
                 };
             }
             LogKind::Link => {
-                // Because we rewrite pages over time, we may have relocated
-                // a page's initial Compact to a later segment. We should skip
-                // over pages here unless we've encountered a Compact for them.
                 if let Some(lids @ PageState::Present { .. }) =
                     self.pt.get_mut(usize::try_from(pid).unwrap())
                 {
@@ -228,8 +203,6 @@ fn advance_snapshot(
         );
 
         if lsn < snapshot.stable_lsn.unwrap_or(-1) {
-            // don't process already-processed Lsn's. stable_lsn is for the last
-            // item ALREADY INCLUDED lsn in the snapshot.
             trace!(
                 "continuing in advance_snapshot, lsn {} ptr {} stable_lsn {:?}",
                 lsn,
@@ -247,21 +220,6 @@ fn advance_snapshot(
         snapshot.apply(log_kind, pid, lsn, ptr, sz)?;
     }
 
-    // `snapshot.tip_lid` can be set based on 4 possibilities for the tip of the
-    // log:
-    // 1. an empty DB - tip set to None, causing a fresh segment to be
-    //    allocated on initialization
-    // 2. the recovered tip is at the end of a
-    //    segment with less space left than would fit MAX_MSG_HEADER_LEN -
-    //    tip set to None, causing a fresh segment to be allocated on
-    //    initialization, as in #1 above
-    // 3. the recovered tip is in the middle of a segment - both set to the end
-    //    of the last valid message, causing the system to be initialized to
-    //    that point without allocating a new segment
-    // 4. the recovered tip is at the beginning of a new segment, but without
-    //    any valid messages in it yet. treat as #3 above, but also take care
-    //    in te SA initialization to properly initialize any segment tracking
-    //    state despite not having any pages currently residing there.
 
     let no_recovery_progress = iter.cur_lsn.is_none()
         || iter.cur_lsn.unwrap() <= snapshot.stable_lsn.unwrap_or(0);
@@ -288,10 +246,6 @@ fn advance_snapshot(
 
         let segment_progress: Lsn = iterated_lsn % (config.segment_size as Lsn);
 
-        // progress should never be below the SEG_HEADER_LEN if the segment_base
-        // is set. progress can only be 0 if we've maxed out the
-        // previous segment, unsetting the iterator segment_base in the
-        // process.
         let monotonic = segment_progress >= SEG_HEADER_LEN as Lsn
             || (segment_progress == 0 && iter.segment_base.is_none());
         if !monotonic {
@@ -312,8 +266,6 @@ fn advance_snapshot(
             (bumped, None)
         } else {
             if let Some(BasedBuf { offset, .. }) = iter.segment_base {
-                // either situation 3 or situation 4. we need to zero the
-                // tail of the segment after the recovered tip
                 let shred_len = config.segment_size
                     - usize::try_from(segment_progress).unwrap()
                     - 1;
@@ -412,9 +364,6 @@ fn advance_snapshot(
             }
         }
 
-        // NB we intentionally corrupt this header to prevent any segment
-        // from being allocated which would duplicate its LSN, messing
-        // up recovery in the future.
         io_fail!(config, "segment initial free zero");
         pwrite_all(
             &config.file,
@@ -426,7 +375,6 @@ fn advance_snapshot(
         }
     }
 
-    // remove all blob files larger than our stable offset
     if let Some(stable_lsn) = snapshot.stable_lsn {
         gc_blobs(config, stable_lsn)?;
     }
@@ -437,11 +385,7 @@ fn advance_snapshot(
     Ok(snapshot)
 }
 
-/// Read a `Snapshot` or generate a default, then advance it to
-/// the tip of the data file, if present.
 pub fn read_snapshot_or_default(config: &RunningConfig) -> Result<Snapshot> {
-    // NB we want to error out if the read snapshot was corrupted.
-    // We only use a default Snapshot when there is no snapshot found.
     let last_snap = read_snapshot(config)?.unwrap_or_else(Snapshot::default);
 
     let log_iter =
@@ -452,9 +396,6 @@ pub fn read_snapshot_or_default(config: &RunningConfig) -> Result<Snapshot> {
     Ok(res)
 }
 
-/// Read a `Snapshot` from disk.
-/// Returns an error if the read snapshot was corrupted.
-/// Returns `Ok(Some(snapshot))` if there was nothing written.
 fn read_snapshot(config: &RunningConfig) -> Result<Option<Snapshot>> {
     let mut candidates = config.get_snapshot_files()?;
     if candidates.is_empty() {
@@ -545,7 +486,6 @@ fn write_snapshot(config: &RunningConfig, snapshot: &Snapshot) -> Result<()> {
     let mut f =
         crate::fs::OpenOptions::new().write(true).create(true).open(&path_1)?;
 
-    // write the snapshot bytes, followed by a crc64 checksum at the end
     io_fail!(config, "snap write");
     f.write_all(&*bytes)?;
     io_fail!(config, "snap write len");
@@ -563,7 +503,6 @@ fn write_snapshot(config: &RunningConfig, snapshot: &Snapshot) -> Result<()> {
 
     trace!("renamed snapshot to {}", path_2.to_string_lossy());
 
-    // clean up any old snapshots
     let candidates = config.get_snapshot_files()?;
     for path in candidates {
         let path_str = path.file_name().unwrap().to_str().unwrap();
@@ -573,7 +512,6 @@ fn write_snapshot(config: &RunningConfig, snapshot: &Snapshot) -> Result<()> {
             io_fail!(config, "snap write rm old");
 
             if let Err(e) = crate::fs::remove_file(&path) {
-                // TODO should this just be a try return?
                 warn!(
                     "failed to remove old snapshot file, maybe snapshot race? {}",
                     e

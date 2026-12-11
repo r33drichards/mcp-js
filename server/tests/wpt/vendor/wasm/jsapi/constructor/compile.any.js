@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/wasm-module-builder.js
-
 function assert_Module(module) {
   assert_equals(Object.getPrototypeOf(module), WebAssembly.Module.prototype,
                 "Prototype");

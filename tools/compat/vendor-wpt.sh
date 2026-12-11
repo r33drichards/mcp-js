@@ -1,33 +1,16 @@
 #!/usr/bin/env bash
-# Vendor a curated subset of web-platform-tests into server/tests/wpt/vendor/.
-#
-# Usage:
-#   tools/compat/vendor-wpt.sh /path/to/wpt-checkout
-#
-# The checkout can be a sparse clone:
-#   git clone --depth 1 --filter=blob:none --sparse \
-#       https://github.com/web-platform-tests/wpt /tmp/wpt
-#   git -C /tmp/wpt sparse-checkout set resources html/webappapis console \
-#       encoding fetch/api/headers wasm/jsapi
-#
-# Only serverless testharness tests are vendored (no wptserve, no reftests,
-# no testdriver). Re-running refreshes the vendored files and records the
-# source commit in versions.json. WPT is BSD-3-Clause; see
-# server/tests/wpt/vendor/LICENSE.
 set -euo pipefail
 
 WPT_SRC="${1:?usage: vendor-wpt.sh /path/to/wpt-checkout}"
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DEST="$REPO_ROOT/server/tests/wpt/vendor"
 
-# Harness (always required).
 FILES=(
   resources/testharness.js
   common/sab.js
   LICENSE.md
 )
 
-# html/webappapis — atob/btoa, timers, microtask queuing.
 FILES+=(
   html/webappapis/atob/base64.any.js
   html/webappapis/microtask-queuing/queue-microtask.any.js
@@ -42,7 +25,6 @@ FILES+=(
   html/webappapis/timers/type-long-settimeout.any.js
 )
 
-# console (idlharness.any.js excluded — needs WebIDL infrastructure).
 FILES+=(
   console/console-is-a-namespace.any.js
   console/console-label-conversion.any.js
@@ -52,7 +34,6 @@ FILES+=(
   console/console-tests-historical.any.js
 )
 
-# encoding — a starter subset (full label-table suites left for later).
 FILES+=(
   encoding/api-basics.any.js
   encoding/api-surrogates-utf8.any.js
@@ -63,7 +44,6 @@ FILES+=(
   encoding/resources/encodings.js
 )
 
-# fetch/api/headers — pure-compute Headers tests (network ones excluded).
 FILES+=(
   fetch/api/headers/header-setcookie.any.js
   fetch/api/headers/headers-basic.any.js
@@ -75,8 +55,6 @@ FILES+=(
   fetch/api/headers/headers-structure.any.js
 )
 
-# wasm/jsapi — helpers + all suites that need neither SharedArrayBuffer
-# helpers (/common/sab.js), JSPI, js-string builtins, nor idlharness.
 FILES+=(
   wasm/jsapi/assertions.js
   wasm/jsapi/wasm-module-builder.js
@@ -96,9 +74,6 @@ FILES+=(
 )
 
 
-# Expanded coverage: streams, compression, url, urlpattern, FileAPI,
-# formdata, WebCryptoAPI, dom/abort, dom/events, hr-time, structured-clone
-# (selected mechanically with transitive META script deps).
 FILES+=(
   FileAPI/blob/Blob-array-buffer.any.js
   FileAPI/blob/Blob-bytes.any.js
@@ -290,7 +265,6 @@ for f in "${FILES[@]}"; do
   mkdir -p "$DEST/$(dirname "$f")"
   cp "$src" "$DEST/$f"
 done
-# The vendored LICENSE keeps attribution obvious.
 mv "$DEST/LICENSE.md" "$DEST/LICENSE" 2>/dev/null || true
 
 COMMIT=$(git -C "$WPT_SRC" rev-parse HEAD)

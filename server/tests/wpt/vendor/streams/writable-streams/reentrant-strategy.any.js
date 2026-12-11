@@ -1,11 +1,5 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
-// These tests exercise the pathological case of calling WritableStream* methods from within the strategy.size()
-// callback. This is not something any real code should ever do. Failures here indicate subtle deviations from the
-// standard that may affect real, non-pathological code.
 
 const error1 = { name: 'error1' };
 

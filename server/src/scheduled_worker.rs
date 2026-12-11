@@ -1,4 +1,3 @@
-//! Dedicated scheduled-only worker router. No legacy execution or MCP fallback.
 use crate::scheduled_protocol::{Admission, Dispatch, Payload, Permit};
 use axum::{
     Json, Router,
@@ -60,13 +59,10 @@ pub struct Worker {
     admission_bearer: String,
     client: reqwest::Client,
     execution_gate: tokio::sync::Mutex<()>,
-    /// Fault-injection hook for scheduler-runner admission replay: when set,
-    /// worker flushes fail. Never set in production.
     #[cfg(test)]
     fail_flush: std::sync::atomic::AtomicBool,
 }
 
-/// An owned, non-cloneable launch capability. No reconstruction from a receipt.
 pub struct Launch {
     payload: Payload,
 }
@@ -103,8 +99,6 @@ impl Worker {
             return Err("worker requires a fresh directory or bound sled store".into());
         }
         let db = sled::open(&config.data_dir).map_err(|e| e.to_string())?;
-        // Keep the scheduler's replay ledger tied to its original identity.
-        // Restarting with another owner must never forget an existing receipt.
         let binding = if let Some(owner) = owner {
             serde_json::to_vec(&(2, &config.namespace, &config.worker_id, owner))
         } else {
@@ -156,8 +150,6 @@ impl Worker {
         self.fail_flush
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    /// Reserve before the network operation. Any uncertain/cancelled attempt remains
-    /// consumed locally across restart, even if it never obtained quorum admission.
     pub fn reserve(&self, dispatch: Dispatch) -> Result<Admission, String> {
         dispatch.validate()?;
         if dispatch.namespace != self.config.namespace
@@ -204,8 +196,6 @@ impl Worker {
                 .await
             {
                 Ok(response) => response,
-                // No request reached this endpoint. Other errors may hide a
-                // committed permit, so never fail over after an ambiguous send.
                 Err(error) if error.is_connect() => continue,
                 Err(_) => return Err("ambiguous admission response".into()),
             };
@@ -288,8 +278,6 @@ async fn execute(
         let Some(permit) = worker.admit_decision(&admission).await? else {
             return Ok(None);
         };
-        // Serializes cancellation with the entire consume -> submit -> receipt
-        // boundary. A cancelled reservation can never expose a late launch.
         let _gate = worker.execution_gate.lock().await;
         let key = admission.dispatch.key();
         let launch = worker.consume(admission, permit)?;
@@ -349,7 +337,6 @@ async fn cancel(
         {
             return Err("cancellation dispatch binding mismatch".into());
         }
-        // Durable intent is retained even if a runtime/status call fails.
         worker
             .db
             .insert(format!("cancel/{key}"), b"cancelled")
@@ -365,8 +352,6 @@ async fn cancel(
             if incarnation != worker.incarnation {
                 return Err("previous worker execution outcome remains unknown".into());
             }
-            // Completion may have won. The runtime status below is authoritative;
-            // a cancellation request/acknowledgement alone never releases capacity.
             let _ = runtime.cancel(id.clone());
             let status = runtime.status(id)?;
             if status.get("stopped").and_then(Value::as_bool) != Some(true) {
@@ -411,7 +396,6 @@ async fn status(
     }
 }
 
-/// Load only an operator-supplied config. No implicit fallback if it is invalid.
 pub fn configured() -> bool {
     std::env::var_os("MCP_SCHEDULED_WORKER_CONFIG").is_some()
 }

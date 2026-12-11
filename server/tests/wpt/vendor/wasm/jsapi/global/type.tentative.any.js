@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/assertions.js
-
 function assert_type(argument) {
     const myglobal = new WebAssembly.Global(argument);
     const globaltype = myglobal.type();

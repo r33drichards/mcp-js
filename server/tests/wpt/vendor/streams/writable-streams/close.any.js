@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
 const error1 = new Error('error1');
@@ -281,9 +278,6 @@ promise_test(() => {
   });
 }, 'the promise returned by async abort during close should resolve');
 
-// Though the order in which the promises are fulfilled or rejected is arbitrary, we're checking it for
-// interoperability. We can change the order as long as we file bugs on all implementers to update to the latest tests
-// to keep them interoperable.
 
 promise_test(() => {
   const ws = new WritableStream({});
@@ -309,8 +303,6 @@ promise_test(() => {
 promise_test(() => {
   const ws = new WritableStream({});
 
-  // Wait until the WritableStream starts so that the close() call gets processed. Otherwise, abort() will be
-  // processed without waiting for completion of the close().
   return delay(0).then(() => {
     const writer = ws.getWriter();
 
@@ -342,7 +334,6 @@ promise_test(t => {
     }
   });
 
-  // Wait until the WritableStream starts so that the close() call gets processed.
   return delay(0).then(() => {
     const writer = ws.getWriter();
 
@@ -469,7 +460,6 @@ promise_test(t => {
   return promise_rejects_js(t, TypeError, ws.close(), 'close should reject');
 }, 'close() on a stream with a pending close should reject');
 
-// See https://github.com/whatwg/streams/issues/1341.
 promise_test(async t => {
   const ws = new WritableStream();
   const writer = ws.getWriter();

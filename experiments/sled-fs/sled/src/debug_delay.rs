@@ -4,9 +4,6 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::Lazy;
 
-/// This function is useful for inducing random jitter into our atomic
-/// operations, shaking out more possible interleavings quickly. It gets
-/// fully eliminated by the compiler in non-test code.
 pub fn debug_delay() {
     use std::thread;
     use std::time::Duration;
@@ -38,8 +35,6 @@ pub fn debug_delay() {
     );
 
     if cfg!(feature = "miri_optimizations") {
-        // Each interaction with LOCAL_DELAYS adds more stacked borrows
-        // tracking information, and Miri is single-threaded anyway.
         return;
     }
 
@@ -56,9 +51,6 @@ pub fn debug_delay() {
     }
 
     if global_delays == local_delays {
-        // no other threads seem to be
-        // calling this, so we may as
-        // well skip it
         return;
     }
 
@@ -75,7 +67,6 @@ pub fn debug_delay() {
     }
 }
 
-/// Generates a random number in `0..n`.
 fn random(n: u32) -> u32 {
     use std::cell::Cell;
     use std::num::Wrapping;
@@ -86,19 +77,12 @@ fn random(n: u32) -> u32 {
 
     #[allow(clippy::cast_possible_truncation)]
     RNG.try_with(|rng| {
-        // This is the 32-bit variant of Xorshift.
-        //
-        // Source: https://en.wikipedia.org/wiki/Xorshift
         let mut x = rng.get();
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
         rng.set(x);
 
-        // This is a fast alternative to `x % n`.
-        //
-        // Author: Daniel Lemire
-        // Source: https://lemire.me/blog/2016/06/27/a-fast-alternative-to-the-modulo-reduction/
         (u64::from(x.0).wrapping_mul(u64::from(n)) >> 32) as u32
     })
     .unwrap_or(0)

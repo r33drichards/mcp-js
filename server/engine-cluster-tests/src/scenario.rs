@@ -1,15 +1,3 @@
-//! Declarative, replayable cluster scenarios (milestones 1 and 2 of #316).
-//!
-//! A scenario is a serializable description of seed, topology, workload,
-//! timed faults, recovery policy, and assertions. One runner executes it
-//! against a real three-node Raft cluster under turmoil: JavaScript runs on
-//! a real engine, the resulting label head is CAS'd through the cluster, and
-//! an event log plus artifacts record exactly what happened so a failure
-//! replays without fuzzing.
-//!
-//! Documented scope gaps: the topology is bounded to voters n0/n1/n2 plus
-//! one observer client; storage faults and the sled/Turmoil filesystem
-//! integration are separate milestones (#317), not covered here.
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use server::cluster::{
     AppendEntriesRequest, AppendEntriesResponse, CasRequest, CasResponse, ClusterConfig,
@@ -95,7 +83,6 @@ pub fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// ---------------------------------------------------------------- scenario
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -128,7 +115,6 @@ pub struct Workload {
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Op {
     RunJs { node: String, program: Program },
-    /// Broader JS track: no exact filesystem oracle is claimed.
     RunJsUnmodeled { node: String, source: String },
 }
 
@@ -184,8 +170,6 @@ pub enum Assertion {
 }
 
 impl Program {
-    /// Render the steps into real JavaScript executed on the node; `{i}` is
-    /// substituted with the iteration index.
     pub fn render_js(&self, i: usize) -> String {
         let mut body = String::new();
         let iteration = i.to_string();
@@ -214,7 +198,6 @@ impl Program {
 }
 
 impl Op {
-    /// Resolve the dynamic `leader` selector against the recorded election.
     pub fn resolve_node(&self, leader: &str) -> String {
         match self {
             Op::RunJs { node, .. } if node == "leader" => leader.to_string(),
@@ -240,7 +223,6 @@ impl Scenario {
         serde_json::to_string_pretty(self).expect("scenario serializes")
     }
 
-    /// Bounded topology: exactly the three fixed voters and one observer.
     fn validate(&self) -> Result<(), String> {
         if self.topology.voters != vec!["n0".to_string(), "n1".to_string(), "n2".to_string()] {
             return Err(format!(
@@ -273,15 +255,12 @@ impl Scenario {
         Ok(())
     }
 
-    /// Run the scenario, check its assertions, and persist artifacts.
     pub fn run_and_dump(&self, name: &str) -> ScenarioResult {
         let mut result = run_scenario(self);
         result.dump(self, name);
         result
     }
 
-    /// Run fuzz inputs through the same assertions without writing successful
-    /// iterations to disk. A failure keeps its replay artifacts and panics.
     pub fn assert_fuzz_case(&self, name: &str) {
         let mut result = run_scenario(self);
         if result.status.is_err() {
@@ -291,14 +270,12 @@ impl Scenario {
     }
 }
 
-/// Replay a persisted scenario artifact; a failure replays without fuzzing.
 pub fn replay_file(path: &str) -> Result<ScenarioResult, String> {
     let json = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let scenario = Scenario::from_json(&json)?;
     Ok(run_scenario(&scenario))
 }
 
-// ------------------------------------------------------------------ events
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -338,13 +315,9 @@ impl Outcome {
     }
 }
 
-// ------------------------------------------------------------------- model
 
-/// Independent expected state: files that acknowledged operations wrote.
 pub type Model = BTreeMap<String, Vec<u8>>;
 
-// Only CAS calls with a genuinely unknown result may explain a head newer
-// than the last acknowledged publication. A definitive conflict cannot.
 type UnresolvedCas = BTreeMap<String, usize>;
 
 fn legal_final_head(head: Option<&str>, acked: &[String], unresolved: &UnresolvedCas) -> bool {
@@ -368,7 +341,6 @@ fn model_at_head(
     expected
 }
 
-// ------------------------------------------------------------------ runner
 
 type Nodes = Rc<RefCell<HashMap<String, Arc<ClusterNode>>>>;
 type Restarts = Rc<RefCell<HashMap<String, watch::Sender<()>>>>;
@@ -469,8 +441,6 @@ fn engine_with_cluster(node: Arc<ClusterNode>, path: &std::path::Path) -> (Arc<E
     (engine, store)
 }
 
-/// Build an engine entirely within the simulated host that owns its sled DB.
-/// The returned pump must be dropped with that host incarnation.
 #[cfg(feature = "real-sled")]
 pub fn engine_with_cluster_host(
     node: Arc<ClusterNode>,
@@ -525,8 +495,6 @@ enum HostResponse {
     Log(Result<Vec<RefLogEntry>, String>),
 }
 
-/// All handles, including the sled-backed label and blob stores, stay on the
-/// owning simulated host. Observer clients exchange only serialized messages.
 #[cfg(feature = "real-sled")]
 pub struct ScenarioHost {
     node: Arc<ClusterNode>,
@@ -557,18 +525,14 @@ impl ScenarioHost {
         }
     }
 
-    /// Diagnostic handle for verifying the owning host stops its blob pump.
     pub fn pump_abort_handle(&self) -> tokio::task::AbortHandle {
         self._pump.abort_handle()
     }
 
-    /// Handle to the host console bridge, for tests that must capture a
-    /// console writer before a crash and probe it afterwards.
     pub fn console_bridge(&self) -> Arc<server::engine::console::HostConsoleBridge> {
         self.console_bridge.clone()
     }
 
-    /// Serve one request and close the connection. A host loop owns this value.
     pub async fn serve_request(&self, mut stream: TcpStream) -> Result<(), String> {
         let mut raw = Vec::new();
         let (offset, length) = loop {
@@ -723,8 +687,6 @@ impl ScenarioHostClient {
     }
 }
 
-// The generated program catches only pure-JS exceptions. Native filesystem and
-// engine failures are outside that catch and must not be text-classified.
 const JS_EXCEPTION_MARKER: &str = "__mcp_js_expected_exception__";
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -751,8 +713,6 @@ async fn run_js(engine: &Engine, code: &str) -> JsResult {
             match info.status.as_str() {
                 "completed" => {
                     if let Some(result) = &info.result {
-                        // Only a complete generated exception tag qualifies; ordinary
-                        // output mentioning the marker is still an ordinary result.
                         if matches!(
                             result.strip_prefix(JS_EXCEPTION_MARKER),
                             Some("Error" | "TypeError" | "RangeError" | "ReferenceError" |
@@ -826,7 +786,6 @@ mod real;
 #[cfg(feature = "real-sled")]
 fn run_scenario(scenario: &Scenario) -> ScenarioResult { real::run_scenario(scenario) }
 
-/// Ordinary sled control: the original scenario runner remains unchanged.
 #[cfg(not(feature = "real-sled"))]
 fn run_scenario(scenario: &Scenario) -> ScenarioResult {
     let root = match tempfile::tempdir() {
@@ -885,8 +844,6 @@ fn run_scenario(scenario: &Scenario) -> ScenarioResult {
             let db_path = db_path.clone();
             async move {
                 loop {
-                    // Same restart pattern as the peer simulator: reopen the
-                    // durable sled path so committed state survives crashes.
                     let db = {
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                         let mut reported = false;
@@ -936,7 +893,6 @@ fn run_scenario(scenario: &Scenario) -> ScenarioResult {
                                 }
                             }
                             _ = rx.changed() => {
-                                // Crash: stop everything this host is running.
                                 node.shutdown();
                                 connections.abort_all();
                                 drop(listener);
@@ -988,7 +944,6 @@ async fn run_client(
     let mut crashed: Vec<String> = Vec::new();
     let mut unresolved = UnresolvedCas::new();
 
-    // Election boundary: wait for a leader and record it.
     tokio::time::sleep(Duration::from_millis(600)).await;
     let nodes = shared.borrow().clone();
     let mut leader = String::new();
@@ -1028,7 +983,6 @@ async fn run_client(
     let mut ops_done = 0usize;
     let mut op_id = 0u64;
 
-    // Single scheduler loop: faults and operations interleave by sim time.
     loop {
         let next_fault = faults.first().map(|f| f.at_ms());
         let next_op = if ops_done < sc.workload.count { Some(op_start) } else { None };
@@ -1040,31 +994,21 @@ async fn run_client(
         };
         if fault_first {
             let fault = faults.remove(0);
-            // Faults fire at their scheduled sim time, not as soon as the
-            // scheduler reaches them.
             tokio::time::sleep_until(start + Duration::from_millis(fault.at_ms())).await;
             let at = now_ms(start);
             match &fault {
                 Fault::Partition { groups, .. } => {
-                    // Dynamic selectors resolve at this boundary and are
-                    // recorded; the resolved leader keeps only its own group
-                    // so the partition is consistent.
                     let leader_group = groups.iter().position(|g| g.iter().any(|h| h == "current_leader"));
                     let mut resolved: Vec<Vec<String>> = Vec::new();
                     for (gi, g) in groups.iter().enumerate() {
                         let mut rg: Vec<String> = Vec::new();
                         for host in g {
                             let h = if host == "current_leader" { leader.clone() } else { host.clone() };
-                            // Suppress duplicate leader names only when a dynamic
-                            // selector chose its group. Explicit names must work too.
                             if leader_group.is_some_and(|chosen| h == leader && gi != chosen) { continue; }
                             if !rg.contains(&h) { rg.push(h); }
                         }
                         resolved.push(rg);
                     }
-                    // Only hosts the scenario names take part: an unlisted
-                    // host keeps its links, so the observer is isolated only
-                    // when the scenario says so.
                     let named: Vec<&str> =
                         resolved.iter().flatten().map(|s| s.as_str()).collect();
                     let group_of = |h: &str| resolved.iter().position(|g| g.iter().any(|x| x == h));
@@ -1166,7 +1110,6 @@ async fn run_client(
         }
     }
 
-    // Recovery: heal, restart crashed nodes, then bounded convergence.
     if sc.recovery.heal_all {
         for a in 0..HOSTS.len() {
             for b in a + 1..HOSTS.len() {
@@ -1180,7 +1123,6 @@ async fn run_client(
             if let Some(tx) = restarts.borrow().get(&node) {
                 let _ = tx.send(());
             }
-            // Wait for the new incarnation to register in the shared map.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
                 if shared.borrow().contains_key(&node) { break; }
@@ -1190,10 +1132,6 @@ async fn run_client(
             events.push(ScenarioEvent::Restart { at_ms: now_ms(start), node });
         }
     }
-    // A pre-fault acknowledgment is not post-recovery progress. A leader may
-    // still be re-electing when links heal, so retry only uncertain/conflicting
-    // publishes within the recovery budget. Every retry has a distinct JS
-    // write and operation ID; no timeout is interpreted as non-commit.
     let mut fresh_write_acked = false;
     if sc.asserts.contains(&Assertion::FreshWriteSucceeds) {
         let target = sc.workload.op.resolve_node(&leader);
@@ -1209,8 +1147,6 @@ async fn run_client(
             events.push(ScenarioEvent::Invoke { at_ms: now_ms(start), op_id, node: target.clone() });
             let mut fresh_head_advanced = false;
             let outcome = if crashed.iter().any(|n| n == &target || n == &follower) {
-                // Old handles are not generation-fenced after a crash. Fail
-                // closed until host-owned fresh incarnations are implemented.
                 Outcome::Failed { error: "fresh JS probe after a crashed host requires host-local reopen".into() }
             } else if let Op::RunJs { program, .. } = &sc.workload.op {
                 match run_js(&op_engine, &program.render_js(iteration)).await {
@@ -1242,8 +1178,6 @@ async fn run_client(
             let terminal_failure = matches!(&outcome, Outcome::Failed { .. });
             match &outcome {
                 Outcome::Acked { head } => {
-                    // An acknowledged CAS of the existing head is a no-op,
-                    // not a fresh snapshot publication.
                     fresh_write_acked = fresh_head_advanced;
                     acked.push(head.clone());
                     unresolved.clear();
@@ -1260,10 +1194,6 @@ async fn run_client(
         }
     }
 
-    // Convergence: every node's head must reach a value in the legal target
-    // set: the last acked head, or the head of a final unresolved operation
-    // (an unknown outcome may have committed; it is only reconciled by
-    // observation, never assumed).
     let mut final_heads: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut no_convergence: Option<String> = None;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(sc.recovery.deadline_ms);
@@ -1288,8 +1218,6 @@ async fn run_client(
             break;
         }
         if tokio::time::Instant::now() >= deadline {
-            // Record and continue: the event log and artifacts must survive a
-            // failed convergence so the scenario replays and diagnoses.
             no_convergence = Some(format!(
                 "replicas did not converge within recovery deadline: {final_heads:?} reads={errors:?} acked={acked:?} unresolved={unresolved:?}"
             ));
@@ -1298,7 +1226,6 @@ async fn run_client(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Assertions.
     let mut status = match &no_convergence {
         Some(msg) => Err(msg.clone()),
         None => Ok("all assertions passed".to_string()),
@@ -1342,8 +1269,6 @@ async fn check_assertion(
     match assertion {
         Assertion::AckedCommitsInLegalHistory => {
             if acked.is_empty() { return true; }
-            // Each acknowledged head must appear as a `to` of some reflog
-            // entry, or be the final head.
             let tos: Vec<String> = match observer_store.log("main").await {
                 Ok(entries) => entries.iter().map(|e| to_hex(&e.to)).collect(),
                 Err(_) => return false,
@@ -1366,8 +1291,8 @@ async fn check_assertion(
             }
             true
         }
-        Assertion::NoUnexpectedJsFailure => true, // checked against runner failures above
-        Assertion::FreshWriteSucceeds => false, // handled by the runner post-recovery probe
+        Assertion::NoUnexpectedJsFailure => true,
+        Assertion::FreshWriteSucceeds => false,
     }
 }
 

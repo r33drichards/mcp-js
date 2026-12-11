@@ -21,9 +21,6 @@ impl Iterator for LogIter {
     type Item = (LogKind, PageId, Lsn, DiskPtr, u64);
 
     fn next(&mut self) -> Option<Self::Item> {
-        // If segment is None, get next on segment_iter, panic
-        // if we can't read something we expect to be able to,
-        // return None if there are no more remaining segments.
         loop {
             let remaining_seg_too_small_for_msg = !valid_entry_offset(
                 LogOffset::try_from(self.cur_lsn.unwrap_or(0)).unwrap(),
@@ -31,10 +28,6 @@ impl Iterator for LogIter {
             );
 
             if remaining_seg_too_small_for_msg {
-                // clearing this also communicates to code in
-                // the snapshot generation logic that there was
-                // no more available space for a message in the
-                // last read segment
                 self.segment_base = None;
             }
 
@@ -47,16 +40,11 @@ impl Iterator for LogIter {
 
             let lsn = self.cur_lsn.unwrap();
 
-            // self.segment_base is `Some` now.
             let _measure = Measure::new(&M.read_segment_message);
 
-            // NB this inequality must be greater than or equal to the
-            // max_lsn. max_lsn may be set to the beginning of the first
-            // corrupt message encountered in the previous sweep of recovery.
             if let Some(max_lsn) = self.max_lsn {
                 if let Some(cur_lsn) = self.cur_lsn {
                     if cur_lsn > max_lsn {
-                        // all done
                         debug!("hit max_lsn {} in iterator, stopping", max_lsn);
                         return None;
                     }
@@ -133,17 +121,10 @@ impl Iterator for LogIter {
                         lsn
                     );
                     if self.last_stage {
-                        // this happens when the second half of a freed segment
-                        // is overwritten before its segment header. it's fine
-                        // to just treat it like a cap
-                        // because any already applied
-                        // state can be assumed to be replaced later on by
-                        // the stabilized state that came afterwards.
                         let _taken = self.segment_base.take().unwrap();
 
                         continue;
                     } else {
-                        // found a tear
                         return None;
                     }
                 }
@@ -176,8 +157,6 @@ impl Iterator for LogIter {
 }
 
 impl LogIter {
-    /// read a segment of log messages. Only call after
-    /// pausing segment rewriting on the segment accountant!
     fn read_segment(&mut self) -> Result<()> {
         let _measure = Measure::new(&M.segment_read);
         if self.segments.is_empty() {
@@ -213,8 +192,6 @@ impl LogIter {
             lsn,
             self.cur_lsn
         );
-        // we add segment_len to this check because we may be getting the
-        // initial segment that is a bit behind where we left off before.
         assert!(
             lsn + self.config.segment_size as Lsn >= self.cur_lsn.unwrap_or(0)
         );
@@ -234,7 +211,6 @@ impl LogIter {
         }
 
         if segment_header.lsn != lsn {
-            // this page was torn, nothing to read
             debug!(
                 "segment header lsn ({}) != expected lsn ({})",
                 segment_header.lsn, lsn
@@ -258,10 +234,6 @@ impl LogIter {
 
         self.segment_base = Some(BasedBuf { buf, offset });
 
-        // NB this should only happen after we've successfully read
-        // the header, because we want to zero the segment if we
-        // fail to read that, and we use the remaining segment
-        // list to perform zeroing off of.
         self.segments.remove(&lsn);
 
         Ok(())
@@ -279,8 +251,6 @@ fn valid_entry_offset(lid: LogOffset, segment_len: usize) -> bool {
     lid >= min_lid && lid <= max_lid
 }
 
-// Scan the log file if we don't know of any Lsn offsets yet,
-// and recover the order of segments, and the highest Lsn.
 fn scan_segment_headers_and_tail(
     min: Lsn,
     config: &RunningConfig,
@@ -333,10 +303,8 @@ fn scan_segment_headers_and_tail(
         segments
     );
 
-    // scatter
     let header_promises_res: Result<Vec<_>> = (0..segments)
         .map({
-            // let config = config.clone();
             move |idx| {
                 threadpool::spawn({
                     let config = config.clone();
@@ -348,7 +316,6 @@ fn scan_segment_headers_and_tail(
 
     let header_promises = header_promises_res?;
 
-    // gather
     let mut headers: Vec<(LogOffset, SegmentHeader)> = vec![];
     for promise in header_promises {
         let read_attempt =
@@ -359,7 +326,6 @@ fn scan_segment_headers_and_tail(
         }
     }
 
-    // find max stable LSN recorded in segment headers
     let mut ordering = BTreeMap::new();
     let mut max_header_stable_lsn = min;
 
@@ -383,8 +349,6 @@ fn scan_segment_headers_and_tail(
         ordering, max_header_stable_lsn
     );
 
-    // Check that the segments above max_header_stable_lsn
-    // properly link their previous segment pointers.
     let end_of_last_contiguous_message_in_unstable_tail =
         check_contiguity_in_unstable_tail(
             max_header_stable_lsn,
@@ -395,11 +359,6 @@ fn scan_segment_headers_and_tail(
     Ok((ordering, end_of_last_contiguous_message_in_unstable_tail))
 }
 
-// This ensures that the last <# io buffers> segments on
-// disk connect via their previous segment pointers in
-// the header. This is important because we expect that
-// the last <# io buffers> segments will join up, and we
-// never reuse buffers within this safety range.
 fn check_contiguity_in_unstable_tail(
     max_header_stable_lsn: Lsn,
     ordering: &BTreeMap<Lsn, LogOffset>,
@@ -407,8 +366,6 @@ fn check_contiguity_in_unstable_tail(
 ) -> Result<Lsn> {
     let segment_size = config.segment_size as Lsn;
 
-    // -1..(2 *  segment_size) - 1 => 0
-    // otherwise the floor of the buffer
     let lowest_lsn_in_tail: Lsn =
         std::cmp::max(0, (max_header_stable_lsn / segment_size) * segment_size);
 
@@ -448,11 +405,8 @@ fn check_contiguity_in_unstable_tail(
         last_stage: false,
     };
 
-    // run the iterator to completion
     while let Some(_) = iter.next() {}
 
-    // `cur_lsn` is set to the beginning
-    // of the next message
     let end_of_last_message = iter.cur_lsn.unwrap_or(0) - 1;
 
     debug!(
@@ -463,10 +417,6 @@ fn check_contiguity_in_unstable_tail(
     Ok(end_of_last_message)
 }
 
-/// Returns a log iterator, the max stable lsn,
-/// and a set of segments that can be
-/// zeroed after the new snapshot is written,
-/// but no sooner, otherwise it is not crash-safe.
 pub fn raw_segment_iter_from(
     lsn: Lsn,
     config: &RunningConfig,
@@ -477,7 +427,6 @@ pub fn raw_segment_iter_from(
     let (ordering, end_of_last_msg) =
         scan_segment_headers_and_tail(normalized_lsn, config)?;
 
-    // find the last stable tip, to properly handle batch manifests.
     let tip_segment_iter: BTreeMap<_, _> = ordering
         .iter()
         .next_back()

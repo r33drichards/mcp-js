@@ -16,12 +16,9 @@ use std::sync::{Arc, OnceLock};
 use crate::engine::{Engine, McpRequestHeaders, ToolCallRequest};
 use crate::session::{AuthenticatedPrincipal, SessionVerifier};
 
-// ── Embedded documentation resources ───────────────────────────────────
 
-/// llms.txt content — machine-readable agent guide (https://llmstxt.org/)
 const LLMS_TXT: &str = include_str!("llms_txt.md");
 
-/// Full README
 const README_MD: &str = include_str!("../README.md");
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,10 +69,6 @@ pub fn built_in_tool_catalog(heap: bool, fs: bool) -> ToolCatalog {
     }
 }
 
-/// The capability-filtered core tool list for the engine's current mode, used
-/// by the legacy SSE handler (`mcp_sse.rs`). Excludes the upstream-MCP / WASM
-/// discovery stubs (a Streamable-HTTP convenience); SSE clients drive modules
-/// from `run_js` directly.
 pub fn mode_tool_list(engine: &Engine) -> Vec<Tool> {
     let mut tools = if engine.session_capable() {
         let mut tools = McpService::tool_router().list_all();
@@ -88,7 +81,6 @@ pub fn mode_tool_list(engine: &Engine) -> Vec<Tool> {
     tools
 }
 
-/// Build the list of static documentation resources exposed via MCP.
 fn doc_resources(_heap: bool, _fs: bool) -> Vec<Resource> {
     vec![
         Resource::new("docs://readme", "README")
@@ -112,8 +104,6 @@ fn doc_resources(_heap: bool, _fs: bool) -> Vec<Resource> {
     ]
 }
 
-/// Read a single documentation resource by URI.
-/// Returns `None` when the URI is not recognised.
 fn read_doc_resource(uri: &str, heap: bool, fs: bool) -> Option<ReadResourceResult> {
     use crate::api::ApiDoc;
     use utoipa::OpenApi as _;
@@ -140,7 +130,6 @@ fn read_doc_resource(uri: &str, heap: bool, fs: bool) -> Option<ReadResourceResu
     ]))
 }
 
-// ── Tool result helpers ─────────────────────────────────────────────────
 
 async fn invoke_runtime_tool(
     runtime: &Engine,
@@ -161,9 +150,6 @@ async fn invoke_runtime_tool(
         .unwrap_or_else(|error| json!({ "error": error.to_string() }).into())
 }
 
-/// Map a rendered artifact payload to the matching rmcp content block:
-/// image/* → `ImageContent`, audio/* → `AudioContent` (the MCP-spec blocks
-/// for returning media to the model), everything else → `TextContent`.
 fn artifact_block(artifact: crate::engine::artifacts::ArtifactContent) -> ContentBlock {
     use crate::engine::artifacts::ArtifactContent as AC;
     match artifact {
@@ -179,8 +165,6 @@ fn artifact_block(artifact: crate::engine::artifacts::ArtifactContent) -> Conten
     }
 }
 
-/// Wrap a dispatch `ToolResponse` as a successful `CallToolResult`: the JSON
-/// body first, then one content block per rendered artifact.
 fn tool_result(response: crate::mcp_dispatch::ToolResponse) -> Result<CallToolResult, McpError> {
     let mut contents = vec![match ContentBlock::json(response.json) {
         Ok(content) => content,
@@ -190,20 +174,10 @@ fn tool_result(response: crate::mcp_dispatch::ToolResponse) -> Result<CallToolRe
     Ok(CallToolResult::success(contents))
 }
 
-/// Retention bound for `run_js` tasks on the shared `TaskManager`: a task
-/// (and its held result) is discarded this long after creation, so results
-/// cannot accumulate in the long-lived manager. rmcp sweeps expired entries
-/// on every task-store access.
 const RUN_JS_TASK_TTL_MS: u64 = 300_000;
 
-/// Suggested `tasks/get` polling interval advertised to clients.
 const RUN_JS_TASK_POLL_INTERVAL_MS: u64 = 1_000;
 
-/// Execute a `run_js` call as an SEP-2663 task on the shared `TaskManager`,
-/// returning the seed task state for a `CreateTaskResult`. Cancellation is
-/// cooperative: `tasks/cancel` settles the task as `cancelled`, while the
-/// underlying V8 execution stays bounded by the engine's execution timeout
-/// and its `--max-concurrent-executions` semaphore.
 fn spawn_run_js_task(
     tasks: &TaskManager,
     runtime: Arc<Engine>,
@@ -236,18 +210,12 @@ fn spawn_run_js_task(
     })
 }
 
-/// Serialize `tools/call` arguments for the dispatcher.
 fn arguments_to_json(arguments: Option<&JsonObject>) -> String {
     arguments
         .map(|args| serde_json::Value::Object(args.clone()).to_string())
         .unwrap_or_else(|| "{}".to_string())
 }
 
-// ── Tool argument structs ─────────────────────────────────────────────────
-//
-// These exist for the rmcp tool macros' input-schema generation. The actual
-// Tool logic lives behind `Engine`, so the tool methods only serialize
-// their arguments and invoke the canonical library surface.
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RunJsArgs {
@@ -259,8 +227,6 @@ pub struct RunJsArgs {
     pub heap: Option<String>,
     #[serde(default)]
     pub fs: Option<String>,
-    /// Wait for execution and snapshot persistence before returning. Useful for
-    /// request-scoped hosts such as Lambda; false preserves asynchronous mode.
     #[serde(default)]
     pub wait: bool,
     #[serde(default)]
@@ -309,7 +275,6 @@ pub struct ListSessionSnapshotsArgs {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ArtifactKeyArg {
-    /// Artifact key, as passed to `artifact(key, mime, bytes)` in JS.
     pub key: String,
 }
 
@@ -322,13 +287,9 @@ pub struct ExecutionWorkerArtifactArg {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ArtifactUploadUrlArgs {
-    /// Key the uploaded file will be stored under (same key overwrites).
     pub key: String,
-    /// Mime type to store, e.g. "application/pdf". When omitted, the upload
-    /// request's Content-Type is used ("application/octet-stream" if none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
-    /// How long the URL stays valid, in seconds (default 600, max 3600).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in_secs: Option<u64>,
 }
@@ -411,9 +372,6 @@ pub struct FsMergeArgs {
     pub prefer: Option<String>,
 }
 
-/// Replace the `run_js` tool's description with an operator-provided override,
-/// if one was configured via `--run-js-description`. Other tools are left
-/// untouched.
 fn apply_run_js_description_override(tools: &mut [Tool], override_desc: Option<Arc<str>>) {
     if let Some(desc) = override_desc {
         for tool in tools.iter_mut() {
@@ -424,11 +382,8 @@ fn apply_run_js_description_override(tools: &mut [Tool], override_desc: Option<A
     }
 }
 
-/// `run_js` description for a session-capable server WITHOUT heap persistence
-/// (fs-only): it must not claim JS globals persist between calls.
 const RUN_JS_FS_ONLY_DESC: &str = include_str!("run_js_tool_fs_only.md");
 
-/// Heap-only tools (heap-tag management). Hidden when heap persistence is off.
 const HEAP_ONLY_TOOLS: &[&str] = &[
     "get_heap_tags",
     "set_heap_tags",
@@ -436,18 +391,14 @@ const HEAP_ONLY_TOOLS: &[&str] = &[
     "query_heaps_by_tags",
 ];
 
-/// Filesystem snapshot tools. Hidden when fs persistence is off.
 const FS_TOOLS: &[&str] = &[
     "fs_ls", "fs_pull", "fs_label", "fs_log", "fs_push", "fs_reset", "fs_merge",
 ];
 
-/// True if `name` is a tool that requires a capability the engine doesn't have.
 fn tool_requires_missing_capability(name: &str, heap: bool, fs: bool) -> bool {
     (!heap && HEAP_ONLY_TOOLS.contains(&name)) || (!fs && FS_TOOLS.contains(&name))
 }
 
-/// Strip heap-specific `run_js` parameters (`heap`, `tags`) from a tool's input
-/// schema when heap persistence is off, so the surface matches the capabilities.
 fn strip_run_js_heap_params(tool: &mut Tool) {
     let schema = Arc::make_mut(&mut tool.input_schema);
     if let Some(props) = schema.get_mut("properties").and_then(|v| v.as_object_mut()) {
@@ -459,10 +410,6 @@ fn strip_run_js_heap_params(tool: &mut Tool) {
     }
 }
 
-/// Restrict the McpService tool surface to the engine's enabled capabilities:
-/// drop heap-only tools when heap is off and fs tools when fs is off, and pick a
-/// `run_js` description / schema that matches (no "globals persist" when heap is
-/// off). `run_js`, execution, and session tools are always kept.
 fn filter_tools_by_capability(tools: &mut Vec<Tool>, heap: bool, fs: bool) {
     tools.retain(|t| {
         t.name.as_ref() != "execution_worker_seed_artifact"
@@ -480,30 +427,19 @@ fn filter_tools_by_capability(tools: &mut Vec<Tool>, heap: bool, fs: bool) {
     }
 }
 
-// ── McpService ──────────────────────────────────────────────────────────
 
 #[derive(Clone)]
 pub struct McpService {
     runtime: Arc<Engine>,
     verifier: Option<Arc<SessionVerifier>>,
-    /// Set once during `initialize` from X-MCP-Session-Id header.
     session_id: Arc<OnceLock<String>>,
-    /// X-MCP-* headers from the initialize request, available for policy evaluation.
     mcp_headers: Arc<OnceLock<McpRequestHeaders>>,
-    /// Tool registry generated by `#[tool_router]`.
     tool_router: ToolRouter<McpService>,
-    /// Authorizes private setup tools only on a disposable worker's stdio
-    /// service. Long-lived public services always leave this false.
     execution_worker: bool,
-    /// Backing store for asynchronous task execution (SEP-2663). Shared
-    /// across service instances (see `with_task_manager`) so session-less
-    /// clients can poll `tasks/get` from later requests.
     tasks: TaskManager,
 }
 
 impl McpService {
-    /// Forward a tool call to the transport-agnostic dispatcher and wrap the
-    /// result as a `CallToolResult`.
     async fn dispatch<T: Serialize>(
         &self,
         name: &str,
@@ -536,10 +472,6 @@ impl McpService {
         }
     }
 
-    /// Pre-seed the session id (from `--session-id`/`MCP_V8_SESSION_ID`). Used
-    /// for the stdio transport, where there is no X-MCP-Session-Id header. Over
-    /// HTTP the header still sets the id during `initialize`; there the OnceLock
-    /// is already filled here, so an explicit id takes precedence.
     pub fn with_session_id(self, session_id: Option<String>) -> Self {
         if let Some(sid) = session_id {
             let _ = self.session_id.set(sid);
@@ -547,8 +479,6 @@ impl McpService {
         self
     }
 
-    /// Pre-seed request headers for the private stdio execution-worker
-    /// transport, which has no HTTP initialize request to carry them.
     #[doc(hidden)]
     pub fn with_mcp_headers(self, headers: Option<McpRequestHeaders>) -> Self {
         if let Some(headers) = headers {
@@ -557,18 +487,12 @@ impl McpService {
         self
     }
 
-    /// Enable private setup calls on a disposable execution worker.
     #[doc(hidden)]
     pub fn with_execution_worker_mode(mut self) -> Self {
         self.execution_worker = true;
         self
     }
 
-    /// Share a `TaskManager` across service instances. The Streamable HTTP
-    /// transport creates a fresh service per session — and per request for
-    /// session-less (2026-07-28) clients — so task state must live outside
-    /// the instance for `tasks/get` to find a task created by an earlier
-    /// request.
     pub fn with_task_manager(mut self, tasks: TaskManager) -> Self {
         self.tasks = tasks;
         self
@@ -726,7 +650,6 @@ impl McpService {
         self.dispatch("query_heaps_by_tags", &args).await
     }
 
-    // ── fs snapshot tools ────────────────────────────────────────────────
 
     #[tool(
         description = "List filesystem snapshot labels. Returns each label name and its current head CA id (hex)."
@@ -872,9 +795,6 @@ impl ServerHandler for McpService {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        // Session-less (2026-07-28) clients never send `initialize`, but each
-        // of their requests gets a fresh service instance, so first-call
-        // capture here sees that request's own headers.
         if self.mcp_headers.get().is_none() && self.session_id.get().is_none() {
             capture_mcp_headers(
                 &context,
@@ -904,16 +824,12 @@ impl ServerHandler for McpService {
         {
             return Ok(result.into());
         }
-        // WASM module stubs return run_js usage instructions instead of dispatching.
         if let Some(result) = self
             .runtime
             .wasm_stub_call_response(&request.name, request.arguments.as_ref())
         {
             return Ok(result.into());
         }
-        // SEP-2663: run_js (the long-running tool) executes as a task when
-        // the client declared the tasks extension capability, unless it asked
-        // to hold this invocation open with wait=true.
         if request.name.as_ref() == "run_js"
             && !request.arguments.as_ref()
                 .and_then(|args| args.get("wait"))
@@ -979,21 +895,13 @@ impl ServerHandler for McpService {
     }
 }
 
-// ── StatelessMcpService ─────────────────────────────────────────────────
-//
-// Stateless shell mode: single `run_js` tool that executes code and returns
-// console output directly. No execution IDs are exposed to callers — session
-// isolation is automatic.
 
 #[derive(Clone)]
 pub struct StatelessMcpService {
     runtime: Arc<Engine>,
     verifier: Option<Arc<SessionVerifier>>,
-    /// X-MCP-* headers from the initialize request, available for policy evaluation.
     mcp_headers: Arc<OnceLock<McpRequestHeaders>>,
     tool_router: ToolRouter<StatelessMcpService>,
-    /// Backing store for asynchronous task execution (SEP-2663). Shared
-    /// across service instances (see `with_task_manager`).
     tasks: TaskManager,
 }
 
@@ -1009,8 +917,6 @@ impl StatelessMcpService {
         }
     }
 
-    /// Share a `TaskManager` across service instances (see
-    /// `McpService::with_task_manager`).
     pub fn with_task_manager(mut self, tasks: TaskManager) -> Self {
         self.tasks = tasks;
         self
@@ -1152,8 +1058,6 @@ impl ServerHandler for StatelessMcpService {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        // Session-less (2026-07-28) clients never send `initialize`; capture
-        // this request's headers on the fresh per-request service instance.
         if self.mcp_headers.get().is_none() {
             capture_mcp_headers(&context, None, &self.mcp_headers, self.verifier.as_ref()).await;
         }
@@ -1183,8 +1087,6 @@ impl ServerHandler for StatelessMcpService {
         {
             return Ok(result.into());
         }
-        // SEP-2663: run_js executes as a task when the client declared the
-        // tasks extension capability.
         if request.name.as_ref() == "run_js"
             && context
                 .client_capabilities()
@@ -1254,8 +1156,6 @@ fn mcp_header_log_summary(headers: &HashMap<String, String>) -> McpHeaderLogSumm
     }
 }
 
-/// Shared initialize-time header handling: authenticated-principal propagation,
-/// X-MCP-* header capture, and (optionally) the session id.
 pub(crate) async fn capture_mcp_headers(
     context: &RequestContext<RoleServer>,
     session_id: Option<&Arc<OnceLock<String>>>,
@@ -1267,8 +1167,6 @@ pub(crate) async fn capture_mcp_headers(
     };
     let request_headers = &http_request_part.headers;
     let request_uri = &http_request_part.uri;
-    // Log header NAMES only: values can carry credentials (Authorization,
-    // Cookie, agent-session), which must not reach logs at any level.
     let request_header_names: Vec<&str> =
         request_headers.keys().map(|name| name.as_str()).collect();
     tracing::debug!(
@@ -1333,7 +1231,6 @@ mod tests {
         apply_run_js_description_override(&mut tools, Some(Arc::from("custom description")));
 
         assert_eq!(tools[0].description.as_deref(), Some("custom description"));
-        // Non-run_js tools are untouched.
         assert_eq!(tools[1].description.as_deref(), Some("other"));
     }
 
@@ -1408,16 +1305,13 @@ mod tests {
         let n = names(&tools);
         assert!(n.contains(&"run_js".to_string()));
         assert!(n.contains(&"fs_ls".to_string()));
-        // Heap-tag tools gone.
         assert!(!n.contains(&"get_heap_tags".to_string()));
         assert!(!n.contains(&"query_heaps_by_tags".to_string()));
-        // run_js loses heap/tags params but keeps code/fs.
         let props = run_js_props(&tools);
         assert!(props.contains(&"code".to_string()));
         assert!(props.contains(&"fs".to_string()));
         assert!(!props.contains(&"heap".to_string()));
         assert!(!props.contains(&"tags".to_string()));
-        // Description must not promise globals persist.
         let rj = tools.iter().find(|t| t.name.as_ref() == "run_js").unwrap();
         assert!(rj.description.as_deref().unwrap().contains("globals"));
     }
@@ -1430,7 +1324,6 @@ mod tests {
         assert!(n.contains(&"get_heap_tags".to_string()));
         assert!(!n.contains(&"fs_ls".to_string()));
         assert!(!n.contains(&"fs_push".to_string()));
-        // heap param retained when heap is on.
         assert!(run_js_props(&tools).contains(&"heap".to_string()));
     }
 

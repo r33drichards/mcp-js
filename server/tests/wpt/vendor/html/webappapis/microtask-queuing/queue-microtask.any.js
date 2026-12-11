@@ -1,4 +1,3 @@
-// META: global=window,worker
 "use strict";
 
 test(() => {
@@ -23,7 +22,7 @@ async_test(t => {
 }, "It calls the callback asynchronously");
 
 async_test(t => {
-  queueMicrotask(t.step_func_done(function () { // note: intentionally not an arrow function
+  queueMicrotask(t.step_func_done(function () {
     assert_array_equals(arguments, []);
   }), "x", "y");
 }, "It does not pass any arguments");

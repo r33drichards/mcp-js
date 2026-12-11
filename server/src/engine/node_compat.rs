@@ -1,15 +1,3 @@
-//! Node.js compatibility modules served through the module loader.
-//!
-//! `import ... from 'node:<name>'` resolves to an embedded ESM build:
-//! path/querystring/events run Node v22.14.0's own lib sources against a
-//! generated primordials shim (see tools/compat/gen-node-modules.py);
-//! buffer bundles feross/buffer (the npm browser polyfill); the rest are
-//! purpose-written subsets. `NODE_MODULES` lists the public registry so the
-//! compat matrix in docs can be generated from code.
-
-/// (module name, ESM source) for every supported `node:` module. Subpath
-/// builtins (fs/promises, stream/web, timers/promises) are first-class
-/// entries: the loader resolves the full path as the module name.
 pub const NODE_MODULES: &[(&str, &str)] = &[
     ("assert", include_str!("node_compat/assert.js")),
     ("async_hooks", include_str!("node_compat/async_hooks.js")),
@@ -67,7 +55,6 @@ pub fn source_for(name: &str) -> Option<&'static str> {
         .map(|(_, s)| *s)
 }
 
-/// Also accept `node:assert/strict` as an alias.
 pub fn resolve_submodule(name: &str) -> Option<String> {
     if name == "assert/strict" {
         return Some(

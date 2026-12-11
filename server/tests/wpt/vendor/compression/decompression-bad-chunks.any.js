@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=resources/formats.js
-
 'use strict';
 
 const badChunks = [
@@ -26,17 +23,13 @@ const badChunks = [
   },
   {
     name: 'SharedArrayBuffer',
-    // Use a getter to postpone construction so that all tests don't fail where
-    // SharedArrayBuffer is not yet implemented.
     get value() {
-      // See https://github.com/whatwg/html/issues/5380 for why not `new SharedArrayBuffer()`
       return new WebAssembly.Memory({ shared:true, initial:1, maximum:1 }).buffer;
     }
   },
   {
     name: 'shared Uint8Array',
     get value() {
-      // See https://github.com/whatwg/html/issues/5380 for why not `new SharedArrayBuffer()`
       return new Uint8Array(new WebAssembly.Memory({ shared:true, initial:1, maximum:1 }).buffer)
     }
   },
@@ -50,10 +43,6 @@ const badChunks = [
   },
 ];
 
-// Test Case Design
-// We need to wait until after we close the writable stream to check if the decoded stream is valid.
-// We can end up in a state where all reads/writes are valid, but upon closing the writable stream an error is detected.
-// (Example: A zlib encoded chunk w/o the checksum).
 
 async function decompress(chunk, format, t)
 {

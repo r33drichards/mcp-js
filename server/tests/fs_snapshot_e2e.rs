@@ -1,12 +1,3 @@
-//! End-to-end fs snapshot flow through the `Engine`: mount → write → push →
-//! inspect the resulting snapshot, plus heap/fs handle independence.
-//!
-//! Uses the real `Engine::run_js().execute()` path (async execution on the
-//! blocking pool), which is the only place async fs ops are correctly driven.
-//! Stateless executions return an empty `result` (output goes to console), so
-//! we assert on the durable artifact — the pushed manifest — by reading it back
-//! out of the shared `FsStore`.
-
 use std::sync::{Arc, Once};
 
 use server::engine::execution::ExecutionRegistry;
@@ -53,15 +44,12 @@ fn build_harness() -> Harness {
     Harness { engine, store }
 }
 
-/// Read a file out of a pushed snapshot by its CA-id hex.
 async fn read_snapshot_file(store: &FsStore, ca_hex: &str, path: &str) -> Vec<u8> {
     let id = blake3::Hash::from_bytes(parse_ca_hex(ca_hex).expect("valid ca hex"));
     let mount = SessionMount::pull(store.clone(), id).await.unwrap();
     mount.read(path.as_ref()).await.unwrap()
 }
 
-/// Submit code with an optional fs handle and wait for terminal status.
-/// Returns the resulting fs CA id (hex), if any.
 async fn run(engine: &Engine, code: &str, fs: Option<&str>) -> Option<String> {
     let exec_id = engine
         .run_js(code.to_string())
@@ -89,8 +77,6 @@ async fn mount_write_push_then_read_back_by_ca_id() {
     ensure_v8();
     let h = build_harness();
 
-    // Mount the (new) label "main", write a file. The resulting fs CA id is
-    // surfaced on completion without advancing the label.
     let ca1 = run(
         &h.engine,
         r#"(async () => {
@@ -101,14 +87,11 @@ async fn mount_write_push_then_read_back_by_ca_id() {
     .await
     .expect("first run should yield an fs CA id");
 
-    // The write is durable in the content store.
     assert_eq!(
         read_snapshot_file(&h.store, &ca1, "data/note.txt").await,
         b"hello snapshot"
     );
 
-    // Re-mounting that exact snapshot (detached, by CA id) and reading it works
-    // end-to-end through the engine too.
     let ca2 = run(
         &h.engine,
         r#"(async () => {
@@ -135,8 +118,6 @@ async fn fs_handle_and_heap_handle_are_independent() {
     ensure_v8();
     let h = build_harness();
 
-    // A base snapshot, then two divergent branches off it produce two distinct
-    // fs CA ids — the fs handle moves independently of any heap (stateless).
     let base = run(
         &h.engine,
         r#"(async () => { await fs.writeFile("/a", "base"); })()"#,
@@ -163,7 +144,6 @@ async fn fs_handle_and_heap_handle_are_independent() {
     assert_ne!(fs_a, fs_b, "divergent writes must yield distinct CA ids");
     assert_eq!(read_snapshot_file(&h.store, &fs_a, "a").await, b"branch-A");
     assert_eq!(read_snapshot_file(&h.store, &fs_b, "a").await, b"branch-B");
-    // The base snapshot is untouched by either branch.
     assert_eq!(read_snapshot_file(&h.store, &base, "a").await, b"base");
 }
 
@@ -185,19 +165,13 @@ async fn overlay_symlink_lstat_readlink_and_node_compat() {
     ensure_v8();
     let h = build_harness();
 
-    // Exercises the overlay (mount) branch of the Node-compatibility surface:
-    // fs.promises, symlink/lstat/readlink, Stats predicate methods, and the
-    // ENOENT code on a miss. The script throws on any mismatch, so a clean
-    // completion (a returned fs CA id) is the assertion.
     let ca = run(
         &h.engine,
         r#"(async () => {
-            // fs.promises must be an enumerable own property so libraries detect it.
             const d = Object.getOwnPropertyDescriptor(fs, "promises");
             if (!(d && d.enumerable)) throw new Error("fs.promises must be enumerable");
 
             await fs.promises.writeFile("/repo/target.txt", "T");
-            // Node signature: symlink(target, path).
             await fs.promises.symlink("/repo/target.txt", "/repo/link.txt");
 
             const ls = await fs.promises.lstat("/repo/link.txt");
@@ -221,7 +195,6 @@ async fn overlay_symlink_lstat_readlink_and_node_compat() {
     .await
     .expect("overlay node-compat flow should yield an fs CA id");
 
-    // The symlink persists in the pushed snapshot and reads back as its target.
     let id = blake3::Hash::from_bytes(parse_ca_hex(&ca).expect("valid ca hex"));
     let mount = SessionMount::pull(h.store.as_ref().clone(), id).await.unwrap();
     let target = mount.readlink("/repo/link.txt".as_ref()).await.unwrap();
@@ -233,17 +206,13 @@ async fn create_write_stream_assembles_a_large_file() {
     ensure_v8();
     let h = build_harness();
 
-    // Stream a large file in many small pieces via fs.createWriteStream — the
-    // whole value is never materialised in one JS string/buffer.
     let ca = run(
         &h.engine,
         r#"(async () => {
             const w = await fs.createWriteStream("/big/data.bin");
-            // 512 KiB of deterministic bytes, fed 4 KiB at a time.
             const piece = new Uint8Array(4096);
             for (let i = 0; i < piece.length; i++) piece[i] = (i * 7 + 3) & 0xff;
             for (let n = 0; n < 128; n++) await w.write(piece);
-            // A trailing text chunk too, to exercise the text path.
             await w.write("TAIL");
             await w.close();
         })()"#,
@@ -255,7 +224,6 @@ async fn create_write_stream_assembles_a_large_file() {
     let bytes = read_snapshot_file(&h.store, &ca, "big/data.bin").await;
     assert_eq!(bytes.len(), 128 * 4096 + 4);
 
-    // Verify the assembled content matches what was streamed.
     let mut expected = Vec::with_capacity(bytes.len());
     let mut piece = [0u8; 4096];
     for (i, b) in piece.iter_mut().enumerate() {

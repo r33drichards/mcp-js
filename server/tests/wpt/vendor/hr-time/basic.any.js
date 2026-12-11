@@ -16,7 +16,6 @@ test(function() {
   }, "self.performance.now() difference is not negative");
 
 async_test(function() {
-  // Check whether the performance.now() method is close to Date() within 30ms (due to inaccuracies)
   var initial_hrt = self.performance.now();
   var initial_date = Date.now();
   this.step_timeout(function() {

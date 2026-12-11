@@ -8,7 +8,6 @@ const emitter = new EventEmitter();
 emitter.on('foo', () => {});
 emitter.on('foo', () => {});
 emitter.on('baz', () => {});
-// Allow any type
 emitter.on(123, () => {});
 
 assert.strictEqual(EventEmitter.listenerCount(emitter, 'foo'), 2);

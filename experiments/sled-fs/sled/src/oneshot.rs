@@ -23,22 +23,18 @@ impl<T> Default for OneShotState<T> {
     }
 }
 
-/// A Future value which may or may not be filled
 #[derive(Debug)]
 pub struct OneShot<T> {
     mu: Arc<Mutex<OneShotState<T>>>,
     cv: Arc<Condvar>,
 }
 
-/// The completer side of the Future
 pub struct OneShotFiller<T> {
     mu: Arc<Mutex<OneShotState<T>>>,
     cv: Arc<Condvar>,
 }
 
 impl<T> OneShot<T> {
-    /// Create a new `OneShotFiller` and the `OneShot`
-    /// that will be filled by its completion.
     pub fn pair() -> (OneShotFiller<T>, Self) {
         let mu = Arc::new(Mutex::new(OneShotState::default()));
         let cv = Arc::new(Condvar::new());
@@ -48,8 +44,6 @@ impl<T> OneShot<T> {
         (filler, future)
     }
 
-    /// Block on the `OneShot`'s completion
-    /// or dropping of the `OneShotFiller`
     pub fn wait(self) -> Option<T> {
         let mut inner = self.mu.lock();
         while !inner.filled {
@@ -58,15 +52,6 @@ impl<T> OneShot<T> {
         inner.item.take()
     }
 
-    /// Block on the `OneShot`'s completion
-    /// or dropping of the `OneShotFiller`,
-    /// returning an error if not filled
-    /// before a given timeout or if the
-    /// system shuts down before then.
-    ///
-    /// Upon a successful receive, the
-    /// oneshot should be dropped, as it
-    /// will never yield that value again.
     pub fn wait_timeout(
         &mut self,
         mut timeout: Duration,
@@ -112,7 +97,6 @@ impl<T> Future for OneShot<T> {
 }
 
 impl<T> OneShotFiller<T> {
-    /// Complete the `OneShot`
     pub fn fill(self, inner: T) {
         let mut state = self.mu.lock();
 
@@ -123,8 +107,6 @@ impl<T> OneShotFiller<T> {
         state.filled = true;
         state.item = Some(inner);
 
-        // having held the mutex makes this linearized
-        // with the notify below.
         drop(state);
 
         let _notified = self.cv.notify_all();
@@ -145,8 +127,6 @@ impl<T> Drop for OneShotFiller<T> {
 
         state.filled = true;
 
-        // having held the mutex makes this linearized
-        // with the notify below.
         drop(state);
 
         let _notified = self.cv.notify_all();

@@ -1,5 +1,3 @@
-//! Real pngjs@7.0.0 package coverage. The pinned esm.sh bundle is vendored
-//! for an offline gate; the optional live test checks CDN graph drift.
 use server::engine::module_loader::ModuleLoaderConfig;
 use server::engine::{ExecutionConfig, execute_stateless, initialize_v8};
 use std::collections::HashMap;

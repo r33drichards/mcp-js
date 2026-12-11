@@ -1,6 +1,3 @@
-// A/B benchmark: rust-url-backed URL (product default) vs the bundled
-// whatwg-url JS implementation. Run explicitly:
-//   cargo test --test url_impl_bench -- --ignored --nocapture
 use std::sync::{Arc, Once};
 
 use server::engine::execution::ExecutionRegistry;
@@ -74,7 +71,6 @@ const BENCH: &str = r#"
         ["not a url", "https://fallback.example/"],
     ];
     var ITERS = 20000;
-    // warmup
     for (var w = 0; w < 500; w++) {
         for (var i = 0; i < corpus.length; i++) {
             try { new URL(corpus[i][0], corpus[i][1]); } catch (_) {}
@@ -116,13 +112,9 @@ const BENCH: &str = r#"
 async fn url_impl_ab_benchmark() {
     ensure_v8();
 
-    // Stateless engines run each eval in a fresh isolate, so each variant
-    // is one self-contained script.
     let a = build_engine();
     let rust_result = eval(&a, BENCH.to_string()).await;
 
-    // Bundle + adapter + bench in one script; the bundle eval is timed
-    // in-script — that is the per-isolate startup tax option 2 would add.
     let whatwg_script = format!(
         "(function () {{\n\
          var __t = performance.now();\n\
@@ -134,7 +126,6 @@ async fn url_impl_ab_benchmark() {
     );
     let b = build_engine();
     let whatwg_result = eval(&b, whatwg_script.clone()).await;
-    // Second fresh isolate for run-to-run variance on the bundle eval.
     let c = build_engine();
     let whatwg_result_2 = eval(&c, whatwg_script).await;
 

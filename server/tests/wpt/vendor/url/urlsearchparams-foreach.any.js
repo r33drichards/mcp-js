@@ -53,7 +53,6 @@ test(function() {
     for (const param of searchParams) {
         if (param[0] === 'param0') {
             searchParams.delete('param0');
-            // 'param1=1' is now in the first slot, so the next iteration will see 'param2=2'.
         } else {
             seen.push(param);
         }

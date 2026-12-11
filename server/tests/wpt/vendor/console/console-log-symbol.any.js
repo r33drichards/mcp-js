@@ -1,6 +1,4 @@
-// META: global=window,dedicatedworker
 "use strict";
-// https://console.spec.whatwg.org/
 
 test(() => {
     console.log(Symbol());

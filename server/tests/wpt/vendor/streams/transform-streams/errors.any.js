@@ -1,5 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
 'use strict';
 
 const thrownError = new Error('bad things are happening!');
@@ -200,8 +198,6 @@ promise_test(t => {
 promise_test(t => {
   const ts = new TransformStream();
   const writer = ts.writable.getWriter();
-  // The microtask following transformer.start() hasn't completed yet, so the abort is queued and not notified to the
-  // TransformStream yet.
   const abortPromise = writer.abort(thrownError);
   const cancelPromise = ts.readable.cancel(new Error('cancel reason'));
   return Promise.all([
@@ -320,14 +316,11 @@ promise_test(t => {
     }
   }, undefined, { highWaterMark: 1 });
   return delay(0).then(() => {
-    // Create backpressure.
     controller.enqueue('a');
     const writer = ts.writable.getWriter();
-    // transform() will not be called until backpressure is relieved.
     const writePromise = writer.write('b');
     assert_equals(calls, 0, 'transform() should not have been called');
     controller.error(thrownError);
-    // Now backpressure has been relieved and the write can proceed.
     return promise_rejects_exactly(t, thrownError, writePromise, 'write() should reject').then(() => {
       assert_equals(calls, 0, 'transform() should not be called');
     });
@@ -338,11 +331,8 @@ promise_test(t => {
   const ts = new TransformStream({}, undefined, { highWaterMark: 0 });
   return delay(0).then(() => {
     const writer = ts.writable.getWriter();
-    // write should start synchronously
     const writePromise = writer.write(0);
-    // The underlying sink's abort() is not called until the write() completes.
     const abortPromise = writer.abort(thrownError);
-    // Perform a read to relieve backpressure and permit the write() to complete.
     const readPromise = ts.readable.getReader().read();
     return Promise.all([
       promise_rejects_exactly(t, thrownError, readPromise, 'read() should reject'),

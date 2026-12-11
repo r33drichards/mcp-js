@@ -1,7 +1,3 @@
-//! End-to-end tests for the pre/post hook system: JS in the sandbox calls
-//! `fetch()` / `fs.*`, and the configured hook chain (pre hooks → policy →
-//! post hooks) denies or rewrites the operation.
-
 use std::sync::{Arc, Once};
 
 use axum::{
@@ -25,7 +21,6 @@ fn ensure_v8() {
     });
 }
 
-// ── Test server ─────────────────────────────────────────────────────────────
 
 async fn start_server() -> String {
     async fn echo_handler(headers: HeaderMap) -> impl IntoResponse {
@@ -56,7 +51,6 @@ async fn start_server() -> String {
     format!("http://{}", address)
 }
 
-// ── Engine harness ──────────────────────────────────────────────────────────
 
 fn write_rego(dir: &std::path::Path, name: &str, content: &str) -> String {
     let path = dir.join(name);
@@ -87,8 +81,6 @@ async fn run_js(engine: &Engine, code: String) -> serde_json::Value {
         .json
 }
 
-/// Run an async JS expression, resolving errors into an `ERROR: <msg>` string
-/// so both success and denial paths come back through console output.
 async fn eval(engine: &Engine, code: String) -> String {
     let wrapped = format!(
         "Promise.resolve().then(function() {{ return ({code}); }})\
@@ -104,12 +96,7 @@ async fn eval(engine: &Engine, code: String) -> String {
         .to_string()
 }
 
-// ── fetch: pre hook mutation + policy over the effective input ──────────────
 
-/// The pre hook rewrites `/blocked` to `/echo` and injects an `x-hooked`
-/// header; the policy allows only `/echo`. The request succeeds *because*
-/// the policy ran after the mutation — and the server observes the injected
-/// header, proving the rewritten input is what executed.
 #[tokio::test]
 async fn fetch_pre_hook_rewrites_request_before_policy() {
     ensure_v8();
@@ -155,7 +142,7 @@ allow if {
         pre: vec![HookSource {
             url: hook_url,
             policy_path: None,
-            rule: None, // → data.mcp.fetch.pre
+            rule: None,
             timeout_ms: None,
             capabilities: None,
         }],
@@ -174,7 +161,6 @@ allow if {
     .unwrap();
     let engine = build_engine().with_fetch_config(FetchConfig::new_with_hooks(Arc::new(chain)));
 
-    // /blocked is rewritten to /echo (policy passes) with the header injected.
     let out = eval(
         &engine,
         format!(r#"fetch("{base}/blocked").then(r => r.text())"#),
@@ -182,7 +168,6 @@ allow if {
     .await;
     assert_eq!(out, "echo hooked=yes");
 
-    // /secret is untouched by the hook, so the policy denies it.
     let out = eval(
         &engine,
         format!(r#"fetch("{base}/secret").then(r => r.text())"#),
@@ -194,7 +179,6 @@ allow if {
     );
 }
 
-// ── fetch: pre hook denial with a reason ────────────────────────────────────
 
 #[tokio::test]
 async fn fetch_pre_hook_denies_with_reason() {
@@ -247,7 +231,6 @@ pre := {"allow": false, "reason": "mutating methods are frozen"} if {
         "got: {out}"
     );
 
-    // GET abstains (rule undefined) and there is no policy → allowed.
     let out = eval(
         &engine,
         format!(r#"fetch("{base}/echo").then(r => r.text())"#),
@@ -256,7 +239,6 @@ pre := {"allow": false, "reason": "mutating methods are frozen"} if {
     assert_eq!(out, "echo hooked=absent");
 }
 
-// ── fetch: post hooks mutate and deny the response ──────────────────────────
 
 #[tokio::test]
 async fn fetch_post_hook_mutates_and_denies_response() {
@@ -270,12 +252,10 @@ async fn fetch_post_hook_mutates_and_denies_response() {
         r#"
 package mcp.fetch
 
-# Deny responses flagged as carrying secrets.
 post := {"allow": false, "reason": "response contains a secret"} if {
     input.output.headers["x-contains-secret"] == "yes"
 }
 
-# Otherwise stamp the response so JS can observe post-hook mutation.
 post := {"output": patched} if {
     not input.output.headers["x-contains-secret"]
     patched := object.union(input.output, {
@@ -289,7 +269,7 @@ post := {"output": patched} if {
         post: vec![HookSource {
             url: post_url,
             policy_path: None,
-            rule: None, // → data.mcp.fetch.post
+            rule: None,
             timeout_ms: None,
             capabilities: None,
         }],
@@ -364,8 +344,6 @@ async fn fetch_cedar_example_gates_requests_and_real_responses() {
         "got: {out}"
     );
 
-    // The fixture serves HTTP, so install only the example's post gate to
-    // exercise the real response document built by reqwest's fetch path.
     let engine = engine_for(OperationPolicies {
         post: vec![source],
         ..Default::default()
@@ -382,9 +360,6 @@ async fn fetch_cedar_example_gates_requests_and_real_responses() {
     );
 }
 
-/// Native credentials reach the destination, but post hooks receive the
-/// request from before injection. Existing caller headers,
-/// including values overwritten by injection, remain available to the hook.
 #[tokio::test]
 async fn fetch_post_hook_cannot_observe_injected_credentials() {
     ensure_v8();
@@ -506,7 +481,6 @@ function post(input, output) {
     );
 }
 
-// ── fs: pre hook rewrites a virtual path, policy gates the real one ─────────
 
 #[tokio::test]
 async fn fs_pre_hook_rewrites_path_before_policy() {
@@ -532,8 +506,6 @@ pre := {{"input": object.union(input, {{"path": real}})}} if {{
             data_dir = data_dir_str
         ),
     );
-    // The policy only allows the real data dir — /virtual/ paths pass solely
-    // because the pre hook rewrote them first.
     let policy_url = write_rego(
         dir.path(),
         "policy.rego",
@@ -560,7 +532,7 @@ allow if {{
         pre: vec![HookSource {
             url: hook_url,
             policy_path: None,
-            rule: None, // → data.mcp.filesystem.pre
+            rule: None,
             timeout_ms: None,
             capabilities: None,
         }],
@@ -579,7 +551,6 @@ allow if {{
     .unwrap();
     let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
-    // The virtual path resolves through the hook to the real file.
     let out = eval(
         &engine,
         r#"fs.readFile("/virtual/greeting.txt", "utf8")"#.to_string(),
@@ -587,7 +558,6 @@ allow if {{
     .await;
     assert_eq!(out, "hello from the real path");
 
-    // Synchronous Node operations use the same rewriting and policy service.
     let out = eval(
         &engine,
         r#"(() => { fs.writeFileSync("/virtual/sync.txt", "rewritten"); return "written"; })()"#
@@ -614,7 +584,6 @@ allow if {{
     );
     assert!(!forbidden.exists());
 
-    // A path outside both the virtual prefix and the data dir is denied.
     let out = eval(&engine, r#"fs.readFile("/etc/hostname", "utf8")"#.to_string()).await;
     assert!(
         out.starts_with("ERROR:") && out.contains("denied by policy"),
@@ -622,7 +591,6 @@ allow if {{
     );
 }
 
-// ── fs: a hook that drops `destination` fails the operation ─────────────────
 
 #[tokio::test]
 async fn fs_hook_dropping_destination_fails_closed() {
@@ -633,7 +601,6 @@ async fn fs_hook_dropping_destination_fails_closed() {
     std::fs::write(data_dir.join("a.txt"), "x").unwrap();
     let data_dir_str = data_dir.to_string_lossy().into_owned();
 
-    // A buggy hook that rebuilds the input without `destination`.
     let hook_url = write_rego(
         dir.path(),
         "hooks.js",
@@ -678,15 +645,11 @@ function pre(input) {
         out.starts_with("ERROR:") && out.contains("pre hook removed 'destination'"),
         "got: {out}"
     );
-    // The operation did not run: the source file is untouched.
     assert!(data_dir.join("a.txt").exists());
     assert!(!data_dir.join("b.txt").exists());
 }
 
-// ── fetch: JavaScript hooks (file://*.js) ───────────────────────────────────
 
-/// A JS pre hook rewrites `/blocked` to `/echo` and injects a header; a JS
-/// post hook stamps the response. Same flow as the Rego tests, in JavaScript.
 #[tokio::test]
 async fn fetch_js_hooks_rewrite_request_and_response() {
     ensure_v8();
@@ -722,14 +685,14 @@ function post(input, output) {
         pre: vec![HookSource {
             url: hook_url.clone(),
             policy_path: None,
-            rule: None, // → function pre()
+            rule: None,
             timeout_ms: None,
             capabilities: None,
         }],
         post: vec![HookSource {
             url: hook_url,
             policy_path: None,
-            rule: None, // → function post()
+            rule: None,
             timeout_ms: None,
             capabilities: None,
         }],
@@ -748,8 +711,6 @@ function post(input, output) {
     .unwrap();
     let engine = build_engine().with_fetch_config(FetchConfig::new_with_hooks(Arc::new(chain)));
 
-    // The JS pre hook rewrites the path and injects the header; the JS post
-    // hook stamps the response.
     let out = eval(
         &engine,
         format!(
@@ -759,7 +720,6 @@ function post(input, output) {
     .await;
     assert_eq!(out, "echo hooked=js post=js");
 
-    // Non-GET is denied by the JS hook with its reason.
     let out = eval(
         &engine,
         format!(r#"fetch("{base}/echo", {{method: "POST"}}).then(r => r.text())"#),
@@ -768,7 +728,6 @@ function post(input, output) {
     assert!(out.contains("denied by pre hook (read-only)"), "got: {out}");
 }
 
-// ── layered stacks (v2) ─────────────────────────────────────────────────────
 
 fn js_source(url: String, capabilities: Option<Vec<String>>) -> HookSource {
     HookSource {
@@ -787,9 +746,6 @@ fn stack_caps() -> HookCaps {
     }
 }
 
-/// A single JS layer pairs both sides of one call: it rewrites the request,
-/// awaits `next`, and stamps the response — state held in one closure, which
-/// the flat pre/post chain cannot express.
 #[tokio::test]
 async fn fetch_stack_layer_pairs_request_and_response() {
     ensure_v8();
@@ -832,15 +788,11 @@ async function handle(input, next) {
     assert_eq!(out, "echo hooked=layered started=blocked");
 }
 
-/// A layer that never calls `next` short-circuits the operation: the guest
-/// gets a synthetic response and the server is never contacted.
 #[tokio::test]
 async fn fetch_stack_layer_short_circuits_without_executing() {
     ensure_v8();
     let dir = tempfile::tempdir().unwrap();
 
-    // "ZnJvbS1jYWNoZQ==" = base64("from-cache"); the layer isolate is bare
-    // (no btoa), so the test precomputes it.
     let layer_url = write_rego(
         dir.path(),
         "layer.js",
@@ -868,7 +820,6 @@ async function handle(input, next) {
         .unwrap();
     let engine = build_engine().with_fetch_config(FetchConfig::new_with_hooks(Arc::new(chain)));
 
-    // Port 9 (discard) would hang or refuse — the layer must answer instead.
     let out = eval(
         &engine,
         r#"fetch("http://127.0.0.1:9/cached").then(async r => (await r.text()) + " cache=" + r.headers.get("x-cache"))"#.to_string(),
@@ -877,8 +828,6 @@ async function handle(input, next) {
     assert_eq!(out, "from-cache cache=hit");
 }
 
-/// A layer may call `next` more than once: on a 500 it retries a fallback
-/// path — retry/fallback logic the flat chain cannot express.
 #[tokio::test]
 async fn fetch_stack_layer_retries_on_error_status() {
     ensure_v8();
@@ -934,9 +883,6 @@ async function handle(input, next) {
     assert_eq!(out, "recovered retried=yes");
 }
 
-/// `@policy` in a stack gates the effective input: a layer's rewrite into
-/// compliance passes, and every descent re-checks (a retry cannot slip an
-/// unapproved input past it).
 #[tokio::test]
 async fn fetch_stack_policy_gates_every_descent() {
     ensure_v8();
@@ -1000,8 +946,6 @@ allow if {
     );
 }
 
-/// `@inject` ordering in a stack: a layer placed before it never sees the
-/// injected credential, while the executor (and server) does.
 #[tokio::test]
 async fn fetch_stack_inject_after_layers() {
     ensure_v8();
@@ -1069,18 +1013,12 @@ async function handle(input, next) {
     assert_eq!(out, "token=hunter2 layer-saw=no");
 }
 
-// ── subprocess: full stack (executor innermost) ─────────────────────────────
 
-/// A subprocess stack layer short-circuits a "mocked" command with a
-/// synthetic result and transforms the exit code of real ones — the guest's
-/// child_process.exec sees layer output either way.
 #[tokio::test]
 async fn subprocess_stack_layer_short_circuits_and_transforms() {
     ensure_v8();
     let dir = tempfile::tempdir().unwrap();
 
-    // A synthetic result uses the executor's document shape; with utf8
-    // encoding, stdout is a plain string.
     let layer_url = write_rego(
         dir.path(),
         "layer.js",
@@ -1109,7 +1047,6 @@ async function handle(input, next) {
         stack_caps(),
     )
     .unwrap();
-    // Guest subprocess wiring rides on fetch + fs being configured.
     let engine = build_engine()
         .with_fetch_config(FetchConfig::new_with_hooks(Arc::new(HookChain::permissive(
             "fetch",
@@ -1119,7 +1056,6 @@ async function handle(input, next) {
             Arc::new(chain),
         ));
 
-    // Short-circuit: the "magic" command never runs; the layer answers.
     let out = eval(
         &engine,
         r#"child_process.exec("magic").then(r => r.stdout)"#.to_string(),
@@ -1127,7 +1063,6 @@ async function handle(input, next) {
     .await;
     assert_eq!(out, "mocked");
 
-    // Real execution with a transformed exit code on failure.
     let out = eval(
         &engine,
         r#"child_process.exec("exit 3").then(r => "code=" + r.code)"#.to_string(),
@@ -1136,11 +1071,7 @@ async function handle(input, next) {
     assert_eq!(out, "code=42");
 }
 
-// ── filesystem: gate-mode stack ─────────────────────────────────────────────
 
-/// An fs stack runs in gate mode: the layer rewrites the path (full next
-/// mechanics) and `@policy` gates the effective input; the operation then
-/// executes with the captured input. Layers cannot fabricate outputs.
 #[tokio::test]
 async fn fs_stack_gate_mode_rewrites_and_gates() {
     ensure_v8();
@@ -1207,8 +1138,6 @@ allow if {{
     .unwrap();
     let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
-    // A write outside /safe/ is rewritten into it (and the policy passes
-    // because it evaluates the rewritten path).
     let out = eval(
         &engine,
         format!(
@@ -1221,11 +1150,7 @@ allow if {{
     assert!(safe_dir.join("a.txt").exists());
 }
 
-// ── virtual executors: a config-supplied innermost layer ────────────────────
 
-/// A virtual executor replaces `@execute` from config: the mock JS file
-/// produces the fetch response document, layers compose above it as usual,
-/// and the network is never touched (the URL points at the discard port).
 #[tokio::test]
 async fn fetch_virtual_executor_serves_synthetic_responses() {
     ensure_v8();
@@ -1241,8 +1166,6 @@ async function handle(input, next) {
 }
 "#,
     );
-    // "dmlydHVhbA==" = base64("virtual"); the executor isolate is bare (no
-    // btoa), so the body is precomputed.
     let exec_url = write_rego(
         dir.path(),
         "mock.js",
@@ -1269,7 +1192,6 @@ function handle(input) {
         .unwrap();
     let engine = build_engine().with_fetch_config(FetchConfig::new_with_hooks(Arc::new(chain)));
 
-    // Port 9 (discard) would hang or refuse — the virtual executor answers.
     let out = eval(
         &engine,
         r#"fetch("http://127.0.0.1:9/anything").then(async r =>
@@ -1280,8 +1202,6 @@ function handle(input) {
     assert_eq!(out, "virtual layer=yes wrapped=yes");
 }
 
-/// A subprocess virtual executor fabricates the whole result: the command
-/// never spawns (it doesn't even exist), the guest sees the mock's document.
 #[tokio::test]
 async fn subprocess_virtual_executor_fabricates_result() {
     ensure_v8();
@@ -1292,7 +1212,6 @@ async fn subprocess_virtual_executor_fabricates_result() {
         "mock.js",
         r#"
 function handle(input) {
-    // exec() runs via the shell: args[1] carries the caller's command line.
     return {
         code: 0,
         stdout: "ran " + input.args[1] + " virtually",
@@ -1333,12 +1252,7 @@ function handle(input) {
     assert_eq!(out, "ran no-such-binary-anywhere --flag virtually code=0");
 }
 
-// ── fetch: injected credentials do not follow a hook's host rewrite ─────────
 
-/// A header rule injects a credential for host `127.0.0.1`. A pre hook that
-/// rewrites the URL to `localhost` (same listener, different host, so the
-/// rule no longer matches) must not carry the credential along; a same-host
-/// path rewrite keeps it. The echo server reports what it received.
 #[tokio::test]
 async fn fetch_injected_credential_stripped_on_host_rewrite() {
     ensure_v8();
@@ -1366,11 +1280,9 @@ async fn fetch_injected_credential_stripped_on_host_rewrite() {
             r#"
 function pre(input) {{
     if (input.url_parsed.path === "/hop") {{
-        // Cross-host rewrite: the injecting rule (127.0.0.1) stops matching.
         return {{ input: {{ ...input, url: "http://localhost:{port}/token" }} }};
     }}
     if (input.url_parsed.path === "/stay") {{
-        // Same-host rewrite: the rule still matches, credential survives.
         return {{ input: {{ ...input, url: "http://127.0.0.1:{port}/token" }} }};
     }}
 }}
@@ -1411,7 +1323,6 @@ function pre(input) {{
         FetchConfig::new_with_hooks(Arc::new(chain)).with_header_rules(vec![rule]),
     );
 
-    // Same-host rewrite: injected credential is kept.
     let out = eval(
         &engine,
         format!(r#"fetch("http://127.0.0.1:{port}/stay").then(r => r.text())"#),
@@ -1419,7 +1330,6 @@ function pre(input) {{
     .await;
     assert_eq!(out, "token=hunter2");
 
-    // Cross-host rewrite: the credential must be stripped.
     let out = eval(
         &engine,
         format!(r#"fetch("http://127.0.0.1:{port}/hop").then(r => r.text())"#),
@@ -1428,11 +1338,7 @@ function pre(input) {{
     assert_eq!(out, "token=absent", "credential must not follow the host rewrite");
 }
 
-// ── fs: a hook that rewrites `operation` fails closed ───────────────────────
 
-/// The executor performs the operation it was invoked for regardless of the
-/// JSON `operation` field, so a hook rewriting it could only make the policy
-/// evaluate a different operation than what runs. That's rejected outright.
 #[tokio::test]
 async fn fs_hook_spoofing_operation_fails_closed() {
     ensure_v8();
@@ -1487,11 +1393,7 @@ function pre(input) {
     assert!(!data_dir.join("a.txt").exists(), "the write must not run");
 }
 
-// ── fs: capability-bearing JS hook audits writes to a log file ──────────────
 
-/// A JS pre hook granted the `fs` capability appends an audit line for every
-/// guest write, then abstains — the guest's own operations run unchanged.
-/// The hook's `fs.appendFile` is ungated (no recursion into the chain).
 #[tokio::test]
 async fn fs_js_hook_with_fs_capability_audits_guest_writes() {
     ensure_v8();
@@ -1511,7 +1413,6 @@ async function pre(input) {{
     if (["writeFile", "appendFile", "rename", "remove"].includes(input.operation)) {{
         await fs.appendFile(LOG, input.operation + " " + input.path + "\n");
     }}
-    // No return value: the hook observes and abstains.
 }}
 "#,
             log = log_path.to_string_lossy(),
@@ -1541,7 +1442,6 @@ async function pre(input) {{
     .unwrap();
     let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
-    // The guest writes two files; both succeed and both are audited.
     let out = eval(
         &engine,
         format!(
@@ -1564,7 +1464,6 @@ async function pre(input) {{
     );
 }
 
-// ── gate-only op refuses mutation ───────────────────────────────────────────
 
 #[tokio::test]
 async fn gate_only_chain_rejects_mutation_at_runtime() {
@@ -1607,7 +1506,6 @@ pre := {"input": object.union(input, {"url": "wss://elsewhere"})}
     assert!(err.contains("does not support input mutation"), "got: {err}");
 }
 
-// ── HookChain::from_policy keeps plain policy configs working ───────────────
 
 #[tokio::test]
 async fn plain_policy_chain_still_gates_fetch() {

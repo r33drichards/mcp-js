@@ -1,5 +1,3 @@
-//! Secure browser OAuth runtime for downstream HTTP MCP servers.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

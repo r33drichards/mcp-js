@@ -4,7 +4,6 @@ import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 
 test("Node executes JavaScript through the native UniFFI engine", async () => {
-  // Imports and execution must not fall back to a CLI, Python, or an HTTP server.
   const methods = ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"] as const;
   const originals = methods.map((name) => childProcess[name]);
   for (const name of methods) {

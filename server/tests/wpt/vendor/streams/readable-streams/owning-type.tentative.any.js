@@ -1,10 +1,7 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/rs-utils.js
 'use strict';
 
 test(() => {
-  new ReadableStream({ type: 'owning' }); // ReadableStream constructed with 'owning' type
+  new ReadableStream({ type: 'owning' });
 }, 'ReadableStream can be constructed with owning type');
 
 test(() => {

@@ -1,16 +1,3 @@
-//! End-to-end test for upstream MCP tool stubbing.
-//!
-//! Spins up two MCPJS instances over stdio:
-//!
-//!   * **upstream**: a plain MCPJS server (default tools).
-//!   * **outer**: another MCPJS server configured to connect to `upstream`
-//!     via `--mcp-server upstream=stdio:<server-bin>:--directory-path:...`.
-//!
-//! The outer server should advertise `runjs__upstream__run_js` (and the other
-//! upstream tools) as stubs in `tools/list`. Calling one of those stubs
-//! should return an instructional text result telling the caller to invoke
-//! the tool from JavaScript via `run_js` + `mcp.callTool(...)`.
-
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::Duration;
@@ -27,10 +14,6 @@ struct OuterServer {
 }
 
 impl OuterServer {
-    /// Start an MCPJS server on stdio whose `--mcp-server upstream=stdio:...`
-    /// points at a second MCPJS subprocess. `extra_args` lets a test pass
-    /// additional flags (e.g. `--mcp-stubs false` or
-    /// `--mcp-stub-prefix rj_`).
     async fn start_with_args(
         outer_heap: &str,
         upstream_heap: &str,
@@ -38,8 +21,6 @@ impl OuterServer {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let server_bin = env!("CARGO_BIN_EXE_server");
 
-        // The argument format is `name=stdio:command:arg1:arg2...`. We want the
-        // upstream invocation to be `<server_bin> --heap-store dir --heap-dir <upstream_heap>`.
         let upstream_arg = format!(
             "upstream=stdio:{}:--heap-store:dir:--heap-dir:{}",
             server_bin, upstream_heap
@@ -65,7 +46,6 @@ impl OuterServer {
         let stdin = child.stdin.take().expect("stdin");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
 
-        // Give the outer server time to spawn the upstream + handshake.
         tokio::time::sleep(Duration::from_millis(1500)).await;
 
         Ok(Self { child, stdin, stdout })
@@ -137,7 +117,6 @@ async fn outer_server_advertises_upstream_tools_as_stubs() -> Result<(), Box<dyn
     let mut server = OuterServer::start(&outer_heap, &upstream_heap).await?;
     server.initialize().await?;
 
-    // Ask for the tool list.
     let list = server
         .send(json!({
             "jsonrpc": "2.0",
@@ -148,20 +127,15 @@ async fn outer_server_advertises_upstream_tools_as_stubs() -> Result<(), Box<dyn
         .await?;
 
     let names = tool_names(&list);
-    // Native tools still present.
     assert!(names.contains(&"run_js".to_string()), "native run_js missing: {:?}", names);
-    // Upstream tools stubbed: at minimum, run_js from upstream.
     assert!(
         names.contains(&"runjs__upstream__run_js".to_string()),
         "expected runjs__upstream__run_js in tool list, got: {:?}",
         names,
     );
-    // Several upstream tools should be stubbed (run_js, get_execution, list_executions, ...).
     let stub_count = names.iter().filter(|n| n.starts_with("runjs__upstream__")).count();
     assert!(stub_count >= 2, "expected multiple upstream stubs, got: {:?}", names);
 
-    // Stub schemas should mirror the upstream tool's schema. For run_js
-    // upstream tool, the stub should describe a `code` parameter.
     let stub = list["result"]["tools"]
         .as_array()
         .unwrap()
@@ -206,8 +180,6 @@ async fn calling_a_stub_returns_run_js_instructions() -> Result<(), Box<dyn std:
         }))
         .await?;
 
-    // Expect a successful call_tool result whose first content block tells
-    // the caller to invoke the tool from JS instead.
     assert_eq!(resp["result"]["isError"], json!(false));
     let text = resp["result"]["content"][0]["text"]
         .as_str()
@@ -218,7 +190,6 @@ async fn calling_a_stub_returns_run_js_instructions() -> Result<(), Box<dyn std:
     assert!(text.contains("run_js"), "stub call text: {}", text);
     assert!(text.contains("return 1 + 1"), "stub call text should echo args: {}", text);
 
-    // Sanity: a non-stub native tool still dispatches normally.
     let resp = server
         .send(json!({
             "jsonrpc": "2.0",
@@ -230,8 +201,6 @@ async fn calling_a_stub_returns_run_js_instructions() -> Result<(), Box<dyn std:
             }
         }))
         .await?;
-    // Native tool responds with structured executions JSON, not the stub
-    // instruction text.
     let text = resp["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or_default()
@@ -268,13 +237,11 @@ async fn mcp_stub_prefix_flag_overrides_default() -> Result<(), Box<dyn std::err
         }))
         .await?;
     let names = tool_names(&list);
-    // Stubs use the new prefix.
     assert!(
         names.contains(&"rj_upstream__run_js".to_string()),
         "expected rj_upstream__run_js in tool list, got: {:?}",
         names,
     );
-    // The default prefix is no longer present.
     assert!(
         !names.iter().any(|n| n.starts_with("runjs__")),
         "default-prefixed stubs should not appear: {:?}",
@@ -311,17 +278,13 @@ async fn mcp_stubs_disabled_flag_hides_stubs() -> Result<(), Box<dyn std::error:
         }))
         .await?;
     let names = tool_names(&list);
-    // Native tools still present.
     assert!(names.contains(&"run_js".to_string()), "native run_js missing: {:?}", names);
-    // No stubs at all.
     assert!(
         !names.iter().any(|n| n.starts_with("runjs__")),
         "stubs should be hidden when --mcp-stubs false: {:?}",
         names,
     );
 
-    // Calling a stub-shaped name now falls through to the normal dispatcher,
-    // which returns "tool not found" rather than a stub instruction.
     let resp = server
         .send(json!({
             "jsonrpc": "2.0",

@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
 const error1 = { name: 'error1' };
@@ -21,7 +18,6 @@ promise_test(() => {
   writer.write('a');
   assert_equals(writer.desiredSize, 0, 'desiredSize should be 0 after writer.write()');
 
-  // Wait and verify that write isn't called.
   return flushAsyncEvents()
       .then(() => {
         assert_array_equals(ws.events, [], 'write should not be called until start promise resolves');
@@ -47,7 +43,6 @@ promise_test(() => {
   writer.close();
   assert_equals(writer.desiredSize, 1, 'desiredSize should be 1');
 
-  // Wait and verify that write isn't called.
   return flushAsyncEvents().then(() => {
     assert_array_equals(ws.events, [], 'close should not be called until start promise resolves');
     resolveStartPromise();
@@ -61,8 +56,6 @@ test(() => {
   let writeCalled = false;
   let closeCalled = false;
   assert_throws_exactly(passedError, () => {
-    // recordingWritableStream cannot be used here because the exception in the
-    // constructor prevents assigning the object to a variable.
     new WritableStream({
       start() {
         throw passedError;
@@ -86,7 +79,6 @@ promise_test(() => {
     }
   });
 
-  // Wait and verify that write or close aren't called.
   return flushAsyncEvents()
       .then(() => assert_array_equals(ws.events, [], 'write and close should not be called'));
 }, 'underlying sink\'s write or close should not be invoked if the promise returned by start is rejected');

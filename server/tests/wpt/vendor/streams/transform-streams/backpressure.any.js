@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/recording-streams.js
-// META: script=../resources/test-utils.js
 'use strict';
 
 const error1 = new Error('error1 message');
@@ -9,7 +6,6 @@ error1.name = 'error1';
 promise_test(() => {
   const ts = recordingTransformStream();
   const writer = ts.writable.getWriter();
-  // This call never resolves.
   writer.write('a');
   return flushAsyncEvents().then(() => {
     assert_array_equals(ts.events, [], 'transform should not be called');
@@ -19,9 +15,7 @@ promise_test(() => {
 promise_test(() => {
   const ts = recordingTransformStream({}, undefined, { highWaterMark: 1 });
   const writer = ts.writable.getWriter();
-  // This call to write() resolves asynchronously.
   writer.write('a');
-  // This call to write() waits for backpressure that is never relieved and never calls transform().
   writer.write('b');
   return flushAsyncEvents().then(() => {
     assert_array_equals(ts.events, ['transform', 'a'], 'transform should be called once');
@@ -29,11 +23,8 @@ promise_test(() => {
 }, 'backpressure only allows one transform() with a identity transform with a readable HWM of 1 and no reader');
 
 promise_test(() => {
-  // Without a transform() implementation, recordingTransformStream() never enqueues anything.
   const ts = recordingTransformStream({
     transform() {
-      // Discard all chunks. As a result, the readable side is never full enough to exert backpressure and transform()
-      // keeps being called.
     }
   }, undefined, { highWaterMark: 1 });
   const writer = ts.writable.getWriter();
@@ -187,7 +178,6 @@ promise_test(t => {
   });
   const ts = new TransformStream();
   const pipePromise = rs.pipeTo(ts.writable);
-  // Allow data to flow into the pipe.
   return delay(0).then(() => {
     ts.readable.cancel(error1);
     return promise_rejects_exactly(t, error1, pipePromise, 'promise returned from pipeTo() should be rejected');

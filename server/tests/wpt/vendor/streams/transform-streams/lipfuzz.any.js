@@ -1,4 +1,3 @@
-// META: global=window,worker
 'use strict';
 
 class LipFuzzTransformer {
@@ -11,12 +10,9 @@ class LipFuzzTransformer {
   transform(chunk, controller) {
     chunk = this.partialChunk + chunk;
     this.partialChunk = '';
-    // lastIndex is the index of the first character after the last substitution.
     this.lastIndex = 0;
     chunk = chunk.replace(/\{\{([a-zA-Z0-9_-]+)\}\}/g, this.replaceTag.bind(this));
-    // Regular expression for an incomplete template at the end of a string.
     const partialAtEndRegexp = /\{(\{([a-zA-Z0-9_-]+(\})?)?)?$/g;
-    // Avoid looking at any characters that have already been substituted.
     partialAtEndRegexp.lastIndex = this.lastIndex;
     this.lastIndex = undefined;
     const match = partialAtEndRegexp.exec(chunk);

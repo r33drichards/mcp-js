@@ -78,7 +78,6 @@ try {
   const bindings = readFileSync(bindingsPath, 'utf8');
   const caller = 'callerUrl: import.meta.url,';
   assert.equal(bindings.split(caller).length, 2, 'Expected one generated server library lookup');
-  // The pinned UniFFI loader appends the Node platform triple to npmPackageBase.
   writeFileSync(bindingsPath, bindings.replace(caller,
     `${caller}\n            npmPackageBase: "${sdkPackage}-",\n            tripleStyle: "node",`));
   writeFileSync(join(glibc.root, 'package.json'), JSON.stringify({

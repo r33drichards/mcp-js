@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
 const error1 = new Error('error1!');
@@ -410,10 +407,9 @@ promise_test(t => {
   return writeCalledPromise.then(() => {
     rs.controller.error(error1);
 
-    // Flush async events and verify that no shutdown occurs.
     return flushAsyncEvents();
   }).then(() => {
-    assert_array_equals(ws.events, ['write', 'a']); // no 'abort'
+    assert_array_equals(ws.events, ['write', 'a']);
     assert_equals(pipeComplete, false, 'the pipe must not be complete');
 
     resolveWritePromise();
@@ -455,16 +451,15 @@ promise_test(t => {
   return writeCalledPromise.then(() => {
     rs.controller.error(error1);
 
-    // Flush async events and verify that no shutdown occurs.
     return flushAsyncEvents();
   }).then(() => {
-    assert_array_equals(ws.events, ['write', 'a']); // no 'abort'
+    assert_array_equals(ws.events, ['write', 'a']);
     assert_equals(pipeComplete, false, 'the pipe must not be complete');
 
     resolveWritePromise();
     return pipePromise;
   }).then(() => flushAsyncEvents()).then(() => {
-    assert_array_equals(ws.events, ['write', 'a']); // no 'abort'
+    assert_array_equals(ws.events, ['write', 'a']);
   });
 
 }, 'Errors must be propagated forward: shutdown must not occur until the final write completes; preventAbort = true');

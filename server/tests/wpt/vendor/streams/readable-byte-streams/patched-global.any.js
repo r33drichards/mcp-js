@@ -1,9 +1,5 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
 'use strict';
 
-// Tests which patch the global environment are kept separate to avoid
-// interfering with other tests.
 
 promise_test(async (t) => {
   let controller;
@@ -39,12 +35,10 @@ promise_test(async (t) => {
   controller.enqueue(new Uint8Array(0x110).fill(0x42));
   assert_true(flag, 'patched then() should be called');
 
-  // The first read() is filled entirely with 0x100 bytes
   const result1 = await read1;
   assert_false(result1.done, 'result1.done');
   assert_typed_array_equals(result1.value, new Uint8Array(0x100).fill(0x42), 'result1.value');
 
-  // The second read() is filled with the remaining 0x10 bytes
   const result2 = await read2;
   assert_false(result2.done, 'result2.done');
   assert_equals(result2.value.constructor, BigUint64Array, 'result2.value constructor');

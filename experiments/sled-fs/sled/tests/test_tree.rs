@@ -18,7 +18,7 @@ use tree::{
 
 const N_THREADS: usize = 10;
 const N_PER_THREAD: usize = 100;
-const N: usize = N_THREADS * N_PER_THREAD; // NB N should be multiple of N_THREADS
+const N: usize = N_THREADS * N_PER_THREAD;
 const SPACE: usize = N;
 
 #[allow(dead_code)]
@@ -54,11 +54,9 @@ fn very_large_reverse_tree_iterator() {
 #[test]
 #[cfg(all(target_os = "linux", not(miri)))]
 fn test_varied_compression_ratios() {
-    // tests for the compression issue reported in #938 by @Mrmaxmeier.
 
-    let low_entropy = vec![0u8; 64 << 10]; // 64k zeroes
+    let low_entropy = vec![0u8; 64 << 10];
     let high_entropy = {
-        // 64mb random
         use std::fs::File;
         use std::io::Read;
         let mut buf = vec![0u8; 64 << 20];
@@ -88,20 +86,18 @@ fn test_varied_compression_ratios() {
 }
 
 #[test]
-#[cfg(not(miri))] // can't create threads
+#[cfg(not(miri))]
 fn concurrent_tree_pops() -> sled::Result<()> {
     use std::thread;
 
     let db = sled::Config::new().temporary(true).open()?;
 
-    // Insert values 0..5
     for x in 0u32..5 {
         db.insert(x.to_be_bytes(), &[])?;
     }
 
     let mut threads = vec![];
 
-    // Pop 5 values using multiple threads
     for _ in 0..5 {
         let db = db.clone();
         threads.push(thread::spawn(move || {
@@ -123,7 +119,7 @@ fn concurrent_tree_pops() -> sled::Result<()> {
 }
 
 #[test]
-#[cfg(not(miri))] // can't create threads
+#[cfg(not(miri))]
 fn concurrent_tree_ops() {
     use std::thread;
 
@@ -250,7 +246,7 @@ fn concurrent_tree_ops() {
 }
 
 #[test]
-#[cfg(not(miri))] // can't create threads
+#[cfg(not(miri))]
 fn concurrent_tree_iter() -> Result<()> {
     use std::sync::Barrier;
     use std::thread;
@@ -424,7 +420,7 @@ fn concurrent_tree_iter() -> Result<()> {
 }
 
 #[test]
-#[cfg(not(miri))] // can't create threads
+#[cfg(not(miri))]
 fn concurrent_tree_transactions() -> TransactionResult<()> {
     use std::sync::Barrier;
 
@@ -990,22 +986,12 @@ fn quickcheck_tree_matches_btreemap() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_00() {
-    // postmortem:
     prop_tree_matches_btreemap(vec![Restart], false, false, 0, 0);
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_01() {
-    // postmortem:
-    // this was a bug in the snapshot recovery, where
-    // it led to max_id dropping by 1 after a restart.
-    // postmortem 2:
-    // we were stalling here because we had a new log with stable of
-    // SEG_HEADER_LEN, but when we iterated over it to create a new
-    // snapshot (snapshot every 1 set in Config), we iterated up until
-    // that offset. make_stable requires our stable offset to be >=
-    // the provided one, to deal with 0.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![32]), 9),
@@ -1023,17 +1009,6 @@ fn tree_bug_01() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_02() {
-    // postmortem:
-    // this was a bug in the way that the `Materializer`
-    // was fed data, possibly out of order, if recover
-    // in the pagecache had to run over log entries
-    // that were later run through the same `Materializer`
-    // then the second time (triggered by a snapshot)
-    // would not pick up on the importance of seeing
-    // the new root set.
-    // portmortem 2: when refactoring iterators, failed
-    // to account for node.hi being empty on the infinity
-    // shard
     prop_tree_matches_btreemap(
         vec![
             Restart,
@@ -1052,9 +1027,6 @@ fn tree_bug_02() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_03() {
-    // postmortem: the tree was not persisting and recovering root hoists
-    // postmortem 2: when refactoring the log storage, we failed to restart
-    // log writing in the proper location.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![113]), 204),
@@ -1077,11 +1049,6 @@ fn tree_bug_03() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_04() {
-    // postmortem: pagecache was failing to replace the LogId list
-    // when it encountered a new Update::Compact.
-    // postmortem 2: after refactoring log storage, we were not properly
-    // setting the log tip, and the beginning got clobbered after writing
-    // after a restart.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![158]), 31),
@@ -1104,8 +1071,6 @@ fn tree_bug_04() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_05() {
-    // postmortem: during recovery, the segment accountant was failing to
-    // properly set the file's tip.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![231]), 107),
@@ -1127,10 +1092,6 @@ fn tree_bug_05() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_06() {
-    // postmortem: after reusing segments, we were failing to checksum reads
-    // performed while iterating over rewritten segment buffers, and using
-    // former garbage data. fix: use the crc that's there for catching torn
-    // writes with high probability, AND zero out buffers.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![162]), 8),
@@ -1152,9 +1113,6 @@ fn tree_bug_06() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_07() {
-    // postmortem: the segment accountant was not fully recovered, and thought
-    // that it could reuse a particular segment that wasn't actually empty
-    // yet.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![135]), 22),
@@ -1177,8 +1135,6 @@ fn tree_bug_07() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_08() {
-    // postmortem: failed to properly recover the state in the segment
-    // accountant that tracked the previously issued segment.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![145]), 151),
@@ -1201,10 +1157,6 @@ fn tree_bug_08() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_09() {
-    // postmortem: was failing to load existing snapshots on initialization.
-    // would encounter uninitialized segments at the log tip and overwrite
-    // the first segment (indexed by LSN of 0) in the segment accountant
-    // ordering, skipping over important updates.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![189]), 36),
@@ -1228,9 +1180,6 @@ fn tree_bug_09() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_10() {
-    // postmortem: after reusing a segment, but not completely writing a
-    // segment, we were hitting an old LSN and violating an assert, rather
-    // than just ending.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![152]), 163),
@@ -1268,9 +1217,6 @@ fn tree_bug_10() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_11() {
-    // postmortem: a stall was happening because LSNs and LogIds were being
-    // conflated in calls to make_stable. A higher LogId than any LSN was
-    // being created, then passed in.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![38]), 148),
@@ -1295,8 +1241,6 @@ fn tree_bug_11() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_12() {
-    // postmortem: was not checking that a log entry's LSN matches its position
-    // as part of detecting tears / partial rewrites.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![118]), 156),
@@ -1347,9 +1291,6 @@ fn tree_bug_12() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_13() {
-    // postmortem: failed root hoists were being improperly recovered before the
-    // following free was done on their page, but we treated the written node as
-    // if it were a successful completed root hoist.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![42]), 10),
@@ -1379,8 +1320,6 @@ fn tree_bug_13() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_14() {
-    // postmortem: after adding prefix compression, we were not
-    // handling re-inserts and deletions properly
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![107]), 234),
@@ -1401,7 +1340,6 @@ fn tree_bug_14() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_15() {
-    // postmortem: was not sorting keys properly when binary searching for them
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![102]), 165),
@@ -1421,7 +1359,6 @@ fn tree_bug_15() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_16() {
-    // postmortem: the test merge function was not properly adding numbers.
     prop_tree_matches_btreemap(
         vec![Merge(Key(vec![247]), 162), Scan(Key(vec![209]), 31)],
         false,
@@ -1434,9 +1371,6 @@ fn tree_bug_16() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_17() {
-    // postmortem: we were creating a copy of a node leaf during iteration
-    // before accidentally putting it into a PinnedValue, despite the
-    // fact that it was not actually part of the node's actual memory!
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![194, 215, 103, 0, 138, 11, 248, 131]), 70),
@@ -1452,8 +1386,6 @@ fn tree_bug_17() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_18() {
-    // postmortem: when implementing get_gt and get_lt, there were some
-    // issues with getting order comparisons correct.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![]), 19),
@@ -1473,8 +1405,6 @@ fn tree_bug_18() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_19() {
-    // postmortem: we were not seeking properly to the next node
-    // when we hit a half-split child and were using get_lt
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![]), 138),
@@ -1494,9 +1424,6 @@ fn tree_bug_19() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_20() {
-    // postmortem: we were not seeking forward during get_gt
-    // if path_for_key reached a leaf that didn't include
-    // a key for our
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![]), 10),
@@ -1516,11 +1443,6 @@ fn tree_bug_20() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_21() {
-    // postmortem: more split woes while implementing get_lt
-    // postmortem 2: failed to properly account for node hi key
-    // being empty in the view predecessor function
-    // postmortem 3: when rewriting Iter, failed to account for
-    // direction of iteration
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![176]), 163),
@@ -1539,9 +1461,6 @@ fn tree_bug_21() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_22() {
-    // postmortem: inclusivity wasn't being properly flipped off after
-    // the first result during iteration
-    // postmortem 2: failed to properly check bounds while iterating
     prop_tree_matches_btreemap(
         vec![
             Merge(Key(vec![]), 155),
@@ -1558,7 +1477,6 @@ fn tree_bug_22() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_23() {
-    // postmortem: when rewriting CRC handling code, mis-sized the blob crc
     prop_tree_matches_btreemap(
         vec![Set(Key(vec![6; 5120]), 92), Restart, Scan(Key(vec![]), 35)],
         false,
@@ -1571,7 +1489,6 @@ fn tree_bug_23() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_24() {
-    // postmortem: get_gt diverged with the Iter impl
     prop_tree_matches_btreemap(
         vec![
             Merge(Key(vec![]), 193),
@@ -1597,8 +1514,6 @@ fn tree_bug_24() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_25() {
-    // postmortem: was not accounting for merges when traversing
-    // the frag chain and a Del was encountered
     prop_tree_matches_btreemap(
         vec![Del(Key(vec![])), Merge(Key(vec![]), 84), Get(Key(vec![]))],
         false,
@@ -1611,7 +1526,6 @@ fn tree_bug_25() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_26() {
-    // postmortem:
     prop_tree_matches_btreemap(
         vec![
             Merge(Key(vec![]), 194),
@@ -1637,8 +1551,6 @@ fn tree_bug_26() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_27() {
-    // postmortem: was not accounting for the fact that deletions reduce the
-    // chances of being able to split successfully.
     prop_tree_matches_btreemap(
         vec![
             Del(Key(vec![])),
@@ -1709,7 +1621,6 @@ fn tree_bug_27() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_28() {
-    // postmortem:
     prop_tree_matches_btreemap(
         vec![
             Del(Key(vec![])),
@@ -1734,8 +1645,6 @@ fn tree_bug_28() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_29() {
-    // postmortem: tree merge and split thresholds caused an infinite
-    // loop while performing updates
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![]), 142),
@@ -1877,7 +1786,6 @@ fn tree_bug_29() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_30() {
-    // postmortem:
     prop_tree_matches_btreemap(
         vec![
             Merge(Key(vec![]), 241),
@@ -1918,7 +1826,6 @@ fn tree_bug_30() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_31() {
-    // postmortem:
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![1]), 212),
@@ -1943,9 +1850,6 @@ fn tree_bug_31() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_32() {
-    // postmortem: the MAX_IVEC that predecessor used in reverse
-    // iteration was setting the first byte to 0 even though we
-    // no longer perform per-key prefix encoding.
     prop_tree_matches_btreemap(
         vec![Set(Key(vec![57]), 141), Scan(Key(vec![]), -40)],
         false,
@@ -1958,8 +1862,6 @@ fn tree_bug_32() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_33() {
-    // postmortem: the split point was being incorrectly
-    // calculated when using the simplified prefix technique.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![]), 91),
@@ -1978,9 +1880,6 @@ fn tree_bug_33() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_34() {
-    // postmortem: a safety check was too aggressive when
-    // finding predecessors using the new simplified prefix
-    // encoding technique.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![9, 212]), 100),
@@ -2000,8 +1899,6 @@ fn tree_bug_34() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_35() {
-    // postmortem: prefix lengths were being incorrectly
-    // handled on splits.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![207]), 29),
@@ -2037,10 +1934,6 @@ fn tree_bug_35() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_36() {
-    // postmortem: suffix truncation caused
-    // regions to be permanently inaccessible
-    // when applied to split points on index
-    // nodes.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![152]), 65),
@@ -2060,9 +1953,6 @@ fn tree_bug_36() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_37() {
-    // postmortem: suffix truncation was so
-    // aggressive that it would cut into
-    // the prefix in the lo key sometimes.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![]), 82),
@@ -2081,8 +1971,6 @@ fn tree_bug_37() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_38() {
-    // postmortem: Free pages were not being initialized in the
-    // pagecache properly.
     for _ in 0..10 {
         prop_tree_matches_btreemap(
             vec![
@@ -2103,7 +1991,6 @@ fn tree_bug_38() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_39() {
-    // postmortem:
     for _ in 0..100 {
         prop_tree_matches_btreemap(
             vec![
@@ -2369,8 +2256,6 @@ fn tree_bug_39() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_40() {
-    // postmortem: deletions of non-existant keys were
-    // being persisted despite being unneccessary.
     prop_tree_matches_btreemap(
         vec![Del(Key(vec![99; 111222333]))],
         false,
@@ -2383,8 +2268,6 @@ fn tree_bug_40() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_41() {
-    // postmortem: indexing of values during
-    // iteration was incorrect.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![]), 131),
@@ -2404,8 +2287,6 @@ fn tree_bug_41() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_42() {
-    // postmortem: during refactoring, accidentally
-    // messed up the index selection for merge destinations.
     for _ in 0..100 {
         prop_tree_matches_btreemap(
             vec![
@@ -2426,13 +2307,6 @@ fn tree_bug_42() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_43() {
-    // postmortem: when changing the PageState to always
-    // include a base node, we did not account for this
-    // in the tag + size compressed value. This was not
-    // caught by the quickcheck tests because PageState's
-    // Arbitrary implementation would ensure that at least
-    // one frag was present, which was the invariant before
-    // the base was extracted away from the vec of frags.
     prop_tree_matches_btreemap(
         vec![
             Set(Key(vec![241; 1]), 199),
@@ -2452,9 +2326,6 @@ fn tree_bug_43() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_44() {
-    // postmortem: off-by-one bug related to LSN recovery
-    // where 1 was added to the index when the recovered
-    // LSN was actually divisible by the segment size
     assert!(prop_tree_matches_btreemap(
         vec![
             Merge(Key(vec![]), 97),
@@ -2479,9 +2350,6 @@ fn tree_bug_44() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tree_bug_45() {
-    // postmortem: recovery was not properly accounting for
-    // the possibility of a segment to be maxed out, similar
-    // to bug 44.
     for _ in 0..10 {
         assert!(prop_tree_matches_btreemap(
             vec![

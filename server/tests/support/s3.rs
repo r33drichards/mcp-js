@@ -1,4 +1,3 @@
-//! Minimal S3 HTTP fixture: exercises the real AWS client without Docker or credentials.
 use axum::{
     Router,
     body::Bytes,

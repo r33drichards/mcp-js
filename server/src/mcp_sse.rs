@@ -1,16 +1,3 @@
-//! Legacy HTTP+SSE transport handler.
-//!
-//! rmcp dropped the standalone HTTP+SSE server transport (GET /sse + POST
-//! /message) after 0.1.x, so to keep `--sse-port` working this module is served
-//! by the vendored rmcp 0.1.5 SSE server (`rmcp_legacy`). It is a hand-written
-//! 0.1.5 `ServerHandler` (no tool macros — the renamed crate's macros would emit
-//! `::rmcp::` paths that resolve to the primary crate) that delegates tool calls to
-//! the shared, transport-agnostic `Engine`. The tool list mirrors the
-//! primary handler's core surface (converted to 0.1.5 `Tool`s).
-//!
-//! Tasks are NOT offered here (0.1.5 predates the tasks utility); task-enabled
-//! clients should use the Streamable HTTP transport (`--http-port`).
-
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -51,8 +38,6 @@ impl SseService {
     }
 }
 
-/// Convert a primary rmcp tool descriptor to a legacy (0.1.5) one. The
-/// input schema is a plain `serde_json::Map` in both, so it transfers directly.
 fn to_legacy_tool(tool: &rmcp::model::Tool) -> Tool {
     Tool {
         name: tool.name.to_string().into(),
@@ -71,9 +56,6 @@ fn ok_result(response: crate::mcp_dispatch::ToolResponse) -> CallToolResult {
     CallToolResult::success(contents)
 }
 
-/// Map a rendered artifact payload to the matching legacy-rmcp content block:
-/// image/* → `ImageContent`, audio/* → `AudioContent`, everything else →
-/// `TextContent` (mirrors `mcp.rs::artifact_block` for the 0.1.5 model types).
 fn artifact_block(artifact: crate::engine::artifacts::ArtifactContent) -> Content {
     use crate::engine::artifacts::ArtifactContent as AC;
     use rmcp_legacy::model::{RawAudioContent, RawContent};
@@ -272,7 +254,6 @@ impl ServerHandler for SseService {
             host_tools: None,
         };
 
-        // Keep legacy SSE behavior aligned with the primary MCP transports.
         let result = self
             .runtime
             .invoke_tool_response(request)

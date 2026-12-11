@@ -1,5 +1,3 @@
-//! Dynamic HTTP dispatch through the ordinary Engine, never the scheduler worker.
-//! Authentication is applied by the transport, exactly as for /api/exec.
 #[cfg(test)]
 use crate::cluster::ClusterNode;
 use crate::{
@@ -24,9 +22,6 @@ use tracing::Instrument;
 const KEY: &str = "http-functions/v1/registry";
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_SOURCE: usize = 64 * 1024;
-// One decoded source byte can require six JSON bytes (for example, \u0001).
-// Keep a finite allowance for the other definition fields and JSON framing;
-// validate() still enforces the decoded source and all existing field quotas.
 const MAX_DEFINITION_BODY: usize = 6 * MAX_SOURCE + 4096;
 const MAX_DEFINITIONS: usize = 32;
 type Failure = StatusCode;
@@ -78,9 +73,6 @@ impl Registry {
                 .map(|v| String::from_utf8(v.to_vec()).map_err(|_| StatusCode::SERVICE_UNAVAILABLE))
                 .transpose()?,
             Backend::Cluster(node) => {
-                // Commit a current-term entry before reading the CAS candidate.
-                // Otherwise an uncommitted prior-term registry suffix can keep
-                // disagreeing with the applied value after restart forever.
                 node.put("http-functions/v1/barrier".into(), String::new())
                     .await
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -130,8 +122,6 @@ impl Registry {
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
         }
     }
-    // Committed compare-and-set is also a read barrier. Leader-only: a follower
-    // or a node without quorum fails closed rather than using its local cache.
     async fn read(&self) -> Result<Records, Failure> {
         let _guard = self.lock.lock().await;
         let (old, records) = self.load().await?;
@@ -170,7 +160,6 @@ impl Registry {
         {
             return Err(StatusCode::PRECONDITION_FAILED);
         }
-        // Tombstones are retained and count against the bound; no unsafe GC.
         if existing.is_none() && records.len() >= MAX_DEFINITIONS {
             return Err(StatusCode::CONFLICT);
         }
@@ -197,8 +186,6 @@ struct App {
     registry: Arc<Registry>,
     slots: Arc<Semaphore>,
 }
-// Dropping an observer is not proof that accepted work stopped. Quarantine its
-// slot on panic/submission uncertainty; only an observed Engine join releases it.
 struct ExecutionSlot(Option<tokio::sync::OwnedSemaphorePermit>);
 impl Drop for ExecutionSlot {
     fn drop(&mut self) {
@@ -243,7 +230,6 @@ fn validate(def: &Definition) -> Result<(), Failure> {
             return Err(StatusCode::BAD_REQUEST);
         }
     }
-    // Parser/transpiler only: never execute registration source.
     handler_code(def, &serde_json::Value::Null).map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(())
 }
@@ -460,7 +446,6 @@ async fn invoke(
     if heap_ceiling < 8 || timeout == 0 {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    // Keep admission capacity through completion even if the caller disconnects.
     tokio::spawn(
         async move {
             let slot = ExecutionSlot(Some(permit));
@@ -479,8 +464,6 @@ async fn invoke(
                 })
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            // A detached watcher owns capacity until the Engine confirms its background
-            // execution has stopped. HTTP/MCP cancellation or timeout cannot release it.
             let lifetime_engine = app.engine.clone();
             let lifetime_id = id.clone();
             tokio::spawn(async move {
@@ -491,7 +474,6 @@ async fn invoke(
                 drop(slot.0.take());
             });
             tracing::debug!(execution_id = %id, "HTTP function execution submitted");
-            // Never resubmit, including after ambiguous submission or client disconnect.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout + 1);
             loop {
                 let info = app
@@ -541,8 +523,6 @@ async fn request_diagnostics(request: Request, next: axum::middleware::Next) -> 
     response
 }
 
-/// Explicitly opt in using MCP_V8_HTTP_FUNCTIONS_DIR. Cluster nodes use the
-/// existing replicated data store; the directory is only used in single-node mode.
 pub fn configured_router(engine: Arc<Engine>) -> Result<Router, String> {
     if let Some(management) = engine.http_functions.get() {
         return Ok(management_router(engine.clone(), management.clone()));
@@ -599,8 +579,6 @@ fn management_router(engine: Arc<Engine>, management: Management) -> Router {
         })
 }
 
-/// These names are reserved even when the registry is disabled, so an upstream
-/// stub cannot accidentally receive a management call.
 pub(crate) fn is_management_tool(name: &str) -> bool {
     matches!(
         name,
@@ -693,9 +671,6 @@ pub(crate) fn tools() -> Vec<rmcp::model::Tool> {
     ]
 }
 
-/// Both protocols enter the exact same validation, CAS and invocation handlers.
-/// The enclosing transport authenticates callers; definitions have no separate
-/// owner identity and MCP supplies no privileged credential or alternate Engine.
 pub(crate) async fn call_tool(
     engine: &Engine,
     name: &str,
@@ -1013,7 +988,6 @@ mod tests {
         );
         let deleted = next.change("echo".into(), &headers, None).await.unwrap();
         assert!(next.read().await.unwrap()["echo"].definition.is_none());
-        // A retained stale cache cannot admit after losing leadership.
         leader.state.write().await.role = Role::Follower;
         assert_eq!(
             registry.read().await.err(),
@@ -1029,8 +1003,6 @@ mod tests {
         );
         assert_eq!(follower.get(KEY).await.unwrap(), committed);
         next_pump.abort();
-        // Leave a different registry value in the prior-term uncommitted tail.
-        // A CAS-only read cannot advance this suffix after the next election.
         let mut pending: Records = serde_json::from_str(committed.as_ref().unwrap()).unwrap();
         pending.insert(
             "pending".into(),

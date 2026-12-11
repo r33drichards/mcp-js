@@ -1,8 +1,3 @@
-//! TextDecoder ops backed by encoding_rs (the same encoding implementation
-//! Firefox and Deno use), covering the full WHATWG label table, fatal and
-//! ignoreBOM modes, and stateful streaming decodes. TextEncoder stays pure
-//! JS (UTF-8 only, in web_compat/encoding.js).
-
 use std::cell::RefCell;
 
 use deno_core::{JsRuntime, OpState, Resource, op2};
@@ -25,7 +20,6 @@ fn lookup(label: &str) -> Result<&'static Encoding, JsErrorBox> {
     Ok(enc)
 }
 
-/// Canonical (lowercased) encoding name for a label, or RangeError.
 #[op2]
 #[string]
 fn op_encoding_normalize(#[string] label: String) -> Result<String, JsErrorBox> {
@@ -58,8 +52,6 @@ fn decode_chunk(
     fatal: bool,
     last: bool,
 ) -> Result<String, JsErrorBox> {
-    // decode_to_string only fills spare capacity, so loop on OutputFull —
-    // a flush of pending state can need room even when `data` is empty.
     let mut out = String::with_capacity(data.len() * 3 + 16);
     let mut offset = 0usize;
     loop {
@@ -90,7 +82,6 @@ fn decode_chunk(
     }
 }
 
-/// One-shot decode (the common non-streaming path; no resource needed).
 #[op2]
 #[string]
 fn op_encoding_decode_oneshot(
@@ -134,7 +125,6 @@ fn op_encoding_decode_stream(
     let mut decoder = res.decoder.borrow_mut();
     let out = decode_chunk(&mut decoder, data, fatal, last);
     if last || out.is_err() {
-        // The spec resets the decoder after a final or errored decode.
         *decoder = new_decoder(res.encoding, res.ignore_bom);
     }
     out

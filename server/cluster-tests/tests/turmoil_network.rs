@@ -1,4 +1,3 @@
-//! Cluster HTTP requests over simulated TCP, with an injected network partition.
 use scheduler_raft_audit::cluster::{ClusterConfig, ClusterNode, serve_cluster_connection};
 use serde_json::Value;
 use std::{error::Error, time::Duration};
@@ -46,7 +45,6 @@ fn cluster_status_recovers_after_network_partition() {
         }
     });
     sim.client("client", async {
-        // A healthy request proves the listener was up before the fault.
         assert_eq!(status().await?["node_id"], "node");
         turmoil::partition("client", "node");
         let blocked = TcpStream::connect(("node", PORT)).await;

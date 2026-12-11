@@ -1,4 +1,3 @@
-//! Application-level contract for the actual session/tag/label consumers.
 use mcp_metadata_store::{DynamoDbStore, MetadataStore, SledStore, SqliteStore};
 use server::engine::{
     fs_labels::LabelStore,

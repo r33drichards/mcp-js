@@ -1,5 +1,3 @@
-// TextEncoderStream / TextDecoderStream, built on TransformStream (from
-// the vendored web-streams-polyfill) and the encoding layer.
 (function () {
     'use strict';
     if (typeof globalThis.TextEncoderStream === 'function' &&
@@ -7,8 +5,6 @@
         return;
     }
 
-    // The polyfill's async-iterator prototype chain ends at
-    // Object.prototype; the spec puts %AsyncIteratorPrototype% there.
     try {
         var AsyncIteratorPrototype = Object.getPrototypeOf(
             Object.getPrototypeOf(async function* () {}.prototype));
@@ -17,10 +13,8 @@
         if (Object.getPrototypeOf(iterProto) === Object.prototype) {
             Object.setPrototypeOf(iterProto, AsyncIteratorPrototype);
         }
-    } catch (_) { /* best effort */ }
+    } catch (_) {   }
 
-    // The spec's ReadableStream.from rejects strings even though they are
-    // iterable; the vendored polyfill accepts them.
     if (typeof ReadableStream === 'function' &&
         typeof ReadableStream.from === 'function') {
         var origFrom = ReadableStream.from;
@@ -48,8 +42,6 @@
                     var s = pendingLead + String(chunk);
                     pendingLead = '';
                     if (s.length > 0) {
-                        // Hold a trailing lead surrogate: its pair may arrive
-                        // in the next chunk.
                         var last = s.charCodeAt(s.length - 1);
                         if (last >= 0xd800 && last <= 0xdbff) {
                             pendingLead = s.slice(-1);

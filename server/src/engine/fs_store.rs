@@ -1,20 +1,3 @@
-//! Content-addressed object store for the snapshottable filesystem.
-//!
-//! Three object kinds live in the blob backend (shared with the heap store):
-//!   * **chunks** — the bytes of large files, keyed by their plaintext hash;
-//!   * **tree nodes** — one directory level of a snapshot, keyed by the hash of
-//!     its `bincode` encoding (see [`crate::engine::fs_tree`]);
-//!   * a snapshot **root** is just the hash of its top-level tree node.
-//!
-//! All are immutable and idempotent: a content-addressed id always names the
-//! same bytes, so they can be written from any node with no coordination.
-//!
-//! The flat [`Manifest`] type is retained as a convenience view (used by merge,
-//! GC roots, and tests): [`FsStore::put_manifest`] builds a tree from it and
-//! [`FsStore::get_manifest`] flattens a tree back. The mount itself never
-//! materialises a whole `Manifest`; it walks the tree lazily so a multi-TB
-//! snapshot costs O(touched paths), not O(total).
-
 use crate::engine::fs_chunker::{MAX, SMALL_FILE_MAX, chunk_refs, decompress, maybe_compress};
 use crate::engine::fs_tree::{TreeChild, TreeNode, components_of, path_of, tree_key};
 use crate::engine::heap_storage::{
@@ -29,13 +12,8 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Blob-name prefix keeps chunk blobs from colliding with heap blobs in the
-/// shared backend and lets GC recognise what it is scanning.
 const CHUNK_PREFIX: &str = "fschunk:";
 
-// Snapshot readers return whole files, so stored metadata must not select an
-// unbounded host allocation. The ceiling retains the documented multi-GB file
-// use case while making every read and prefetch finite.
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_MATERIALIZED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const FILE_READ_LIMIT: usize = 4;
@@ -65,9 +43,7 @@ fn hex(bytes: &[u8]) -> String {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub enum Content {
-    /// Tiny files: bytes live directly in the manifest entry.
     Inline(Vec<u8>),
-    /// Ordered list of chunk hashes; each chunk is a blob in the store.
     Chunks(Vec<[u8; 32]>),
 }
 
@@ -79,9 +55,6 @@ pub struct Entry {
     pub symlink: Option<PathBuf>,
 }
 
-/// PURE CONTENT — no parent/lineage field. Identical trees => identical id.
-/// Lineage lives only in the pointer plane (labels + reflog). This flat form is
-/// a view over the on-disk recursive tree (see module docs).
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
 pub struct Manifest {
     pub entries: BTreeMap<PathBuf, Entry>,
@@ -134,8 +107,6 @@ fn validate_node(node: &TreeNode) -> anyhow::Result<usize> {
     if node.children.len() > MAX_TREE_CHILDREN {
         anyhow::bail!("corrupt tree node: child count exceeds limit");
     }
-    // Account conservatively before serialization so producer-controlled maps,
-    // inline bytes, and hash lists cannot create a second oversized allocation.
     let mut represented_bytes = node
         .children
         .len()
@@ -174,9 +145,6 @@ fn validate_node(node: &TreeNode) -> anyhow::Result<usize> {
     Ok(represented_bytes)
 }
 
-/// Bounded FIFO cache of decoded tree nodes, shared across clones of an
-/// `FsStore`. Bounds the resident node set so walking (or building over) a huge
-/// tree never pins the whole thing in memory.
 struct NodeCache {
     map: HashMap<[u8; 32], (Arc<TreeNode>, usize)>,
     order: VecDeque<[u8; 32]>,
@@ -229,41 +197,26 @@ pub struct FsStore {
 }
 
 impl FsStore {
-    /// Reuse the same blob backend the heap store already uses.
     pub fn new(blobs: Arc<dyn HeapStorage>) -> Self {
         Self {
             blobs,
             nodes: Arc::new(Mutex::new(NodeCache::new(8192, MAX_NODE_CACHE_BYTES))),
-            // Shared across mounts. At most 32 maximum-size chunk payloads
-            // (128 MiB before backend copies) can be fetched at once.
             prefetch_io: Arc::new(tokio::sync::Semaphore::new(PREFETCH_IO_LIMIT)),
-            // Leave capacity for required reads while siblings are pending.
             lookahead_io: Arc::new(tokio::sync::Semaphore::new(PREFETCH_IO_LIMIT / 2)),
-            // Whole-file reads return a Vec. Bound their combined host-memory
-            // exposure independently of chunk prefetch concurrency.
             file_read_io: Arc::new(tokio::sync::Semaphore::new(FILE_READ_LIMIT)),
         }
     }
 
-    /// In-memory backend. Available in normal builds (not just `cfg(test)`) so
-    /// integration-test crates, which compile the lib without `--cfg test`, can
-    /// construct one.
     pub fn in_memory() -> Self {
         Self::new(Arc::new(MemoryHeapStorage::new()))
     }
 
-    /// Persist file bytes (chunking large files) and return its manifest Entry.
-    /// Goes through the same incremental chunker as the streaming paths, so all
-    /// write paths produce identical chunk boundaries (consistent dedup).
     pub async fn put_file(&self, data: &[u8]) -> anyhow::Result<Entry> {
         let mut w = FileWriter::new(self.clone());
         w.feed(data).await?;
         w.finish().await
     }
 
-    /// Persist a file from a streaming reader, chunking in bounded memory: the
-    /// reader is consumed one block at a time and never fully buffered, so a
-    /// multi-GB file is ingested without holding it all at once.
     pub async fn put_file_stream<R: Read>(&self, mut reader: R) -> anyhow::Result<Entry> {
         let mut w = FileWriter::new(self.clone());
         let mut block = vec![0u8; 1024 * 1024];
@@ -331,14 +284,6 @@ impl FsStore {
         Ok(bytes)
     }
 
-    /// Warm the node-local blob cache with every tree node and file chunk
-    /// reachable from `root`. Intended to run on the runtime that owns the blob
-    /// backend's remote I/O (the server's main runtime), BEFORE the isolate
-    /// executes: deno_core ops run on the isolate's own current-thread runtime
-    /// and cannot await remote I/O from another runtime, so a lazy in-op fetch
-    /// from S3 would deadlock. Pre-staging every reachable blob locally makes
-    /// the in-op reads pure local-cache hits. Every cold fetch uses the bounded
-    /// object-read contract before it is admitted to that cache.
     pub async fn prefetch(&self, root: [u8; 32]) -> anyhow::Result<()> {
         use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -366,8 +311,6 @@ impl FsStore {
                 anyhow::bail!("filesystem snapshot exceeds node limit");
             }
 
-            // Queue the current directory first. Speculative reads keep
-            // running during chunk staging, independently of traversal.
             for key in std::iter::once(id)
                 .chain(stack.iter().rev().take(LOOKAHEAD - 1).map(|(key, _)| *key))
             {
@@ -547,9 +490,7 @@ impl FsStore {
         Ok(())
     }
 
-    // ── Tree nodes ─────────────────────────────────────────────────────────
 
-    /// Fetch and decode a tree node, consulting the shared node cache first.
     pub async fn get_node(&self, id: &[u8; 32]) -> anyhow::Result<Arc<TreeNode>> {
         self.get_node_with_size(id).await.map(|(node, _)| node)
     }
@@ -581,7 +522,6 @@ impl FsStore {
         Ok((arc, resident_len))
     }
 
-    /// Encode and persist a tree node (idempotent); returns its content id.
     pub async fn put_node(&self, node: &TreeNode) -> anyhow::Result<[u8; 32]> {
         let represented_len = validate_node(node)?;
         let bytes = bincode::serialize(node)?;
@@ -601,8 +541,6 @@ impl FsStore {
         Ok(id)
     }
 
-    /// Resolve the child at `comps` under `root`, walking only the nodes on the
-    /// path (lazy). The empty path resolves to the root itself (a directory).
     pub async fn resolve(
         &self,
         root: Option<[u8; 32]>,
@@ -632,7 +570,6 @@ impl FsStore {
         Ok(None)
     }
 
-    /// The file `Entry` at `comps`, if any.
     pub async fn resolve_file(
         &self,
         root: Option<[u8; 32]>,
@@ -641,8 +578,6 @@ impl FsStore {
         Ok(self.resolve(root, comps).await?.and_then(|c| c.file))
     }
 
-    /// The directory node at `comps` (the root node for the empty path), or
-    /// `None` if `comps` does not name a directory.
     pub async fn dir_node_at(
         &self,
         root: Option<[u8; 32]>,
@@ -658,9 +593,6 @@ impl FsStore {
         }
     }
 
-    /// Every file path (as component lists) under the subtree at `comps`. Bounded
-    /// to that subtree, so it is O(subtree) — used by `remove`/`rename` of a
-    /// directory, which inherently touch the whole subtree.
     pub async fn list_subtree(
         &self,
         root: Option<[u8; 32]>,
@@ -713,11 +645,6 @@ impl FsStore {
         Ok(out)
     }
 
-    /// Build a new tree from `base_id` with `changes` applied — each `(comps,
-    /// Some(entry))` sets a file, each `(comps, None)` clears the file at that
-    /// path. Only the nodes on the path-to-root spine of a change are rewritten;
-    /// untouched subtrees keep their existing hash (structural sharing). Returns
-    /// `None` when the resulting subtree is empty.
     async fn build_node(
         &self,
         base_id: Option<[u8; 32]>,
@@ -728,7 +655,6 @@ impl FsStore {
             None => TreeNode::default(),
         };
 
-        // Partition into direct (file at this level) and nested (recurse).
         let mut direct: Vec<(String, Option<Entry>)> = Vec::new();
         let mut nested: BTreeMap<String, Vec<(Vec<String>, Option<Entry>)>> = BTreeMap::new();
         for (mut comps, val) in changes {
@@ -767,8 +693,6 @@ impl FsStore {
         Ok(Some(self.put_node(&node).await?))
     }
 
-    /// Build a snapshot root from `base_id` + `changes`. Always returns a hash
-    /// (an empty snapshot becomes the canonical empty-node hash).
     pub async fn build_root(
         &self,
         base_id: Option<[u8; 32]>,
@@ -794,9 +718,7 @@ impl FsStore {
         }
     }
 
-    // ── Flat-manifest view (compat: merge / GC roots / tests) ────────────────
 
-    /// Build a tree from a flat manifest and return its root id.
     pub async fn put_manifest(&self, m: &Manifest) -> anyhow::Result<Hash> {
         let changes: Vec<(Vec<String>, Option<Entry>)> = m
             .entries
@@ -807,8 +729,6 @@ impl FsStore {
         Ok(Hash::from_bytes(root))
     }
 
-    /// Flatten the tree rooted at `id` into a manifest. Errors if the root node
-    /// is absent (a never-materialised id), matching the old behaviour.
     pub async fn get_manifest(&self, id: &Hash) -> anyhow::Result<Manifest> {
         let root = *id.as_bytes();
         let (node, resident_len) = self.get_node_with_size(&root).await?;
@@ -852,28 +772,19 @@ impl FsStore {
         Ok(Manifest { entries })
     }
 
-    /// Access to the underlying blob backend (used by GC).
     pub fn blobs(&self) -> &Arc<dyn HeapStorage> {
         &self.blobs
     }
 }
 
-/// Once the buffered tail exceeds this, [`FileWriter`] flushes the complete
-/// content-defined chunks it has accumulated, keeping only a bounded carry. So
-/// the writer's resident memory is ~`FLUSH_THRESHOLD` plus the largest single
-/// `feed`, never the whole file.
 const FLUSH_THRESHOLD: usize = 2 * MAX as usize;
 
-/// Incremental, push-based file writer: bytes are `feed`-ed in arbitrary pieces
-/// and chunked on the fly, so a multi-GB file is stored without ever buffering
-/// the whole thing. The chunk boundaries match the one-shot chunker (each
-/// emitted chunk ends at a real content-defined cut), so dedup is preserved.
 pub struct FileWriter {
     store: FsStore,
-    buf: Vec<u8>,        // bytes not yet emitted as a chunk (bounded carry)
+    buf: Vec<u8>,
     hashes: Vec<[u8; 32]>,
     total: u64,
-    chunked: bool, // crossed past the inline threshold
+    chunked: bool,
 }
 
 impl FileWriter {
@@ -898,8 +809,6 @@ impl FileWriter {
         Ok(())
     }
 
-    /// Append `data`; once enough is buffered, flush the complete chunks and keep
-    /// a bounded carry.
     pub async fn feed(&mut self, data: &[u8]) -> anyhow::Result<()> {
         self.total = self
             .total
@@ -911,8 +820,6 @@ impl FileWriter {
         self.buf.extend_from_slice(data);
         if self.buf.len() > FLUSH_THRESHOLD {
             self.chunked = true;
-            // Emit every complete chunk except the last (which may be a premature
-            // end-of-buffer cut); carry the last for the next feed.
             let refs = chunk_refs(&self.buf);
             if refs.len() > 1 {
                 let keep_from = refs.last().unwrap().offset;
@@ -930,8 +837,6 @@ impl FileWriter {
         Ok(())
     }
 
-    /// Finish the file: inline if it never grew past the threshold, else flush
-    /// the remaining bytes as chunks. Returns the content-addressed entry.
     pub async fn finish(mut self) -> anyhow::Result<Entry> {
         if !self.chunked && self.buf.len() <= SMALL_FILE_MAX {
             return Ok(Entry {
@@ -941,8 +846,6 @@ impl FileWriter {
                 symlink: None,
             });
         }
-        // Flush whatever remains. `chunk_refs` returns empty for a sub-threshold
-        // carry, which must still be stored as a (single) chunk.
         let refs = chunk_refs(&self.buf);
         if refs.is_empty() {
             if !self.buf.is_empty() {

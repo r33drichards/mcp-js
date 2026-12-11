@@ -1,20 +1,11 @@
 version: "3.8"
 
-# 3-node MCP-JS cluster in STATELESS mode with nginx load balancer.
-# Used for load testing — no heap persistence overhead.
-#
-# Usage:
-#   export MCP_V8_CLUSTER_TOKEN="$(openssl rand -hex 32)"
-#   docker compose -f docker-compose.cluster-stateless.yml up --build
-#
-# The load balancer is accessible at http://localhost:8080/mcp
 
 x-raft-environment: &raft-environment
   MCP_V8_CLUSTER_TOKEN: ${MCP_V8_CLUSTER_TOKEN:?Set one shared cluster token}
   MCP_V8_CLUSTER_BIND_HOST: 0.0.0.0
 
 services:
-  # ── Nginx load balancer ──────────────────────────────────────────────
   lb:
     image: nginx:alpine
     ports:
@@ -26,7 +17,6 @@ services:
       - node2
       - node3
 
-  # ── MCP-JS cluster nodes (stateless for benchmarking) ──────────────
   node1:
     build:
       context: .

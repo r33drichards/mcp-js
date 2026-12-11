@@ -1,7 +1,6 @@
 [package]
 
 name = "url"
-# When updating version, also modify html_root_url in the lib.rs
 version = "2.5.8"
 authors = ["The rust-url developers"]
 
@@ -14,7 +13,7 @@ categories = ["parser-implementations", "web-programming", "encoding", "no-std"]
 license = "MIT OR Apache-2.0"
 include = ["src/**/*", "LICENSE-*", "README.md", "tests/**"]
 edition = "2018"
-rust-version = "1.63" # From libc
+rust-version = "1.63"
 
 [dev-dependencies]
 serde = "1.0"
@@ -36,11 +35,8 @@ serde_derive = { version = "1.0", optional = true, default-features = false }
 default = ["std"]
 std = ["idna/std", "percent-encoding/std", "form_urlencoded/std", "serde?/std"]
 
-# Enable to use the #[debugger_visualizer] attribute. This feature requires Rust >= 1.71.
 debugger_visualizer = []
-# Expose internal offsets of the URL.
 expose_internals = []
-# Enables serialization and deserialization via serde.
 serde = ["dep:serde", "dep:serde_derive"]
 
 [[test]]

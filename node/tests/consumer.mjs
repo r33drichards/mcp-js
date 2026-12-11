@@ -5,7 +5,6 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-// Imports and calls may not use a CLI/server/Python fallback.
 for (const method of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
   childProcess[method] = () => { throw new Error('Unexpected subprocess'); };
 }
@@ -26,7 +25,6 @@ try {
   const typed = JSON.parse(await engine.invokeTool(request));
   assert.deepEqual(typed, result);
 
-  // Exercise the embedded V8 ICU data, not the host Node.js Intl implementation.
   const intlCode = 'console.log(new Intl.NumberFormat("de-DE").format(1234.5))';
   const intl = JSON.parse(engine.callTool('run_js', JSON.stringify({ code: intlCode }), undefined, undefined));
   assert.equal(intl.error, undefined);
@@ -74,7 +72,6 @@ try {
   assert.equal(unknown.status, 'failed');
   assert.match(unknown.error, /Unknown host tool/);
 
-  // The packaged SDK exposes the native override without changing other runtimes.
   const payloadTools = { echo: { ...definition, run: ({ message }) => message ?? 'x'.repeat(270_000) } };
   const defaultPayload = base.tools(payloadTools).build();
   const largePayload = base.tools(payloadTools).maxPayloadBytes(300_000).build();
@@ -104,7 +101,6 @@ try {
   const hanging = base.registerTool('echo', { ...definition, run: () => new Promise(() => {}) }).build();
   const timedOut = await hanging.runJs(code);
   assert.equal(timedOut.status, 'timed_out');
-  // Keep exercising the deprecated factory through the installed package.
   const rejecting = createToolRuntime(engine, {
     server: 'host',
     tools: { echo: { ...definition, run: () => Promise.reject(Object.create(null)) } },

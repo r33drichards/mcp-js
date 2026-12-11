@@ -1,6 +1,3 @@
-// META: title=EventTarget.addEventListener
-
-// Step 1.
 test(function() {
   const et = new EventTarget();
   assert_equals(et.addEventListener("x", null, false), undefined);

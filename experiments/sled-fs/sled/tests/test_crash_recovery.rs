@@ -20,7 +20,6 @@ const CYCLE: usize = 256;
 const BATCH_SIZE: u32 = 8;
 const SEGMENT_SIZE: usize = 1024;
 
-// test names, also used as dir names
 const RECOVERY_DIR: &str = "crash_recovery";
 const BATCHES_DIR: &str = "crash_batches";
 const ITER_DIR: &str = "crash_iter";
@@ -29,8 +28,6 @@ const TX_DIR: &str = "crash_tx";
 const CRASH_CHANCE: u32 = 250;
 
 fn main() {
-    // Don't actually run this harness=false test under miri, as it requires spawning and killing
-    // child processes.
     if cfg!(miri) {
         return;
     }
@@ -54,13 +51,7 @@ fn main() {
     }
 }
 
-/// Verifies that the keys in the tree are correctly recovered.
-/// Panics if they are incorrect.
-/// Returns the key that should be resumed at, and the current cycle value.
 fn verify(tree: &sled::Tree) -> (u32, u32) {
-    // key 0 should always be the highest value, as that's where we increment
-    // at some point, it might go down by one
-    // it should never return, or go down again after that
     let mut iter = tree.iter();
     let highest = match iter.next() {
         Some(Ok((_k, v))) => slice_to_u32(&*v),
@@ -70,7 +61,6 @@ fn verify(tree: &sled::Tree) -> (u32, u32) {
 
     let highest_vec = u32_to_vec(highest);
 
-    // find how far we got
     let mut contiguous: u32 = 0;
     let mut lowest = 0;
     for res in iter {
@@ -90,7 +80,6 @@ fn verify(tree: &sled::Tree) -> (u32, u32) {
         }
     }
 
-    // ensure nothing changes after this point
     let low_beginning = u32_to_vec(contiguous + 1);
 
     for res in tree.range(&*low_beginning..) {
@@ -167,8 +156,6 @@ fn run_inner(config: Config) {
     }
 }
 
-/// Verifies that the keys in the tree are correctly recovered (i.e., equal).
-/// Panics if they are incorrect.
 fn verify_batches(tree: &sled::Tree) -> u32 {
     let mut iter = tree.iter();
     let first_value = match iter.next() {
@@ -258,10 +245,9 @@ fn run_batches() {
         .segment_size(SEGMENT_SIZE);
 
     let db = config.open().unwrap();
-    // let db2 = db.clone();
 
     let t1 = thread::spawn(|| run_batches_inner(db));
-    let t2 = thread::spawn(|| {}); // run_batches_inner(db2));
+    let t2 = thread::spawn(|| {});
 
     if !crash_during_initialization {
         spawn_killah();

@@ -1,7 +1,6 @@
 { pkgs, mcp-js, ... }:
 
 let
-  # ── Peer list ─────────────────────────────────────────────────────────
 
   allPeerAddrs = [
     "node1@node1:4000"
@@ -15,7 +14,6 @@ let
     nodeId:
     builtins.filter (p: !(pkgs.lib.hasPrefix "${nodeId}@" p)) allPeerAddrs;
 
-  # ── Shared node configuration ─────────────────────────────────────────
 
   nodeConfig =
     nodeId:
@@ -88,7 +86,6 @@ in
             time.sleep(1)
         raise AssertionError("No leader elected within {} seconds".format(timeout))
 
-    # ── Start the 5-node cluster ────────────────────────────────────────
 
     with subtest("should start all cluster nodes"):
         for node in all_nodes:
@@ -96,14 +93,12 @@ in
         for node in all_nodes:
             node.wait_for_unit("mcp-js.service")
 
-    # ── Verify leader election ──────────────────────────────────────────
 
     with subtest("should elect a leader"):
         leader, status = wait_for_leader(all_nodes)
         leader_id = status["node_id"]
         print(f"Leader elected: {leader_id} (term {status['term']})")
 
-    # ── Write data and verify replication ────────────────────────────────
 
     with subtest("should replicate data to all nodes"):
         leader.succeed(
@@ -117,7 +112,6 @@ in
             "-d '{\"key\":\"bar\",\"value\":\"42\"}'"
         )
 
-        # Allow time for replication
         time.sleep(3)
 
         for i, node in enumerate(all_nodes):
@@ -131,10 +125,8 @@ in
             assert data2["value"] == "42", \
                 f"{node_names[i]}: expected '42', got {data2}"
 
-    # ── Crash the leader and one random follower ─────────────────────────
 
     with subtest("should survive leader + follower crash"):
-        # Identify the leader index
         leader_idx = None
         for i, node in enumerate(all_nodes):
             st = get_status(node)
@@ -143,7 +135,6 @@ in
                 break
         assert leader_idx is not None
 
-        # Pick a non-leader node to also crash
         random_idx = (leader_idx + 2) % 5
         print(f"Crashing leader {node_names[leader_idx]} and follower {node_names[random_idx]}")
 
@@ -159,11 +150,9 @@ in
             if i != leader_idx and i != random_idx
         ]
 
-        # Wait for a new leader among the 3 surviving nodes
         new_leader, new_status = wait_for_leader(surviving, timeout=30)
         print(f"New leader: {new_status['node_id']} (term {new_status['term']})")
 
-        # Verify NO data was lost
         for i, node in enumerate(surviving):
             result = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/foo")
             data = json.loads(result)
@@ -175,7 +164,6 @@ in
             assert data2["value"] == "42", \
                 f"{surviving_names[i]}: data lost for key 'bar': {data2}"
 
-        # Write new data to verify the degraded cluster still works
         new_leader.succeed(
             "curl -sf -H 'Authorization: Bearer vm-only-raft' -X POST http://localhost:4000/data/put "
             "-H 'Content-Type: application/json' "
@@ -189,7 +177,6 @@ in
             assert data["value"] == "still-works", \
                 f"{surviving_names[i]}: post-crash write not replicated: {data}"
 
-    # ── Bring crashed nodes back and verify recovery ─────────────────────
 
     with subtest("should recover when crashed nodes rejoin"):
         all_nodes[leader_idx].start()
@@ -197,10 +184,8 @@ in
         all_nodes[leader_idx].wait_for_unit("mcp-js.service")
         all_nodes[random_idx].wait_for_unit("mcp-js.service")
 
-        # Allow time for the rejoined nodes to catch up
         time.sleep(5)
 
-        # Verify all 5 nodes have consistent data (no deadlock)
         for i, node in enumerate(all_nodes):
             st = get_status(node)
             print(f"{node_names[i]}: role={st['role']}, term={st['term']}, commit={st['commit_index']}")
@@ -215,7 +200,6 @@ in
             assert data2["value"] == "still-works", \
                 f"{node_names[i]}: post-crash data missing after rejoin: {data2}"
 
-        # Verify exactly one leader exists
         leaders = []
         for i, node in enumerate(all_nodes):
             st = get_status(node)

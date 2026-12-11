@@ -1,5 +1,3 @@
-// META: title=Blob methods return new objects ([NewObject])
-// META: global=window,worker
 'use strict';
 
 ['stream', 'text', 'arrayBuffer', 'bytes'].forEach(method => {

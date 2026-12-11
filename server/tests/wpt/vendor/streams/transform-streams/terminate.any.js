@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/recording-streams.js
-// META: script=../resources/test-utils.js
 'use strict';
 
 promise_test(t => {

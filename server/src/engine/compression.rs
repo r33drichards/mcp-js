@@ -1,11 +1,3 @@
-//! CompressionStream / DecompressionStream ops backed by flate2.
-//!
-//! One resource per stream holds the streaming (de)compressor; the JS
-//! TransformStream wrapper (web_compat/compression.js) feeds chunks
-//! through op_compression_write and drains with op_compression_finish.
-//! Formats per the Compression Standard: "gzip", "deflate" (zlib-wrapped),
-//! and "deflate-raw".
-
 use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -18,11 +10,7 @@ use flate2::{Compression, Decompress, FlushDecompress, Status};
 type BrotliEnc = brotli::CompressorWriter<Vec<u8>>;
 type BrotliDec = brotli::DecompressorWriter<DecompressionOutput>;
 
-// Output is charged against the configured heap-sized execution budget, with
-// an independent ceiling for executions configured with very large heaps.
 const MAX_DECOMPRESSION_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
-// The fixed slack preserves small, highly-compressible payloads while the
-// cumulative ratio bounds larger streams across any number of writes.
 const MAX_DECOMPRESSION_RATIO: usize = 100;
 const DECOMPRESSION_RATIO_SLACK_BYTES: usize = 1024 * 1024;
 const DECOMPRESSION_EXECUTION_LIMIT_ERROR: &str =
@@ -30,8 +18,6 @@ const DECOMPRESSION_EXECUTION_LIMIT_ERROR: &str =
 const DECOMPRESSION_RATIO_LIMIT_ERROR: &str =
     "decompressed output exceeds the expansion ratio limit";
 
-/// Shared by every decompressor in an execution so opening additional streams
-/// cannot multiply the amount of native output allocated outside V8's quota.
 #[derive(Clone)]
 pub(super) struct DecompressionBudget {
     remaining: Rc<Cell<usize>>,
@@ -56,9 +42,6 @@ impl DecompressionBudget {
     }
 }
 
-/// A decoder output sink with both a stream expansion limit and the shared
-/// execution limit. Decoder libraries write through this type before bytes
-/// can enter a growable `Vec`, so rejected output is never allocated there.
 struct DecompressionOutput {
     buffer: Vec<u8>,
     total_input: usize,
@@ -113,9 +96,6 @@ impl Write for DecompressionOutput {
     }
 }
 
-/// zlib / raw-deflate decompression with explicit stream-state tracking:
-/// the write-adapter API cannot report a truncated stream, but the spec
-/// requires erroring on EOF before stream end (and on trailing junk).
 struct FlateDec {
     inner: Decompress,
     out: DecompressionOutput,
@@ -131,7 +111,6 @@ impl FlateDec {
         }
     }
 
-    /// Feed a chunk; returns true when trailing junk followed stream end.
     fn write(&mut self, data: &[u8]) -> std::io::Result<bool> {
         if self.finished {
             return Ok(!data.is_empty());
@@ -157,7 +136,6 @@ impl FlateDec {
                 }
                 Status::Ok | Status::BufError => {
                     if input_used == 0 && output_written == 0 && consumed < data.len() {
-                        // No forward progress: avoid a spin and treat as corrupt.
                         return Err(std::io::Error::other("corrupt deflate stream"));
                     }
                 }
@@ -203,18 +181,10 @@ enum Ctx {
 
 impl Ctx {
     fn write(&mut self, data: &[u8]) -> std::io::Result<bool> {
-        // Writes go through a helper that tolerates zero-progress (a
-        // decoder that has consumed a complete stream reports 0 for
-        // trailing padding — the spec wants that input ignored, not an
-        // error), and flushes afterwards: flate2's write adapters buffer
-        // ~32KB internally; without the flush, small chunks never reach
-        // the inner Vec and a reader on the transform's readable side
-        // would wait forever.
         fn write_loop<W: Write>(w: &mut W, mut data: &[u8]) -> std::io::Result<bool> {
             while !data.is_empty() {
                 let n = w.write(data)?;
                 if n == 0 {
-                    // Complete stream already consumed; `data` is trailing junk.
                     w.flush()?;
                     return Ok(true);
                 }
@@ -277,8 +247,6 @@ impl Ctx {
 
 struct CompressionResource {
     ctx: RefCell<Option<Ctx>>,
-    /// Trailing junk after a complete compressed stream: the spec delivers
-    /// the decoded output and then errors the stream.
     trailing_junk: Cell<bool>,
 }
 

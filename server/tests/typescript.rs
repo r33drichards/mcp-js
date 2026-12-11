@@ -1,9 +1,3 @@
-/// Tests for TypeScript support — verifies that TypeScript code is correctly
-/// stripped of type annotations and executed by V8.
-///
-/// Uses Engine::run_js (the production async path) to test the full pipeline:
-/// SWC type stripping → V8 execution.
-
 use std::sync::{Arc, Once};
 use server::engine::{initialize_v8, strip_typescript_types, Engine};
 use server::engine::execution::ExecutionRegistry;
@@ -16,7 +10,6 @@ fn ensure_v8() {
     });
 }
 
-/// Create a stateless engine with an execution registry for async tests.
 fn create_test_engine() -> Engine {
     let tmp = std::env::temp_dir().join(format!("mcp-ts-test-{}-{}", std::process::id(), rand_id()));
     let registry = ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
@@ -29,7 +22,6 @@ fn rand_id() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() as u64
 }
 
-/// Submit code and wait for the result (blocking poll).
 async fn run_and_wait(engine: &Engine, code: &str) -> Result<String, String> {
     let exec_id = engine.run_js(code).execute().await?;
     for _ in 0..600 {
@@ -47,7 +39,6 @@ async fn run_and_wait(engine: &Engine, code: &str) -> Result<String, String> {
     Err("Execution did not complete within timeout".to_string())
 }
 
-// ── strip_typescript_types unit tests ────────────────────────────────────
 
 #[test]
 fn test_strip_plain_javascript_passthrough() {
@@ -117,7 +108,6 @@ fn test_strip_parse_error() {
     assert!(result.is_err(), "Invalid syntax should return an error");
 }
 
-// ── Full pipeline tests (SWC strip → V8 execution) ──────────────────────
 
 #[tokio::test]
 async fn test_typescript_basic_types() {

@@ -138,7 +138,7 @@ async fn three_real_binaries_manage_dispatch_and_preserve_unknown_after_leader_d
         .map(|s| s.local_addr().unwrap().port())
         .collect();
     drop(sockets);
-    let authority = remote(&worker_url); // Exactly the same immutable contract on all voters.
+    let authority = remote(&worker_url);
     let node_ids = (0..3).map(|i| format!("r{i}")).collect::<Vec<_>>();
     let public_key_envs = public_key_envs(&node_ids);
     let mut runners = Vec::new();
@@ -175,9 +175,6 @@ async fn three_real_binaries_manage_dispatch_and_preserve_unknown_after_leader_d
             .len(),
         1
     );
-    // Real Apalis pulse and real minute cron boundary, bounded by one minute + grace.
-    // Leadership may change while waiting for the cron boundary. Kill the
-    // owner recorded in the actual dispatched payload, not the startup leader.
     let (killed, occurrence_id) = tokio::time::timeout(Duration::from_secs(75), dispatch_rx.recv())
         .await
         .expect("scheduled HTTP submission")

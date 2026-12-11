@@ -1,9 +1,3 @@
-//! Raft-inspired cluster consensus for mcp-js.
-//!
-//! Provides leader election, log replication, and a replicated key-value store
-//! backed by sled. Each node runs an HTTP server for Raft RPCs and a simple
-//! data API.
-
 use futures::{stream::FuturesUnordered, StreamExt};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use http_body_util::BodyExt;
@@ -27,7 +21,6 @@ pub(crate) const MAX_APPEND_BYTES: usize = 12 * 1024 * 1024;
 const MAX_APPEND_ENTRIES: usize = 32;
 const MAX_RAFT_TERM: u64 = (1 << 63) - 1;
 
-/// Length is public; equal-length credential bytes are compared in constant time.
 pub fn bearer_matches(header: Option<&str>, token: &str) -> bool {
     use subtle::ConstantTimeEq;
     header.and_then(|h| h.strip_prefix("Bearer "))
@@ -51,9 +44,6 @@ fn rpc_client(token: Option<&str>) -> Result<reqwest::Client, String> {
 
 const APPLIED_KEY: &[u8] = b"\0raft_applied";
 
-// ============================================================================
-// Types
-// ============================================================================
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Role {
@@ -68,11 +58,6 @@ pub struct LogEntry {
     pub index: u64,
     pub key: String,
     pub value: String,
-    /// Additional key/value writes applied atomically with `key`/`value` when
-    /// this entry commits. Lets a single replicated entry move a label head AND
-    /// append its reflog entry as one all-or-nothing unit (see the
-    /// `specs/FsLabelAtomicWrite` TLA+ model). Empty for ordinary single-key
-    /// writes, and absent on the wire for backwards compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<(String, String)>,
 }
@@ -85,22 +70,14 @@ pub struct AppendEntriesRequest {
     pub prev_log_term: u64,
     pub entries: Vec<LogEntry>,
     pub leader_commit: u64,
-    /// Current peer set from the leader, so followers can track membership
-    /// changes. Absent (None) for backwards compatibility with older nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_addrs: Option<HashMap<String, String>>,
-    /// Addresses of non-voting learner members, so followers compute the same
-    /// voting set the leader does. Absent (None) for older nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learner_addrs: Option<Vec<String>>,
-    /// Majority certificate proving that this fixed-voter leader won `term`.
-    /// Dynamic clusters omit it for wire compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub election_proof: Vec<VoteProof>,
-    /// Majority certificate for the exact log prefix ending at `leader_commit`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commit_proof: Vec<ReplicationProof>,
-    /// Signature by `leader_id` over every other request field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }
@@ -109,8 +86,6 @@ pub struct AppendEntriesRequest {
 pub struct AppendEntriesResponse {
     pub term: u64,
     pub success: bool,
-    /// A fixed voter signs the exact durable prefix it acknowledged. The
-    /// leader cannot turn one peer's response into another peer's receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<ReplicationProof>,
 }
@@ -121,7 +96,6 @@ pub struct RequestVoteRequest {
     pub candidate_id: String,
     pub last_log_index: u64,
     pub last_log_term: u64,
-    /// Signature by `candidate_id` over the complete vote request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }
@@ -130,7 +104,6 @@ pub struct RequestVoteRequest {
 pub struct RequestVoteResponse {
     pub term: u64,
     pub vote_granted: bool,
-    /// Durable, identity-bound vote used to form a fixed-voter election proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<VoteProof>,
 }
@@ -151,13 +124,10 @@ pub struct ReplicationProof {
     pub term: u64,
     pub leader_id: String,
     pub log_index: u64,
-    /// SHA-256 of the complete serialized log prefix through `log_index`.
     pub log_digest: String,
     pub signature: String,
 }
 
-/// Process-local fixed-voter identity. The PKCS#8 private key is unique to
-/// this node; all nodes receive only the raw Ed25519 public keys of peers.
 #[derive(Clone)]
 pub struct FixedPeerIdentity {
     pub signing_key_pkcs8: Vec<u8>,
@@ -173,7 +143,6 @@ impl std::fmt::Debug for FixedPeerIdentity {
 }
 
 impl FixedPeerIdentity {
-    /// Decode deployment keys without ever persisting them in the Raft store.
     pub fn from_base64(
         signing_key_pkcs8: &str,
         public_keys: HashMap<String, String>,
@@ -290,8 +259,6 @@ impl AppendEntriesRequest {
     }
 }
 
-/// Outbound Raft RPC transport. Production uses reqwest; simulations can
-/// provide a Tokio-compatible network without replacing the Raft handlers.
 pub type PeerRpcFuture<'a, T> = Pin<Box<dyn Future<Output = Option<T>> + Send + 'a>>;
 
 pub trait PeerRpc: Send + Sync {
@@ -307,24 +274,18 @@ pub trait PeerRpc: Send + Sync {
         req: AppendEntriesRequest,
     ) -> PeerRpcFuture<'a, AppendEntriesResponse>;
 
-    /// Forward a client put to the leader over /data/put.
     fn forward_put<'a>(&'a self, peer: &'a str, req: PutRequest) -> PeerRpcFuture<'a, ForwardAck>;
 
-    /// Forward a client CAS to the leader over /data/cas.
     fn forward_cas<'a>(&'a self, peer: &'a str, req: CasRequest)
         -> PeerRpcFuture<'a, CasResponse>;
 
-    /// Forward a membership join to the leader over /raft/join.
     fn forward_join<'a>(&'a self, peer: &'a str, req: JoinRequest)
         -> PeerRpcFuture<'a, ForwardAck>;
 
-    /// Forward a membership leave to the leader over /raft/leave.
     fn forward_leave<'a>(&'a self, peer: &'a str, req: LeaveRequest)
         -> PeerRpcFuture<'a, ForwardAck>;
 }
 
-/// Acknowledgement body of forwarding endpoints that carry no payload
-/// ({"ok":true} deserializes into this; unknown fields are ignored).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ForwardAck {}
 
@@ -342,8 +303,6 @@ impl HttpPeerRpc {
         let response = self.client.post(format!("http://{peer}{path}"))
             .json(req)
             .send().await.ok()?;
-        // Match the RPC handlers and simulated transport: only HTTP 200 is an
-        // acknowledgement. Error JSON can deserialize into ForwardAck too.
         if response.status() != reqwest::StatusCode::OK {
             return None;
         }
@@ -416,10 +375,8 @@ pub struct ClusterStatus {
     pub log_length: u64,
     pub peers: Vec<String>,
     pub peer_addrs: HashMap<String, String>,
-    /// Addresses of peers that are non-voting learners.
     #[serde(default)]
     pub learners: Vec<String>,
-    /// Whether this node itself is a non-voting learner.
     #[serde(default)]
     pub is_learner: bool,
 }
@@ -428,28 +385,21 @@ pub struct ClusterStatus {
 pub struct PutRequest {
     pub key: String,
     pub value: String,
-    /// Companion writes committed atomically with `key`/`value` (see
-    /// `LogEntry::extra`). Absent on the wire for backwards compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<(String, String)>,
 }
 
-/// Compare-and-set, forwarded to the leader. Advances `key` to
-/// `new` only if its current committed/pending value equals `expected`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CasRequest {
     pub key: String,
     pub expected: Option<String>,
     pub new: String,
-    /// Companion writes committed atomically with `new` when the compare matches
-    /// (see `LogEntry::extra`). Absent on the wire for backwards compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CasResponse {
-    /// Whether the compare matched and the new value was committed.
     pub applied: bool,
 }
 
@@ -463,7 +413,6 @@ pub struct GetResponse {
 pub struct JoinRequest {
     pub node_id: String,
     pub addr: String,
-    /// Join as a non-voting learner instead of a full voting member.
     #[serde(default)]
     pub as_learner: bool,
 }
@@ -473,37 +422,21 @@ pub struct LeaveRequest {
     pub node_id: String,
 }
 
-// ============================================================================
-// Configuration
-// ============================================================================
 
 #[derive(Clone, Debug)]
 pub struct ClusterConfig {
     pub node_id: String,
-    pub peers: Vec<String>, // "host:port" of other nodes
-    /// Mapping from node_id → peer address (host:port).
-    /// Populated when peers are specified as "id@host:port".
+    pub peers: Vec<String>,
     pub peer_addrs: HashMap<String, String>,
     pub cluster_port: u16,
-    /// The externally-reachable address of this node (e.g. "myhost:4000").
-    /// Used so this node can advertise itself in the peer_addrs map.
-    /// Defaults to "127.0.0.1:{cluster_port}" if not set.
     pub advertise_addr: Option<String>,
     pub heartbeat_interval: Duration,
     pub election_timeout_min: Duration,
     pub election_timeout_max: Duration,
-    /// When true this node runs as a non-voting learner: it replicates the log
-    /// but never starts elections, never grants votes, and is excluded from
-    /// election and commit quorums. Intended for ephemeral nodes whose churn
-    /// must not affect cluster availability.
     pub learner: bool,
 }
 
 impl ClusterConfig {
-    /// Parse a peer list that may contain entries in either "host:port" or
-    /// "node_id@host:port" format.  Returns (peers, peer_addrs) where peers
-    /// is the list of addresses and peer_addrs maps node_id → address for
-    /// entries that included an id.
     pub fn parse_peers(raw: &[String]) -> (Vec<String>, HashMap<String, String>) {
         let mut peers = Vec::new();
         let mut peer_addrs = HashMap::new();
@@ -535,9 +468,6 @@ impl Default for ClusterConfig {
     }
 }
 
-// ============================================================================
-// Raft State
-// ============================================================================
 
 pub struct RaftState {
     pub role: Role,
@@ -547,24 +477,14 @@ pub struct RaftState {
     pub log: Vec<LogEntry>,
     pub commit_index: u64,
     pub last_applied: u64,
-    // Leader-only state
     pub next_index: HashMap<String, u64>,
     pub match_index: HashMap<String, u64>,
-    // Identity-bound fixed-voter receipts. Unlike match_index, these can be
-    // presented to followers as proof that a quorum stored one exact prefix.
     pub match_proofs: HashMap<String, ReplicationProof>,
-    // Certificates for the current leadership term and committed prefix.
     pub election_proof: Vec<VoteProof>,
     pub commit_proof: Vec<ReplicationProof>,
-    // Timing
     pub last_heartbeat: Instant,
-    // Dynamic peer set (addresses used for Raft RPCs)
     pub peers: Vec<String>,
-    // node_id → address mapping for write forwarding and peer resolution.
-    // Includes this node itself so followers can resolve any node id.
     pub peer_addrs: HashMap<String, String>,
-    // Addresses (subset of `peers`) that are non-voting learners. They receive
-    // replicated entries but are excluded from election and commit quorums.
     pub learners: std::collections::HashSet<String>,
 }
 
@@ -604,7 +524,6 @@ impl RaftState {
         self.log.last().map(|e| e.term).unwrap_or(0)
     }
 
-    /// Peer addresses that are voting members (excludes learners).
     pub fn voter_peers(&self) -> Vec<String> {
         self.peers
             .iter()
@@ -614,9 +533,6 @@ impl RaftState {
     }
 }
 
-// ============================================================================
-// Cluster Node
-// ============================================================================
 
 pub struct ClusterNode {
     pub config: ClusterConfig,
@@ -631,9 +547,6 @@ pub struct ClusterNode {
     fixed_voters: Option<HashMap<String, String>>,
     rpc_bearer: Option<String>,
     fixed_auth: Option<FixedAuth>,
-    /// Fault-injection hook for simulation and fuzz harnesses: when set,
-    /// every durable write fails and the node stops itself. Never set in
-    /// production.
     fail_flush: std::sync::atomic::AtomicBool,
 }
 
@@ -641,7 +554,6 @@ impl ClusterNode {
     pub fn new(config: ClusterConfig, db: sled::Db) -> Arc<Self> {
         let mut raft_state = RaftState::new();
 
-        // A corrupt/unreadable consensus store must never bootstrap an empty voter.
         if let Some(data) = db.get("raft_meta").expect("read Raft metadata") {
             let meta: serde_json::Value =
                 serde_json::from_slice(&data).expect("decode Raft metadata");
@@ -691,12 +603,9 @@ impl ClusterNode {
                 serde_json::from_slice::<HashMap<String, String>>(&v).expect("decode fixed voters")
             });
 
-        // Initialize peer set: start with CLI seed peers, then merge any
-        // persisted peers (from previous dynamic joins).
         raft_state.peers = config.peers.clone();
         raft_state.peer_addrs = config.peer_addrs.clone();
 
-        // Include self in peer_addrs so it gets propagated to followers
         let self_addr = config
             .advertise_addr
             .clone()
@@ -745,7 +654,6 @@ impl ClusterNode {
             );
             raft_state.peers.clear();
         }
-        // Count each peer once; never count self as a second vote.
         let own_addr = raft_state.peer_addrs.get(&config.node_id).cloned().unwrap();
         raft_state.peers.extend(
             raft_state
@@ -777,8 +685,6 @@ impl ClusterNode {
         })
     }
 
-    /// Create a dynamic cluster node with authenticated inbound and outbound
-    /// HTTP transport. Credentials remain process-local.
     pub fn new_authenticated(
         config: ClusterConfig,
         db: sled::Db,
@@ -791,9 +697,6 @@ impl ClusterNode {
         Ok(Self::install_rpc_bearer(Self::new(config, db), token, client))
     }
 
-    /// Opt-in fixed voter set for scheduler fencing. All voters must use the
-    /// same explicit id@address map. The durable seal prevents restart from
-    /// silently reverting to dynamic membership. Learners may still join/leave.
     pub fn new_fixed(config: ClusterConfig, db: sled::Db) -> Result<Arc<Self>, String> {
         let mut voters = config.peer_addrs.clone();
         if config.peers.len() != voters.len()
@@ -828,8 +731,6 @@ impl ClusterNode {
                 return Err("cannot change sealed voters".into());
             }
         }
-        // Never silently seal an existing dynamic cluster: membership and legacy
-        // commit progress must be migrated with all voters offline by an operator.
         else {
             for name in db.tree_names() {
                 if !db.open_tree(name).map_err(|e| e.to_string())?.is_empty() {
@@ -844,14 +745,11 @@ impl ClusterNode {
         Ok(node)
     }
 
-    /// Install a peer transport before sharing or starting the node.
-    /// The caller must preserve cluster authentication for any network transport.
     pub fn with_peer_rpc(mut self: Arc<Self>, rpc: Arc<dyn PeerRpc>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("install peer transport before sharing").peer_rpc = rpc;
         self
     }
 
-    /// Select the local dynamic-cluster interface before sharing or starting the node.
     pub fn with_bind_host(mut self: Arc<Self>, bind_host: std::net::IpAddr) -> Arc<Self> {
         Arc::get_mut(&mut self)
             .expect("select cluster bind host before sharing")
@@ -863,9 +761,6 @@ impl ClusterNode {
         self.fixed_voters.is_some()
     }
 
-    /// Credentials are process-local and never persisted with membership or
-    /// logs. The shared bearer protects every route, while the unique signing
-    /// key binds consensus messages and quorum receipts to a sealed voter ID.
     pub fn new_fixed_authenticated(
         config: ClusterConfig,
         db: sled::Db,
@@ -887,8 +782,6 @@ impl ClusterNode {
         if unique_keys.len() != identity.public_keys.len() {
             return Err("cluster voter public keys must be unique".into());
         }
-        // PKCS#8 v1 can omit the public key. Verify the derived key against
-        // this voter's configured public key for both v1 and v2 documents.
         let signing_key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&identity.signing_key_pkcs8)
             .map_err(|_| "invalid Ed25519 cluster signing key")?;
         if signing_key.public_key().as_ref()
@@ -916,7 +809,6 @@ impl ClusterNode {
         node
     }
 
-    /// Register this authenticated node with a dynamic cluster seed.
     pub async fn join_seed(&self, seed_addr: &str, req: JoinRequest) -> Result<(), String> {
         let response = self
             .http_client
@@ -932,8 +824,6 @@ impl ClusterNode {
         }
     }
 
-    /// In-process scheduler authority. The generic HTTP data API cannot mutate
-    /// this namespace. Raft RPCs still require a trusted internal network.
     pub async fn scheduler_cas(
         &self,
         expected_term: u64,
@@ -948,9 +838,6 @@ impl ClusterNode {
             .await
     }
 
-    /// Commit a current-term barrier before loading an authoritative checkpoint.
-    /// This also commits any surviving prior-term suffix; a stale local read
-    /// followed only by CAS could otherwise mismatch that suffix forever.
     pub async fn scheduler_barrier(&self, expected_term: u64) -> Result<(), String> {
         let entry = {
             let mut state = self.state.write().await;
@@ -986,8 +873,6 @@ impl ClusterNode {
         Ok(())
     }
 
-    /// Start Raft loops without binding an OS listener. Used by simulations
-    /// that serve the same HTTP handler over a different Tokio transport.
     pub fn start_background_tasks(self: &Arc<Self>) -> Result<(), String> {
         self.require_network_credentials()?;
         let node = self.clone();
@@ -997,7 +882,6 @@ impl ClusterNode {
         Ok(())
     }
 
-    /// Start background tasks and the production cluster HTTP server.
     pub async fn start(self: &Arc<Self>) {
         if let Err(e) = self.start_background_tasks() {
             tracing::error!("{e}");
@@ -1017,9 +901,6 @@ impl ClusterNode {
         );
     }
 
-    // Deterministic test transport: production handlers/commit logic, no sockets
-    // or background timers. Election result installation is the explicit model
-    // abstraction; the harness obtains votes through handle_request_vote first.
     #[cfg(test)]
     pub(crate) async fn sim_install_elected_leader(&self, term: u64) {
         let mut state = self.state.write().await;
@@ -1044,7 +925,6 @@ impl ClusterNode {
     pub(crate) async fn sim_commit(self: &Arc<Self>) {
         self.update_commit_index().await;
     }
-    /// Apply ordering and bounds before reading/decoding values.
     pub fn scan_prefix_window(
         &self,
         prefix: &str,
@@ -1072,9 +952,6 @@ impl ClusterNode {
             .collect()
     }
 
-    /// Fault-injection hook for simulation/fuzz/replay harnesses (scheduler-runner
-    /// model_replay and the cluster regressions): when set, every durable write
-    /// fails and the node stops itself. Never set in production.
     pub fn sim_storage_failure(&self, fail: bool) {
         self.fail_flush
             .store(fail, std::sync::atomic::Ordering::SeqCst);
@@ -1084,7 +961,6 @@ impl ClusterNode {
         self.shutdown.cancel();
     }
 
-    // --- Persistence helpers ------------------------------------------------
 
     fn healthy(&self) -> Result<(), String> {
         if self.shutdown.is_cancelled() {
@@ -1315,7 +1191,6 @@ impl ClusterNode {
         Err("timeout waiting for durable commit; outcome may be unknown".into())
     }
 
-    // --- Election -----------------------------------------------------------
 
     async fn run_election_timer(self: Arc<Self>) {
         loop {
@@ -1329,7 +1204,6 @@ impl ClusterNode {
 
             tokio::select! {
                 _ = sleep(timeout) => {
-                    // Learners never start elections; they only follow.
                     if self.config.learner {
                         continue;
                     }
@@ -1343,7 +1217,6 @@ impl ClusterNode {
                     }
                 }
                 _ = self.heartbeat_notify.notified() => {
-                    // Heartbeat received, reset timer
                     continue;
                 }
                 _ = self.shutdown.cancelled() => {
@@ -1382,10 +1255,9 @@ impl ClusterNode {
             term
         );
 
-        // Only voting members count toward the election quorum.
         let total_voters = voter_count + 1;
         let majority = total_voters / 2 + 1;
-        let mut votes: usize = 1; // vote for self
+        let mut votes: usize = 1;
         let mut vote_request = RequestVoteRequest {
             term,
             candidate_id: self.config.node_id.clone(),
@@ -1405,9 +1277,6 @@ impl ClusterNode {
             .map(|proof| proof.voter_id.clone())
             .collect::<HashSet<_>>();
 
-        // Poll replies in completion order, not peer order. These futures are
-        // owned by the election: reaching a quorum, stepping down or stopping
-        // drops outstanding RPCs rather than leaving detached tasks behind.
         let mut requests = FuturesUnordered::new();
         for peer in &peers {
             let req = vote_request.clone();
@@ -1492,15 +1361,10 @@ impl ClusterNode {
         }
     }
 
-    // --- Heartbeat / Replication --------------------------------------------
 
     async fn run_heartbeat(self: Arc<Self>) {
         let mut ticks = tokio::time::interval(self.config.heartbeat_interval);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Owned tasks can independently acquire state locks; polling such
-        // futures inside this task could strand a queued child lock waiter
-        // while the heartbeat loop awaits its own lock. The set is bounded to
-        // one RPC per peer, and dropping it aborts every outstanding task.
         let mut requests = tokio::task::JoinSet::new();
         let mut peers_by_task = HashMap::new();
         let mut in_flight = HashSet::new();
@@ -1517,8 +1381,6 @@ impl ClusterNode {
                         continue;
                     }
                     if replication_term != Some(state.current_term) {
-                        // Never let an RPC from an old leadership term occupy
-                        // a peer's slot during the new term.
                         requests = tokio::task::JoinSet::new();
                         peers_by_task.clear();
                         in_flight.clear();
@@ -1536,7 +1398,6 @@ impl ClusterNode {
                             peers_by_task.insert(task.id(), peer);
                         }
                     }
-                    // Single-voter clusters have no peer completions.
                     self.update_commit_index().await;
                 }
                 result = requests.join_next_with_id(), if !requests.is_empty() => {
@@ -1548,11 +1409,9 @@ impl ClusterNode {
                     if let Some(peer) = peers_by_task.remove(&id) {
                         in_flight.remove(&peer);
                     }
-                    // A slow voter must not delay committing a healthy quorum.
                     self.update_commit_index().await;
                 }
                 _ = self.shutdown.cancelled() => {
-                    // Dropping the owned task set cancels all pending RPCs.
                     return;
                 }
             }
@@ -1610,7 +1469,6 @@ impl ClusterNode {
             } else {
                 (state.commit_index, Vec::new())
             };
-            // peer_addrs already includes self (set during initialization)
             (
                 state.current_term,
                 self.config.node_id.clone(),
@@ -1651,7 +1509,6 @@ impl ClusterNode {
                 ae_resp,
             ).await;
         }
-        // An unreachable peer is retried on the next heartbeat.
     }
 
     async fn accept_append_response(
@@ -1684,8 +1541,6 @@ impl ClusterNode {
         }
         let matched = matched_index;
         if ae_resp.success {
-            // Learners never contribute to a commit certificate, so their
-            // catch-up cursor does not require a voter receipt.
             let requires_voter_proof = self.fixed_auth.is_some()
                 && matched > 0
                 && !state.learners.contains(peer);
@@ -1729,9 +1584,6 @@ impl ClusterNode {
         }
 
         if let (Some(voters), Some(_)) = (&self.fixed_voters, &self.fixed_auth) {
-            // Fixed voters require transferable quorum evidence, not merely a
-            // leader-local count. Each candidate index needs exact, distinct
-            // signatures over the same cumulative log digest.
             let majority = voters.len() / 2 + 1;
             let last_idx = state.last_log_index();
             let mut candidates = state
@@ -1792,13 +1644,12 @@ impl ClusterNode {
                 }
             }
         } else {
-            // Dynamic mode keeps standard Raft's leader-local quorum count.
             let voter_peers = state.voter_peers();
             let total_voters = voter_peers.len() + 1;
             let majority = total_voters / 2 + 1;
             let last_idx = state.last_log_index();
             for n in (state.commit_index + 1..=last_idx).rev() {
-                let mut replication_count: usize = 1; // count self
+                let mut replication_count: usize = 1;
                 for peer in &voter_peers {
                     if state.match_index.get(peer).copied().unwrap_or(0) >= n {
                         replication_count += 1;
@@ -1831,8 +1682,6 @@ impl ClusterNode {
         Ok(())
     }
 
-    // The progress marker and all companion writes are one atomic batch.
-    // A successful ACK requires a durable flush of both data and marker.
     fn apply_log_entry(&self, entry: &LogEntry) -> Result<(), String> {
         self.durable((|| {
             let tree = self.db.open_tree("data")?;
@@ -1849,7 +1698,6 @@ impl ClusterNode {
         })())
     }
 
-    // --- RPC Handlers -------------------------------------------------------
 
     pub async fn handle_append_entries(&self, req: AppendEntriesRequest) -> AppendEntriesResponse {
         let mut state = self.state.write().await;
@@ -1950,9 +1798,6 @@ impl ClusterNode {
         }
         let matched = req.prev_log_index + req.entries.len() as u64;
         if self.fixed_auth.is_some() {
-            // A lagging follower waits until it has the entire certified
-            // prefix. It never reinterprets a certificate for a later index as
-            // authority to commit an earlier partial batch.
             if req.leader_commit > state.commit_index && req.leader_commit <= matched {
                 let Some(log_digest) = Self::log_digest(&state.log, req.leader_commit) else {
                     return reject(state.current_term);
@@ -1970,13 +1815,11 @@ impl ClusterNode {
                 state.commit_proof = req.commit_proof.clone();
             }
         } else {
-            // Do not commit an unvalidated local suffix on a short heartbeat.
             state.commit_index = state.commit_index.max(req.leader_commit.min(matched));
         }
         if self.apply_committed(&mut state).is_err() {
             return reject(state.current_term);
         }
-        // Legacy dynamic membership remains available outside fixed-voter mode.
         if let Some(peers) = req.peer_addrs {
             state.peer_addrs = peers;
             state.peers = state
@@ -2029,10 +1872,7 @@ impl ClusterNode {
                 proof: None,
             };
         }
-        // Learners are non-voting: they never grant votes, so a candidate that
-        // (incorrectly) counted a learner's vote could not reach quorum from it.
         if self.config.learner {
-            // Still adopt a higher term so we stay a passive follower.
             if req.term > state.current_term {
                 state.current_term = req.term;
                 state.voted_for = None;
@@ -2090,15 +1930,11 @@ impl ClusterNode {
         }
     }
 
-    // --- Client Data Operations ---------------------------------------------
 
-    /// Write a key-value pair. Must be called on the leader.
     pub async fn put(&self, key: String, value: String) -> Result<(), String> {
         self.put_with(key, value, Vec::new()).await
     }
 
-    /// Leader-only blind write that also applies `extra` key/value pairs in the
-    /// same committed entry, so all writes land atomically (all-or-nothing).
     pub async fn put_with(
         &self,
         key: String,
@@ -2136,16 +1972,10 @@ impl ClusterNode {
         self.await_commit(&entry).await
     }
 
-    /// Write a key-value pair, forwarding to the leader if this node is a
-    /// follower.  Uses the dynamic peer_addrs table to resolve the leader's
-    /// network address from its node-id.
     pub async fn put_or_forward(&self, key: String, value: String) -> Result<(), String> {
         self.put_with_or_forward(key, value, Vec::new()).await
     }
 
-    /// `put_with`, forwarding to the leader when this node is a follower. The
-    /// `extra` writes are carried through so they commit atomically with the
-    /// primary write on the leader.
     pub async fn put_with_or_forward(
         &self,
         key: String,
@@ -2172,7 +2002,6 @@ impl ClusterNode {
             return self.put_with(key, value, extra).await;
         }
 
-        // We are not the leader – try to forward.
         match leader_id {
             Some(id) => {
                 let leader_addr = leader_addr
@@ -2187,12 +2016,6 @@ impl ClusterNode {
         }
     }
 
-    /// Leader-only compare-and-set. The compare is made under the
-    /// state lock against the latest *pending or committed* value of `key` (so
-    /// two concurrent CAS serialize correctly: the first to append shifts the
-    /// value the second sees). Returns `Ok(true)` when the new value was
-    /// appended and durably applied. `Ok(false)` is a provisional mismatch
-    /// against pending state, not a linearizable read or proof of ownership.
     pub async fn cas(
         &self,
         key: String,
@@ -2202,10 +2025,6 @@ impl ClusterNode {
         self.cas_with(key, expected, new, Vec::new()).await
     }
 
-    /// Compare-and-set that, when the compare matches, also applies
-    /// `extra` key/value writes in the same committed entry. The compare is made
-    /// against `key` only; `extra` writes are unconditional companions (e.g. a
-    /// reflog append that must land atomically with the head move it records).
     pub async fn cas_with(
         &self,
         key: String,
@@ -2243,13 +2062,6 @@ impl ClusterNode {
                     state.leader_id
                 ));
             }
-            // Latest value = the newest CURRENT-TERM log entry for the key,
-            // else the last committed/applied value. Uncommitted entries from
-            // older terms must not shadow the applied value: a new leader can
-            // carry such entries in its log without ever committing them, and
-            // comparing against them wedges CAS forever (the client sees the
-            // applied value, the leader compares the stale tail). Old-term
-            // entries commit as soon as a current-term entry does.
             let current = state
                 .log
                 .iter()
@@ -2287,7 +2099,6 @@ impl ClusterNode {
         self.await_commit(&entry).await.map(|_| true)
     }
 
-    /// Compare-and-set, forwarding to the leader when this node is a follower.
     pub async fn cas_or_forward(
         &self,
         key: String,
@@ -2298,9 +2109,6 @@ impl ClusterNode {
             .await
     }
 
-    /// `cas_with`, forwarding to the leader when this node is a follower. The
-    /// `extra` writes are carried through so, on a matching compare, they commit
-    /// atomically with the new value on the leader.
     pub async fn cas_with_or_forward(
         &self,
         key: String,
@@ -2347,7 +2155,6 @@ impl ClusterNode {
         }
     }
 
-    /// Read the applied (committed) value of a key from the state-machine tree.
     fn read_applied(&self, key: &str) -> Result<Option<String>, String> {
         let result = self
             .db
@@ -2364,12 +2171,7 @@ impl ClusterNode {
         }
     }
 
-    // --- Dynamic Membership ------------------------------------------------
 
-    /// Add a peer to the cluster.  Must be called on the leader.
-    /// The peer is immediately added to the active peer set and persisted.
-    /// When `as_learner` is true the peer is replicated to but excluded from
-    /// election and commit quorums.
     pub async fn add_peer(
         &self,
         node_id: String,
@@ -2396,7 +2198,6 @@ impl ClusterNode {
         if self.fixed_voters.is_some() && !as_learner {
             return Err("fixed voter membership; only learner joins allowed".into());
         }
-        // Idempotent: skip if already present
         if state.peer_addrs.contains_key(&node_id) {
             return Ok(());
         }
@@ -2407,7 +2208,6 @@ impl ClusterNode {
             state.learners.insert(addr.clone());
         }
 
-        // Initialize replication state for the new peer
         let last_index = state.last_log_index();
         state.next_index.insert(addr.clone(), last_index + 1);
         state.match_index.insert(addr.clone(), 0);
@@ -2423,7 +2223,6 @@ impl ClusterNode {
         Ok(())
     }
 
-    /// Remove a peer from the cluster.  Must be called on the leader.
     pub async fn remove_peer(&self, node_id: String) -> Result<(), String> {
         self.healthy()?;
         let mut state = self.state.write().await;
@@ -2459,8 +2258,6 @@ impl ClusterNode {
         }
     }
 
-    /// Handle a join request.  If this node is the leader it adds the peer
-    /// directly; otherwise it forwards to the leader.
     pub async fn handle_join(&self, req: JoinRequest) -> Result<(), String> {
         self.healthy()?;
         {
@@ -2471,7 +2268,6 @@ impl ClusterNode {
             }
         }
 
-        // Forward to the leader
         let (leader_id, leader_addr) = {
             let state = self.state.read().await;
             let lid = state.leader_id.clone();
@@ -2492,8 +2288,6 @@ impl ClusterNode {
         }
     }
 
-    /// Handle a leave request.  If this node is the leader it removes the
-    /// peer directly; otherwise it forwards to the leader.
     pub async fn handle_leave(&self, req: LeaveRequest) -> Result<(), String> {
         self.healthy()?;
         {
@@ -2504,7 +2298,6 @@ impl ClusterNode {
             }
         }
 
-        // Forward to the leader
         let (leader_id, leader_addr) = {
             let state = self.state.read().await;
             let lid = state.leader_id.clone();
@@ -2525,7 +2318,6 @@ impl ClusterNode {
         }
     }
 
-    /// Read a key. Can be called on any node (returns locally committed data).
     pub async fn get(&self, key: &str) -> Result<Option<String>, String> {
         let data_tree = self.db.open_tree("data").map_err(|e| e.to_string())?;
         match data_tree.get(key.as_bytes()) {
@@ -2535,13 +2327,10 @@ impl ClusterNode {
         }
     }
 
-    /// Scan all keys with the given prefix from the replicated data tree.
-    /// Returns (key, value) pairs sorted lexicographically.
     pub fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
         self.scan_prefix_window(prefix, false, None)
     }
 
-    /// Return the current status of this node.
     pub async fn status(&self) -> ClusterStatus {
         let state = self.state.read().await;
         ClusterStatus {
@@ -2560,9 +2349,6 @@ impl ClusterNode {
     }
 }
 
-// ============================================================================
-// HTTP Server for Raft RPCs + Data API
-// ============================================================================
 
 async fn read_body(req: Request<Incoming>) -> Result<Vec<u8>, String> {
     http_body_util::Limited::new(req.into_body(), MAX_RAFT_BODY_BYTES)
@@ -2603,11 +2389,6 @@ async fn route(
         .and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n > MAX_RAFT_BODY_BYTES as u64) {
         return Ok(error_response(413, "cluster request exceeds body limit"));
     }
-    // Reject all requests on a shut-down node.  The TCP listener stops
-    // accepting new connections on shutdown, but already-established HTTP/1.1
-    // keep-alive connections (held by reqwest's connection pool) can still
-    // deliver requests.  Without this guard a "dead" node can grant votes or
-    // acknowledge replication, breaking quorum guarantees.
     if node.shutdown.is_cancelled() {
         return Ok(error_response(503, "node is shut down"));
     }
@@ -2727,8 +2508,6 @@ async fn route(
     Ok(response)
 }
 
-/// Serve one cluster HTTP connection over any Tokio-compatible transport.
-/// Production uses Tokio TCP; simulations can supply turmoil's TCP stream.
 pub async fn serve_cluster_connection<S>(
     node: Arc<ClusterNode>,
     stream: S,

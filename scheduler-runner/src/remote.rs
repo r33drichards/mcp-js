@@ -4,8 +4,6 @@ use mcp_js_scheduler_core::{Outcome, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Operator-owned execution authority; only the credential reference is durable.
-/// The worker still validates its usual bearer credential and execution policies.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteConfig {
     pub url: String,
@@ -22,8 +20,6 @@ pub struct RemoteExecutor {
     client: reqwest::Client,
 }
 impl RemoteExecutor {
-    /// Cancel by the durable invocation binding, including when the submit ACK
-    /// was lost. Expiry prevents new admission, not cleanup of admitted work.
     pub async fn cancel(&self, dispatch: Dispatch) -> Outcome {
         let Ok(token) = std::env::var(&self.config.bearer_env) else {
             return Outcome::Unknown("cancellation credential unavailable".into());
@@ -113,8 +109,6 @@ impl RemoteExecutor {
             }
         };
         let origin = self.config.url.trim_end_matches('/');
-        // Exactly one submission attempt. Transport errors, non-202 and malformed
-        // responses are ambiguous, never a signal to retry an external execution.
         let response = self
             .client
             .post(format!("{origin}/api/scheduled/v1/exec"))
@@ -195,7 +189,6 @@ impl RemoteExecutor {
                 "running" | "cancelling" | "cancelled" => {
                     tokio::time::sleep(Duration::from_millis(250)).await
                 }
-                // Cancellation/timeouts do not establish that arbitrary external effects stopped.
                 _ => return Outcome::Unknown("worker reported an uncertain termination".into()),
             }
         }

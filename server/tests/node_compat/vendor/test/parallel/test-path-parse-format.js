@@ -1,31 +1,9 @@
-// Copyright Joyent, Inc. and other Node contributors.
-//
-// Permission is hereby granted, free of charge, to any person obtaining a
-// copy of this software and associated documentation files (the
-// "Software"), to deal in the Software without restriction, including
-// without limitation the rights to use, copy, modify, merge, publish,
-// distribute, sublicense, and/or sell copies of the Software, and to permit
-// persons to whom the Software is furnished to do so, subject to the
-// following conditions:
-//
-// The above copyright notice and this permission notice shall be included
-// in all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
-// NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
-// DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
-// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
-// USE OR OTHER DEALINGS IN THE SOFTWARE.
-
 'use strict';
 const common = require('../common');
 const assert = require('assert');
 const path = require('path');
 
 const winPaths = [
-  // [path, root]
   ['C:\\path\\dir\\index.html', 'C:\\'],
   ['C:\\another_path\\DIR\\1\\2\\33\\\\index', 'C:\\'],
   ['another_path\\DIR with spaces\\1\\2\\33\\index', ''],
@@ -42,7 +20,6 @@ const winPaths = [
   ['C:\\abc', 'C:\\' ],
   ['', ''],
 
-  // unc
   ['\\\\server\\share\\file_path', '\\\\server\\share\\'],
   ['\\\\server two\\shared folder\\file path.zip',
    '\\\\server two\\shared folder\\'],
@@ -66,7 +43,6 @@ const winSpecialCaseFormatTests = [
 ];
 
 const unixPaths = [
-  // [path, root]
   ['/home/user/dir/file.txt', '/'],
   ['/home/user/a dir/another File.zip', '/'],
   ['/home/user/a dir//another&File.', '/'],
@@ -119,7 +95,6 @@ checkErrors(path.posix);
 checkFormat(path.win32, winSpecialCaseFormatTests);
 checkFormat(path.posix, unixSpecialCaseFormatTests);
 
-// Test removal of trailing path separators
 const trailingTests = [
   [ path.win32.parse,
     [['.\\', { root: '', dir: '', base: '.', ext: '', name: '.' }],
@@ -223,6 +198,5 @@ function checkFormat(path, testCases) {
   });
 }
 
-// See https://github.com/nodejs/node/issues/44343
 assert.strictEqual(path.format({ name: 'x', ext: 'png' }), 'x.png');
 assert.strictEqual(path.format({ name: 'x', ext: '.png' }), 'x.png');

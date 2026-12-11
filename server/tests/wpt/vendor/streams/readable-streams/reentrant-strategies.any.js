@@ -1,13 +1,5 @@
-// META: global=window,worker
-// META: script=../resources/recording-streams.js
-// META: script=../resources/rs-utils.js
-// META: script=../resources/test-utils.js
 'use strict';
 
-// The size() function of the readable strategy can re-entrantly call back into the ReadableStream implementation. This
-// makes it risky to cache state across the call to ReadableStreamDefaultControllerEnqueue. These tests attempt to catch
-// such errors. They are separated from the other strategy tests because no real user code should ever do anything like
-// this.
 
 const error1 = new Error('error1');
 error1.name = 'error1';
@@ -42,17 +34,13 @@ promise_test(() => {
     }
   }, {
     size() {
-      // The queue is empty.
       controller.close();
-      // The state has gone from "readable" to "closed".
       return 1;
-      // This chunk will be enqueued, but will be impossible to read because the state is already "closed".
     }
   });
   controller.enqueue('a');
   return readableStreamToArray(rs)
       .then(array => assert_array_equals(array, [], 'array should contain no chunks'));
-  // The chunk 'a' is still in rs's queue. It is closed so 'a' cannot be read.
 }, 'close() inside size() should not crash');
 
 promise_test(() => {
@@ -66,9 +54,7 @@ promise_test(() => {
     size() {
       ++calls;
       if (calls === 2) {
-        // The queue contains one chunk.
         controller.close();
-        // The state is still "readable", but closeRequest is now true.
       }
       return 1;
     }
@@ -160,11 +146,8 @@ promise_test(() => {
   controller.enqueue('a');
   assert_not_equals(pipeToPromise, undefined);
 
-  // Some pipeTo() implementations need an additional chunk enqueued in order for the first one to be processed. See
-  // https://github.com/whatwg/streams/issues/794 for background.
   controller.enqueue('a');
 
-  // Give pipeTo() a chance to process the queued chunks.
   return delay(0).then(() => {
     assert_array_equals(ws.events, ['write', 'a', 'write', 'a'], 'ws should contain two chunks');
     controller.close();
@@ -186,8 +169,6 @@ promise_test(() => {
     }
   }, {
     size() {
-      // This is triggered by controller.enqueue(). The queue is empty and there are no pending reads. This read is
-      // added to the list of pending reads.
       readPromise = reader.read();
       ++calls;
       return 1;
@@ -210,7 +191,6 @@ promise_test(() => {
     return readPromise;
   }).then(({ value, done }) => {
     assert_false(done, 'done should be false');
-    // See https://github.com/whatwg/streams/issues/794 for why this chunk is not 'a'.
     assert_equals(value, 'b', 'chunk should have been read');
     assert_equals(calls, 1, 'calls should still be 1');
     return reader.read();

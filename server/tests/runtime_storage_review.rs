@@ -551,7 +551,6 @@ fn console_flush_surfaces_blob_failures_without_publishing_pages() {
             .contains("injected publication failure")
     );
     assert!(tree.pages().unwrap().is_empty());
-    // A retry of an ambiguously failed external blob write reuses its reservation.
     let tail = b"tail buffered until execution ends";
     assert!(
         tree.insert(0u64.to_be_bytes(), tail)

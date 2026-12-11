@@ -1,8 +1,3 @@
-// META: script=constants.sub.js
-// META: variant=?default
-// META: variant=?wss
-// META: variant=?wpt_flags=h2
-
 var test = async_test("Send unpaired surrogates on a WebSocket - Connection should be closed");
 
 var data = "\uD807";

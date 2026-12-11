@@ -1,8 +1,3 @@
-// node:stream/web — the WHATWG streams classes the runtime already
-// provides as globals (see web_compat), re-exported under Node's module
-// name. Classes the runtime doesn't implement export as undefined, so
-// feature detection reads the same as on a Node build without them.
-
 const g = globalThis;
 
 export const ReadableStream = g.ReadableStream;

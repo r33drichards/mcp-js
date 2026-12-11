@@ -2,8 +2,6 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { parseReleaseTag } from '../node/scripts/release-tag.mjs';
 
-// Reuse the npm publisher's strict SemVer validation. A hyphen in build
-// metadata is not a prerelease: v1.2.3+build-123 is a stable version.
 export function classifyRelease(tag) {
   const { version } = parseReleaseTag(tag);
   if (tag !== `v${version}`) throw new Error('Release tag must match SemVer exactly');
@@ -53,7 +51,6 @@ function findDockerPrRelease(releases) {
     try {
       return dockerAssetTag(release, true);
     } catch {
-      // Skip drafts, prereleases, and releases whose upload is not complete.
     }
   }
   return null;

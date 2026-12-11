@@ -53,7 +53,6 @@ fn real_cluster_stops_acknowledging_when_sled_disk_is_full() -> turmoil::Result 
             assert!(node.handle_append_entries(request(1, 1)).await.success);
             assert_eq!(node.get("receipt").await?, Some("value-1".into()));
             if full {
-                // Real writes consume simulated disk capacity. Never use inject_flush_failure.
                 use std::io::Write;
                 let mut filler = fs::File::create("/filler")?;
                 loop {

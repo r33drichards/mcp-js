@@ -7,8 +7,6 @@ function samePixels(actual, expected) {
     }
 }
 
-// Enough uncompressed data to exercise the bounded Inflate adapter across
-// multiple native/output chunks, rather than just testing module evaluation.
 const width = 97, height = 89;
 const pixels = Buffer.alloc(width * height * 4);
 for (let i = 0; i < pixels.length; i++) pixels[i] = (i * 37 + (i >> 7)) & 255;
@@ -18,8 +16,6 @@ const decoded = PNG.sync.read(encoded);
 if (decoded.width !== width || decoded.height !== height) throw new Error('PNG dimensions changed');
 samePixels(decoded.data, pixels);
 
-// pngjs's non-interlaced sync parser subclasses zlib.Inflate and calls its
-// private writeSync handle. Small output buffers must not drop compressed input.
 const smallPixels = Buffer.from([255, 0, 0, 255, 0, 128, 255, 64]);
 const small = PNG.sync.write({ width: 2, height: 1, data: smallPixels });
 samePixels(PNG.sync.read(small).data, smallPixels);

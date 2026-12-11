@@ -2,7 +2,6 @@ import { Engine } from "./server.js";
 
 declare module "./server.js" {
   interface EngineLike {
-    /** Shut down the engine and release this handle. Repeated calls are safe. */
     dispose(): void;
   }
 

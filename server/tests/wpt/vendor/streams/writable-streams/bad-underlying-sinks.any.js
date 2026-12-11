@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
 const error1 = new Error('error1');
@@ -142,8 +139,6 @@ promise_test(t => {
 
   const writer = ws.getWriter();
 
-  // Do not wait for this; we want to test the ready promise when the stream is "full" (desiredSize = 0), but if we wait
-  // then the stream will transition back to "empty" (desiredSize = 1)
   writer.write('a');
   const readyPromise = writer.ready;
 

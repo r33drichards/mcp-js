@@ -1,5 +1,3 @@
-//! Three real sled-backed Raft nodes over Turmoil TCP. The observer never
-//! touches a node handle: all data traffic runs in the owning host over RPC.
 #![cfg(feature = "cluster")]
 
 use scheduler_raft_audit::cluster::{
@@ -174,9 +172,6 @@ fn run(seed: u64) -> turmoil::Result<Vec<String>> {
                     if second { reopened_again.store(true, Ordering::SeqCst); }
                     else { reopened.store(true, Ordering::SeqCst); }
                 }
-                // Crash and simulator teardown may drop host futures outside
-                // their fs context. Keep one Arc per host incarnation so sled Drop
-                // cannot flush there; never reuse these bounded-run handles.
                 let _no_destructor_flush = ManuallyDrop::new(node.clone());
                 let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
                 node.start_background_tasks().expect("start Raft tasks");
@@ -205,7 +200,6 @@ fn run(seed: u64) -> turmoil::Result<Vec<String>> {
                                 }
                             }
                             assert!(exhausted, "filler did not exhaust the 32-KiB disk");
-                            // The filler is pending, so Sim::crash removes it.
                             std::mem::forget(filler);
                             faulted = true;
                             filled.store(true, Ordering::SeqCst);

@@ -1,4 +1,3 @@
-// META: global=window,worker
 'use strict';
 
 promise_test(async t => {
@@ -55,7 +54,6 @@ promise_test(async t => {
   });
 
   const memory = new WebAssembly.Memory({ initial: 1 });
-  // Make sure the backing buffers of both views have the same length
   const byobView = new Uint8Array(new ArrayBuffer(memory.buffer.byteLength), 0, 1);
   const newView = new Uint8Array(memory.buffer, byobView.byteOffset, byobView.byteLength);
 

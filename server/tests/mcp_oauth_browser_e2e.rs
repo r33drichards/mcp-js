@@ -1,5 +1,3 @@
-//! Headless end-to-end coverage for downstream browser OAuth.
-
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -268,7 +266,6 @@ impl EnvironmentGuard {
         paths.extend(std::env::split_paths(
             previous_path.as_deref().unwrap_or_default(),
         ));
-        // The production opener remains unchanged; only this test process resolves its shim first.
         unsafe {
             std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
             std::env::set_var("MCP_OAUTH_CAPTURE", capture_path);

@@ -1,23 +1,11 @@
-//! End-to-end tests for native MCP **tasks** support (SEP-2663, the
-//! `io.modelcontextprotocol/tasks` extension) over the Streamable HTTP
-//! transport.
-//!
-//! These spawn the real server binary with `--http-port` (stateless mode) and
-//! drive the `/mcp` endpoint with raw JSON-RPC, exercising the native task
-//! flow: extension advertisement on `initialize`, task execution of `run_js`
-//! for clients that declare the extension (`tools/call` returns a
-//! `CreateTaskResult`), and `tasks/get` / `tasks/cancel`.
-
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::process::Command;
 use tokio::time::{Duration, sleep};
 
-/// Extension id clients and servers declare for SEP-2663 tasks.
 const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
 
-// ── Server harness ─────────────────────────────────────────────────────────
 
 struct HttpServer {
     child: Option<tokio::process::Child>,
@@ -83,7 +71,6 @@ fn find_available_port() -> u16 {
         .port()
 }
 
-// ── MCP client helpers ─────────────────────────────────────────────────────
 
 const ACCEPT: &str = "application/json, text/event-stream";
 
@@ -94,8 +81,6 @@ fn client() -> Client {
         .expect("client")
 }
 
-/// Extract the JSON-RPC object from a Streamable HTTP POST response body, which
-/// may be SSE-framed (`data:` lines) or a single JSON object.
 fn parse_rpc(body: &str) -> Value {
     if body.contains("data:") {
         let mut data = String::new();
@@ -110,13 +95,10 @@ fn parse_rpc(body: &str) -> Value {
     }
 }
 
-/// Client capabilities declaring the SEP-2663 tasks extension.
 fn tasks_capabilities() -> Value {
     json!({ "extensions": { TASKS_EXTENSION_ID: {} } })
 }
 
-/// Initialize an MCP session with the given client capabilities; return
-/// (session_id, initialize_result_json).
 async fn initialize_with(client: &Client, url: &str, capabilities: Value) -> (String, Value) {
     let resp = client
         .post(url)
@@ -149,7 +131,6 @@ async fn initialize_with(client: &Client, url: &str, capabilities: Value) -> (St
     let body = resp.text().await.expect("initialize body");
     let rpc = parse_rpc(&body);
 
-    // Complete the handshake.
     client
         .post(url)
         .header("Accept", ACCEPT)
@@ -162,7 +143,6 @@ async fn initialize_with(client: &Client, url: &str, capabilities: Value) -> (St
     (session_id, rpc)
 }
 
-/// POST a JSON-RPC request and parse the response.
 async fn rpc(client: &Client, url: &str, session: &str, message: Value) -> Value {
     let resp = client
         .post(url)
@@ -177,8 +157,6 @@ async fn rpc(client: &Client, url: &str, session: &str, message: Value) -> Value
     parse_rpc(&body)
 }
 
-/// Poll `tasks/get` until the task reaches a terminal status; return the final
-/// `tasks/get` response.
 async fn poll_until_terminal(client: &Client, url: &str, session: &str, task_id: &str) -> Value {
     for _ in 0..200 {
         let got = rpc(
@@ -198,9 +176,7 @@ async fn poll_until_terminal(client: &Client, url: &str, session: &str, task_id:
     panic!("task {task_id} did not reach a terminal status within 10s");
 }
 
-// ── Tests ──────────────────────────────────────────────────────────────────
 
-/// `initialize` advertises the tasks extension in `capabilities.extensions`.
 #[tokio::test]
 async fn advertises_tasks_capability() {
     let mut server = HttpServer::start().await.expect("server start");
@@ -215,9 +191,6 @@ async fn advertises_tasks_capability() {
     server.stop().await;
 }
 
-/// Full happy path: for a tasks-capable client, run_js returns a
-/// `CreateTaskResult` that progresses to completion; the completed `tasks/get`
-/// carries the tool result inline.
 #[tokio::test]
 async fn task_call_completes_and_returns_result() {
     let mut server = HttpServer::start().await.expect("server start");
@@ -241,7 +214,6 @@ async fn task_call_completes_and_returns_result() {
     )
     .await;
 
-    // CreateTaskResult: resultType "task" with the seed Task flattened in.
     assert_eq!(
         create["result"]["resultType"], "task",
         "expected a CreateTaskResult, got {create}"
@@ -258,7 +230,6 @@ async fn task_call_completes_and_returns_result() {
         "task should complete: {done}"
     );
 
-    // The completed task carries the run_js tool result inline (output 42).
     let text = serde_json::to_string(&done["result"]["result"]).unwrap_or_default();
     assert!(
         text.contains("42"),
@@ -268,8 +239,6 @@ async fn task_call_completes_and_returns_result() {
     server.stop().await;
 }
 
-/// A client that does not declare the tasks extension gets a synchronous
-/// result and no task.
 #[tokio::test]
 async fn plain_tool_call_creates_no_task() {
     let mut server = HttpServer::start().await.expect("server start");
@@ -289,7 +258,6 @@ async fn plain_tool_call_creates_no_task() {
         }),
     )
     .await;
-    // A normal call returns a CallToolResult (content), not a CreateTaskResult.
     assert_ne!(
         resp["result"]["resultType"], "task",
         "plain call must not be a task: {resp}"
@@ -307,7 +275,6 @@ async fn plain_tool_call_creates_no_task() {
     server.stop().await;
 }
 
-/// `tasks/cancel` transitions a still-running task to `cancelled`.
 #[tokio::test]
 async fn cancel_transitions_task_to_cancelled() {
     let mut server = HttpServer::start().await.expect("server start");
@@ -348,7 +315,6 @@ async fn cancel_transitions_task_to_cancelled() {
         "tasks/cancel should succeed: {cancel}"
     );
 
-    // Cancellation is cooperative: the task settles as cancelled.
     let done = poll_until_terminal(&c, &url, &session, &task_id).await;
     assert_eq!(
         done["result"]["status"], "cancelled",

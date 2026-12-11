@@ -1,6 +1,5 @@
 'use strict';
 (function () {
-  // Fake setInterval-like functionality in environments that don't have it
   class IntervalHandle {
     constructor(callback, delayMs) {
       this.callback = callback;
@@ -104,7 +103,6 @@
     let chunk = '';
 
     for (let i = 0; i < size; ++i) {
-      // Add a random character from the basic printable ASCII set.
       chunk += String.fromCharCode(Math.round(Math.random() * 84) + 32);
     }
 

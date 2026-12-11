@@ -1,5 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-
 test(() => {
   const thisValues = [
     undefined,
@@ -136,7 +134,6 @@ test(() => {
   assert_equals(setter.call(global, undefined), undefined);
   assert_equals(global.value, 0);
 
-  // Should behave as if 'undefined' was passed as the argument.
   assert_equals(setter.call(global), undefined);
   assert_equals(global.value, 0);
 }, "Calling setter without argument");

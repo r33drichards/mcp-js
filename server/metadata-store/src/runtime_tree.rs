@@ -1,5 +1,3 @@
-//! Runtime metadata with explicit versioned payload indexes. Legacy inline bytes
-//! are never inspected for a magic prefix. Blob work has its own bounded queue.
 pub use crate::blob::BlobStorage as RuntimeBlobs;
 use crate::{
     MetadataStore, Result, Row, Write,
@@ -8,9 +6,6 @@ use crate::{
 };
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-/// Hard deployment-wide ceiling for console bytes retained by one runtime
-/// metadata store. The counter is persisted in the metadata backend so restarts
-/// and additional server processes cannot reset the allowance.
 pub const MAX_RETAINED_CONSOLE_BYTES: u64 = 256 * 1024 * 1024;
 pub const RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR: &str = "retained console output quota exceeded";
 const CONSOLE_QUOTA_TREE: &str = "__runtime_console_quota:v1";
@@ -35,8 +30,6 @@ impl RuntimeStore {
     pub fn new(store: Arc<dyn MetadataStore>) -> Result<Self> {
         Self::from_factory(async move { Ok((store, None)) })
     }
-    /// Construct network clients on the metadata reactor, which is continuously
-    /// driven even while the separate blob pool is awaiting those clients' I/O.
     pub fn from_factory<F>(factory: F) -> Result<Self>
     where
         F: std::future::Future<
@@ -67,8 +60,6 @@ impl RuntimeStore {
             store: self.clone(),
             name: name.into(),
         };
-        // from_store remains a working inline constructor until a blob backend
-        // is explicitly attached; server bootstrap always supplies one.
         if self.blobs.is_some() && (name == "artifacts" || name.starts_with("ex:")) {
             tree.with_payload_store(self.clone())
         } else {
@@ -81,8 +72,6 @@ impl RuntimeStore {
             None => Ok(Arc::new(())),
         }
     }
-    /// Explicit local maintenance. Every metadata scope registered at this root
-    /// must participate. Active readers/writers make collection fail as busy.
     pub fn collect_runtime_objects(
         stores: &[RuntimeStore],
         minimum_age: Duration,
@@ -105,7 +94,6 @@ impl RuntimeStore {
             }
             owners.insert(owner.ok_or("runtime owner unavailable")?);
         }
-        // Only acknowledge evictions that were already unlinked before this collection.
         let mut evicted = Vec::new();
         for store in stores {
             let rows = store.metadata.call(|db| async move {
@@ -132,8 +120,6 @@ impl RuntimeStore {
                             }
                         }
                     } else if name == "artifacts" {
-                        // An unindexed legacy artifact may contain an opaque
-                        // reference. Collection must not guess its format.
                         for (_, value) in store.tree("artifacts").entries()? {
                             if matches!(value, Value::Inline(_) | Value::LegacyBlob(_, _)) {
                                 return Err("legacy artifact metadata must be migrated before runtime collection".into());
@@ -145,7 +131,6 @@ impl RuntimeStore {
             Ok(reachable)
         };
         let collected = backend.collect_runtime_objects(&owners, minimum_age, &mut roots)?;
-        // An age-filtered collection can leave recently unlinked objects on disk.
         if minimum_age.is_zero() {
             for (store, rows) in stores.iter().zip(evicted) {
                 store.finish_console_collection(rows)?;
@@ -171,7 +156,6 @@ impl RuntimeStore {
             if evicted.is_empty() && db.get(CONSOLE_QUOTA_TREE, CONSOLE_QUOTA_KEY).await?.is_none() {
                 return Ok(());
             }
-            // Keep each pending eviction until the next writer can see that space was freed.
             mark_console_recount(db.as_ref()).await?;
             for (tree_name, _) in evicted {
                 db.delete(EVICTED_CONSOLES, &tree_name).await?;
@@ -215,8 +199,6 @@ impl RuntimeStore {
                     Some(encoded) => decode_console_quota(encoded)?,
                     None => retained_console_bytes(db.as_ref(), legacy).await?,
                 };
-                // A retry after an uncertain acknowledgement must not consume
-                // the allowance twice. The quota revision serializes appends and reclamation.
                 if db.get(&page.tree, &page.key).await?.as_ref() == Some(&page.value) {
                     return db.flush();
                 }
@@ -264,8 +246,6 @@ fn console_reservation_key(tree: &[u8], key: &[u8]) -> Vec<u8> {
     reservation
 }
 
-// A byte total can return to a previous value after eviction. A distinct revision
-// prevents a stale recount from overwriting another writer's allocation.
 async fn commit_console_update(
     db: &dyn MetadataStore,
     revision: Option<Vec<u8>>,
@@ -303,8 +283,6 @@ fn decode_console_quota(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(encoded))
 }
 
-// Ordered prefix queries are available on every metadata backend. Jump over shared
-// key prefixes and split only as needed to keep each materialized batch bounded.
 fn split_console_prefix(prefixes: &mut Vec<Vec<u8>>, first: &[u8], last: &[u8]) -> Result<bool> {
     if first >= last {
         return Err("console index changed during pagination".into());
@@ -348,7 +326,6 @@ async fn retained_console_bytes(store: &dyn MetadataStore, legacy: LegacyConsole
         retained = retained.checked_add(size).ok_or(RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR)?;
         Ok(())
     };
-    // Include uncertain uploads even when an object has no published index yet.
     let mut prefixes = vec![Vec::new()];
     let mut has_reservations = false;
     while let Some(rows) = next_console_rows(store, CONSOLE_RESERVATIONS, &mut prefixes).await? {
@@ -401,7 +378,6 @@ async fn retained_console_bytes(store: &dyn MetadataStore, legacy: LegacyConsole
                         (LegacyConsoleRows::Raw, _) => encoded.len() as u64,
                         (_, Some(0)) if encoded.len() == 1 => 0,
                         (_, Some(1)) => encoded.len().saturating_sub(1) as u64,
-                        // Old object references carry no byte count. Preserve the conservative charge.
                         (_, Some(2)) => MAX_RETAINED_CONSOLE_BYTES,
                         _ => encoded.len() as u64,
                     };
@@ -506,8 +482,6 @@ fn inline(bytes: &[u8]) -> Vec<u8> {
     v.extend(bytes);
     v
 }
-/// Small metadata-only descriptor. Reading one descriptor fetches at most its
-/// one object; scanning descriptors never fetches the rest of a console stream.
 pub struct RuntimePage {
     pub key: Vec<u8>,
     pub length: u64,
@@ -517,8 +491,6 @@ pub struct RuntimePage {
     _lease: Arc<dyn crate::blob::BlobLease>,
 }
 
-/// A console read fixes the last visible key, then visits pages in bounded batches.
-/// Legacy inline bytes live only as long as the batch currently being inspected.
 pub struct ConsolePageScan {
     tree: RuntimeTree,
     lease: Arc<dyn crate::blob::BlobLease>,
@@ -542,7 +514,6 @@ impl ConsolePageScan {
             let last = self.tree.entries_in(&prefix, true, Some(1))?
                 .pop().ok_or("console index changed during pagination")?.0;
             if split_console_prefix(prefixes, &rows[0].0, last.as_slice().min(end.as_slice()))? {
-                // A key can itself be the prefix of later keys.
                 rows.truncate(1);
                 return Ok(Some(rows));
             }
@@ -670,7 +641,6 @@ impl RuntimeTree {
             _ => Ok(Arc::new(())),
         }
     }
-    /// Unlink a stopped execution in batches before making its space eligible for reuse.
     pub fn evict_console_pages(&self) -> Result<()> {
         let scan = self.console_page_scan()?;
         let mut prefixes = vec![Vec::new()];
@@ -696,14 +666,11 @@ impl RuntimeTree {
                         Ok(())
                     })?;
                 }
-                // A backend without confirmed collection can still hold the objects.
                 Ok(())
             }
             _ => Ok(()),
         }
     }
-    /// Collect content-addressed payloads no longer referenced by any runtime
-    /// index in this metadata scope. Raw inline trees have nothing to collect.
     pub fn collect_runtime_objects(&self, minimum_age: Duration) -> Result<usize> {
         match self {
             Self::Payload { store, .. } => {
@@ -831,8 +798,6 @@ impl RuntimeTree {
                         Self::Local(_) | Self::LocalConsole { .. } => LegacyConsoleRows::Raw,
                         _ => LegacyConsoleRows::Enveloped,
                     };
-                    // An external object write can return an uncertain acknowledgement.
-                    // Retain its reservation and reuse it when the same page is retried.
                     let tree_name = metadata.name();
                     let reservation = console_reservation_key(&tree_name, &key);
                     let reference = ObjectRef::identify(*kind, &bytes);

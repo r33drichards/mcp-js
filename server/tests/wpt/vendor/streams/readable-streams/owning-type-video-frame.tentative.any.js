@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/rs-utils.js
 'use strict';
 
 function createVideoFrame()
@@ -12,9 +9,9 @@ function createVideoFrame()
     codedHeight: 2
   };
   let data = new Uint8Array([
-    1, 2, 3, 4, 5, 6, 7, 8,  // y
-    1, 2,                    // u
-    1, 2,                    // v
+    1, 2, 3, 4, 5, 6, 7, 8,
+    1, 2,
+    1, 2,
   ]);
 
   return new VideoFrame(data, init);
@@ -34,7 +31,6 @@ promise_test(async () => {
   };
 
   const stream = new ReadableStream(source);
-  // Cancelling the stream should close all video frames, thus no console messages of GCing VideoFrames should happen.
   stream.cancel();
 }, 'ReadableStream of type owning should close serialized chunks');
 

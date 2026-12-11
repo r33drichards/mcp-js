@@ -8,25 +8,18 @@ static INIT: Once = Once::new();
 
 fn ensure_v8() {
     INIT.call_once(|| {
-        // Disable V8 background threads to prevent cumulative memory exhaustion
         deno_core::v8::V8::set_flags_from_string("--single-threaded");
         server::engine::initialize_v8();
-        // Override libfuzzer's abort-on-panic hook for graceful panic handling
         std::panic::set_hook(Box::new(|_| {}));
     });
 }
 
 #[derive(Arbitrary, Debug)]
 struct FsOperationInput {
-    /// Which filesystem operation to test
     operation: FsOperation,
-    /// The path argument (can be empty, contain .., special chars, unicode, etc.)
     path: String,
-    /// Optional destination path (for rename/copy operations)
     destination: Option<String>,
-    /// Optional file data for write operations
     file_data: Option<Vec<u8>>,
-    /// Optional recursive flag for mkdir/rm
     recursive: bool,
 }
 
@@ -46,25 +39,14 @@ enum FsOperation {
     Exists,
 }
 
-// Fuzz filesystem operation inputs with edge cases:
-// - Empty paths, paths with "..", "..", null bytes, unicode characters
-// - Very long paths and file names
-// - Large file data (up to Vec limits)
-// - Various flag combinations (recursive, encoding)
-//
-// This exercises the policy input serialization and filesystem code paths
-// without depending on actual filesystem operations (most will fail gracefully).
 fuzz_target!(|input: FsOperationInput| {
     ensure_v8();
 
-    // Cap data size to avoid excessive memory usage
     let mut file_data = input.file_data;
     if let Some(ref mut data) = file_data {
-        data.truncate(1024 * 1024); // 1MB max
+        data.truncate(1024 * 1024);
     }
 
-    // Build JavaScript code that attempts various filesystem operations
-    // Wrap in try-catch since most paths will be invalid or denied by policy
     let js_code = match input.operation {
         FsOperation::ReadFileText => {
             format!(
@@ -180,14 +162,12 @@ fuzz_target!(|input: FsOperationInput| {
         }
     };
 
-    // Execute stateless — we don't care about the result, only that it doesn't crash
     let max_bytes = 8 * 1024 * 1024;
     let handle = Arc::new(Mutex::new(None));
     let _ = server::engine::execute_stateless(&js_code, ExecutionConfig::new(max_bytes)
         .isolate_handle(handle));
 });
 
-/// Escape a string for safe inclusion in JavaScript code
 fn escape_js_string(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('\'', "\\'")

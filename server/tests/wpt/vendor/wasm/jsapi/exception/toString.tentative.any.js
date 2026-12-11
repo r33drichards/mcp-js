@@ -1,5 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-
 test(() => {
   const argument = { parameters: [] };
   const tag = new WebAssembly.Tag(argument);

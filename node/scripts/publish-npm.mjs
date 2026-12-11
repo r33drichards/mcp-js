@@ -43,8 +43,6 @@ const archives = packages.map(({ name, libc, directory }) => {
   return { name, archive };
 });
 
-// Check every version before publishing. A retry can pick up after an earlier
-// package publish if the registry already has the exact artifact with provenance.
 const pending = await Promise.all(archives.map(async entry => {
   const versionUrl = new URL(`${entry.name.replace('/', '%2f')}/${version}`, registry);
   const response = await fetch(versionUrl, {
@@ -60,7 +58,6 @@ const pending = await Promise.all(archives.map(async entry => {
   return null;
 }));
 
-// Publish the engines first so the SDK never advertises an unpublished version.
 for (const entry of pending.filter(Boolean)) {
   execFileSync('npm', ['publish', entry.archive, '--access', 'public', '--provenance', '--tag', npmTag],
     { stdio: 'inherit', timeout: 240000 });

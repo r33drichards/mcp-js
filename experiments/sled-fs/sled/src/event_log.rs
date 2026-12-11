@@ -1,25 +1,3 @@
-//! The `EventLog` lets us cheaply record and query behavior
-//! in a concurrent system. It lets us reconstruct stories about
-//! what happened to our data. It lets us write tests like:
-//! 1. no keys are lost through tree structural modifications
-//! 2. no nodes are made inaccessible through structural modifications
-//! 3. no segments are zeroed and reused before all resident
-//!    pages have been relocated and stabilized.
-//! 4. recovery does not skip active segments
-//! 5. no page is double-allocated or double-freed
-//! 6. pages before restart match pages after restart
-//!
-//! What does it mean for data to be accessible?
-//! 1. key -> page
-//! 2. page -> lid
-//! 3. lid ranges get stabiized over time
-//! 4. lid ranges get zeroed over time
-//! 5. segment trailers get written over time
-//! 6. if a page's old location is zeroed before
-//!    `io_bufs` segment trailers have been written,
-//!    we are vulnerable to data loss
-//! 3. segments have lifespans from fsync to zero
-//! 4.
 #![allow(missing_docs)]
 
 use std::collections::HashMap;
@@ -29,7 +7,6 @@ use crate::*;
 
 use crate::stack::{Iter as StackIter, Stack};
 
-/// A thing that happens at a certain time.
 #[derive(Debug, Clone)]
 enum Event {
     PagesOnShutdown { pages: HashMap<PageId, Vec<DiskPtr>> },
@@ -40,7 +17,6 @@ enum Event {
     Stabilized(Lsn),
 }
 
-/// A lock-free queue of Events.
 #[derive(Default, Debug)]
 pub struct EventLog {
     inner: Stack<Event>,
@@ -62,8 +38,6 @@ impl EventLog {
         let guard = pin();
         let iter = self.iter(&guard);
 
-        // if we encounter a `PagesOnRecovery`, then we should
-        // compare it to any subsequent `PagesOnShutdown`
 
         let mut recovered_pages = None;
         let mut recovered_meta = None;

@@ -18,8 +18,6 @@ if build_root and not os.path.isabs(target):
 def relocate(value):
     if output and target:
         value = value.replace(target, str(Path(output) / "target"))
-    # Build-script output can retain the previous dependency sandbox's target
-    # path; its artifacts have been inherited into our installed target tree.
     if output:
         value = re.sub(r"/(?:nix/var/nix/builds/[^/]+|build)/[^/]+/target/",
                        str(Path(output) / "target") + "/", value)
@@ -42,8 +40,6 @@ elif mode == "rustdoc":
     rustdoc = env["BENCHMARK_REAL_RUSTDOC"]
     if "--test" not in arguments or not output:
         os.execvpe(rustdoc, [rustdoc, *arguments], env)
-    # Capture the command, not a successful/cached test verdict. The external
-    # runner executes this exact rustdoc invocation on every benchmark trial.
     record = {
         "executable": rustdoc,
         "arguments": [relocate(value) for value in arguments],

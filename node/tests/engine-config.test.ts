@@ -25,7 +25,6 @@ function release(engine: EngineLike): void {
   if (Engine.instanceOf(engine)) engine.uniffiDestroy();
 }
 
-/** Submit through the execution API so the resulting heap hash is observable. */
 async function runToCompletion(engine: EngineLike, code: string, heap: string | undefined) {
   const id = await engine.submitExecution({
     code,
@@ -76,8 +75,6 @@ test("builders assemble an engine with heap persistence and filesystem access", 
     release(engine);
   }
 
-  // A second engine over the same data directory resumes the heap by hash, and
-  // run_js accepts the hash directly.
   engine = Engine.create(config);
   try {
     const second = await runToCompletion(engine, "globalThis.counter += 1;", heap);
@@ -123,8 +120,6 @@ test("session file views share the snapshot with guest runs", async () => {
     .heapStore(new BlobStoreBuilder().backend(StoreBackend.Directory).build())
     .build();
   const engine = Engine.create(config);
-  // A stateful engine answers run_js with an execution id: await it, then read
-  // the console output, the way an embedding host does.
   const runInSession = async (code: string): Promise<{ output?: string; error?: string }> => {
     const answer = JSON.parse(await engine.callToolAsync("run_js", JSON.stringify({ code }), "s1", undefined));
     if (typeof answer.execution_id !== "string") return answer;

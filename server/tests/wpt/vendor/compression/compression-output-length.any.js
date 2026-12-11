@@ -1,11 +1,5 @@
-// META: global=window,worker
-// META: script=resources/formats.js
-
 'use strict';
 
-// This test asserts that compressed data length is shorter than the original
-// data length. If the input is extremely small, the compressed data may be
-// larger than the original data.
 
 const LARGE_FILE = '/media/test-av-384k-44100Hz-1ch-320x240-30fps-10kfr.webm';
 

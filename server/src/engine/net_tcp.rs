@@ -1,14 +1,3 @@
-//! Loopback-only TCP ops backing `node:net` servers and client sockets.
-//!
-//! Raw TCP is deliberately absent from the default sandbox: outbound
-//! networking goes through the policy-gated fetch / WebSocket / node:http2
-//! capabilities (see the header of `node_compat/net.js`). These ops exist
-//! for Node-compatibility harnesses whose tests talk to themselves over
-//! 127.0.0.1 — the capability is off unless a `NetTcpConfig` is placed in
-//! OpState, and every bind and connect is pinned to the loopback interface
-//! regardless of the address JS asks for, so an enabled isolate still
-//! cannot reach the network or accept remote connections.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -24,21 +13,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::fetch::{b64_decode, b64_encode};
 
-// ── Configuration ────────────────────────────────────────────────────────
 
-/// Presence of this config in OpState is what turns the TCP ops on.
-/// All traffic is loopback-pinned; there is no wider mode.
-///
-/// `shutdown` matters for harnesses with a watchdog: a pending accept or
-/// read op keeps the deno_core event loop alive, and
-/// `terminate_execution` cannot wake it — cancelling this token resolves
-/// every pending TCP op so the event loop can drain.
 #[derive(Clone, Debug, Default)]
 pub struct NetTcpConfig {
     pub shutdown: CancellationToken,
 }
 
-// ── Connection registry ──────────────────────────────────────────────────
 
 #[derive(Clone)]
 struct ListenerHandle {
@@ -149,9 +129,6 @@ fn shutdown_token(state: &OpState) -> Result<CancellationToken, JsErrorBox> {
         .ok_or_else(|| JsErrorBox::generic("net is not enabled in this runtime"))
 }
 
-/// Every bind and connect lands on loopback no matter what was asked for:
-/// hostnames and wildcard addresses are rewritten, anything that names a
-/// non-loopback IP is refused.
 fn loopback_host(requested: &str, want_v6: bool) -> Result<std::net::IpAddr, JsErrorBox> {
     use std::net::IpAddr;
     let host = requested.trim();
@@ -180,9 +157,7 @@ fn loopback_host(requested: &str, want_v6: bool) -> Result<std::net::IpAddr, JsE
     }
 }
 
-// ── Ops ──────────────────────────────────────────────────────────────────
 
-/// Sync op: bind a loopback listener. Returns `{rid, address, port, family}`.
 #[op2]
 #[string]
 fn op_tcp_listen(
@@ -230,8 +205,6 @@ fn op_tcp_listen(
     .to_string())
 }
 
-/// Async op: accept one connection. Returns the stream's address JSON, or
-/// `{"closed": true}` once the listener is closed.
 #[op2]
 #[string]
 async fn op_tcp_accept(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
@@ -254,7 +227,6 @@ async fn op_tcp_accept(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<S
     }
 }
 
-/// Async op: connect to a loopback address. Returns the stream's address JSON.
 #[op2]
 #[string]
 async fn op_tcp_connect(
@@ -271,8 +243,6 @@ async fn op_tcp_connect(
     };
     let ip = loopback_host(&host, host.contains(':'))?;
     let addr = SocketAddr::new(ip, port as u16);
-    // Optional local bind (Node's localAddress/localPort connect options);
-    // pinned to loopback like every other bind in this module.
     let local = if local_host.is_empty() && local_port == 0 {
         None
     } else {
@@ -322,9 +292,6 @@ async fn op_tcp_connect(
     Ok(register_stream(&state, stream)?.to_string())
 }
 
-/// Async op: read up to 64KB. Returns `{"data": <b64>}`, `{"eof": true}`
-/// at end of stream, or `{"closed": true}` if the socket was dropped
-/// mid-read.
 #[op2]
 #[string]
 async fn op_tcp_read(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
@@ -358,7 +325,6 @@ async fn op_tcp_read(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<Str
     }
 }
 
-/// Async op: write all bytes (base64 payload).
 #[op2]
 async fn op_tcp_write(
     state: Rc<RefCell<OpState>>,
@@ -386,18 +352,15 @@ async fn op_tcp_write(
         })
 }
 
-/// Async op: half-close the write side (FIN), as `socket.end()` does.
 #[op2]
 async fn op_tcp_shutdown(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<(), JsErrorBox> {
     let (StreamHandle { write, .. }, _) = get_stream(&state, rid)?;
     tokio::spawn(async move { write.lock().await.shutdown().await })
         .await
         .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?
-        // Peer may already be gone; a failed FIN is not worth surfacing.
         .or(Ok(()))
 }
 
-/// Fast op: drop a stream, waking any pending read.
 #[op2(fast)]
 fn op_tcp_close_stream(state: &mut OpState, #[smi] rid: u32) {
     if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
@@ -407,7 +370,6 @@ fn op_tcp_close_stream(state: &mut OpState, #[smi] rid: u32) {
     }
 }
 
-/// Fast op: drop a listener, waking any pending accept.
 #[op2(fast)]
 fn op_tcp_close_listener(state: &mut OpState, #[smi] rid: u32) {
     if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
@@ -417,7 +379,6 @@ fn op_tcp_close_listener(state: &mut OpState, #[smi] rid: u32) {
     }
 }
 
-// ── UDP (node:dgram) ────────────────────────────────────────────────────
 
 fn get_udp(
     state: &Rc<RefCell<OpState>>,
@@ -432,7 +393,6 @@ fn get_udp(
         .ok_or_else(|| JsErrorBox::generic(format!("dgram: unknown socket id {rid}")))
 }
 
-/// Sync op: bind a loopback UDP socket. Returns `{rid, address, port, family}`.
 #[op2]
 #[string]
 fn op_udp_bind(
@@ -480,7 +440,6 @@ fn op_udp_bind(
     .to_string())
 }
 
-/// Async op: send one datagram to a loopback target (base64 payload).
 #[op2]
 async fn op_udp_send(
     state: Rc<RefCell<OpState>>,
@@ -510,9 +469,6 @@ async fn op_udp_send(
     Ok(())
 }
 
-/// Async op: receive one datagram. Returns
-/// `{"data": <b64>, "address": ..., "port": ..., "family": ...}` or
-/// `{"closed": true}` once the socket is dropped.
 #[op2]
 #[string]
 async fn op_udp_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
@@ -544,7 +500,6 @@ async fn op_udp_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<Str
     }
 }
 
-/// Fast op: drop a UDP socket, waking any pending recv.
 #[op2(fast)]
 fn op_udp_close(state: &mut OpState, #[smi] rid: u32) {
     if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
@@ -554,11 +509,6 @@ fn op_udp_close(state: &mut OpState, #[smi] rid: u32) {
     }
 }
 
-/// Async op: hard-reset a stream. Cancels in-flight I/O, then reunites the
-/// halves and closes with SO_LINGER=0 so the peer sees a real RST
-/// (ECONNRESET) rather than a graceful FIN. Best effort: if a half is still
-/// held by an unfinished task after a short grace period, the stream is
-/// simply dropped (plain close).
 #[op2]
 async fn op_tcp_reset(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<(), JsErrorBox> {
     let handle = {
@@ -587,7 +537,6 @@ async fn op_tcp_reset(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<()
     Ok(())
 }
 
-// ── Extension registration ──────────────────────────────────────────────
 
 deno_core::extension!(
     net_tcp_ext,
@@ -612,10 +561,6 @@ pub fn create_extension() -> deno_core::Extension {
     net_tcp_ext::init()
 }
 
-/// Expose the op table to the `node:net` shim. The shim is an ES module
-/// served by the module loader, which cannot reach `Deno.core` after
-/// hardening freezes it — so the ops are captured onto a hidden global,
-/// mirroring the http2 binding.
 const NET_BINDING_JS: &str = r#"
 (function () {
     var ops = Deno.core.ops;

@@ -1,10 +1,5 @@
-// META: global=window,worker
-// META: script=../resources/recording-streams.js
-// META: script=../resources/test-utils.js
 'use strict';
 
-// Tests for the use of pipeTo with AbortSignal.
-// There is some extra complexity to avoid timeouts in environments where abort is not implemented.
 
 const error1 = new Error('error1');
 error1.name = 'error1';
@@ -13,12 +8,10 @@ error2.name = 'error2';
 
 const errorOnPull = {
   pull(controller) {
-    // This will cause the test to error if pipeTo abort is not implemented.
     controller.error('failed to abort');
   }
 };
 
-// To stop pull() being called immediately when the stream is created, we need to set highWaterMark to 0.
 const hwm0 = { highWaterMark: 0 };
 
 for (const invalidSignal of [null, 'AbortSignal', true, -1, Object.create(AbortSignal.prototype)]) {
@@ -168,7 +161,7 @@ for (const reason of [null, undefined, error1]) {
     const pipeToPromise = rs.pipeTo(ws, { signal });
     await delay(0);
     await abortController.abort(reason);
-    await readController.close(); // Make sure the test terminates when signal is not implemented.
+    await readController.close();
     await resolveWrite();
     if (reason !== undefined) {
       await promise_rejects_exactly(t, reason, pipeToPromise, 'pipeTo rejects with abort reason');
@@ -208,7 +201,7 @@ for (const reason of [null, undefined, error1]) {
     const abortController = new AbortController();
     const signal = abortController.signal;
     const pipeToPromise = rs.pipeTo(ws, { signal });
-    pipeToPromise.catch(() => {}); // Prevent unhandled rejection.
+    pipeToPromise.catch(() => {});
     await delay(0);
     abortController.abort(reason);
     rejectPull('should not catch pull rejection');

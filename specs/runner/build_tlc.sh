@@ -2,8 +2,6 @@
 set -euo pipefail
 
 jar=${1:?Usage: build_tlc.sh path/to/tla2tools.jar}
-# The v1.8.0 prerelease replaces its assets as upstream master changes.
-# Build the revision used by the previously verified release binary.
 revision=bc1b506bdcad80bb518bf3776a9161c34ff0fc4c
 checkout=$(mktemp -d)
 trap 'rm -rf -- "$checkout"' EXIT

@@ -1,4 +1,3 @@
-//! Versioned content-addressed objects over shared named-blob storage.
 use crate::{Result, blob::BlobStorage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,7 +22,6 @@ impl ObjectKind {
         }
     }
 }
-/// Version 1 hashes the unencoded payload with SHA-256. Metadata is excluded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectRef {
     pub kind: ObjectKind,

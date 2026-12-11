@@ -1,4 +1,3 @@
-// META: title=File constructor: endings option
 [
   'transparent',
   'native'

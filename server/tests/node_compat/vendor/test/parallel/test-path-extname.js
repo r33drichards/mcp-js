@@ -79,7 +79,6 @@ for (const testPath of testPaths) {
 }
 assert.strictEqual(failures.length, 0, failures.join(''));
 
-// On Windows, backslash is a path separator.
 assert.strictEqual(path.win32.extname('.\\'), '');
 assert.strictEqual(path.win32.extname('..\\'), '');
 assert.strictEqual(path.win32.extname('file.ext\\'), '.ext');
@@ -89,7 +88,6 @@ assert.strictEqual(path.win32.extname('file\\\\'), '');
 assert.strictEqual(path.win32.extname('file.\\'), '.');
 assert.strictEqual(path.win32.extname('file.\\\\'), '.');
 
-// On *nix, backslash is a valid name component like any other character.
 assert.strictEqual(path.posix.extname('.\\'), '');
 assert.strictEqual(path.posix.extname('..\\'), '.\\');
 assert.strictEqual(path.posix.extname('file.ext\\'), '.ext\\');

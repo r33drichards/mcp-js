@@ -9,7 +9,6 @@ on:
 jobs:
   cli-e2e:
     name: CLI E2E
-    # Main branch protection expects this check name on pull requests.
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -33,14 +32,12 @@ jobs:
 
       - name: Run bash CLI E2E tests
         run: |
-          # Start the server in HTTP stateless mode (the default: no heap/fs)
           ./server-bin --http-port 3000 &
           SERVER_PID=$!
 
           cleanup() { kill $SERVER_PID 2>/dev/null || true; }
           trap cleanup EXIT
 
-          # Wait for server to be ready (up to 30s)
           echo "Waiting for server to be ready..."
           for i in $(seq 1 30); do
             HTTP_CODE=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' \
@@ -60,14 +57,11 @@ jobs:
             exit 1
           fi
 
-          # Run the CLI e2e test script
           CLI_BIN=./cli-bin \
           SERVER_URL=http://localhost:3000 \
           bash tests/cli-e2e.sh
 
       - name: Run Rust CLI integration tests
-        # Each test starts its own server, so no external server is needed here.
-        # SERVER_BIN points to the pre-built release binary built above.
         run: |
           nix develop "$MCP_CI_NIX_PROFILE" --command bash -c "
             SERVER_BIN=\$(pwd)/server-bin \

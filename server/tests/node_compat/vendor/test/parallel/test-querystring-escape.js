@@ -22,20 +22,13 @@ assert.throws(
   }
 );
 
-// Using toString for objects
 assert.strictEqual(
   qs.escape({ test: 5, toString: () => 'test', valueOf: () => 10 }),
   'test'
 );
 
-// `toString` is not callable, must throw an error.
-// Error message will vary between different JavaScript engines, so only check
-// that it is a `TypeError`.
 assert.throws(() => qs.escape({ toString: 5 }), TypeError);
 
-// Should use valueOf instead of non-callable toString.
 assert.strictEqual(qs.escape({ toString: 5, valueOf: () => 'test' }), 'test');
 
-// Error message will vary between different JavaScript engines, so only check
-// that it is a `TypeError`.
 assert.throws(() => qs.escape(Symbol('test')), TypeError);

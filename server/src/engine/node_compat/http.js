@@ -1,11 +1,3 @@
-// node:http — HTTP/1.1 server and client over the loopback-only node:net
-// capability. When the host has not enabled loopback TCP (the default
-// sandbox), createServer/request throw the same capability-model errors as
-// before and fetch() remains the supported HTTP client. The implementation
-// targets the patterns the Node test corpus and small libraries use:
-// keep-alive with sequential requests, Content-Length and chunked framing
-// both ways, implicit chunked responses, HEAD/204/304 body suppression.
-
 import { EventEmitter } from 'node:events';
 import { Readable, Writable } from 'node:stream';
 import { Buffer } from 'node:buffer';
@@ -13,9 +5,6 @@ import net from 'node:net';
 
 const netEnabled = Boolean(globalThis.__mcpV8NetOps);
 
-// Node's http constructors predate class syntax and are callable without
-// `new`; a Proxy apply trap preserves that while keeping instanceof and
-// prototype identity.
 function callable(Cls) {
     return new Proxy(Cls, {
         apply: (target, _thisArg, args) => new target(...args),
@@ -60,20 +49,12 @@ export const STATUS_CODES = {
 
 export const maxHeaderSize = 16384;
 
-// Ceiling on a chunk-size line's length (size digits + chunk extensions),
-// mirroring the limit in Node's node_http_parser.cc. Over this is a 413.
 const MAX_CHUNK_EXT_SIZE = 16384;
 
-// _http_server exposes this symbol so tests can inspect the interval timer the
-// server arms to enforce headersTimeout/requestTimeout across live sockets.
 export const kConnectionsCheckingInterval = Symbol('http.server.connectionsCheckingInterval');
 
-// A single RFC 8288 Link field value: <uri>; then token or token=value params.
-// The URI may not carry CR/LF (a header-injection vector).
 const LINK_HEADER_RE = /^(?:<[^>\r\n]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/;
 
-// Validate an early-hints Link value (string or array of strings); anything
-// not shaped like `</styles.css>; rel=preload; as=style` is ERR_INVALID_ARG_VALUE.
 function validateLinkHeaderValue(hints) {
     const bad = (value) => {
         const err = new TypeError(
@@ -97,7 +78,6 @@ function validateLinkHeaderValue(hints) {
 }
 
 const TOKEN_RE = /^[\^_`a-zA-Z\-0-9!#$%&'*+.|~]+$/;
-// Anything outside 0x21-0xff must be escaped in a request path.
 const INVALID_PATH_RE = /[^!-ÿ]/;
 
 function receivedRepr(value) {
@@ -159,9 +139,6 @@ function validateRequestOptions(opts) {
     }
 }
 
-// A body chunk written to an OutgoingMessage must be a string or a
-// Buffer/TypedArray/DataView; anything else (an Array, an object) is
-// ERR_INVALID_ARG_TYPE, before the stream layer sees it.
 function validateOutgoingChunk(chunk) {
     if (chunk === undefined || chunk === null) return;
     if (typeof chunk === 'string' || ArrayBuffer.isView(chunk)) return;
@@ -172,16 +149,11 @@ function validateOutgoingChunk(chunk) {
     throw err;
 }
 
-// Internal predicates Node exposes as http._checkIsHttpToken /
-// http._checkInvalidHeaderChar (used by the test harness and some libs).
 export function _checkIsHttpToken(str) {
     return typeof str === 'string' && TOKEN_RE.test(str);
 }
 
 export function _checkInvalidHeaderChar(val, lenient) {
-    // Strict (RFC 7230): only tab, printable ASCII, and obs-text (0x80-0xff)
-    // are valid. Lenient (insecureHTTPParser, per Fetch): only NUL, CR, LF,
-    // and code points above 0xff are rejected.
     if (lenient) {
         return /[\x00\x0a\x0d]|[^\x00-\xff]/.test(String(val));
     }
@@ -203,10 +175,6 @@ export function validateHeaderValue(name, value) {
         err.code = 'ERR_HTTP_INVALID_HEADER_VALUE';
         throw err;
     }
-    // Node's checkInvalidHeaderChar: valid field-value bytes are tab, the
-    // printable ASCII range, and the Latin-1 high range. Anything else
-    // (CR/LF injection, other control chars, non-Latin-1 code points) is
-    // ERR_INVALID_CHAR.
     if (/[^\t\x20-\x7e\x80-\xff]/.test(String(value))) {
         const err = new TypeError(
             `Invalid character in header content ["${name}"]`);
@@ -215,10 +183,7 @@ export function validateHeaderValue(name, value) {
     }
 }
 
-// ── header collection helpers ───────────────────────────────────────────
 
-// Headers Node treats as single-valued: duplicates are discarded rather
-// than joined.
 const SINGLETON_HEADERS = new Set([
     'age', 'authorization', 'content-length', 'content-type', 'etag',
     'expires', 'from', 'host', 'if-modified-since', 'if-unmodified-since',
@@ -252,7 +217,6 @@ function addIncomingHeader(headers, rawHeaders, name, value, joinDuplicates) {
     }
 }
 
-// ── incoming message ────────────────────────────────────────────────────
 
 class IncomingMessageImpl extends Readable {
     constructor(socket) {
@@ -275,13 +239,9 @@ class IncomingMessageImpl extends Readable {
         this._signalController = undefined;
     }
 
-    // Node's `connection` is a legacy alias for `socket`: reading it returns
-    // the socket, and assigning it updates the socket too.
     get connection() { return this.socket; }
     set connection(value) { this.socket = value; }
 
-    // Node lazily attaches an AbortSignal to the message; it aborts when the
-    // message closes (or is already aborted/destroyed at first access).
     get signal() {
         if (this._signalController === undefined) {
             const controller = new AbortController();
@@ -299,10 +259,6 @@ class IncomingMessageImpl extends Readable {
         return this._signalController.signal;
     }
 
-    // Discard the rest of the request body without delivering it (Node's
-    // IncomingMessage._dump). Removes 'data'/'readable' listeners so a
-    // handler that ended its response early sees no further body, and
-    // resumes the stream so its framing keeps draining.
     _dump() {
         if (this._dumped) return;
         this._dumped = true;
@@ -319,15 +275,9 @@ class IncomingMessageImpl extends Readable {
     }
 
     destroy(err) {
-        // A signal handed out earlier aborts as soon as the message is torn
-        // down (Node aborts synchronously on destroy).
         if (this._signalController && !this._signalController.signal.aborted) {
             this._signalController.abort();
         }
-        // Node routes the error to the underlying socket rather than the
-        // readable: destroying the message with an error otherwise raises an
-        // unhandled 'error' on a stream nobody listens to. The socket's own
-        // error handling (server clientError / client 'error') takes it.
         if (!this.destroyed && this.socket) {
             if (!this.socket.destroyed) this.socket.destroy(err);
             return this;
@@ -336,7 +286,6 @@ class IncomingMessageImpl extends Readable {
     }
 }
 
-// ── outgoing message (shared by ServerResponse / ClientRequest) ─────────
 
 class OutgoingMessageImpl extends Writable {
     constructor() {
@@ -345,13 +294,11 @@ class OutgoingMessageImpl extends Writable {
         this.finished = false;
         this.socket = null;
         this.connection = null;
-        this._headers = new Map();  // lower-name -> [name, value]
+        this._headers = new Map();
         this._chunked = false;
         this._suppressBody = false;
     }
 
-    // Node keeps an OutgoingMessage `writable` until it is torn down — it
-    // stays true even after end() (a documented legacy quirk).
     get writable() {
         return !(this._writableState && this._writableState.destroyed);
     }
@@ -394,8 +341,6 @@ class OutgoingMessageImpl extends Writable {
             throw err;
         }
         const key = String(name).toLowerCase();
-        // Explicitly removing a framing header keeps the flush from silently
-        // re-adding it (Node's _removed{Connection,ContLen,TE} flags).
         if (key === 'connection') this._removedConnection = true;
         else if (key === 'content-length') this._removedContLen = true;
         else if (key === 'transfer-encoding') this._removedTE = true;
@@ -443,8 +388,6 @@ class OutgoingMessageImpl extends Writable {
 
     _writeRaw(data) {
         if (this.socket && !this.socket.destroyed) {
-            // Transport failures (peer already gone: EPIPE/ECONNRESET)
-            // surface through 'aborted'/'clientError', not the write path.
             this.socket.write(data, (error) => void error);
         }
     }
@@ -492,9 +435,6 @@ class OutgoingMessageImpl extends Writable {
         callback();
     }
 
-    // Node's low-level OutgoingMessage._send: flush the header block (if it
-    // has not gone out yet) then push the data through the framing path.
-    // Some tests drive it directly to force an early header flush.
     _send(data, encoding, callback) {
         if (typeof encoding === 'function') { callback = encoding; encoding = undefined; }
         this._flushHead();
@@ -521,14 +461,11 @@ class OutgoingMessageImpl extends Writable {
     _afterFinal() {}
 }
 
-// ── server response ─────────────────────────────────────────────────────
 
 class ServerResponseImpl extends OutgoingMessageImpl {
     constructor(req) {
         super();
         this.req = req;
-        // A ServerResponse can be constructed standalone (unit tests) with a
-        // bare req object and its socket assigned later via assignSocket().
         this.socket = (req && req.socket) || null;
         this.connection = this.socket;
         this.statusCode = 200;
@@ -536,14 +473,10 @@ class ServerResponseImpl extends OutgoingMessageImpl {
         this.sendDate = true;
         this._keepAlive = shouldKeepAlive(req);
         this._suppressBody = Boolean(req && req.method === 'HEAD');
-        // Opt-in strict Content-Length accounting (res.strictContentLength).
         this.strictContentLength = false;
         this._bodyBytesWritten = 0;
     }
 
-    // When strictContentLength is on and a Content-Length is set, a body
-    // write that would exceed it — or an end() that leaves the total unequal
-    // to it — throws ERR_HTTP_CONTENT_LENGTH_MISMATCH.
     _checkContentLength(chunk, encoding, isEnd) {
         if (!this.strictContentLength || !this.hasHeader('content-length')) return;
         const cl = Number(this.getHeader('content-length'));
@@ -569,8 +502,6 @@ class ServerResponseImpl extends OutgoingMessageImpl {
         return super.write(chunk, encoding, callback);
     }
 
-    // Node's assignSocket/detachSocket: bind a socket to a standalone
-    // response (or rebind one), then flush through it.
     assignSocket(socket) {
         this.socket = socket;
         this.connection = socket;
@@ -584,8 +515,6 @@ class ServerResponseImpl extends OutgoingMessageImpl {
         this.connection = null;
     }
 
-    // Aborting a response tears down its connection so the client sees the
-    // reset rather than waiting on a reply that will never come.
     destroy(err) {
         if (this.destroyed) return this;
         const socket = this.socket;
@@ -603,7 +532,6 @@ class ServerResponseImpl extends OutgoingMessageImpl {
             err.code = 'ERR_HTTP_HEADERS_SENT';
             throw err;
         }
-        // A flat header array must hold whole name/value pairs.
         if (Array.isArray(headers) && headers.length && !Array.isArray(headers[0])
             && headers.length % 2 !== 0) {
             const err = new TypeError(
@@ -611,12 +539,8 @@ class ServerResponseImpl extends OutgoingMessageImpl {
             err.code = 'ERR_INVALID_ARG_VALUE';
             throw err;
         }
-        // Node validates the status code (integer 100-999) before anything
-        // else; everything outside that range is ERR_HTTP_INVALID_STATUS_CODE.
         const numeric = Number(statusCode);
         if (!Number.isInteger(numeric) || numeric < 100 || numeric > 999) {
-            // Node renders the offending value inspect-style (an object as
-            // `{}`, a string unquoted here), not via plain String().
             const repr = statusCode !== null && typeof statusCode === 'object'
                 ? (Array.isArray(statusCode)
                     ? (statusCode.length
@@ -629,24 +553,14 @@ class ServerResponseImpl extends OutgoingMessageImpl {
             throw err;
         }
         this.statusCode = numeric;
-        // writeHead resolves the reason phrase immediately: an explicit
-        // reason, else the standard text (or 'unknown' for a non-standard
-        // code), so res.statusMessage reflects it right away.
         this.statusMessage = reason !== undefined
             ? reason
             : (STATUS_CODES[numeric] || 'unknown');
-        // A CR/LF in the reason phrase is a header-injection vector; Node
-        // rejects it here (explicit) and at flush time (implicit setter).
         if (this.statusMessage !== undefined && this.statusMessage !== null
             && /[\r\n]/.test(String(this.statusMessage))) {
             throw new Error('Invalid character in statusMessage');
         }
         if (headers) {
-            // The first time a name appears in this writeHead call it
-            // replaces any value set earlier via setHeader(); a later
-            // repeat of the same name within the call appends (so
-            // ['a','1','a','2'] yields two `a` headers). Object form has no
-            // repeats, so it is plain replace.
             const seen = new Set();
             const put = (name, value) => {
                 const key = String(name).toLowerCase();
@@ -671,8 +585,6 @@ class ServerResponseImpl extends OutgoingMessageImpl {
         return this;
     }
 
-    // Node buffers a single-shot end() and frames it with Content-Length
-    // rather than chunked encoding.
     end(chunk, encoding, callback) {
         if (typeof chunk !== 'function') {
             validateOutgoingChunk(chunk);
@@ -699,8 +611,6 @@ class ServerResponseImpl extends OutgoingMessageImpl {
         if (typeof callback === 'function') Promise.resolve().then(callback);
     }
 
-    // Send an interim 1xx informational response (RFC 8297 / 100-series).
-    // 101 is reserved for protocol upgrade and is rejected here.
     writeInformation(code, headers, callback) {
         if (typeof headers === 'function') { callback = headers; headers = undefined; }
         if (typeof code !== 'number') {
@@ -748,11 +658,7 @@ class ServerResponseImpl extends OutgoingMessageImpl {
         if (typeof callback === 'function') Promise.resolve().then(callback);
     }
 
-    // Early Hints (103): a convenience wrapper over writeInformation for the
-    // Link header preload pattern. `hints.link` (a string or array of link
-    // values) becomes a single Link header; an empty set sends nothing.
     writeEarlyHints(hints, callback) {
-        // Node requires an object; a bad type is ERR_INVALID_ARG_TYPE.
         if (typeof hints !== 'object' || hints === null || Array.isArray(hints)) {
             const err = new TypeError(
                 `The "hints" argument must be of type object. Received ${receivedRepr(hints)}`);
@@ -780,8 +686,6 @@ class ServerResponseImpl extends OutgoingMessageImpl {
 
     _flushHead() {
         if (this.headersSent) return;
-        // Implicit writeHead (a statusMessage set directly then a body
-        // write) validates the reason phrase here.
         if (this.statusMessage !== undefined && this.statusMessage !== null
             && /[\r\n]/.test(String(this.statusMessage))) {
             throw new Error('Invalid character in statusMessage');
@@ -793,22 +697,16 @@ class ServerResponseImpl extends OutgoingMessageImpl {
             : (STATUS_CODES[status] || 'unknown');
         const noBody = this._suppressBody
             || status === 204 || status === 304 || (status >= 100 && status < 200);
-        // HTTP/1.0 clients predate chunked transfer-encoding; Node frames the
-        // body by closing the connection instead (Connection: close).
         const isHttp10 = this.req && this.req.httpVersionMajor === 1
             && this.req.httpVersionMinor === 0;
         const useChunked = !this.hasHeader('content-length')
             && !this.hasHeader('transfer-encoding') && !noBody && !isHttp10
             && !this._removedTE;
-        // An unframed body (HTTP/1.0, or the caller explicitly removed both
-        // content-length and transfer-encoding) must close to delimit it.
         if (!noBody && !this.hasHeader('content-length')
             && !this.hasHeader('transfer-encoding')
             && (isHttp10 || this._removedTE)) {
             this._keepAlive = false;
         }
-        // A body-framing header on a bodyless status makes the response
-        // length ambiguous; Node answers by closing the connection.
         if ((status === 204 || status === 304)
             && (this.hasHeader('transfer-encoding') || this.hasHeader('content-length'))) {
             this._keepAlive = false;
@@ -822,7 +720,6 @@ class ServerResponseImpl extends OutgoingMessageImpl {
             this._keepAlive = false;
         }
         if (useChunked) {
-            // Node appends Transfer-Encoding after Date/Connection.
             this._chunked = true;
             this.setHeaderInternal('Transfer-Encoding', 'chunked');
         } else if (!noBody
@@ -834,7 +731,6 @@ class ServerResponseImpl extends OutgoingMessageImpl {
         if (noBody) this._suppressBody = true;
     }
 
-    // Internal header writes bypass the headersSent guard (used during flush).
     setHeaderInternal(name, value) {
         this._headers.set(String(name).toLowerCase(), [String(name), value]);
     }
@@ -859,9 +755,6 @@ function shouldKeepAlive(req) {
     return !connection.includes('close');
 }
 
-// Strict validation of a request's header block, mirroring the checks
-// llhttp performs (Node's clientError / 400 path). Returns a {code,message}
-// parse error, or null when the head is well-formed.
 function validateRequestHead(lines) {
     let contentLength = null;
     let clSeen = false;
@@ -869,8 +762,6 @@ function validateRequestHead(lines) {
     for (let i = 1; i < lines.length; i++) {
         const line = lines[i];
         if (line === '') continue;
-        // A bare CR or LF embedded in a header line (the head was split on
-        // CRLF, so any residual \n/\r means a missing/!CRLF separator).
         if (line.includes('\n') || line.includes('\r')) {
             return { code: 'HPE_LF_EXPECTED',
                 message: 'Parse Error: Expected LF after headers' };
@@ -880,8 +771,6 @@ function validateRequestHead(lines) {
             return { code: 'HPE_INVALID_HEADER_TOKEN',
                 message: 'Parse Error: Invalid header token' };
         }
-        // The name must be a bare token — no spaces (incl. before the colon)
-        // or control characters. "Content-Length : 5" is rejected here.
         const rawName = line.slice(0, sep);
         if (!TOKEN_RE.test(rawName)) {
             return { code: 'HPE_INVALID_HEADER_TOKEN',
@@ -909,16 +798,10 @@ function validateRequestHead(lines) {
             }
         }
     }
-    // When Transfer-Encoding is present the message must be chunked-framed:
-    // the final coding has to be exactly `chunked` (so `chunkedchunked`,
-    // `chunked-false`, or `chunked` followed by another coding are all
-    // rejected — the body length would otherwise be indeterminable).
     if (teValues.length > 0 && teValues[teValues.length - 1] !== 'chunked') {
         return { code: 'HPE_INVALID_TRANSFER_ENCODING',
             message: 'Parse Error: Invalid Transfer-Encoding' };
     }
-    // Transfer-Encoding together with Content-Length is a request-smuggling
-    // vector; llhttp rejects it as an invalid Transfer-Encoding.
     if (teValues.length > 0 && clSeen) {
         return { code: 'HPE_INVALID_TRANSFER_ENCODING',
             message: "Parse Error: Transfer-Encoding can't be present with Content-Length" };
@@ -926,7 +809,6 @@ function validateRequestHead(lines) {
     return null;
 }
 
-// ── request parsing (server side) ───────────────────────────────────────
 
 const EMPTY = Buffer.alloc(0);
 
@@ -935,16 +817,14 @@ class ConnectionParser {
         this.server = server;
         this.socket = socket;
         this.buf = EMPTY;
-        this.req = null;          // message currently receiving its body
-        this.remaining = null;    // content-length countdown
+        this.req = null;
+        this.remaining = null;
         this.chunked = false;
-        this.chunkRemaining = null; // null = expecting a size line
-        this.activeReq = null;    // request whose response is unfinished
+        this.chunkRemaining = null;
+        this.activeReq = null;
         this.activeRes = null;
     }
 
-    // Connection died: any request mid-body or with an unfinished response
-    // learns about it the way Node reports it.
     onSocketClose() {
         const req = this.activeReq;
         const res = this.activeRes;
@@ -966,9 +846,6 @@ class ConnectionParser {
         }
     }
 
-    // A parse error: emit 'clientError' (Node's hook) and, unless a handler
-    // already tore the socket down, send the default 400 and close. Further
-    // bytes on the connection (a smuggled second request) are not parsed.
     _clientError(parseError, head) {
         this.upgraded = true;
         const err = new Error(parseError.message);
@@ -983,8 +860,6 @@ class ConnectionParser {
         }
     }
 
-    // An over-long chunk-size line (chunk extensions past 16KiB) is answered
-    // with 413 and the connection is closed.
     _send413() {
         this.upgraded = true;
         if (this.socket && !this.socket.destroyed && this.socket.writable) {
@@ -994,10 +869,7 @@ class ConnectionParser {
     }
 
     feed(chunk) {
-        // After an Upgrade/CONNECT the socket belongs to the user; stop
-        // interpreting its bytes as HTTP.
         if (this.upgraded) return;
-        // New bytes on a previously idle keep-alive connection re-arm it.
         if (this._idleUnrefed && this.socket && typeof this.socket.ref === 'function') {
             this._idleUnrefed = false;
             this.socket.ref();
@@ -1007,11 +879,6 @@ class ConnectionParser {
         this.process();
     }
 
-    // An idle keep-alive connection (request complete, response sent, no
-    // buffered next request) is unref'd so it doesn't keep the event loop
-    // alive on its own — mirroring how Node lets an unref'd server exit
-    // with idle connections still open. Re-ref'd when the next request's
-    // bytes arrive.
     _maybeIdleUnref() {
         if (this.req === null && this.activeRes === null
             && this.buf.length === 0 && !this._idleUnrefed
@@ -1040,8 +907,6 @@ class ConnectionParser {
             if (this.remaining > 0) {
                 if (this.buf.length === 0) return;
                 const take = Math.min(this.remaining, this.buf.length);
-                // A dumped request still advances its framing so the next
-                // pipelined message parses, but the body is discarded.
                 if (!this.req._dumped) this.req.push(this.buf.subarray(0, take));
                 this.buf = this.buf.subarray(take);
                 this.remaining -= take;
@@ -1059,15 +924,12 @@ class ConnectionParser {
                 message: 'Parse Error: Invalid method encountered' });
             return false;
         }
-        // Reject malformed / smuggling-prone header blocks before dispatch.
         const parseError = validateRequestHead(lines);
         if (parseError) {
             this._clientError(parseError, head);
             return false;
         }
         this.socket._httpActive = true;
-        // http.Server({ IncomingMessage, ServerResponse }) lets callers
-        // substitute their own message classes.
         const IncomingClass = (this.server._options
             && this.server._options.IncomingMessage) || IncomingMessageImpl;
         const req = new IncomingClass(this.socket);
@@ -1084,9 +946,6 @@ class ConnectionParser {
                 lines[i].slice(0, sep).trim(), lines[i].slice(sep + 1).trim(),
                 Boolean(this.server._options && this.server._options.joinDuplicateHeaders));
         }
-        // RFC 7230 5.4: a server MUST answer 400 to an HTTP/1.1 request that
-        // lacks a Host header. The requireHostHeader option (default true)
-        // relaxes this for callers that need it.
         if (req.httpVersionMajor === 1 && req.httpVersionMinor === 1
             && req.headers.host === undefined
             && !(this.server._options
@@ -1095,16 +954,10 @@ class ConnectionParser {
                 message: 'Host header required' }, head);
             return false;
         }
-        // HTTP Upgrade / CONNECT: when the server has a matching listener,
-        // hand it the raw socket (req, socket, head) and detach from HTTP
-        // parsing — no 'request' event, no ServerResponse. Without a
-        // listener the request is served normally, like Node.
         const upgradeHeader = req.headers['upgrade'];
         const connUpgrade = String(req.headers['connection'] || '')
             .toLowerCase().split(',').some((t) => t.trim() === 'upgrade');
         const isConnect = req.method === 'CONNECT';
-        // A shouldUpgradeCallback option can veto an upgrade, in which case
-        // the request is served normally (Node 22+).
         const shouldUpgrade = this.server._options
             && typeof this.server._options.shouldUpgradeCallback === 'function'
             ? Boolean(this.server._options.shouldUpgradeCallback(req))
@@ -1123,8 +976,6 @@ class ConnectionParser {
                 this.server.emit(isConnect ? 'connect' : 'upgrade',
                     req, this.socket, head);
             } catch (error) {
-                // A throw from an upgrade/connect handler is an uncaught
-                // exception in Node, never a socket teardown.
                 if (error && typeof error === 'object') {
                     error.__fromRequestHandler = true;
                 }
@@ -1155,9 +1006,6 @@ class ConnectionParser {
         this.activeReq = req;
         this.activeRes = res;
         res.on('finish', () => {
-            // Response finished with the request body still incoming: dump
-            // the remainder so it is discarded (not delivered) and the
-            // connection frees up for keep-alive, like Node.
             if (!req.complete && !req._dumped) req._dump();
             if (this.activeRes === res) {
                 this.activeReq = null;
@@ -1178,8 +1026,6 @@ class ConnectionParser {
                 this.server.emit('request', req, res);
             }
         } catch (error) {
-            // A throw from the user's request listener is an uncaught
-            // exception in Node, never a connection teardown.
             if (error && typeof error === 'object') error.__fromRequestHandler = true;
             throw error;
         }
@@ -1191,9 +1037,6 @@ class ConnectionParser {
             if (this.chunkRemaining === null) {
                 const lineEnd = this.buf.indexOf('\r\n');
                 if (lineEnd === -1) {
-                    // A chunk-size line (size + extensions) is capped at 16KiB;
-                    // an over-long line that hasn't even terminated yet is a
-                    // 413, matching Node's node_http_parser limit.
                     if (this.buf.length > MAX_CHUNK_EXT_SIZE) {
                         this._send413();
                         return false;
@@ -1215,14 +1058,12 @@ class ConnectionParser {
                 else this.chunkRemaining = size;
             }
             if (this.chunkRemaining === -1) {
-                // Waiting for the CRLF that closes a data chunk.
                 if (this.buf.length < 2) return false;
                 this.buf = this.buf.subarray(2);
                 this.chunkRemaining = null;
                 continue;
             }
             if (this.chunkRemaining === 0) {
-                // Trailer section: header lines until a blank line.
                 for (;;) {
                     const lineEnd = this.buf.indexOf('\r\n');
                     if (lineEnd === -1) return false;
@@ -1264,13 +1105,10 @@ class ConnectionParser {
             req.once('end', () => { req.destroyed = true; });
             req.push(null);
         }
-        // The request finished; if its response is already out, the
-        // keep-alive connection is now idle.
         this._maybeIdleUnref();
     }
 }
 
-// ── server ──────────────────────────────────────────────────────────────
 
 class ServerImpl extends net.Server {
     constructor(options, requestListener) {
@@ -1294,26 +1132,18 @@ class ServerImpl extends net.Server {
         }
         this.on('connection', (socket) => this._setupConnection(socket));
         this[kConnectionsCheckingInterval] = undefined;
-        // Node (re)arms a connections-checking interval each time the server
-        // starts listening; the prior one is cleared first.
         this.on('listening', () => this._armConnectionsChecking());
     }
 
     _armConnectionsChecking() {
         const prev = this[kConnectionsCheckingInterval];
         if (prev) clearInterval(prev);
-        // The real interval sweeps sockets for headers/request-timeout
-        // enforcement; our transport enforces those per-socket, so the timer
-        // exists purely to match Node's lifecycle (armed while listening,
-        // destroyed on close). Unref'd so it never keeps the loop alive.
         const timer = setInterval(() => {}, 30000);
         if (typeof timer.unref === 'function') timer.unref();
         this[kConnectionsCheckingInterval] = timer;
     }
 
     _setupConnection(socket) {
-        // Server-level idle timeout applies to each connection; with no
-        // 'timeout' listener Node destroys the socket.
         if (this.timeout > 0 && typeof socket.setTimeout === 'function') {
             socket.setTimeout(this.timeout);
         }
@@ -1336,7 +1166,6 @@ class ServerImpl extends net.Server {
                 socket.destroy(error);
             }
         });
-        // Swallow connection teardown races; 'clientError' is the Node hook.
         socket.on('error', (error) => {
             if (this.listenerCount('clientError') > 0) {
                 this.emit('clientError', error, socket);
@@ -1354,14 +1183,10 @@ class ServerImpl extends net.Server {
         return this;
     }
 
-    // Node 19+: close() also closes idle keep-alive connections; sockets
-    // mid-request drain first (_afterFinal ends them once the server is
-    // closing).
     close(cb) {
         const timer = this[kConnectionsCheckingInterval];
         if (timer) {
             clearInterval(timer);
-            // Keep the (now-destroyed) handle referenceable for inspection.
         }
         super.close(cb);
         this.closeIdleConnections();
@@ -1386,7 +1211,6 @@ export function createServer(options, requestListener) {
     return new ServerImpl(options, requestListener);
 }
 
-// ── client ──────────────────────────────────────────────────────────────
 
 class AgentImpl extends EventEmitter {
     constructor(options) {
@@ -1437,8 +1261,6 @@ class AgentImpl extends EventEmitter {
         return count;
     }
 
-    // Response finished on a reusable connection: hand the socket to a
-    // queued request, park it in freeSockets, or close it.
     releaseSocket(socket, name) {
         this._removeFrom(this.sockets, name, socket);
         const queue = this.requests[name];
@@ -1473,7 +1295,6 @@ class AgentImpl extends EventEmitter {
     removeSocket(socket, name) {
         this._removeFrom(this.sockets, name, socket);
         this._removeFrom(this.freeSockets, name, socket);
-        // Freed capacity dispatches a queued request for this name.
         const queue = this.requests[name];
         if (queue && queue.length > 0) {
             const req = queue.shift();
@@ -1491,8 +1312,6 @@ class AgentImpl extends EventEmitter {
         }
         return socket;
     }
-    // The layer ClientRequest goes through; tests stub either this or
-    // createConnection.
     createSocket(req, options, cb) {
         let returned;
         try {
@@ -1506,11 +1325,7 @@ class AgentImpl extends EventEmitter {
         }
         if (returned) cb(null, returned);
     }
-    // The layer requests attach through when constructed with an agent
-    // externally (tests drive it directly too).
     addRequest(req, options, port, localAddress) {
-        // Legacy positional signature: addRequest(req, host, port, localAddress).
-        // The localAddress (not a request path) participates in the socket name.
         if (typeof options === 'string') {
             options = { host: options, port, localAddress };
         }
@@ -1586,8 +1401,6 @@ function normalizeRequestArgs(input, options, cb) {
         const isWhatwg = typeof input !== 'string' && typeof input.searchParams === 'object';
         const url = typeof input === 'string' ? new URL(input) : input;
         if (typeof input !== 'string' && !isWhatwg) {
-            // Legacy url.parse object: extra properties (method, headers,
-            // agent, ...) ride along.
             opts = { ...input };
         }
         opts.hostname = url.hostname;
@@ -1632,8 +1445,6 @@ class ClientRequestImpl extends OutgoingMessageImpl {
         this._timeoutOpt = typeof opts.timeout === 'number' ? opts.timeout : null;
         this._joinDuplicateHeaders = Boolean(opts.joinDuplicateHeaders);
         this._headersFromArray = Array.isArray(opts.headers);
-        // Node's req emits 'close' when the underlying socket is done, not
-        // when the writable side finishes; suppress the stream-level close.
         this._closeEmitted = true;
         if (cb) this.once('response', cb);
         if (opts.headers) {
@@ -1657,18 +1468,12 @@ class ClientRequestImpl extends OutgoingMessageImpl {
             this._headers.set('authorization', ['Authorization',
                 'Basic ' + Buffer.from(String(opts.auth)).toString('base64')]);
         }
-        // A request advertising Expect: 100-continue must flush its headers
-        // immediately (without a body) so the server can answer 100 Continue;
-        // the caller writes the body only after the 'continue' event.
         const expectEntry = this._headers.get('expect');
         this._expectContinue = Boolean(expectEntry
             && /100-continue/i.test(String(expectEntry[1])));
         if (this._expectContinue) {
             this.once('_ready', () => { if (!this.headersSent) this._flushHead(); });
         }
-        // An AbortSignal option destroys the request with an AbortError when
-        // it fires. This is distinct from req.abort(): it does not set
-        // `aborted`, and it surfaces as an 'error' (ABORT_ERR / AbortError).
         const signal = opts.signal;
         if (signal && typeof signal.addEventListener === 'function') {
             const onAbort = () => {
@@ -1679,10 +1484,6 @@ class ClientRequestImpl extends OutgoingMessageImpl {
                 this.destroy(err);
             };
             if (signal.aborted) {
-                // Already aborted: destroy synchronously (destroyed is true
-                // right away) — destroyImpl still emits 'error' on a later
-                // tick, so a listener attached after construction sees it —
-                // and never dial, never register a listener (count stays 0).
                 onAbort();
                 return;
             }
@@ -1690,16 +1491,8 @@ class ClientRequestImpl extends OutgoingMessageImpl {
             this.once('close',
                 () => signal.removeEventListener('abort', onAbort));
         }
-        // A user createConnection (or one from a custom agent) may hand back
-        // any duplex stream — the generic-streams pattern — either as a
-        // return value or through a (err, socket) callback; otherwise dial
-        // the loopback TCP transport.
         const connectOptions = { ...opts, port: this.port, host: this.host };
-        // In socket options "path" means an IPC pipe; the request path must
-        // not leak through (Node nulls it the same way).
         delete connectOptions.path;
-        // The request owns the AbortSignal; the socket must not register its
-        // own listener on it (Node keeps a single 'abort' listener).
         delete connectOptions.signal;
         if (opts.socketPath) connectOptions.path = opts.socketPath;
         let settled = false;
@@ -1729,28 +1522,20 @@ class ClientRequestImpl extends OutgoingMessageImpl {
         } else if (opts.agent === false || opts.createConnection) {
             this._adoptSocket(net.connect({ port: this.port, host: this.host }));
         } else {
-            // Node routes through the (keep-alive) global agent by default.
             globalAgent.addRequest(this, connectOptions);
         }
-        // GET/HEAD requests without a body are finalized by http.get() or by
-        // the caller invoking end(); nothing is sent until then.
     }
 
     _adoptSocket(socket) {
         this.socket = socket;
         this.connection = socket;
         if (!socket || typeof socket.on !== 'function') {
-            // createConnection returned nothing usable; surface the socket
-            // event with what it gave us and go no further, matching the
-            // construction-only tests.
             Promise.resolve().then(() => this.emit('socket', socket));
             return;
         }
         socket._currentRequest = this;
         this._responseParser = new ResponseParser(this, socket);
         socket._currentParser = this._responseParser;
-        // Socket-level handlers are wired once; a pooled socket delegates to
-        // whichever request currently owns it.
         if (!socket._httpClientWired) {
             socket._httpClientWired = true;
             if (typeof socket.on === 'function') {
@@ -1781,8 +1566,6 @@ class ClientRequestImpl extends OutgoingMessageImpl {
             socket.setTimeout(this._timeoutOpt);
         }
         if (socket.connecting) {
-            // Node emits 'socket' at assignment, before the connection
-            // completes, so listeners can attach to 'connect' in time.
             Promise.resolve().then(() => this.emit('socket', socket));
             socket.on('connect', () => {
                 if (socket._currentRequest !== this) return;
@@ -1796,7 +1579,6 @@ class ClientRequestImpl extends OutgoingMessageImpl {
                 this.emit('_ready');
             });
         } else {
-            // Pre-connected (reused pooled socket, or a generic duplex).
             this._connected = true;
             Promise.resolve().then(() => {
                 if (this._pendingTimeout !== undefined
@@ -1817,7 +1599,6 @@ class ClientRequestImpl extends OutgoingMessageImpl {
         this.emit('close');
     }
 
-    // Node validates on every assignment (TOCTOU regression contract).
     get path() {
         return this._path;
     }
@@ -1835,7 +1616,6 @@ class ClientRequestImpl extends OutgoingMessageImpl {
         if (this.socket && this._connected && typeof this.socket.setTimeout === 'function') {
             this.socket.setTimeout(ms, callback);
         } else {
-            // Applied once the socket connects (Node's assignment timing).
             this._pendingTimeout = ms;
             this._pendingTimeoutCb = callback;
             if (typeof callback === 'function') this.once('timeout', callback);
@@ -1865,8 +1645,6 @@ class ClientRequestImpl extends OutgoingMessageImpl {
             for (const [key, entry] of entries) this._headers.set(key, entry);
         }
         if (!this.hasHeader('connection')) {
-            // Node's default agent advertises keep-alive; our transport still
-            // uses one connection per request (the response parser closes it).
             this._headers.set('connection', ['Connection', 'keep-alive']);
         }
         const bodyless = this.method === 'GET' || this.method === 'HEAD'
@@ -1902,7 +1680,6 @@ class ClientRequestImpl extends OutgoingMessageImpl {
     }
 
     _afterFinal() {
-        // Response handling closes the socket; nothing to do at request end.
     }
 
     abort() {
@@ -1924,8 +1701,6 @@ class ClientRequestImpl extends OutgoingMessageImpl {
                 }
             }
         }
-        // A socket already released back to the pool is no longer this
-        // request's to destroy.
         const owned = this.socket && typeof this.socket.destroy === 'function'
             && this.socket._currentRequest === this;
         if (owned && !this.socket.destroyed) this.socket.destroy();
@@ -1944,7 +1719,7 @@ class ResponseParser {
         this.socket = socket;
         this.buf = EMPTY;
         this.res = null;
-        this.remaining = null;      // content-length countdown; null = until close
+        this.remaining = null;
         this.chunked = false;
         this.chunkRemaining = null;
         this.done = false;
@@ -1985,8 +1760,6 @@ class ResponseParser {
             }
             this.res = res;
             this.request.res = res;
-            // A response carrying both Transfer-Encoding and Content-Length
-            // is a smuggling vector; the client rejects it like llhttp.
             if (res.headers['transfer-encoding'] !== undefined
                 && res.headers['content-length'] !== undefined) {
                 this.done = true;
@@ -1997,11 +1770,6 @@ class ResponseParser {
                 this.request.emit('error', err);
                 return;
             }
-            // HTTP Upgrade / CONNECT: hand the raw socket to the user. A 101
-            // (or an Upgrade + Connection: upgrade response), and a 2xx to a
-            // CONNECT request, detach the socket from HTTP parsing and emit
-            // 'upgrade'/'connect' with (res, socket, head). With no listener,
-            // Node closes the socket.
             const isConnect = this.request.method === 'CONNECT';
             const upgradeHeader = res.headers['upgrade'];
             const connUpgrade = String(res.headers['connection'] || '')
@@ -2016,7 +1784,6 @@ class ResponseParser {
                 if (this.socket) {
                     this.socket._currentParser = null;
                     this.socket._currentRequest = null;
-                    // The socket is now the user's; don't pool or auto-manage it.
                     this.socket._httpUpgraded = true;
                 }
                 this.request._upgraded = true;
@@ -2024,19 +1791,12 @@ class ResponseParser {
                 const hadListener =
                     this.request.emit(eventName, res, this.socket, head);
                 if (!hadListener && this.socket) this.socket.destroy();
-                // The request itself is finished once upgraded; Node emits
-                // its 'close' after the upgrade is handed off.
                 Promise.resolve().then(() => this.request._emitReqClose());
                 return;
             }
-            // A 1xx (other than 101, handled above) is an interim
-            // informational response: emit 'information' and keep parsing
-            // for the real response that follows.
             if (res.statusCode >= 100 && res.statusCode < 200) {
                 this.res = null;
                 this.request.res = null;
-                // A 100 Continue is surfaced through the dedicated 'continue'
-                // event as well as the generic 'information' one.
                 if (res.statusCode === 100) this.request.emit('continue');
                 this.request.emit('information', {
                     httpVersion: res.httpVersion,
@@ -2065,7 +1825,7 @@ class ResponseParser {
                     this.remaining = 0;
                 }
             } else {
-                this.remaining = null; // read until close
+                this.remaining = null;
             }
             this.request.emit('response', res);
             if (this.remaining === 0) { this.finish(); return; }
@@ -2147,8 +1907,6 @@ class ResponseParser {
         if (this.done) return;
         this.done = true;
         this.res.complete = true;
-        // Node marks the message destroyed once fully consumed, before its
-        // 'close' event.
         this.res.once('end', () => { this.res.destroyed = true; });
         this.request.destroyed = true;
         const request = this.request;
@@ -2173,11 +1931,6 @@ class ResponseParser {
     onClose() {
         if (this.done) return;
         if (!this.res) {
-            // Connection ended before any response: Node's classic
-            // "socket hang up", suppressed for an explicit abort() or a
-            // request torn down with its own error (e.g. an AbortSignal
-            // destroy, which already surfaced ABORT_ERR). A bare destroy()
-            // with no error still reports the hang up.
             if (!this.request.aborted && !this.request._sawError
                 && !this.request._hangupEmitted && !this.request.errored) {
                 this.request._hangupEmitted = true;
@@ -2188,15 +1941,8 @@ class ResponseParser {
             return;
         }
         if (this.res && this.remaining === null && !this.chunked) {
-            // Read-until-close body: EOF terminates it cleanly.
             this.finish();
         } else if (this.res) {
-            // A framed body (content-length or chunked) cut short is an abort,
-            // not a clean end. Tear the message down at the readable level
-            // (bypassing IncomingMessage.destroy, which would only re-poke the
-            // already-closed socket): res.destroyed becomes true and 'close'
-            // fires, but 'end' never does. The ECONNRESET only surfaces when
-            // someone is listening, so an unwatched abort doesn't throw.
             this.res.aborted = true;
             this.res.emit('aborted');
             let err;

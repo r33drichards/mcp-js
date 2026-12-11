@@ -54,7 +54,6 @@ jobs:
         if: steps.credential.outputs.enabled == 'true'
         shell: bash
         run: |
-          # Don't archive complete VM tests or per-PR outputs on the free tier.
           nix build --no-link --print-out-paths -L \
             .#server-vendor .#server-deps .#scheduler-runner-deps \
             .#default .#scheduler-runner .#npm-client .#sqlite-wasm > cache-paths.txt
@@ -78,7 +77,6 @@ jobs:
       - name: Require downloads from the project cache
         shell: bash
         run: |
-          # A fresh runner has no write secret. -j0 forbids local builds.
           set -euo pipefail
           nix build --no-link --max-jobs 0 -L \
             .#server-vendor .#server-deps .#scheduler-runner-deps .#default \

@@ -1,4 +1,3 @@
-// META: global=window,worker
 'use strict';
 
 const error1 = new Error('error1');
@@ -15,7 +14,6 @@ promise_test(() => {
     }
   });
 
-  // Now error the stream after its construction.
   controller.error(error1);
 
   const writer = ws.getWriter();
@@ -41,8 +39,6 @@ promise_test(t => {
   ]);
 }, 'controller argument should be passed to write method');
 
-// Older versions of the standard had the controller argument passed to close(). It wasn't useful, and so has been
-// removed. This test remains to identify implementations that haven't been updated.
 promise_test(t => {
   const ws = new WritableStream({
     close(...args) {
@@ -95,8 +91,6 @@ test(() => {
   const underlyingSink = { get start() { throw error1; } };
   const queuingStrategy = { highWaterMark: 0, get size() { throw error2; } };
 
-  // underlyingSink is converted in prose in the method body, whereas queuingStrategy is done at the IDL layer.
-  // So the queuingStrategy exception should be encountered first.
   assert_throws_exactly(error2, () => new WritableStream(underlyingSink, queuingStrategy));
 }, 'underlyingSink argument should be converted after queuingStrategy argument');
 

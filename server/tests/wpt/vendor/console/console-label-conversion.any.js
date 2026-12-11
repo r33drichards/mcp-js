@@ -1,8 +1,4 @@
-// META: global=window,dedicatedworker
-
 "use strict";
-// https://console.spec.whatwg/org/#counting
-// https://console.spec.whatwg/org/#timing
 
 const methods = ['count', 'countReset', 'time', 'timeLog', 'timeEnd'];
 

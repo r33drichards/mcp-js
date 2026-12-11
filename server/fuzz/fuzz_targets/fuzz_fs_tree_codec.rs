@@ -37,8 +37,6 @@ impl ArbEntry {
     }
 }
 
-/// Bound an arbitrary string (char-safe) so round-trip inputs stay focused on
-/// codec correctness rather than allocation size.
 fn bound(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -51,29 +49,15 @@ struct ArbChild {
 
 #[derive(Arbitrary, Debug)]
 enum CodecInput {
-    /// Arbitrary blob bytes decoded as a tree node — exactly what
-    /// `FsStore::get_node` does with data from the blob backend, which may be
-    /// corrupted. Must error gracefully, never panic or overallocate.
     DecodeTreeNode(Vec<u8>),
-    /// Same for a bare `Entry` and a flat `Manifest`.
     DecodeEntry(Vec<u8>),
     DecodeManifest(Vec<u8>),
-    /// Structured round-trip: encode -> decode must be the identity, and the
-    /// encoding must be deterministic (content ids depend on it).
     RoundTripTree(Vec<(String, ArbChild)>),
     RoundTripManifest(Vec<(String, ArbEntry)>),
-    /// Path normalization invariants shared by the mount and the tree.
     NormalizePath(String),
-    /// Blob key formatting for tree nodes and chunks.
     KeyFormat([u8; 32]),
 }
 
-/// Bound raw decode inputs for local runs with a large -max_len (CI caps
-/// inputs at 65536 anyway). Deliberately no bincode size-limit options here:
-/// production (`FsStore::get_node`) decodes blob bytes with a plain
-/// `bincode::deserialize`, whose slice reader bounds-checks length prefixes
-/// against the remaining input before allocating — the target must exercise
-/// exactly that configuration.
 const MAX_RAW: usize = 1024 * 1024;
 
 fuzz_target!(|input: CodecInput| {
@@ -127,8 +111,6 @@ fuzz_target!(|input: CodecInput| {
                 );
                 assert!(!c.contains('/'), "normalized component must be a single name");
             }
-            // Normalization must be idempotent: re-parsing the rebuilt path
-            // yields the same components.
             let rebuilt = path_of(&comps);
             assert_eq!(
                 components_of(&rebuilt),
@@ -146,7 +128,6 @@ fuzz_target!(|input: CodecInput| {
             let ck = chunk_key(&hash);
             assert!(ck.starts_with("fschunk:"));
             assert_eq!(ck.len(), "fschunk:".len() + 64);
-            // The two key spaces must never collide in the shared blob backend.
             assert_ne!(tk, ck);
         }
     }

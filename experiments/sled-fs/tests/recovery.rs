@@ -1,5 +1,3 @@
-//! Real sled/Turmoil recovery after a disk-full cluster write. This is an
-//! isolated storage-boundary fixture, not the general JS scenario runner.
 #![cfg(feature = "cluster")]
 
 use scheduler_raft_audit::cluster::*;
@@ -58,7 +56,6 @@ fn run(seed: u64) -> turmoil::Result<Vec<String>> {
                 n.db.flush()?;
                 t.lock().unwrap().push("acked:value-1".into());
 
-                // Fill the actual simulated disk; no ClusterNode fail hook.
                 use std::io::Write;
                 let mut filler = fs::File::create("/filler")?;
                 loop {
@@ -75,12 +72,10 @@ fn run(seed: u64) -> turmoil::Result<Vec<String>> {
                 assert!(e.to_string().contains("No space left"), "{e}");
                 t.lock().unwrap().push("rejected:disk-full".into());
                 drop(filler);
-                // Sim::crash must not run Db/Log destructors that could flush.
                 std::mem::forget(n);
             } else {
                 assert_eq!(n.get("receipt").await?, Some("value-1".into()));
                 t.lock().unwrap().push("recovered:value-1".into());
-                // New progress after the disk-full state is discarded on crash.
                 assert!(n.handle_append_entries(append(2)).await.success);
                 assert_eq!(n.get("receipt").await?, Some("value-2".into()));
                 t.lock().unwrap().push("acked:value-2".into());

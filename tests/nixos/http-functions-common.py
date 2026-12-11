@@ -7,7 +7,6 @@ import shlex
 import time
 import zlib
 
-# Public deterministic fixture material; this is not a deployment credential.
 TEST_KEY = hashlib.sha256(b"mcp-js NixOS JWT fixture").digest()
 
 
@@ -89,7 +88,6 @@ def committed_leader(candidates, management="/api/http-functions/v1/definitions"
                               headers={"Authorization": "Bearer vm-only-raft"})
                 if json.loads(status["body"])["role"] != "Leader":
                     continue
-                # A reported role is insufficient: fence admission with a committed read.
                 if http(node, "GET", management)["status"] == 200:
                     return node
             except Exception:

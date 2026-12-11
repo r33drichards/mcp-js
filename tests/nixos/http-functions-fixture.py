@@ -8,7 +8,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/jwks.json":
-            # Public deterministic fixture material, not a deployment credential.
             key = base64.urlsafe_b64encode(
                 hashlib.sha256(b"mcp-js NixOS JWT fixture").digest()
             ).rstrip(b"=").decode()

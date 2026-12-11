@@ -1,6 +1,3 @@
-// META: title=Headers set-cookie special cases
-// META: global=window,worker
-
 const headerList = [
   ["set-cookie", "foo=bar"],
   ["Set-Cookie", "fizz=buzz; domain=example.com"],
@@ -54,8 +51,6 @@ test(function () {
 }, "Headers iterator does not combine set-cookie & set-cookie2 headers");
 
 test(function () {
-  // Values are in non alphabetic order, and the iterator should yield in the
-  // headers in the exact order of the input.
   const headers = new Headers([
     ["set-cookie", "z=z"],
     ["set-cookie", "a=a"],
@@ -222,8 +217,6 @@ test(function () {
 }, "Headers.prototype.getSetCookie ignores set-cookie2 headers");
 
 test(function () {
-  // Values are in non alphabetic order, and the iterator should yield in the
-  // headers in the exact order of the input.
   const headers = new Headers([
     ["set-cookie", "z=z"],
     ["set-cookie", "a=a"],

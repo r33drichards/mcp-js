@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=/common/sab.js
-
 [
   {
     "input": "Hi",
@@ -15,7 +12,7 @@
     "written": [0x41]
   },
   {
-    "input": "\u{1D306}", // "\uD834\uDF06"
+    "input": "\u{1D306}",
     "read": 2,
     "destinationLength": 4,
     "written": [0xF0, 0x9D, 0x8C, 0x86]
@@ -79,7 +76,6 @@
   ].forEach(destinationData => {
     ["ArrayBuffer", "SharedArrayBuffer"].forEach(arrayBufferOrSharedArrayBuffer => {
       test(() => {
-        // Setup
         const bufferLength = testData.destinationLength + destinationData.bufferIncrease;
         const destinationOffset = destinationData.destinationOffset;
         const destinationLength = testData.destinationLength;
@@ -98,14 +94,11 @@
           fullView[i] = byte;
         }
 
-        // It's happening
         const result = encoder.encodeInto(testData.input, view);
 
-        // Basics
         assert_equals(view.byteLength, destinationLength);
         assert_equals(view.length, destinationLength);
 
-        // Remainder
         assert_equals(result.read, testData.read);
         assert_equals(result.written, testData.written.length);
         for (let i = 0; i < bufferLength; i++) {

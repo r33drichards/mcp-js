@@ -2,8 +2,6 @@ use server::engine::fs_chunker::{
     Chunked, MAX, SMALL_FILE_MAX, chunk_bytes, decompress, maybe_compress,
 };
 
-/// Deterministic high-entropy bytes (xorshift64) so FastCDC finds real content
-/// boundaries — a periodic pattern would only ever hit the MAX-size cap.
 fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
     let mut state = seed | 1;
     (0..len)
@@ -47,7 +45,7 @@ fn single_byte_edit_changes_few_chunks() {
         Chunked::Chunks(c) => c,
         _ => panic!(),
     };
-    data[4 * 1024 * 1024] ^= 0xFF; // flip one byte in the middle
+    data[4 * 1024 * 1024] ^= 0xFF;
     let after = match chunk_bytes(&data) {
         Chunked::Chunks(c) => c,
         _ => panic!(),

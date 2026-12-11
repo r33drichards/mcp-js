@@ -11,7 +11,6 @@ export interface ToolRuntimeConfig {
   readonly tools: Readonly<Record<string, HostTool>>;
   readonly stubs?: boolean;
   readonly stubPrefix?: string;
-  /** Max UTF-8 bytes per serialized host-tool request or response. Default: 256 KiB. */
   readonly maxPayloadBytes?: number;
 }
 
@@ -24,7 +23,6 @@ export interface ToolRuntimeResult {
   execution_id?: string;
 }
 
-/** Configure host tools for an engine. Each setter returns a new builder. */
 export class ToolRuntimeBuilder {
   readonly #engine: EngineLike;
   #config: ToolRuntimeConfig = { server: "", tools: {} };
@@ -43,7 +41,6 @@ export class ToolRuntimeBuilder {
     return this.#with({ server: name });
   }
 
-  /** Replace the current tool registry. */
   tools(tools: ToolRuntimeConfig["tools"]): ToolRuntimeBuilder {
     return this.#with({ tools: { ...tools } });
   }
@@ -63,12 +60,10 @@ export class ToolRuntimeBuilder {
     return this.#with({ stubPrefix: prefix });
   }
 
-  /** Set the per-message UTF-8 limit for host tools. Default: 256 KiB. */
   maxPayloadBytes(bytes: number): ToolRuntimeBuilder {
     return this.#with({ maxPayloadBytes: bytes });
   }
 
-  /** Validate and bind the registry. Each execution gets a separate channel. */
   build() {
     return bindToolRuntime(this.#engine, this.#config);
   }
@@ -83,7 +78,6 @@ function formatToolError(error: unknown): string {
   }
 }
 
-/** @deprecated Use {@link ToolRuntimeBuilder} and call `build()` instead. */
 export function createToolRuntime(engine: EngineLike, config: ToolRuntimeConfig) {
   return bindToolRuntime(engine, config);
 }
@@ -132,7 +126,6 @@ function bindToolRuntime(engine: EngineLike, config: ToolRuntimeConfig) {
         for (let request = await channel.nextCall(); request; request = await channel.nextCall()) {
           if (controller.signal.aborted) break;
           const { id, name, argumentsJson } = request;
-          // Independent calls can be outstanding concurrently, as with Promise.all in guest JS.
           void (async () => {
             let payload: string;
             let failed = false;

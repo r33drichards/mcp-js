@@ -1,5 +1,3 @@
-// CompressionStream / DecompressionStream (Compression Standard), built on
-// TransformStream with flate2 ops doing the streaming byte work.
 (function () {
     'use strict';
     if (typeof globalThis.CompressionStream === 'function' &&
@@ -52,8 +50,6 @@
                         var bytes = toBytes(chunk, name);
                         var out = opWrite(rid, bytes);
                         if (out.length > 0) controller.enqueue(new Uint8Array(out));
-                        // Trailing junk: deliver the output above, then error
-                        // the stream (readers see the value, then a TypeError).
                         if (Deno.core.ops.op_compression_has_junk(rid)) {
                             junkError = true;
                             throw new TypeError('Junk found after end of compressed data.');

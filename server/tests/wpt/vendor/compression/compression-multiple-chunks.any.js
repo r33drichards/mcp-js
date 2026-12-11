@@ -1,20 +1,11 @@
-// META: global=window,worker
-// META: script=third_party/pako/pako_inflate.min.js
-// META: script=resources/decompress.js
-// META: script=resources/formats.js
-// META: timeout=long
-
 'use strict';
 
-// This test asserts that compressing multiple chunks should work.
 
-// Example: ('Hello', 3) => TextEncoder().encode('HelloHelloHello')
 function makeExpectedChunk(input, numberOfChunks) {
   const expectedChunk = input.repeat(numberOfChunks);
   return new TextEncoder().encode(expectedChunk);
 }
 
-// Example: ('Hello', 3, 'deflate') => compress ['Hello', 'Hello', Hello']
 async function compressMultipleChunks(input, numberOfChunks, format) {
   const cs = new CompressionStream(format);
   const writer = cs.writable.getWriter();
@@ -51,7 +42,6 @@ for (const format of formats) {
       const compressedData = await compressMultipleChunks(hello, numberOfChunks, format);
       const decompressedData = await decompressDataOrPako(compressedData, format);
       const expectedValue = makeExpectedChunk(hello, numberOfChunks);
-      // check that we got the same result as our original string
       assert_array_equals(decompressedData, expectedValue, 'value should match');
     }, `compressing ${numberOfChunks} chunks with ${format} should work`);
   }

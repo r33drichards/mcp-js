@@ -1,29 +1,3 @@
-//! Web Platform Tests harness for the mcp-v8 engine.
-//!
-//! Runs the vendored WPT subset (`tests/wpt/vendor/`, pinned in
-//! `tests/wpt/versions.json`) inside the engine via `execute_stateless`, the
-//! same substrate the `run_js` tool uses, and compares per-subtest results
-//! against the checked-in `tests/wpt/expectations.json`.
-//!
-//! Model (see docs/compat-test-suites-research.md): Node core's WPT runner —
-//! no HTTP server, `// META: script=` includes resolved from the vendored
-//! tree, a mock `location`, and a status file recording known failures. The
-//! expectation format follows Deno's:
-//!
-//!   "path.any.js": true                          // harness OK, all subtests pass
-//!   "path.any.js": false                         // file fails wholesale
-//!   "path.any.js": {"expectedFailures": [...]}   // named subtests fail, rest pass
-//!   "path.any.js": {"ignore": true}              // not run
-//!
-//! CI fails on drift in either direction (regressions AND unexpected passes).
-//! Re-record after a runtime change with:
-//!
-//!   WPT_UPDATE=1 cargo test --test wpt_harness -- --nocapture
-//!
-//! Filter to a subset of files with WPT_FILTER=<substring>.
-//! Set WPT_REPORT=/path/to/wptreport.json to also emit a wpt.fyi-style
-//! report (one {test, status, subtests} record per file).
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,9 +15,6 @@ fn ensure_v8() {
 }
 
 const BOOTSTRAP_JS: &str = include_str!("wpt/runner/bootstrap.js");
-// Alternative URL backing for A/B benchmarking (WPT_URL_IMPL=whatwg):
-// jsdom's whatwg-url bundled single-file, plus an adapter that swaps the
-// globals over.
 const WHATWG_URL_BUNDLE_JS: &str = include_str!("wpt/runner/whatwg-url-bundle.js");
 const WHATWG_URL_ADAPTER_JS: &str = r#"
 (function () {
@@ -55,19 +26,16 @@ const WHATWG_URL_ADAPTER_JS: &str = r#"
 "#;
 const REPORT_JS: &str = include_str!("wpt/runner/report.js");
 const RESULT_SENTINEL: &str = "__WPT_RESULT__";
-/// Wall-clock cap per test file; hung isolates are terminated.
 const PER_FILE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn wpt_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wpt")
 }
 
-// ── Expectations file ───────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 enum Expectation {
-    /// `true` = all subtests pass; `false` = file fails wholesale.
     All(bool),
     Detail(ExpectationDetail),
 }
@@ -91,7 +59,6 @@ fn load_expectations() -> Expectations {
     }
 }
 
-// ── Result of one test file ─────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 struct HarnessResult {
@@ -109,17 +76,11 @@ struct SubtestResult {
 
 #[derive(Debug)]
 enum FileOutcome {
-    /// Harness completed: subtest failures listed (empty = clean pass).
     Ran { failures: Vec<(String, String)> },
-    /// Execution error, missing completion callback, or harness error.
     Failed { reason: String },
 }
 
-// ── Source assembly ─────────────────────────────────────────────────────
 
-/// Resolve a `// META: script=` include against the vendored tree.
-/// Absolute paths (`/wasm/jsapi/assertions.js`) resolve from the vendor
-/// root; relative paths resolve from the test file's directory.
 fn resolve_script(vendor: &Path, test_rel: &Path, spec: &str) -> PathBuf {
     if let Some(abs) = spec.strip_prefix('/') {
         vendor.join(abs)
@@ -136,7 +97,6 @@ fn assemble_source(vendor: &Path, test_rel: &Path) -> Result<String, String> {
     let mut scripts = Vec::new();
     for line in body.lines() {
         let Some(rest) = line.strip_prefix("// META:") else {
-            // META lines only appear in the leading comment block.
             if !line.starts_with("//") && !line.trim().is_empty() {
                 break;
             }
@@ -158,9 +118,6 @@ fn assemble_source(vendor: &Path, test_rel: &Path) -> Result<String, String> {
         "globalThis.__WPT_TEST_PATH__ = {};\n",
         serde_json::to_string(&format!("/{}", test_rel.display())).unwrap()
     ));
-    // Embed sibling resources/*.json files so data-driven tests can
-    // `fetch("resources/x.json")` without a wptserve: the bootstrap's fetch
-    // shim serves them from this map.
     let resources_dir = vendor.join(test_rel.parent().unwrap()).join("resources");
     if resources_dir.is_dir() {
         let mut map = serde_json::Map::new();
@@ -184,9 +141,6 @@ fn assemble_source(vendor: &Path, test_rel: &Path) -> Result<String, String> {
             ));
         }
     }
-    // Small vendored assets served under their absolute WPT paths (e.g.
-    // /media/foo.vtt for the compression suite, /fetch/data-urls/resources/
-    // base64.json for the atob suite).
     let mut map = serde_json::Map::new();
     for dir in ["media", "fetch/data-urls/resources"] {
         let asset_dir = vendor.join(dir);
@@ -218,13 +172,6 @@ fn assemble_source(vendor: &Path, test_rel: &Path) -> Result<String, String> {
     source.push_str(BOOTSTRAP_JS);
     source.push_str(&harness);
     source.push_str(REPORT_JS);
-    // META scripts and the test body run through one indirect eval: WPT
-    // .any.js files have classic-script semantics, where top-level `var`/
-    // `function` declarations become globals (e.g. for spec-mandated string
-    // setTimeout handlers). The assembled source itself executes as an ES
-    // module, whose top-level scope would otherwise hide them. A single
-    // eval keeps helper-script `const`/`let` declarations visible to the
-    // test body, like consecutive classic scripts sharing a script scope.
     let mut evaled = String::new();
     for s in &scripts {
         evaled.push_str(s);
@@ -238,7 +185,6 @@ fn assemble_source(vendor: &Path, test_rel: &Path) -> Result<String, String> {
     Ok(source)
 }
 
-// ── Execution ───────────────────────────────────────────────────────────
 
 fn console_tree() -> (sled::Tree, PathBuf) {
     let tmp = std::env::temp_dir().join(format!(
@@ -271,7 +217,6 @@ fn run_file(vendor: &Path, test_rel: &Path) -> FileOutcome {
         .fetch_config(&fetch_config);
     let isolate_handle = config.isolate_handle.clone();
 
-    // Watchdog: terminate the isolate if a file wedges the event loop.
     let done = Arc::new(AtomicBool::new(false));
     let watchdog = {
         let done = done.clone();
@@ -335,7 +280,6 @@ fn run_file(vendor: &Path, test_rel: &Path) -> FileOutcome {
     }
 }
 
-// ── Discovery ───────────────────────────────────────────────────────────
 
 fn collect_tests(vendor: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -358,7 +302,6 @@ fn collect_tests(vendor: &Path) -> Vec<PathBuf> {
     out
 }
 
-// ── The test ────────────────────────────────────────────────────────────
 
 #[test]
 fn wpt_subset_matches_expectations() {
@@ -382,7 +325,6 @@ fn wpt_subset_matches_expectations() {
         let key = rel.to_string_lossy().replace('\\', "/");
         if let Some(f) = &filter {
             if !key.contains(f.as_str()) {
-                // Keep prior expectation so partial runs don't erase entries.
                 if let Some(e) = expectations.get(&key) {
                     new_expectations.insert(key, e.clone());
                 }

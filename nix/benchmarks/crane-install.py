@@ -30,7 +30,6 @@ for line in log.read_text().splitlines():
             link.symlink_to(Path("../target") / relative)
     elif "example" in target_meta["kind"]:
         examples.append({"name": target_meta["name"], "path": installed})
-# Match Cargo's target execution order; a lib and bin may share their name.
 order = {"lib": 0, "bin": 1, "test": 2}
 records.sort(key=lambda row: (min(order.get(k, 3) for k in row["kind"]), row["name"]))
 expected = json.loads((source / "scripts/ci/expected-nix-comparison-tests.json").read_text())

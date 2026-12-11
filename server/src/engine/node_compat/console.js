@@ -1,12 +1,3 @@
-// node:console — the runtime's console global under Node's module name,
-// plus a Console class shaped by nodejs/node's own
-// test-console-instance.js (vendored into the node_compat suite): a
-// function-style constructor (callable without `new`), prototype methods
-// re-bound as own properties in the constructor (so `const { log } = c`
-// works and subclass overrides still win), `ignoreErrors` swallowing
-// stream write errors, and brand-based instanceof that also claims the
-// global console. Inspector integration and color mode are not provided.
-
 import { format, inspect } from 'node:util';
 
 const globalConsole = globalThis.console;
@@ -16,8 +7,6 @@ const kStdout = Symbol('mcp-v8.console.stdout');
 const kStderr = Symbol('mcp-v8.console.stderr');
 const kIgnoreErrors = Symbol('mcp-v8.console.ignoreErrors');
 
-// Mirrors Node's ERR_INVALID_ARG_TYPE "Received ..." suffix, which
-// test-console-instance.js checks verbatim for inspectOptions.
 function received(input) {
     if (input == null) return ` Received ${input}`;
     if (typeof input === 'function') {
@@ -42,8 +31,6 @@ function streamError(name) {
 }
 
 export function Console(options, stderr, ignoreErrors = true) {
-    // Callable without `new` (instanceof can't distinguish here: the brand
-    // that drives it is only set further down in construction).
     if (new.target === undefined) {
         return new Console(options, stderr, ignoreErrors);
     }
@@ -78,8 +65,6 @@ export function Console(options, stderr, ignoreErrors = true) {
     this[kStderr] = stderr;
     this[kIgnoreErrors] = ignoreErrors !== false;
 
-    // Bind through `this` so a subclass's prototype override is what gets
-    // bound (test: `class MyConsole extends Console { log() {...} }`).
     for (const key of METHOD_NAMES) {
         this[key] = this[key].bind(this);
     }
@@ -130,9 +115,6 @@ const METHOD_NAMES = Object.freeze([
     'log', 'info', 'debug', 'dir', 'warn', 'error', 'trace', 'assert',
 ]);
 
-// Brand-based instanceof: `globalThis.console instanceof Console` holds
-// (Node marks its global console the same way) while `{} instanceof
-// Console` does not.
 Object.defineProperty(Console, Symbol.hasInstance, {
     value: function hasInstance(instance) {
         return instance !== null && instance !== undefined &&
@@ -143,14 +125,12 @@ Object.defineProperty(globalConsole, kBrand, {
     value: true, writable: false, enumerable: false, configurable: true,
 });
 
-// Node's `require('console')` is the global console object, with the
-// class reachable as `console.Console`.
 if (typeof globalConsole.Console !== 'function') {
     try {
         Object.defineProperty(globalConsole, 'Console', {
             value: Console, writable: true, enumerable: false, configurable: true,
         });
-    } catch (_) { /* frozen console: module exports still carry the class */ }
+    } catch (_) {   }
 }
 
 export default globalConsole;

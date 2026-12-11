@@ -1,7 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/wasm-module-builder.js
-// META: script=assertions.js
-
 let functions = {};
 setup(() => {
   const builder = new WasmModuleBuilder();
@@ -125,8 +121,6 @@ test(() => {
 
   const {fn} = functions;
 
-  // -1 is the wrong type hence the type check on entry gets this
-  // before the range check does.
   assert_throws_js(TypeError, () => table.set(-1, fn));
   assert_throws_js(RangeError, () => table.set(5, fn));
   assert_equal_to_array(table, [null, null, null, null, null]);

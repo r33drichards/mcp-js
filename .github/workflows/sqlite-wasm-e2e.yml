@@ -37,18 +37,14 @@ jobs:
           echo "WASM: $WASM_PATH"
           echo "Server: $SERVER_BIN"
 
-          # Start server in HTTP mode with the SQLite WASM module (stateless is
-          # the default; WASM is incompatible with heap persistence anyway)
           $SERVER_BIN --http-port 8080 \
             --wasm-module sqlite="$WASM_PATH" \
             --heap-memory-max 64 &
           SERVER_PID=$!
 
-          # Ensure we always clean up the server process
           cleanup() { kill $SERVER_PID 2>/dev/null || true; }
           trap cleanup EXIT
 
-          # Wait for server to be ready (up to 30s)
           for i in $(seq 1 30); do
             HTTP_CODE=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
               http://localhost:8080/api/exec \
@@ -61,7 +57,6 @@ jobs:
             sleep 1
           done
 
-          # Run the SQLite WASM example — submit for async execution
           HTTP_CODE=$(curl -s -o /tmp/submit.json -w '%{http_code}' \
             http://localhost:8080/api/exec \
             -H 'Content-Type: application/json' \
@@ -79,7 +74,6 @@ jobs:
           EXEC_ID=$(cat /tmp/submit.json | jq -r '.execution_id')
           echo "Execution ID: $EXEC_ID"
 
-          # Poll for completion (up to 60s for WASM compilation)
           for i in $(seq 1 60); do
             STATUS_RESP=$(curl -s http://localhost:8080/api/executions/${EXEC_ID})
             STATUS=$(echo "$STATUS_RESP" | jq -r '.status')
@@ -94,19 +88,15 @@ jobs:
             sleep 1
           done
 
-          # Get the console output (result is in console.log, not .result)
           OUTPUT=$(curl -s "http://localhost:8080/api/executions/${EXEC_ID}/output" | jq -r '.data')
           echo "Output: $OUTPUT"
 
-          # Verify we got 3 users back
           echo "$OUTPUT" | jq -e '.users | length == 3'
 
-          # Verify users are sorted by age (Bob=25, Alice=30, Charlie=35)
           echo "$OUTPUT" | jq -e '.users[0].name == "Bob"'
           echo "$OUTPUT" | jq -e '.users[1].name == "Alice"'
           echo "$OUTPUT" | jq -e '.users[2].name == "Charlie"'
 
-          # Verify stats
           echo "$OUTPUT" | jq -e '.stats.count == 3'
           echo "$OUTPUT" | jq -e '.stats.avg_age == 30'
 

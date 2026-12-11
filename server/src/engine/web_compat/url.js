@@ -1,10 +1,3 @@
-// URL + URLSearchParams.
-//
-// URL parsing/serialization is delegated to the rust-url crate through two
-// ops (op_url_parse / op_url_reparse) captured at injection time; the
-// component strings come back spec-shaped. URLSearchParams is pure JS
-// (application/x-www-form-urlencoded parse + serialize) and stays linked
-// to its owning URL per the standard.
 (function () {
     'use strict';
     if (typeof globalThis.URL === 'function' &&
@@ -14,7 +7,6 @@
     var opParse = Deno.core.ops.op_url_parse;
     var opReparse = Deno.core.ops.op_url_reparse;
 
-    // USVString conversion: lone surrogates become U+FFFD.
     function toUSV(s) {
         return String(s).replace(
             /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
@@ -34,7 +26,6 @@
     ];
 
     function isOpaquePath(parts) {
-        // Opaque path: no authority and the path does not start with '/'.
         return parts.host === '' && parts.username === '' &&
             parts.pathname.length > 0 && parts.pathname[0] !== '/';
     }
@@ -43,10 +34,6 @@
         parts.href = parts.protocol + parts.pathname + parts.search + parts.hash;
     }
 
-    // Two spec rules rust-url does not implement yet:
-    // 1. file: URLs normalize Windows drive letters written with '|'.
-    // 2. In a URL with an opaque path followed by a query or fragment, a
-    //    trailing space in the path serializes as %20.
     function fixupParts(parts) {
         if (parts.protocol === 'file:' && /^\/[A-Za-z]\|(?=\/|\?|#|$)/.test(parts.pathname)) {
             var fixed = '/' + parts.pathname[1] + ':' + parts.pathname.slice(3);
@@ -70,7 +57,6 @@
         return fixupParts(parts);
     }
 
-    // ── application/x-www-form-urlencoded ───────────────────────────────
     function utf8PercentDecode(str) {
         var bytes = [];
         for (var i = 0; i < str.length; i++) {
@@ -82,7 +68,6 @@
             } else {
                 var code = str.codePointAt(i);
                 if (code > 0xffff) i++;
-                // Encode the code point as UTF-8 bytes.
                 if (code < 0x80) bytes.push(code);
                 else if (code < 0x800) {
                     bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
@@ -95,7 +80,6 @@
                 }
             }
         }
-        // "UTF-8 decode without BOM" per the spec.
         return new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array(bytes));
     }
 
@@ -154,7 +138,6 @@
         return out.join('&');
     }
 
-    // ── URLSearchParams ─────────────────────────────────────────────────
     var uspData = new WeakMap();
 
     function usp(obj) {
@@ -163,7 +146,6 @@
         return d;
     }
 
-    // Called when the list mutates: write the query back into the owning URL.
     function uspUpdate(d) {
         if (!d.url) return;
         var query = serializeParams(d.list);
@@ -298,7 +280,6 @@
         }
         sort() {
             var d = usp(this);
-            // Stable sort by name, comparing UTF-16 code units.
             d.list = d.list
                 .map(function (p, i) { return { p: p, i: i }; })
                 .sort(function (a, b) {
@@ -362,7 +343,6 @@
     });
     globalThis.URLSearchParams = URLSearchParams;
 
-    // ── URL ─────────────────────────────────────────────────────────────
     var urlData = new WeakMap();
 
     function udata(obj) {
@@ -379,8 +359,6 @@
                 var values = joined.split('\n');
                 var parts = {};
                 for (var i = 0; i < FIELDS.length; i++) parts[FIELDS[i]] = values[i];
-                // Removing the query/fragment of an opaque path percent-
-                // encodes a trailing space so the URL round-trips.
                 if ((field === 'search' || field === 'hash') && String(value) === '' &&
                     parts.host === '' && parts.username === '' &&
                     parts.pathname.length > 0 && parts.pathname[0] !== '/' &&
@@ -391,7 +369,7 @@
                 return fixupParts(parts);
             })();
         } catch (_) {
-            return; // failed setters are silent no-ops
+            return;
         }
         if (!fromParams && d.searchParams) {
             var pd = uspData.get(d.searchParams);
@@ -406,8 +384,6 @@
                 throw new TypeError(
                     "Failed to construct 'URL': 1 argument required, but only 0 present.");
             }
-            // Argument conversion happens before parsing: a throwing
-            // toString propagates as-is, not as "Invalid URL".
             var urlStr = String(url);
             var baseStr = base === undefined ? undefined : String(base);
             var parts;
@@ -477,9 +453,6 @@
         get searchParams() {
             var d = udata(this);
             if (!d.searchParams) {
-                // Parse the raw query directly: the public constructor's
-                // leading-'?' strip must not apply to a query that itself
-                // starts with '?'.
                 var params = new URLSearchParams();
                 uspData.get(params).list = parseFormUrlencoded(
                     d.parts.search.length > 0 ? d.parts.search.slice(1) : '');

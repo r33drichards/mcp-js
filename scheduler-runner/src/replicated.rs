@@ -21,8 +21,6 @@ struct Envelope {
     checkpoint: String,
 }
 
-// Wire-compatible with existing v2 claims, but code is stored only in Core.
-// Old full claims deserialize safely into the compact form.
 #[derive(Clone, Serialize)]
 #[serde(transparent)]
 struct ClaimMetadata(Dispatch);
@@ -92,9 +90,6 @@ pub enum AdmissionDecision {
     NotLaunched,
 }
 
-/// A term-scoped planner. Every mutation, including admission and completion,
-/// commits through the existing Raft implementation before returning its result.
-/// Dropping/losing this owner never resets consumed work to Pending.
 pub struct Replicated {
     node: Arc<ClusterNode>,
     expected: String,
@@ -104,8 +99,6 @@ pub struct Replicated {
     valid: bool,
 }
 impl Replicated {
-    /// Must be called once for each leadership term/process incarnation.
-    /// `contract` binds the operator-owned execution grant and initial definitions.
     pub async fn acquire(
         node: Arc<ClusterNode>,
         limits: Limits,
@@ -121,7 +114,7 @@ impl Replicated {
             return Err("not leader".into());
         }
         node.scheduler_barrier(status.term).await?;
-        let expected = node.get(KEY).await?; // Stale read is only a CAS candidate.
+        let expected = node.get(KEY).await?;
         let old: Option<Envelope> = expected
             .as_deref()
             .map(serde_json::from_str)
@@ -167,7 +160,6 @@ impl Replicated {
         };
         prune_receipts(&core, &mut envelope);
         let new = checked_envelope(&envelope)?;
-        // Exact revision compare plus current-term durable commit is the authority.
         if !node
             .scheduler_cas(status.term, KEY.into(), expected, new.clone())
             .await?
@@ -232,7 +224,6 @@ impl Replicated {
         };
         prune_receipts(&staged, &mut envelope);
         let new = checked_envelope(&envelope)?;
-        // Set invalid BEFORE awaiting: cancellation must not leave a reusable owner.
         self.valid = false;
         if !self
             .node
@@ -332,8 +323,6 @@ impl Replicated {
         })
         .await
     }
-    /// Only a committed terminal fence with no existing permit can certify
-    /// "not launched". Duplicate/lost-ACK admissions stay uncertain.
     pub async fn admit_classified(
         &mut self,
         request: Admission,
@@ -379,7 +368,6 @@ impl Replicated {
     pub async fn request_cancel(&mut self, id: u64) -> Result<()> {
         self.transition(|core| core.request_cancel(id)).await
     }
-    /// Reconcile durable intent after restart or takeover without replaying work.
     pub fn cancellations(&self) -> Vec<Dispatch> {
         self.core
             .occurrences()
@@ -412,7 +400,7 @@ impl Replicated {
                         attempt: dispatch.attempt,
                     })
         }) {
-            return Ok(()); // normal completion or another cancellation observation won
+            return Ok(());
         }
         self.finish(
             &Invocation {

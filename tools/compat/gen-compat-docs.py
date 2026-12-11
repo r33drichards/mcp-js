@@ -29,7 +29,6 @@ w("subset, and a vendored subset of Node.js core tests running against the")
 w("`node:` compatibility modules.")
 w("")
 
-# ── WinterTC surface ────────────────────────────────────────────────────
 mca = surface["minCommonApi"]
 w("## WinterTC Minimum Common API")
 w("")
@@ -42,7 +41,6 @@ for name, kind in sorted(mca["detail"].items()):
     w(f"| `{name}` | {status} |")
 w("")
 
-# ── WPT ─────────────────────────────────────────────────────────────────
 counts = collections.Counter()
 suites = collections.defaultdict(lambda: [0, 0, 0])
 subtest_failures = 0
@@ -79,7 +77,6 @@ w("on drift in either direction, so the file doubles as the compatibility")
 w("changelog.")
 w("")
 
-# ── Node ────────────────────────────────────────────────────────────────
 tag = node_versions["node"]["tag"]
 npass = sum(1 for value in node.values() if value["status"] == "pass")
 nrunnable = sum(1 for value in node.values() if value["status"] in ("pass", "fail"))

@@ -1,8 +1,3 @@
-// Fetch-spec classes: Headers, Request, Response, and spec-grade Blob /
-// File / FormData. Replaces the compact bootstrap versions (which live on
-// only for instances created before this file runs). The network transport
-// stays the existing op_fetch pipeline: fetch() is re-wrapped to accept
-// Request/URL inputs and return real Response objects.
 (function () {
     'use strict';
     if (typeof globalThis.Headers === 'function' &&
@@ -27,10 +22,8 @@
         return out;
     }
 
-    // ── Headers ─────────────────────────────────────────────────────────
     var TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-    // WebIDL ByteString: symbols throw, and every code unit must be <= 0xFF.
     function byteString(v, context) {
         if (typeof v === 'symbol') {
             throw new TypeError(context + ': Cannot convert a Symbol to a ByteString.');
@@ -49,7 +42,6 @@
     var FORBIDDEN_RESPONSE_HEADERS = ['set-cookie', 'set-cookie2'];
 
     function normalizeValue(value) {
-        // Trim leading/trailing HTTP whitespace.
         return byteString(value, "Failed to execute 'append' on 'Headers'")
             .replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
     }
@@ -96,15 +88,10 @@
                 headers.append(pair[0], pair[1]);
             }
         } else {
-            // WebIDL record<K,V> conversion: [[OwnPropertyKeys]], then per
-            // key [[GetOwnProperty]] followed immediately by [[Get]] — the
-            // interleaving is observable through proxies.
             var keys = Reflect.ownKeys(init);
             for (var j = 0; j < keys.length; j++) {
                 var desc = Reflect.getOwnPropertyDescriptor(init, keys[j]);
                 if (desc && desc.enumerable) {
-                    // Key converts to ByteString before [[Get]] (symbols and
-                    // >0xFF code units throw here), then the value.
                     var key = byteString(keys[j], "Failed to construct 'Headers'");
                     headers.append(key, init[keys[j]]);
                 }
@@ -214,8 +201,6 @@
         }
     }
 
-    // The iteration view: names byte-lowercased and sorted; values combined
-    // with ", " — except set-cookie, which stays one entry per value.
     function sortAndCombine(d) {
         var names = [];
         var seen = {};
@@ -273,7 +258,6 @@
     });
     globalThis.Headers = Headers;
 
-    // ── Blob / File ─────────────────────────────────────────────────────
     var blobData = new WeakMap();
 
     function bdata(b) {
@@ -291,11 +275,6 @@
         return t.toLowerCase();
     }
 
-    // Phase 1 of Blob construction: convert the parts sequence. WebIDL
-    // converts arguments left to right, so this runs BEFORE the options
-    // dictionary is read; each element converts as the iterator yields it
-    // (both orderings are observable through getters). Detached buffers
-    // convert to empty per get-a-copy semantics.
     function convertBlobParts(parts) {
         if (typeof parts !== 'object' || parts === null) {
             throw new TypeError(
@@ -321,7 +300,7 @@
                         : new Uint8Array(part.buffer.slice(
                             part.byteOffset, part.byteOffset + part.byteLength)));
                 } catch (_) {
-                    converted.push(new Uint8Array(0)); // detached
+                    converted.push(new Uint8Array(0));
                 }
             } else {
                 converted.push(String(part));
@@ -330,7 +309,6 @@
         return converted;
     }
 
-    // Phase 2: encode converted string parts with the endings option.
     function assembleBlobParts(converted, endings) {
         var chunks = [];
         for (var i = 0; i < converted.length; i++) {
@@ -349,8 +327,6 @@
 
     class Blob {
         constructor(blobParts = undefined, options = undefined) {
-            // Argument conversion order: the parts sequence first, then the
-            // options dictionary.
             var converted = blobParts === undefined ? [] : convertBlobParts(blobParts);
             var endings = 'transparent', type = '';
             if (options !== undefined && options !== null) {
@@ -378,7 +354,6 @@
         slice(start, end, contentType) {
             var d = bdata(this);
             var size = d.bytes.length;
-            // WebIDL [Clamp] long long: round half to even.
             function clampIndex(v) {
                 v = Number(v);
                 if (Number.isNaN(v)) return 0;
@@ -460,7 +435,6 @@
     });
     globalThis.File = File;
 
-    // ── FormData ────────────────────────────────────────────────────────
     var formDataData = new WeakMap();
 
     function fdata(fd) {
@@ -583,8 +557,6 @@
                 callback.call(thisArg, d.list[i][1], d.list[i][0], this);
             }
         }
-        // Compatibility with the op_fetch body pipeline: multipart/form-data
-        // serialization as a latin1 byte-string plus boundary.
         _serialize() {
             var d = fdata(this);
             var boundary = '----McpV8FormBoundary';
@@ -654,10 +626,6 @@
     });
     globalThis.FormData = FormData;
 
-    // ── Body mixin ──────────────────────────────────────────────────────
-    // Each Request/Response holds { bytes: Uint8Array|null, stream:
-    // ReadableStream|null, used: bool }. Bytes-backed bodies lazily create
-    // their stream view.
     function makeBodyState(bytes, stream) {
         return { bytes: bytes || null, stream: stream || null, used: false };
     }
@@ -688,7 +656,6 @@
     }
 
     function isDisturbed(stream) {
-        // The polyfill offers no introspection; track via our own flag only.
         return false;
     }
 
@@ -758,7 +725,6 @@
                     var mime = (getMime(self_) || '').toLowerCase();
                     if (mime.indexOf('application/x-www-form-urlencoded') === 0) {
                         var fd = new FormData();
-                        // The urlencoded parser works on bytes: no BOM stripping.
                         var text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(b);
                         var params = new URLSearchParams(text);
                         params.forEach(function (v, k) { fd.append(k, v); });
@@ -770,7 +736,6 @@
         };
     }
 
-    // Extract [bytes|stream, contentType] from a BodyInit.
     function extractBody(body, what) {
         if (body === undefined || body === null) return { bytes: null, stream: null, type: null };
         if (body instanceof Blob) {
@@ -807,7 +772,6 @@
         return { bytes: utf8encode(String(body)), stream: null, type: 'text/plain;charset=UTF-8' };
     }
 
-    // ── Request ─────────────────────────────────────────────────────────
     var requestData = new WeakMap();
 
     function rqdata(r) {
@@ -858,7 +822,7 @@
                     src.body.used = true;
                 }
             } else {
-                var parsed = new URL(String(input)); // throws TypeError on invalid
+                var parsed = new URL(String(input));
                 if (parsed.username || parsed.password) {
                     throw new TypeError(
                         "Failed to construct 'Request': Request cannot be constructed from a URL that includes credentials.");
@@ -962,7 +926,6 @@
     });
     globalThis.Request = Request;
 
-    // ── Response ────────────────────────────────────────────────────────
     var responseData = new WeakMap();
 
     function rsdata(r) {
@@ -1019,7 +982,7 @@
             return r;
         }
         static redirect(url, status) {
-            var parsed = new URL(String(url)); // throws on invalid
+            var parsed = new URL(String(url));
             status = status === undefined ? 302 : Number(status) | 0;
             if (REDIRECT_STATUSES.indexOf(status) === -1) {
                 throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code");
@@ -1083,10 +1046,6 @@
     });
     globalThis.Response = Response;
 
-    // ── fetch() surface upgrade ─────────────────────────────────────────
-    // The op_fetch transport (installed earlier) only accepts a URL string,
-    // a plain-object header map, and Uint8Array-ish bodies, and returns a
-    // plain object. Wrap it to speak Request/Response.
     var coreFetch = globalThis.fetch;
     if (typeof coreFetch === 'function') {
         globalThis.fetch = function fetch(input, init) {
@@ -1131,7 +1090,7 @@
                         var rawHeaders = raw.headers;
                         if (rawHeaders && typeof rawHeaders.forEach === 'function') {
                             rawHeaders.forEach(function (v, k) {
-                                try { sd.headers.append(k, v); } catch (_) { /* skip invalid */ }
+                                try { sd.headers.append(k, v); } catch (_) {   }
                             });
                         }
                         sd.body = makeBodyState(respBytes, null);

@@ -87,8 +87,6 @@ test(function() {
     assert_equals(params.get('a'), 'b');
     assert_equals(params.get('c'), 'd');
     assert_false(params.has('d'));
-    // The name-value pairs are copied when created; later updates
-    // should not be observable.
     seed.append('e', 'f');
     assert_false(params.has('e'));
     params.append('g', 'h');
@@ -104,8 +102,6 @@ test(function() {
     assert_equals(params.get('a'), 'b');
     assert_equals(params.get('c'), 'd');
     assert_false(params.has('d'));
-    // The name-value pairs are copied when created; later updates
-    // should not be observable.
     formData.append('e', 'f');
     assert_false(params.has('e'));
     params.append('g', 'h');
@@ -163,28 +159,28 @@ test(function() {
     assert_equals(params.get('a'), 'b\u2384');
     params = new URLSearchParams('a\u2384b=c');
     assert_equals(params.get('a\u2384b'), 'c');
-}, 'Parse \u2384');  // Unicode Character 'COMPOSITION SYMBOL' (U+2384)
+}, 'Parse \u2384');
 
 test(function() {
     var params = new URLSearchParams('a=b%e2%8e%84');
     assert_equals(params.get('a'), 'b\u2384');
     params = new URLSearchParams('a%e2%8e%84b=c');
     assert_equals(params.get('a\u2384b'), 'c');
-}, 'Parse %e2%8e%84');  // Unicode Character 'COMPOSITION SYMBOL' (U+2384)
+}, 'Parse %e2%8e%84');
 
 test(function() {
     var params = new URLSearchParams('a=b\uD83D\uDCA9c');
     assert_equals(params.get('a'), 'b\uD83D\uDCA9c');
     params = new URLSearchParams('a\uD83D\uDCA9b=c');
     assert_equals(params.get('a\uD83D\uDCA9b'), 'c');
-}, 'Parse \uD83D\uDCA9');  // Unicode Character 'PILE OF POO' (U+1F4A9)
+}, 'Parse \uD83D\uDCA9');
 
 test(function() {
     var params = new URLSearchParams('a=b%f0%9f%92%a9c');
     assert_equals(params.get('a'), 'b\uD83D\uDCA9c');
     params = new URLSearchParams('a%f0%9f%92%a9b=c');
     assert_equals(params.get('a\uD83D\uDCA9b'), 'c');
-}, 'Parse %f0%9f%92%a9');  // Unicode Character 'PILE OF POO' (U+1F4A9)
+}, 'Parse %f0%9f%92%a9');
 
 test(function() {
     var params = new URLSearchParams([]);

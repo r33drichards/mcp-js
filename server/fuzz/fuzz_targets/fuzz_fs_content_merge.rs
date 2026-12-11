@@ -1,7 +1,4 @@
 #![no_main]
-//! Robustness fuzzing of type-aware content merging (`fs_content_merge`):
-//! content-kind sniffing and the line-level three-way text merge that runs on
-//! arbitrary user file bytes whenever a merge hits a structural conflict.
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
@@ -29,7 +26,6 @@ fn check_kind(bytes: &[u8]) -> ContentKind {
     } else {
         assert_eq!(kind, ContentKind::Binary);
     }
-    // as_str must be total.
     assert!(!kind.as_str().is_empty());
     kind
 }
@@ -55,8 +51,6 @@ fuzz_target!(|input: Input| {
 
     match result {
         ContentMergeResult::Clean(merged) => {
-            // Only the text merger can produce a clean result, and a text
-            // merge of UTF-8 inputs must yield UTF-8 output.
             assert_eq!(ours_kind, ContentKind::Text);
             assert_eq!(theirs_kind, ContentKind::Text);
             assert!(
@@ -66,11 +60,9 @@ fuzz_target!(|input: Input| {
         }
         ContentMergeResult::Conflict(c) => {
             if ours_kind != theirs_kind {
-                // Sides disagreeing on kind is never auto-merged.
                 assert_eq!(c.kind, ContentKind::Binary);
             }
             if c.kind == ContentKind::Text {
-                // A text conflict must carry markers and both diffs.
                 assert!(c.markers.is_some());
                 assert!(c.diff_ours.is_some());
                 assert!(c.diff_theirs.is_some());

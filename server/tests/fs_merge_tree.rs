@@ -1,7 +1,3 @@
-//! The lazy tree merge (`merge_trees`) must produce exactly the same result as
-//! the flat reference merge (`merge_manifests`) for all inputs, while pruning
-//! unchanged subtrees (structural sharing) so it does not load the whole tree.
-
 use server::engine::fs_merge::{merge_manifests, merge_trees, MergeConflict, Prefer};
 use server::engine::fs_store::{Entry, FsStore, Manifest};
 use std::collections::BTreeMap;
@@ -24,7 +20,6 @@ fn sorted(mut c: Vec<MergeConflict>) -> Vec<MergeConflict> {
     c
 }
 
-/// Build a tree from a flat manifest and return its root id.
 async fn root_of(store: &FsStore, m: &Manifest) -> [u8; 32] {
     *store.put_manifest(m).await.unwrap().as_bytes()
 }
@@ -32,17 +27,13 @@ async fn root_of(store: &FsStore, m: &Manifest) -> [u8; 32] {
 #[tokio::test]
 async fn tree_merge_matches_flat_merge_for_random_inputs() {
     let store = FsStore::in_memory();
-    // Leaf paths spanning several directories (some nested) so the merge has
-    // real subtrees to prune or descend.
     let paths = [
         "a/x", "a/y", "a/sub/p", "a/sub/q", "b/x", "b/y", "c", "d/deep/leaf",
     ];
-    // A small content alphabet, so "same content on both sides" happens often.
     let contents: [&[u8]; 4] = [b"AAA", b"BBB", b"CCC", b"DDD"];
 
     let mut rng = Rng(0xDEADBEEFCAFEF00D);
 
-    // Pre-make the Entry for each (content) once.
     let mut entry_for: BTreeMap<&[u8], Entry> = BTreeMap::new();
     for c in contents {
         entry_for.insert(c, store.put_file(c).await.unwrap());
@@ -51,7 +42,6 @@ async fn tree_merge_matches_flat_merge_for_random_inputs() {
     let make_manifest = |rng: &mut Rng, entry_for: &BTreeMap<&[u8], Entry>| -> Manifest {
         let mut m = Manifest::default();
         for p in paths {
-            // 0 => absent, else one of the contents
             let pick = rng.next() % (contents.len() as u64 + 1);
             if pick > 0 {
                 let c = contents[(pick - 1) as usize];
@@ -90,14 +80,12 @@ async fn tree_merge_matches_flat_merge_for_random_inputs() {
         .await
         .unwrap();
 
-        // Same conflicts (paths + each side's entry).
         assert_eq!(
             sorted(outcome.conflicts.clone()),
             sorted(flat.conflicts.clone()),
             "conflicts diverged"
         );
 
-        // Same structurally-merged result: flatten the merged tree and compare.
         let tree_merged = store
             .get_manifest(&blake3::Hash::from_bytes(outcome.root))
             .await
@@ -106,8 +94,6 @@ async fn tree_merge_matches_flat_merge_for_random_inputs() {
     }
 }
 
-/// A merge that only touches one subtree must reuse the unchanged subtree's node
-/// verbatim — proof it was pruned, not rebuilt.
 #[tokio::test]
 async fn tree_merge_shares_unchanged_subtrees() {
     let store = FsStore::in_memory();
@@ -115,7 +101,6 @@ async fn tree_merge_shares_unchanged_subtrees() {
     let mk = |paths: &[(&str, &[u8])]| {
         let mut m = Manifest::default();
         for (p, c) in paths {
-            // Inline entry built inline to keep the helper sync-free below.
             m.entries.insert(
                 PathBuf::from(*p),
                 Entry {
@@ -148,7 +133,6 @@ async fn tree_merge_shares_unchanged_subtrees() {
     .unwrap();
     assert!(outcome.conflicts.is_empty(), "should merge cleanly");
 
-    // The untouched `b` subtree is the same node in base and in the merged tree.
     let dir_hash = |root: [u8; 32], name: &str| {
         let store = store.clone();
         let name = name.to_string();
@@ -166,7 +150,6 @@ async fn tree_merge_shares_unchanged_subtrees() {
         "unchanged subtree must be shared through the merge"
     );
 
-    // And the merge is correct: a/x from ours, a/y added from theirs.
     let merged = store
         .get_manifest(&blake3::Hash::from_bytes(outcome.root))
         .await

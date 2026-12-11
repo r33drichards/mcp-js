@@ -114,7 +114,6 @@ class Runner:
         return result
 
     def mutate(self, action, **fields):
-        # Exercise the new transports against actual Raft and Engine work.
         result = self.management(action, mcp=action in {"list", "disable"}, **fields)
         assert "error" not in result, (action, result)
         return result
@@ -156,8 +155,6 @@ class Cluster:
             "admission_urls": [f"http://127.0.0.1:{4500+i}" for i in range(1, 4)],
         }
         self.write("worker.json", worker)
-        # Fetch is opt-in in the actual Engine. Authorize only the local probe;
-        # the test must not grant general network access to scheduled JavaScript.
         policy = self.root / "probe.rego"
         policy.write_text('''package mcp.fetch
 default allow = false
@@ -220,8 +217,6 @@ allow if {
             denied = self.owner.management("acknowledge_stopped", mcp=mcp,
                 occurrence_id=1, dispatcher_and_work_quiesced=True)
             assert denied.get("http_status", denied.get("status")) == 403, denied
-        # A caller that knows the voter IDs still cannot read private Raft
-        # metadata or inject a valid-looking leadership transition without auth.
         for path, data in [("/raft/status", None), ("/raft/append-entries", {
             "term": 666, "leader_id": "r1", "prev_log_index": 0,
             "prev_log_term": 0, "entries": [], "leader_commit": 2**64 - 1,
@@ -265,8 +260,6 @@ allow if {
         return result
 
     def schedule(self, name):
-        # Each invocation has a distinct probe identity, so a later successful
-        # invocation cannot mask the original execution continuing after cancel.
         code = """
             const id = Date.now().toString() + '-' + Math.random().toString();
             const base = 'http://127.0.0.1:8090/';
@@ -284,7 +277,6 @@ allow if {
         })["id"]
 
     def tick(self):
-        # Advance guest wall time to a real cron boundary; no fake runner clock.
         target = int(time.time() // 60 + 1) * 60 + 1
         if self.real_clock:
             time.sleep(max(0, target - time.time()))
@@ -336,7 +328,6 @@ def disable_only(cluster):
     occurrence, identity = cluster.running(schedule, name)
     cluster.owner.mutate("disable", id=schedule)
     assert not cluster.enabled(schedule)
-    # Disabling future runs must not cancel accepted execution.
     cluster.release(name, identity)
     cluster.terminal(occurrence["id"], "Succeeded")
     cluster.tick()
@@ -351,7 +342,6 @@ def cancellation(cluster):
     schedule = cluster.schedule(name)
     cluster.tick()
     occurrence, identity = cluster.running(schedule, name)
-    # This command is deliberately a hard requirement, not an xfail/skip.
     cluster.owner.mutate("cancel", occurrence_id=occurrence["id"])
     cluster.terminal(occurrence["id"], "Cancelled")
     assert cluster.enabled(schedule), "cancellation disabled the schedule"
@@ -361,7 +351,6 @@ def cancellation(cluster):
     with Probe.lock:
         assert Probe.pulses[(name, identity)] == before, "cancelled JS is still executing"
         assert (name, identity) not in Probe.completed
-    # A duplicate cancellation must not rearm the invocation or disable its schedule.
     cluster.owner.mutate("cancel", occurrence_id=occurrence["id"])
     assert cluster.enabled(schedule)
     cluster.tick()

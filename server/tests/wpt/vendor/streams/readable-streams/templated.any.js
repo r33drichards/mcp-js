@@ -1,9 +1,5 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/rs-test-templates.js
 'use strict';
 
-// Run the readable stream test templates against readable streams created directly using the constructor
 
 const theError = { name: 'boo!' };
 const chunks = ['a', 'b'];

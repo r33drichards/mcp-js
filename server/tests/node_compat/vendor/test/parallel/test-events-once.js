@@ -1,5 +1,4 @@
 'use strict';
-// Flags: --expose-internals --no-warnings
 
 const common = require('../common');
 const { once, EventEmitter } = require('events');

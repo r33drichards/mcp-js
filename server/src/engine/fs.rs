@@ -1,41 +1,3 @@
-//! Policy-gated filesystem operations for the JavaScript runtime.
-//!
-//! Provides a Node.js-compatible `fs` API where every operation is evaluated
-//! against a [`PolicyChain`] before execution. The chain may contain local
-//! Rego files (via regorus) and/or remote OPA servers.
-//!
-//! Binary data is transferred directly as `Uint8Array` through deno_core's
-//! native `#[buffer]` support — no base64 encoding is needed.
-//!
-//! Available operations (all return Promises):
-//! ```js
-//! const data = await fs.readFile("/tmp/data.bin");          // Uint8Array (Node default)
-//! const text = await fs.readFile("/tmp/data.txt", "utf8");  // string
-//! await fs.writeFile("/tmp/out.txt", "hello");              // string data
-//! await fs.writeFile("/tmp/out.bin", uint8array);           // binary data
-//! await fs.appendFile("/tmp/out.txt", " world");
-//! const entries = await fs.readdir("/tmp");                  // string[]
-//! const info = await fs.stat("/tmp/data.txt");               // Stats: {size,isFile(),isDirectory(),...}
-//! const info = await fs.lstat("/tmp/link");                  // Stats without following symlinks
-//! await fs.mkdir("/tmp/newdir", { recursive: true });
-//! await fs.rm("/tmp/data.txt");
-//! await fs.rm("/tmp/newdir", { recursive: true });
-//! await fs.rename("/tmp/old.txt", "/tmp/new.txt");
-//! await fs.copyFile("/tmp/a.txt", "/tmp/b.txt");
-//! await fs.symlink("/tmp/data.txt", "/tmp/link");            // symlink(target, path)
-//! const target = await fs.readlink("/tmp/link");
-//! const bool = await fs.exists("/tmp/data.txt");
-//! ```
-//!
-//! ## Node-style compatibility
-//!
-//! The same methods are also exposed under `fs.promises`, and `fs.stat`/
-//! `fs.lstat` return a Node `fs.Stats`-like object with `isFile()`,
-//! `isDirectory()`, and `isSymbolicLink()` predicate methods. Errors carry a
-//! Node-style `code` (e.g. `ENOENT`, `EEXIST`). Together these let libraries
-//! that expect a Node `fs`/`fs.promises` interface — such as `isomorphic-git` —
-//! consume the sandbox `fs` object directly.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -52,11 +14,7 @@ use super::opa::{OperationPolicies, PolicyChain};
 use std::collections::HashMap;
 use std::path::Path;
 
-// ── Configuration ────────────────────────────────────────────────────────
 
-/// Handle to the session's active overlay mount. When present in `OpState`, the
-/// fs ops delegate to it (after the policy gate) instead of touching the real
-/// filesystem. Cheap to clone — it's an `Arc` over the shared mount.
 #[derive(Clone)]
 pub struct FsMountHandle(pub Arc<tokio::sync::Mutex<SessionMount>>);
 
@@ -66,18 +24,11 @@ impl FsMountHandle {
     }
 }
 
-/// Hook capabilities of the filesystem executor: pre hooks may rewrite
-/// `path`/`destination` (the effective values are what the operation
-/// executes); there is no hookable output, so post hooks are rejected.
 pub const HOOK_CAPS: super::hooks::HookCaps = super::hooks::HookCaps {
     input_mutation: true,
     post: false,
 };
 
-/// A compiled filesystem policy that contains a real authorization layer.
-///
-/// The hook chain stays private so read-through access and the policy that
-/// authorizes it cannot be assembled or replaced independently.
 #[derive(Clone, Debug)]
 pub(crate) struct NonemptyFsPolicy {
     hooks: Arc<HookChain>,
@@ -113,16 +64,12 @@ impl NonemptyFsPolicy {
     }
 }
 
-/// The filesystem's runtime access mode. Read-through carries the validated
-/// policy that authorized it, so a permissive or independently replaced hook
-/// chain cannot be combined with host reads from an overlay miss.
 #[derive(Clone, Debug)]
 enum FsAccess {
     NoPassthrough(NonemptyFsPolicy),
     ReadThrough(NonemptyFsPolicy),
 }
 
-/// Configuration for the fs module. Stored in deno_core's `OpState`.
 #[derive(Clone, Debug)]
 pub struct FsConfig {
     access: FsAccess,
@@ -130,7 +77,6 @@ pub struct FsConfig {
 }
 
 impl FsConfig {
-    /// Enable filesystem access with a chain that can authorize operations before dispatch.
     pub fn new_with_hooks(hooks: Arc<HookChain>) -> Result<Self, String> {
         NonemptyFsPolicy::from_hooks(hooks).map(Self::new_with_policy)
     }
@@ -149,7 +95,6 @@ impl FsConfig {
         }
     }
 
-    /// Enable filesystem access with a nonempty policy chain.
     pub fn new(chain: Arc<PolicyChain>) -> Result<Self, String> {
         Self::new_with_hooks(Arc::new(HookChain::from_policy("filesystem", chain)))
     }
@@ -170,9 +115,6 @@ impl FsConfig {
     }
 }
 
-/// Open streaming writers for the current session, keyed by a small integer
-/// handle. Stored in `OpState` so a `createWriteStream` handle survives across
-/// the separate open / write / close ops.
 #[derive(Clone)]
 pub struct FsWriters(Arc<tokio::sync::Mutex<FsWritersInner>>);
 
@@ -188,14 +130,11 @@ impl Default for FsWriters {
     }
 }
 
-/// A single open write stream: an overlay file being chunked incrementally, or a
-/// real-filesystem file handle.
 enum OpenWrite {
     Overlay { path: String, writer: FileWriter },
     Real(tokio::fs::File),
 }
 
-// ── Policy input ─────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
 struct FsPolicyInput {
@@ -217,19 +156,7 @@ struct FsPolicyInput {
     mcp_headers: Option<serde_json::Value>,
 }
 
-// ── Shared operation service ─────────────────────────────────────────────
-//
-// Every filesystem operation, whether issued by guest JavaScript through the
-// deno ops below or by a native caller through the UniFFI `Engine` methods,
-// runs through [`FsService`]: the hook chain evaluates the operation input,
-// the effective (possibly rewritten) path and destination are what execute,
-// and the same backend selection (session overlay or host filesystem)
-// applies. The deno ops only adapt arguments and errors; they add no behavior.
 
-/// Classification of a filesystem failure, stable across backends and
-/// transports. The message keeps the guest-visible text, including its
-/// Node-style code token, so the JS wrapper and native callers see the same
-/// string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsErrorKind {
     NotFound,
@@ -258,7 +185,6 @@ impl std::fmt::Display for FsError {
 impl std::error::Error for FsError {}
 
 impl FsError {
-    /// A hook-chain failure: a denial, or a chain error that fails closed.
     fn gate(message: String) -> Self {
         let kind = if message.contains(" denied by ") {
             FsErrorKind::PermissionDenied
@@ -282,8 +208,6 @@ impl FsError {
         }
     }
 
-    /// An overlay error. The overlay reports Node-style codes as a leading
-    /// `CODE:` token, which is preserved and classified.
     fn overlay(op: &str, path: &str, e: impl std::fmt::Display) -> Self {
         let message = format!("fs.{op}: {path}: {e}");
         Self {
@@ -334,7 +258,6 @@ fn io_kind(e: &std::io::Error) -> FsErrorKind {
     }
 }
 
-/// Classify a message by the Node-style code token it carries.
 fn message_kind(message: &str) -> FsErrorKind {
     let has = |code: &str| {
         message
@@ -360,8 +283,6 @@ fn message_kind(message: &str) -> FsErrorKind {
     }
 }
 
-/// Metadata for a path, shared by the host and overlay backends. The JS
-/// wrapper turns [`FsStat::to_json`] into a Node `fs.Stats`-like object.
 #[derive(Debug, Clone)]
 pub struct FsStat {
     pub size: u64,
@@ -392,9 +313,6 @@ impl FsStat {
         let accessed = to_ms(metadata.accessed());
         let created = to_ms(metadata.created());
 
-        // Unix metadata carries the fields Node consumers read (mode/ino/uid/…);
-        // elsewhere synthesize a plausible mode from the file type so callers that
-        // derive type from `mode` still classify the entry correctly.
         #[cfg(unix)]
         let (mode, ino, dev, nlink, uid, gid, ctime_ms) = {
             use std::os::unix::fs::MetadataExt;
@@ -450,8 +368,6 @@ impl FsStat {
 
     fn from_mount(s: &super::fs_mount::Stat) -> Self {
         let is_symlink = s.symlink.is_some();
-        // Synthesize a mode with the file-type bits set so consumers that derive
-        // type from `mode` (e.g. git tree builders) classify it correctly.
         let mode = if s.is_dir {
             0o040000 | (s.mode & 0o777)
         } else if is_symlink {
@@ -478,7 +394,6 @@ impl FsStat {
         }
     }
 
-    /// The JSON stat blob `fs.stat` / `fs.lstat` return to the guest.
     pub fn to_json(&self) -> String {
         deno_core::serde_json::json!({
             "size": self.size,
@@ -501,11 +416,6 @@ impl FsStat {
     }
 }
 
-/// One filesystem namespace: the hook chain plus the backend it authorizes.
-///
-/// Overlay-backed services must be driven from the current-thread isolate
-/// runtime (the CAS overlay uses deno_unsync); host-backed services may run on
-/// any runtime.
 #[derive(Clone)]
 pub struct FsService {
     config: FsConfig,
@@ -517,7 +427,6 @@ impl FsService {
         Self { config, mount }
     }
 
-    /// A service over the host filesystem only.
     pub fn host(config: FsConfig) -> Self {
         Self::new(config, None)
     }
@@ -547,10 +456,6 @@ impl FsService {
         .map_err(FsError::gate)
     }
 
-    /// Resolve host paths before policy and return the normalized effective
-    /// values. Host operations must use only descriptor-bound `host_fs`
-    /// helpers after this gate; reopening these strings would reintroduce a
-    /// policy-to-use race.
     async fn gate_host(
         &self,
         op: &str,
@@ -572,9 +477,6 @@ impl FsService {
         .map_err(FsError::gate)
     }
 
-    /// Gate a two-path operation and return the effective `(path, destination)`.
-    /// `check_policy` fails closed if a hook dropped `destination`, so the
-    /// fallback never rewrites the operation.
     async fn gate2(&self, op: &str, from: &str, to: &str) -> Result<(String, String), FsError> {
         let eff = self.gate(op, from, Some(to), None, None).await?;
         Ok((eff.path, eff.destination.unwrap_or_else(|| to.to_string())))
@@ -584,8 +486,6 @@ impl FsService {
         self.gate_host(op, from, Some(to), None, None).await
     }
 
-    /// Read a file as bytes. `encoding` is the policy input's encoding field
-    /// (`"utf8"` or `"buffer"`). Returns the effective path with the content.
     async fn read_bytes(&self, path: &str, encoding: &str) -> Result<(String, Vec<u8>), FsError> {
         if let Some(m) = &self.mount {
             let path = self
@@ -601,11 +501,6 @@ impl FsService {
             {
                 return Ok((path, content));
             }
-            // Overlay miss. With passthrough off (default) the overlay is the whole
-            // fs view, so this is ENOENT. With passthrough on, fall through to the
-            // real filesystem as a read-only lower layer. The resolved host path is
-            // gated separately below, so bundled paths like /opt/languages resolve
-            // while /work stays the per-session overlay.
             if !self.config.read_through() {
                 return Err(FsError::not_found("readFile", &path));
             }
@@ -645,10 +540,6 @@ impl FsService {
         String::from_utf8(content).map_err(|e| FsError::invalid_utf8("readFile", &path, &e))
     }
 
-    /// Read at most `max_bytes` bytes starting at `offset`, gated as a
-    /// `readFile`. Returns fewer bytes only at end of file. Lets a caller page
-    /// through a large file without loading it whole; the overlay backend has
-    /// no partial read, so it slices the full content.
     pub async fn read_range(
         &self,
         path: &str,
@@ -719,12 +610,9 @@ impl FsService {
         Ok(out)
     }
 
-    /// The canonical path of an existing path, resolving symlinks. Gated as a
-    /// `stat`, which is the guest operation with the same follow semantics.
     pub async fn canonical_path(&self, path: &str) -> Result<String, FsError> {
         if let Some(m) = &self.mount {
             let path = self.gate("stat", path, None, None, None).await?.path;
-            // The overlay has no symlink resolution; it reports the stat'ed path.
             m.0.lock()
                 .await
                 .stat(Path::new(&path))
@@ -786,8 +674,6 @@ impl FsService {
         file.write_all(data)
             .await
             .map_err(|e| FsError::io("appendFile", &path, &e))?;
-        // tokio's File buffers writes; without a flush the append may still be
-        // in flight when this returns and an immediate read sees the old file.
         file.flush()
             .await
             .map_err(|e| FsError::io("appendFile", &path, &e))
@@ -811,9 +697,6 @@ impl FsService {
         host_fs::read_dir(&path).map_err(|e| FsError::io("readdir", &path, &e))
     }
 
-    /// Metadata for a path. `follow` selects Node `stat` (follow a final
-    /// symlink) versus `lstat`; the overlay never follows symlinks, so its
-    /// stat already has lstat semantics.
     pub async fn stat(&self, path: &str, follow: bool) -> Result<FsStat, FsError> {
         let op = if follow { "stat" } else { "lstat" };
         if let Some(m) = &self.mount {
@@ -849,9 +732,6 @@ impl FsService {
         host_fs::read_link(&path).map_err(|e| FsError::io("readlink", &path, &e))
     }
 
-    /// Create a symlink at `link` pointing to `target` (Node `fs.symlink(target, path)`).
-    /// The policy gates on the link path being created; the target is carried as
-    /// the destination so a policy can constrain both sides.
     pub async fn symlink(&self, target: &str, link: &str) -> Result<(), FsError> {
         if let Some(m) = &self.mount {
             let (link, target) = self.gate2("symlink", link, target).await?;
@@ -866,8 +746,6 @@ impl FsService {
         let effective = self.gate2_host("symlink", link, target).await?;
         let link = effective.path;
         let resolved_target = effective.destination.unwrap_or_else(|| target.to_string());
-        // Preserve relative-link behavior when the hook chain left the
-        // submitted target unchanged. Policies still saw its resolved target.
         let target = match (
             effective.requested_destination,
             effective.resolved_requested_destination,
@@ -940,7 +818,6 @@ impl FsService {
     pub async fn copy_file(&self, from: &str, to: &str) -> Result<(), FsError> {
         if let Some(m) = &self.mount {
             let (from, to) = self.gate2("copyFile", from, to).await?;
-            // Copy by reference: clones the content-addressed entry, no rechunk.
             return m
                 .0
                 .lock()
@@ -984,13 +861,6 @@ impl FsService {
     }
 }
 
-// ── Async deno_core ops ──────────────────────────────────────────────────
-//
-// Each op resolves the session's service and runs one operation. Overlay-backed
-// services run inline: the CAS overlay uses deno_unsync, which asserts the
-// current-thread isolate runtime, and tokio::spawn would move the work onto the
-// multi-thread runtime and abort the process. Host-backed services are
-// offloaded so blocking-ish host I/O does not stall the isolate.
 
 fn service(state: &Rc<RefCell<OpState>>) -> Result<FsService, JsErrorBox> {
     Ok(FsService::new(extract_config(state)?, extract_mount(state)))
@@ -1154,7 +1024,6 @@ fn op_fs_readlink_sync(state: &mut OpState, #[string] path: String) -> Result<St
 
 const EMPTY_OBJECT: &str = "{}";
 
-/// Read a file as UTF-8 text.
 #[op2]
 #[string]
 async fn op_fs_read_file_text(
@@ -1164,7 +1033,6 @@ async fn op_fs_read_file_text(
     run_op(&state, |fs| async move { fs.read_text(&path).await }).await
 }
 
-/// Read a file as raw bytes, returned as a Uint8Array to JavaScript.
 #[op2]
 #[buffer]
 async fn op_fs_read_file_buffer(
@@ -1174,7 +1042,6 @@ async fn op_fs_read_file_buffer(
     run_op(&state, |fs| async move { fs.read_file(&path).await }).await
 }
 
-/// Write a file from a UTF-8 string.
 #[op2]
 #[string]
 async fn op_fs_write_file_text(
@@ -1189,7 +1056,6 @@ async fn op_fs_write_file_text(
     .await
 }
 
-/// Write a file from raw bytes (Uint8Array from JavaScript).
 #[op2]
 #[string]
 async fn op_fs_write_file_buffer(
@@ -1204,7 +1070,6 @@ async fn op_fs_write_file_buffer(
     .await
 }
 
-/// Append to a file.
 #[op2]
 #[string]
 async fn op_fs_append_file(
@@ -1219,7 +1084,6 @@ async fn op_fs_append_file(
     .await
 }
 
-/// Read a directory. Returns JSON array of entry names.
 #[op2]
 #[string]
 async fn op_fs_readdir(
@@ -1233,7 +1097,6 @@ async fn op_fs_readdir(
     .await
 }
 
-/// Stat a path. Returns JSON with size, isFile, isDirectory, etc.
 #[op2]
 #[string]
 async fn op_fs_stat(
@@ -1246,7 +1109,6 @@ async fn op_fs_stat(
     .await
 }
 
-/// Stat a path **without** following a final symlink (Node `fs.lstat`).
 #[op2]
 #[string]
 async fn op_fs_lstat(
@@ -1259,7 +1121,6 @@ async fn op_fs_lstat(
     .await
 }
 
-/// Read a symlink's target, returned as a string.
 #[op2]
 #[string]
 async fn op_fs_readlink(
@@ -1269,7 +1130,6 @@ async fn op_fs_readlink(
     run_op(&state, |fs| async move { fs.readlink(&path).await }).await
 }
 
-/// Create a symlink at `link` pointing to `target` (Node `fs.symlink(target, path)`).
 #[op2]
 #[string]
 async fn op_fs_symlink(
@@ -1284,7 +1144,6 @@ async fn op_fs_symlink(
     .await
 }
 
-/// Create a directory.
 #[op2]
 #[string]
 async fn op_fs_mkdir(
@@ -1299,7 +1158,6 @@ async fn op_fs_mkdir(
     .await
 }
 
-/// Remove a file or directory.
 #[op2]
 #[string]
 async fn op_fs_rm(
@@ -1314,7 +1172,6 @@ async fn op_fs_rm(
     .await
 }
 
-/// Rename (move) a file or directory.
 #[op2]
 #[string]
 async fn op_fs_rename(
@@ -1329,7 +1186,6 @@ async fn op_fs_rename(
     .await
 }
 
-/// Copy a file.
 #[op2]
 #[string]
 async fn op_fs_copy_file(
@@ -1344,7 +1200,6 @@ async fn op_fs_copy_file(
     .await
 }
 
-/// Check if a path exists.
 #[op2]
 #[string]
 async fn op_fs_exists(
@@ -1362,11 +1217,7 @@ async fn op_fs_exists(
     .await
 }
 
-// ── Streaming writes ─────────────────────────────────────────────────────
 
-/// Open a streaming write to `path`, returning a small integer handle. Bytes are
-/// fed incrementally (chunked on the fly), so a multi-GB file never has to exist
-/// in memory all at once.
 #[op2]
 #[smi]
 async fn op_fs_write_stream_open(
@@ -1377,7 +1228,6 @@ async fn op_fs_write_stream_open(
     let mount = extract_mount(&state);
     let writers = extract_writers(&state)?;
 
-    // Mount branch runs inline (current-thread isolate runtime; deno_unsync needs it).
     if let Some(m) = mount {
         let path = check_policy(
             config.hooks(),
@@ -1424,7 +1274,6 @@ async fn op_fs_write_stream_open(
     .map_err(|e: String| JsErrorBox::generic(e))
 }
 
-/// Feed a chunk of bytes to an open write stream.
 #[op2]
 #[string]
 async fn op_fs_write_stream_chunk_buffer(
@@ -1433,14 +1282,11 @@ async fn op_fs_write_stream_chunk_buffer(
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<String, JsErrorBox> {
     let writers = extract_writers(&state)?;
-    // Run inline: the overlay FileWriter uses deno_unsync, which requires the
-    // current-thread isolate runtime; tokio::spawn would abort the process.
     feed_stream(&writers, id, &data)
         .await
         .map_err(JsErrorBox::generic)
 }
 
-/// Feed a chunk of text to an open write stream.
 #[op2]
 #[string]
 async fn op_fs_write_stream_chunk_text(
@@ -1449,14 +1295,11 @@ async fn op_fs_write_stream_chunk_text(
     #[string] data: String,
 ) -> Result<String, JsErrorBox> {
     let writers = extract_writers(&state)?;
-    // Run inline: the overlay FileWriter uses deno_unsync, which requires the
-    // current-thread isolate runtime; tokio::spawn would abort the process.
     feed_stream(&writers, id, data.as_bytes())
         .await
         .map_err(JsErrorBox::generic)
 }
 
-/// Finish an open write stream: flush the final chunk and install the file.
 #[op2]
 #[string]
 async fn op_fs_write_stream_close(
@@ -1465,8 +1308,6 @@ async fn op_fs_write_stream_close(
 ) -> Result<String, JsErrorBox> {
     let mount = extract_mount(&state);
     let writers = extract_writers(&state)?;
-    // Run inline: the overlay writer.finish() / put_entry path uses deno_unsync,
-    // which requires the current-thread isolate runtime; tokio::spawn would abort.
     let ow = writers
         .0
         .lock()
@@ -1494,8 +1335,6 @@ async fn op_fs_write_stream_close(
     Ok("{}".to_string())
 }
 
-/// Feed bytes to writer `id`: take it out of the registry, feed, put it back, so
-/// the registry lock is never held across the await.
 async fn feed_stream(writers: &FsWriters, id: u32, data: &[u8]) -> Result<String, String> {
     let mut ow = writers
         .0
@@ -1516,7 +1355,6 @@ async fn feed_stream(writers: &FsWriters, id: u32, data: &[u8]) -> Result<String
     Ok("{}".to_string())
 }
 
-// ── Extension registration ──────────────────────────────────────────────
 
 deno_core::extension!(
     fs_ext,
@@ -1561,7 +1399,6 @@ pub fn create_extension() -> deno_core::Extension {
     fs_ext::init()
 }
 
-// ── Inject fs JS wrapper into the global scope ──────────────────────────
 
 pub fn inject_fs(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
@@ -1574,9 +1411,6 @@ const FS_JS_WRAPPER: &str = r#"
 (function() {
     const ops = Deno.core.ops;
 
-    // Known Node.js filesystem error codes. The Rust ops embed the matching
-    // token in their error message; we surface it as `err.code` so callers that
-    // branch on it (isomorphic-git, graceful-fs, …) behave as they do on Node.
     const FS_CODES = /\b(ENOENT|EEXIST|EACCES|EPERM|ENOTDIR|EISDIR|ENOTEMPTY|EROFS|ELOOP|EINVAL|EXDEV|ENOSPC|EMFILE|ENFILE|EBADF|ENOSYS)\b/;
     function tagError(e) {
         try {
@@ -1585,7 +1419,7 @@ const FS_JS_WRAPPER: &str = r#"
                 const m = msg.match(FS_CODES);
                 if (m) e.code = m[1];
             }
-        } catch (_) { /* never let tagging mask the original error */ }
+        } catch (_) { }
         return e;
     }
     async function call(name, ...args) {
@@ -1596,8 +1430,6 @@ const FS_JS_WRAPPER: &str = r#"
         }
     }
 
-    // A Node `fs.Stats`-like object: the data fields plus the is*() predicate
-    // methods consumers call. Built from the JSON the stat/lstat ops return.
     function makeStats(o) {
         const n = (v) => (typeof v === 'number' ? v : 0);
         const size = n(o.size);
@@ -1622,8 +1454,6 @@ const FS_JS_WRAPPER: &str = r#"
         return stats;
     }
 
-    // Node's readFile encoding argument: a string ('utf8') or an options object
-    // ({ encoding }). Returns null for "no encoding given".
     function readEncoding(opt) {
         if (typeof opt === 'string') return opt;
         if (opt && typeof opt === 'object' && opt.encoding) return opt.encoding;
@@ -1639,11 +1469,6 @@ const FS_JS_WRAPPER: &str = r#"
         return await call('op_fs_read_file_buffer', path);
     }
 
-    // Node's readFile contract: a Uint8Array by default, a string when a text
-    // encoding ('utf8', 'utf-8', …) is supplied. fs.readFile and
-    // fs.promises.readFile share this single behavior, so binary reads (e.g.
-    // isomorphic-git git objects) are lossless and text reads opt in via an
-    // encoding argument — exactly as Node behaves.
     async function readFile(path, options) {
         const enc = readEncoding(options);
         if (enc && enc !== 'buffer') return await readFileText(path);
@@ -1798,7 +1623,6 @@ const FS_JS_WRAPPER: &str = r#"
         await call('op_fs_rm', path, (options && options.recursive) ? 1 : 0);
     }
 
-    // Node's fs.rmdir; recursive removal of a directory tree when requested.
     async function rmdir(path, options) {
         if (typeof path !== 'string') throw new TypeError('fs.rmdir: path must be a string');
         await call('op_fs_rm', path, (options && options.recursive) ? 1 : 0);
@@ -1826,7 +1650,6 @@ const FS_JS_WRAPPER: &str = r#"
         return await call('op_fs_readlink', path);
     }
 
-    // Node signature: symlink(target, path) creates a link at `path` -> `target`.
     async function symlink(target, path) {
         if (typeof target !== 'string') throw new TypeError('fs.symlink: target must be a string');
         if (typeof path !== 'string') throw new TypeError('fs.symlink: path must be a string');
@@ -1838,9 +1661,6 @@ const FS_JS_WRAPPER: &str = r#"
         return (await call('op_fs_exists', path)) === 'true';
     }
 
-    // Streaming write handle: feed a large file in pieces so neither JS nor the
-    // runtime ever holds the whole thing. The file becomes visible only after
-    // close().
     async function createWriteStream(path) {
         if (typeof path !== 'string') throw new TypeError('fs.createWriteStream: path must be a string');
         const id = await call('op_fs_write_stream_open', path);
@@ -1862,10 +1682,6 @@ const FS_JS_WRAPPER: &str = r#"
         };
     }
 
-    // The promise-based surface mirroring Node's `fs.promises`. readFile follows
-    // Node semantics here (bytes by default). Libraries that wrap a filesystem —
-    // isomorphic-git among them — detect this enumerable property and bind its
-    // methods, so every method they look up must exist.
     const promises = {
         readFile,
         writeFile, appendFile, readdir, stat, lstat, mkdir, rm, rmdir,
@@ -1880,7 +1696,6 @@ const FS_JS_WRAPPER: &str = r#"
 })();
 "#;
 
-// ── Helpers ──────────────────────────────────────────────────────────────
 
 fn extract_config(state: &Rc<RefCell<OpState>>) -> Result<FsConfig, JsErrorBox> {
     let state = state.borrow();
@@ -1890,14 +1705,10 @@ fn extract_config(state: &Rc<RefCell<OpState>>) -> Result<FsConfig, JsErrorBox> 
     Ok(config.clone())
 }
 
-/// The active mount, if any. When `Some`, fs ops operate on the virtual overlay
-/// rather than the host filesystem.
 fn extract_mount(state: &Rc<RefCell<OpState>>) -> Option<FsMountHandle> {
     state.borrow().try_borrow::<FsMountHandle>().cloned()
 }
 
-/// The session's streaming-write registry (installed by the extension's `state`
-/// initializer, so it is always present).
 fn extract_writers(state: &Rc<RefCell<OpState>>) -> Result<FsWriters, JsErrorBox> {
     state
         .borrow()
@@ -1906,10 +1717,6 @@ fn extract_writers(state: &Rc<RefCell<OpState>>) -> Result<FsWriters, JsErrorBox
         .ok_or_else(|| JsErrorBox::generic("fs: internal error — no write-stream registry"))
 }
 
-/// Map a `std::io::Error` to a Node.js-style error code (`ENOENT`, `EEXIST`,
-/// …). Returns `None` for kinds without a well-known POSIX name. The JS wrapper
-/// surfaces this token as `err.code` so callers that branch on it (isomorphic-git,
-/// etc.) behave the same as on Node.
 fn io_code(e: &std::io::Error) -> Option<&'static str> {
     use std::io::ErrorKind::*;
     Some(match e.kind() {
@@ -1925,9 +1732,6 @@ fn io_code(e: &std::io::Error) -> Option<&'static str> {
     })
 }
 
-/// Format a single-path fs io error with the Node-style code embedded as a
-/// token the JS wrapper can extract: `fs.<op>: <path>: <CODE>: <message>` (the
-/// `<CODE>:` segment is omitted when the kind is unmapped).
 fn io_err(op: &str, path: &str, e: &std::io::Error) -> String {
     match io_code(e) {
         Some(code) => format!("fs.{op}: {path}: {code}: {e}"),
@@ -1935,7 +1739,6 @@ fn io_err(op: &str, path: &str, e: &std::io::Error) -> String {
     }
 }
 
-/// Like [`io_err`] but for two-path operations (`rename`, `copyFile`, `symlink`).
 fn io_err2(op: &str, from: &str, to: &str, e: &std::io::Error) -> String {
     match io_code(e) {
         Some(code) => format!("fs.{op}: {from} -> {to}: {code}: {e}"),
@@ -1943,9 +1746,6 @@ fn io_err2(op: &str, from: &str, to: &str, e: &std::io::Error) -> String {
     }
 }
 
-/// The fields a pre hook may have mutated, extracted back out of the
-/// effective hook-chain input. Only `path` and `destination` feed back into
-/// the operation; other input fields are context.
 #[derive(serde::Deserialize)]
 struct FsEffective {
     path: String,
@@ -1961,9 +1761,6 @@ fn leave_policy_paths_raw(_input: &mut serde_json::Value) -> Result<(), String> 
     Ok(())
 }
 
-/// Normalize host paths initially and after every hook mutation. Policies see
-/// resolved absolute paths in `path`/`destination`; submitted strings remain
-/// available as context in `requested_path`/`requested_destination`.
 fn normalize_host_policy_input(input: &mut serde_json::Value) -> Result<(), String> {
     let operation = input
         .get("operation")
@@ -2111,9 +1908,6 @@ async fn check_policy_with(
     normalize(&mut input_value).map_err(|error| format!("fs.{operation}: {error}"))?;
 
     let effective = if hooks.has_stack() {
-        // Gate-mode stack: layers gate/rewrite/observe with full next()
-        // mechanics; the terminal captures the effective input, which this
-        // operation then executes.
         hooks
             .run_stack_gate(input_value, normalize)
             .await
@@ -2143,10 +1937,6 @@ async fn check_policy_with(
         )
     })?;
 
-    // Fail closed on a hook that drops the destination of a two-path
-    // operation (rename/copyFile/symlink): silently falling back to the
-    // original destination would ignore part of the mutation and mask hook
-    // misconfiguration.
     if destination.is_some() && eff.destination.is_none() {
         return Err(format!(
             "fs.{}: pre hook removed 'destination' from the input",
@@ -2280,7 +2070,6 @@ mod tests {
             FsError::not_found("readFile", "/missing").message,
             "fs.readFile: /missing: ENOENT"
         );
-        // A path that merely contains a code-like word is not a code token.
         assert_eq!(
             message_kind("fs.rm: /home/ENOENTish/file: boom"),
             FsErrorKind::Other

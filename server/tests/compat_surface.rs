@@ -1,18 +1,3 @@
-//! Phase-0 compat surface scan (see docs/compat-test-suites-research.md).
-//!
-//! Executes `tools/compat/surface_scan.js` inside the engine with the
-//! always-on extensions plus fetch and fs enabled, and checks the reported
-//! global surface against the checked-in baseline
-//! `tests/wpt/surface_baseline.json`. The baseline is the contract: adding
-//! or removing a global is fine, but must be recorded deliberately.
-//!
-//! Re-record with:
-//!
-//!   COMPAT_SURFACE_UPDATE=1 cargo test --test compat_surface -- --nocapture
-//!
-//! The scan also reports coverage of the WinterTC Minimum Common Web
-//! Platform API (Ecma TC55) — the roadmap checklist for web-API compat.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 
@@ -82,8 +67,6 @@ fn surface_matches_baseline() {
     );
     println!("missing: {}", min["missing"]);
 
-    // Invariants: the surface agents rely on today must exist regardless of
-    // what the baseline says.
     let globals = &report["globals"];
     for name in [
         "console", "fetch", "setTimeout", "clearTimeout", "atob", "btoa",
@@ -112,8 +95,6 @@ fn surface_matches_baseline() {
         ),
     };
 
-    // Compare global names only (not typeof details) so V8 version bumps
-    // that add builtins are surfaced but incidental value changes are not.
     let names = |v: &serde_json::Value| -> Vec<String> {
         v["globals"]
             .as_object()

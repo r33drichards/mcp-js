@@ -86,7 +86,6 @@ async function unpackWiki(shard, root, articleLimit) {
   }
   await pipeline(createReadStream(shard), createGunzip(), async (source) => {
     for await (const line of createInterface({ input: source, crlfDelay: Infinity })) {
-      // Drain the stream even for a sample so gzip integrity is checked.
       if (count === articleLimit) continue;
       const article = JSON.parse(line);
       assert.equal(typeof article.text, "string", "Expected a Wikipedia Markdown text field");
@@ -137,7 +136,6 @@ function s3LatencyProfile(value) {
 
 async function startS3Proxy({ endpoint, median, sigma }) {
   const proxy = createHttpServer((incoming, outgoing) => {
-    // Box–Muller generates a fresh standard normal draw for each S3 request.
     const normal = Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(2 * Math.PI * Math.random());
     const delay = Math.min(30000, Math.max(1, Math.round(median * Math.exp(sigma * normal))));
     let upstream;
@@ -206,7 +204,6 @@ async function startServer(binary, dir, policy, backend, bucket, cache, endpoint
           return { url, stop };
         }
       } catch {
-        // The server can still be starting.
       }
       await sleep(100);
     }
@@ -252,7 +249,6 @@ async function seed(server, source, paths, label) {
   return run.fs;
 }
 
-// Serialized into the guest so both backends run the same JavaScript.
 async function grep() {
   const started = performance.now();
   const counts = { files: 0, bytes: 0, "computer science": 0, javascript: 0 };

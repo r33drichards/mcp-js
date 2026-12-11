@@ -1,5 +1,3 @@
-// META: global=window,worker
-
 'use strict';
 
 const compressedBytes = [
@@ -11,8 +9,6 @@ const compressedBytes = [
   ]],
   ["brotli", [0x21, 0x08, 0x00, 0x04, 0x66, 0x6F, 0x6F, 0x03]]
 ];
-// These chunk values below were chosen to make the length of the compressed
-// output be a multiple of 8 bytes.
 const expectedChunkValue = new Map(Object.entries({
   "deflate": new TextEncoder().encode('a0123456'),
   "gzip": new TextEncoder().encode('a012'),

@@ -1,41 +1,11 @@
-//! Single-file server configuration (`--config` / `MCP_V8_CONFIG`).
-//!
-//! One TOML or JSON file configures everything the CLI can. Scalar keys mirror
-//! flag names (`http_port = 8080` ≡ `--http-port 8080`; dashes and underscores
-//! are interchangeable), and four structured sections inline what is otherwise
-//! a separate JSON file or inline-JSON flag:
-//!
-//! - `wasm`          → `--wasm-config`         (table: name → path string or `{path, max_memory_bytes, description}`)
-//! - `mcp_servers`   → `--mcp-config`          (array of server objects)
-//! - `fetch_headers` → `--fetch-header-config` (array of header-rule objects)
-//! - `policies`      → `--policies-json`       (policies object)
-//!
-//! Precedence: explicit CLI flag > `MCP_V8_*` env var > config file > built-in
-//! default. There is no per-flag code here to keep in sync: config values are
-//! installed as each clap arg's *default value*, so clap's own resolution
-//! order (command line, then env, then default) yields exactly that
-//! precedence, and the key vocabulary is derived from the live
-//! [`clap::Command`] — a newly added flag is configurable from the file
-//! automatically, and a typo'd key fails startup listing the accepted keys.
-
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-/// Structured config-file sections. Each replaces a flag that accepts inline
-/// JSON (or a path to a JSON file): the section value is re-serialized to JSON
-/// and installed as that flag's value.
-///
-/// Public (with [`REJECTED_KEYS`] and [`accepted_keys`]) so that
-/// `generate-config-markdown` documents exactly the tables the loader runs on.
 pub struct Section {
-    /// Key in the config file.
     pub key: &'static str,
-    /// Arg id of the flag the section feeds (also the key of the scalar
-    /// path-form twin, which therefore cannot be set in the same file).
     pub target_arg: &'static str,
-    /// Expected JSON shape of the section value.
     pub shape: Shape,
 }
 
@@ -62,8 +32,6 @@ pub const SECTIONS: &[Section] = &[
     Section { key: "sandbox", target_arg: "sandbox_manifest", shape: Shape::Object },
 ];
 
-/// Flags that exist on the CLI but make no sense in (or are unsupported from)
-/// a config file, each with the hint reported to the user.
 pub const REJECTED_KEYS: &[(&str, &str)] = &[
     ("config", "a config file cannot chain-load another config file"),
     ("print_openapi", "run `--print-openapi` on the command line instead"),
@@ -72,14 +40,10 @@ pub const REJECTED_KEYS: &[(&str, &str)] = &[
 ];
 
 
-/// Resolve the config file path the same way clap would resolve the flag:
-/// `--config <path>` / `--config=<path>` from the command line, else the
-/// `MCP_V8_CONFIG` environment variable.
 fn config_path_from<I: IntoIterator<Item = String>>(argv: I, env_value: Option<String>) -> Option<String> {
     let mut argv = argv.into_iter();
     while let Some(token) = argv.next() {
         if token == "--config" {
-            // A missing value is left for clap to report.
             return argv.next();
         }
         if let Some(path) = token.strip_prefix("--config=") {
@@ -89,8 +53,6 @@ fn config_path_from<I: IntoIterator<Item = String>>(argv: I, env_value: Option<S
     env_value.filter(|value| !value.is_empty())
 }
 
-/// Read and parse the config file into a JSON object. The format is chosen by
-/// extension: `.toml` or `.json`.
 fn load_document(path: &str) -> Result<serde_json::Map<String, Value>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config file '{path}'"))?;
@@ -120,13 +82,10 @@ fn json_type(value: &Value) -> &'static str {
     }
 }
 
-/// Map the config document onto clap arg ids and the string values to install
-/// as their defaults. Pure (no process state) so it is directly testable.
 fn compute_overrides(
     doc: &serde_json::Map<String, Value>,
     command: &clap::Command,
 ) -> Result<Vec<(String, Vec<String>)>> {
-    // Key normalization: dashes and underscores are interchangeable.
     let normalized: Vec<(String, &String, &Value)> =
         doc.iter().map(|(key, value)| (key.replace('-', "_"), key, value)).collect();
 
@@ -135,10 +94,6 @@ fn compute_overrides(
         .map(|arg| (arg.get_id().as_str(), arg))
         .collect();
 
-    // Clap only enforces `conflicts_with` for values that are *present* (CLI
-    // or env), not for injected defaults — so conflicts between config keys
-    // are checked here, against the declarations on the live command. A new
-    // `conflicts_with` on any flag is picked up automatically.
     for (key, raw_key, _) in &normalized {
         let Some(arg) = args.get(key.as_str()) else { continue };
         for conflict in command.get_arg_conflicts_with(arg) {
@@ -200,7 +155,6 @@ fn compute_overrides(
     Ok(overrides.into_iter().collect())
 }
 
-/// Convert one config value into the string(s) clap will parse for `arg`.
 fn stringify_values(arg: &clap::Arg, key: &str, value: &Value) -> Result<Vec<String>> {
     match value {
         Value::Array(items) => {
@@ -230,10 +184,6 @@ fn scalar_to_string(value: &Value) -> Option<String> {
     }
 }
 
-/// Every key a config file may set, for the unknown-key error and the
-/// generated reference page: the structured sections plus each flag-backed
-/// arg id, minus the rejected keys and the grammar-string flags the sections
-/// replace.
 pub fn accepted_keys(command: &clap::Command) -> Vec<String> {
     let mut keys: Vec<String> = SECTIONS.iter().map(|section| section.key.to_string()).collect();
     for arg in command.get_arguments() {
@@ -250,9 +200,6 @@ pub fn accepted_keys(command: &clap::Command) -> Vec<String> {
     keys
 }
 
-/// Install the computed values as the args' default values. Clap resolves
-/// command line, then env, then defaults — which is exactly the documented
-/// config-file precedence.
 fn apply_overrides(mut command: clap::Command, overrides: Vec<(String, Vec<String>)>) -> clap::Command {
     for (arg_id, values) in overrides {
         command = command.mut_arg(arg_id.as_str(), move |arg| arg.default_values(values.clone()));
@@ -260,9 +207,6 @@ fn apply_overrides(mut command: clap::Command, overrides: Vec<(String, Vec<Strin
     command
 }
 
-/// Entry point used by [`crate::cli::parse`]: if `--config`/`MCP_V8_CONFIG`
-/// names a file, fold its contents into `command` as per-arg defaults.
-/// Config-file errors exit through clap so they render like other CLI errors.
 pub fn apply_config_file(mut command: clap::Command) -> clap::Command {
     let Some(path) = config_path_from(std::env::args().skip(1), std::env::var("MCP_V8_CONFIG").ok()) else {
         return command;
@@ -289,8 +233,6 @@ mod tests {
         }
     }
 
-    /// Parse `argv` (without the binary name) with the given config document
-    /// folded in, mirroring the production path minus process env/argv.
     fn parse_with_config(toml_text: &str, argv: &[&str]) -> Cli {
         let command = build_command();
         let overrides = compute_overrides(&parse_toml(toml_text), &command).expect("config must be valid");
@@ -340,10 +282,6 @@ mod tests {
 
     #[test]
     fn env_vars_beat_config_values() {
-        // Env resolution is clap's; drive it through a private env var name to
-        // stay independent of the real process environment. Clap captures the
-        // variable's value when `.env()` is called, so it must be set first.
-        // SAFETY: test-only variable name.
         unsafe { std::env::set_var("TEST_ONLY_MCP_V8_EXECUTION_TIMEOUT", "200") };
         let command = build_command();
         let overrides = compute_overrides(&parse_toml("execution_timeout = 100"), &command).unwrap();
@@ -471,9 +409,6 @@ mod tests {
                 "test-only",
             ],
         );
-        // Config-file values are clap defaults, so the conflict is enforced by
-        // the runtime re-check in main.rs; here both flags must at least parse
-        // into the Cli struct for that check to see them.
         assert!(cli.metadata_only);
         assert_eq!(cli.init_script.as_deref(), Some("globalThis.a = 1"));
     }
@@ -496,11 +431,6 @@ mod tests {
         assert!(err.contains("more than once"), "got: {err}");
     }
 
-    // ── Drift guards ─────────────────────────────────────────────────────
-    // Everything else in this module is derived from the live clap command
-    // (key vocabulary, value parsing, conflicts), but REJECTED_KEYS and
-    // SECTIONS name arg ids as strings. This pins them to the real args so a
-    // flag rename breaks the build's tests instead of a user's startup.
 
     #[test]
     fn rejected_keys_and_sections_name_real_args() {
@@ -525,8 +455,6 @@ mod tests {
                         section.key, section.target_arg
                     )
                 });
-            // The section value is serialized to JSON and installed as the
-            // target's single value, so the target must take one.
             assert!(
                 target.get_action().takes_values(),
                 "section '{}' target '{}' must take a value",

@@ -1,8 +1,5 @@
 'use strict';
 
-// These tests can be run against any readable stream produced by the web platform that meets the given descriptions.
-// For readable stream tests, the factory should return the stream. For reader tests, the factory should return a
-// { stream, reader } object. (You can use this to vary the time at which you acquire a reader.)
 
 self.templatedRSEmpty = (label, factory) => {
   test(() => {}, 'Running templatedRSEmpty with ' + label);
@@ -28,7 +25,6 @@ self.templatedRSEmpty = (label, factory) => {
     assert_throws_js(TypeError, () => rs.getReader({ mode: 'asdf' }), 'asdf mode should throw');
     assert_throws_js(TypeError, () => rs.getReader(5), '5 should throw');
 
-    // Should not throw
     rs.getReader(null);
 
   }, label + ': calling getReader with invalid arguments should throw appropriate errors');
@@ -62,7 +58,7 @@ self.templatedRSClosed = (label, factory) => {
   test(() => {
 
     const rs = factory();
-    rs.getReader(); // getReader() should not throw.
+    rs.getReader();
 
   }, label + ': getReader() should be OK');
 
@@ -73,10 +69,10 @@ self.templatedRSClosed = (label, factory) => {
     const reader = rs.getReader();
     reader.releaseLock();
 
-    const reader2 = rs.getReader(); // Getting a second reader should not throw.
+    const reader2 = rs.getReader();
     reader2.releaseLock();
 
-    rs.getReader(); // Getting a third reader should not throw.
+    rs.getReader();
 
   }, label + ': should be able to acquire multiple readers if they are released in succession');
 
@@ -134,7 +130,7 @@ self.templatedRSErroredSyncOnly = (label, factory, error) => {
 
     const rs = factory();
     rs.getReader().releaseLock();
-    const reader = rs.getReader(); // Calling getReader() twice does not throw (the stream is not locked).
+    const reader = rs.getReader();
 
     return promise_rejects_exactly(t, error, reader.closed);
 
@@ -573,7 +569,7 @@ self.templatedRSTwoChunksClosedReader = function (label, factory, chunks) {
 
     const promise = reader.closed.then(() => {
       assert_true(stream.locked, 'the stream should start locked');
-      reader.releaseLock(); // Releasing the lock after reader closed should not throw.
+      reader.releaseLock();
       assert_false(stream.locked, 'the stream should end unlocked');
     });
 

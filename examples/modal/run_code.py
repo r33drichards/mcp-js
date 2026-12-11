@@ -38,7 +38,6 @@ def request(base_url, token, path, body=None):
                 payload = {}
 
             server_error = payload.get("error")
-            # Modal sends this response before forwarding the request to a container.
             if (
                 error.code == 503
                 and server_error == "no upstreams available"

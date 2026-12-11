@@ -1,17 +1,5 @@
-// Web Crypto: crypto / Crypto / SubtleCrypto / CryptoKey.
-//
-// getRandomValues + randomUUID + subtle.digest and HMAC importKey/sign/
-// verify, backed by OS CSPRNG and RustCrypto ops. The rest of SubtleCrypto
-// (asymmetric keys, AES, derivation) is intentionally absent for now: the
-// methods exist but reject with NotSupportedError so feature detection
-// behaves predictably.
 (function () {
     'use strict';
-    // Capture the sync ops for the node:crypto shim (a module-loader ESM,
-    // which cannot reach Deno.core after hardening freezes it — same pattern
-    // as __mcpV8Http2Ops). Runs before the web-crypto guard below so a
-    // restored heap that already has globalThis.crypto still gets the
-    // binding; try/catch because on such a heap Deno.core may be gone.
     if (!globalThis.__mcpV8CryptoOps) {
         try {
             Object.defineProperty(globalThis, '__mcpV8CryptoOps', {
@@ -23,7 +11,7 @@
                 }),
                 writable: false, enumerable: false, configurable: false,
             });
-        } catch (_) { /* node:crypto reports itself unavailable */ }
+        } catch (_) {   }
     }
     if (typeof globalThis.crypto === 'object' && globalThis.crypto !== null &&
         typeof globalThis.SubtleCrypto === 'function') {
@@ -39,8 +27,6 @@
     }
 
     function toBytes(data, method) {
-        // Detached buffers (e.g. transferred during argument conversion)
-        // count as empty per WebIDL's get-a-copy semantics.
         try {
             if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
             if (ArrayBuffer.isView(data)) {
@@ -69,7 +55,6 @@
         throw new DOMException('Unrecognized algorithm name: ' + name, 'NotSupportedError');
     }
 
-    // ── CryptoKey ───────────────────────────────────────────────────────
     var keyData = new WeakMap();
     var allowKey = false;
 
@@ -102,7 +87,6 @@
         return key;
     }
 
-    // ── SubtleCrypto ────────────────────────────────────────────────────
     var subtleBrand = new WeakMap();
     var allowSubtle = false;
 
@@ -218,7 +202,6 @@
     });
     globalThis.SubtleCrypto = SubtleCrypto;
 
-    // ── Crypto ──────────────────────────────────────────────────────────
     var cryptoBrand = new WeakMap();
     var allowCrypto = false;
     var INT_ARRAYS = [

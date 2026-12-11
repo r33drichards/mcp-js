@@ -1,5 +1,3 @@
-//! Python-loadable shared-library packaging for the canonical UniFFI API defined by `server`.
-
 pub use server::engine::execution::{ConsoleOutputPage, ExecutionInfo, ExecutionSummary};
 pub use server::engine::fs_merge::Prefer;
 pub use server::engine::heap_tags::HeapTagEntry;

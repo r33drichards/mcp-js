@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/wasm-module-builder.js
-
 test(() => {
   const emptyModuleBinary = new WasmModuleBuilder().toBuffer();
   const module = new WebAssembly.Module(emptyModuleBinary);

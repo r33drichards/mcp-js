@@ -1,10 +1,7 @@
-/// Common utilities for integration tests
-
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::sleep;
 
-/// Start the MCP server for testing
 pub async fn start_server(port: u16, heap_dir: &str) -> Result<tokio::process::Child, std::io::Error> {
     let child = Command::new(env!("CARGO"))
         .args(&["run", "--", "--heap-store", "dir", "--heap-dir", heap_dir, "--http-port", &port.to_string()])
@@ -12,18 +9,15 @@ pub async fn start_server(port: u16, heap_dir: &str) -> Result<tokio::process::C
         .stderr(std::process::Stdio::null())
         .spawn()?;
 
-    // Give server time to start
     sleep(Duration::from_millis(500)).await;
 
     Ok(child)
 }
 
-/// Stop the MCP server
 pub async fn stop_server(mut child: tokio::process::Child) {
     let _ = child.kill().await;
 }
 
-/// Create a temporary directory for heap storage
 pub fn create_temp_heap_dir() -> String {
     let temp_dir = std::env::temp_dir();
     let heap_dir = temp_dir.join(format!("mcp-test-heap-{}", std::process::id()));
@@ -31,13 +25,10 @@ pub fn create_temp_heap_dir() -> String {
     heap_dir.to_string_lossy().to_string()
 }
 
-/// Clean up temporary heap directory
 pub fn cleanup_heap_dir(dir: &str) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Extract the content-addressed heap hash from a JSON-RPC tool call response.
-/// The response format is: result.content[0].text = '{"output":"...","heap":"<hash>"}'
 pub fn extract_heap_hash(response: &serde_json::Value) -> Option<String> {
     let text = response["result"]["content"]
         .as_array()?
@@ -48,8 +39,6 @@ pub fn extract_heap_hash(response: &serde_json::Value) -> Option<String> {
     parsed["heap"].as_str().map(|s| s.to_string())
 }
 
-/// Extract the execution_id from a run_js response.
-/// The response format is: result.content[0].text = '{"execution_id":"<id>"}'
 pub fn extract_execution_id(response: &serde_json::Value) -> Option<String> {
     let text = response["result"]["content"]
         .as_array()?
@@ -60,8 +49,6 @@ pub fn extract_execution_id(response: &serde_json::Value) -> Option<String> {
     parsed["execution_id"].as_str().map(|s| s.to_string())
 }
 
-/// Extract fields from a get_execution response.
-/// The response format is: result.content[0].text = '{"execution_id":"...","status":"...","result":"...","heap":"...",...}'
 pub fn extract_execution_info(response: &serde_json::Value) -> Option<serde_json::Value> {
     let text = response["result"]["content"]
         .as_array()?

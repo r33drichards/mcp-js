@@ -1,20 +1,8 @@
-//! Integration tests for POST /api/exec accepting script uploads.
-//!
-//! `/api/exec` accepts two encodings, selected by `Content-Type`:
-//!   - `application/json` (existing behaviour) — an ExecRequest body
-//!   - any other type (e.g. `application/javascript`) — the raw request body is
-//!     the script source (a file upload, `curl --data-binary @script.js`), with
-//!     optional params passed as query-string parameters.
-//!
-//! These tests start the real server binary in stateless mode and exercise the
-//! raw-upload path end-to-end, a JSON regression, and the multipart-rejection.
-
 use reqwest::Client;
 use std::process::Stdio;
 use tokio::process::Command;
 use tokio::time::{sleep, Duration};
 
-// ── Server helper ────────────────────────────────────────────────────────
 
 struct HttpServer {
     child: Option<tokio::process::Child>,
@@ -66,8 +54,6 @@ fn find_available_port() -> u16 {
         .port()
 }
 
-/// Poll an execution until it reaches a terminal state, then return its
-/// collected console output.
 async fn run_to_output(base_url: &str, client: &Client, execution_id: &str) -> String {
     let mut status = String::new();
     for _ in 0..100 {
@@ -98,9 +84,7 @@ async fn run_to_output(base_url: &str, client: &Client, execution_id: &str) -> S
     page["data"].as_str().unwrap_or("").to_string()
 }
 
-// ── Tests ──────────────────────────────────────────────────────────────────
 
-/// A raw-body upload with a non-JSON Content-Type runs the body as the script.
 #[tokio::test]
 async fn test_exec_raw_upload_runs_code() {
     let mut server = HttpServer::start().await.expect("server start");
@@ -124,7 +108,6 @@ async fn test_exec_raw_upload_runs_code() {
     server.stop().await;
 }
 
-/// Optional parameters ride along a raw upload as query-string params.
 #[tokio::test]
 async fn test_exec_raw_upload_with_query_params() {
     let mut server = HttpServer::start().await.expect("server start");
@@ -154,7 +137,6 @@ async fn test_exec_raw_upload_with_query_params() {
     server.stop().await;
 }
 
-/// multipart/form-data is explicitly unsupported and returns 415 with guidance.
 #[tokio::test]
 async fn test_exec_multipart_is_415() {
     let mut server = HttpServer::start().await.expect("server start");
@@ -179,7 +161,6 @@ async fn test_exec_multipart_is_415() {
     server.stop().await;
 }
 
-/// The JSON encoding still works (regression).
 #[tokio::test]
 async fn test_exec_json_still_works() {
     let mut server = HttpServer::start().await.expect("server start");

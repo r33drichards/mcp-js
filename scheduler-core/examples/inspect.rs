@@ -1,4 +1,3 @@
-//! Deterministic policy walkthrough; payloads are opaque and no JavaScript is executed.
 use chrono::{DateTime, Duration};
 use mcp_js_scheduler_core::*;
 

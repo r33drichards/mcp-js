@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/rs-utils.js
 'use strict';
 
 test(() => {
@@ -174,7 +171,6 @@ promise_test(() => {
     transformResolve();
 
     return writer.closed.then(() => {
-      // TODO: Is this expectation correct?
       assert_equals(rsClosed, true, 'readable is closed at that point');
     });
   });
@@ -329,7 +325,6 @@ promise_test(() => {
       transformCalled = true;
     }
   }, undefined, { highWaterMark: Infinity });
-  // transform() is only called synchronously when there is no backpressure and all microtasks have run.
   return delay(0).then(() => {
     const writePromise = ts.writable.getWriter().write();
     assert_true(transformCalled, 'transform() should have been called');

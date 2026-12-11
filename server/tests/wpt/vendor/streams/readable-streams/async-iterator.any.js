@@ -1,7 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/rs-utils.js
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
 const error1 = new Error('error1');
@@ -218,7 +214,6 @@ for (const type of ['throw', 'break', 'return']) {
         }
       });
 
-      // use a separate function for the loop body so return does not stop the test
       const loop = async () => {
         for await (const c of s.values({ preventCancel })) {
           if (type === 'throw') {
@@ -307,7 +302,6 @@ promise_test(async t => {
   let timesPulled = 0;
   const s = new ReadableStream({
     pull(c) {
-      // Do not error in start() because doing so would prevent acquiring a reader/async iterator.
       c.error(error1);
     }
   });
@@ -644,7 +638,6 @@ promise_test(async t => {
   const iterResult2 = await it.return('return value');
   assert_iter_result(iterResult2, 'return value', true, 'return()');
 
-  // i.e. it should not reject with a generic "this stream is locked" TypeError.
   const reader = s.getReader();
   await promise_rejects_exactly(t, error1, reader.closed, 'closed on the new reader should reject with the error');
 }, 'Acquiring a reader after return()ing from a stream that errors');
@@ -659,7 +652,6 @@ promise_test(async () => {
     },
   });
 
-  // read the first two chunks, then cancel
   const chunks = [];
   for await (const chunk of s) {
     chunks.push(chunk);
@@ -683,7 +675,6 @@ promise_test(async () => {
     },
   });
 
-  // read the first two chunks, then release lock
   const chunks = [];
   for await (const chunk of s.values({preventCancel: true})) {
     chunks.push(chunk);
@@ -703,7 +694,6 @@ for (const preventCancel of [false, true]) {
   test(() => {
     const rs = new ReadableStream();
     rs.values({ preventCancel }).return();
-    // The test passes if this line doesn't throw.
     rs.getReader();
   }, `return() should unlock the stream synchronously when preventCancel = ${preventCancel}`);
 }
@@ -715,11 +705,6 @@ promise_test(async () => {
       c.enqueue('b');
       c.enqueue('c');
       await flushAsyncEvents();
-      // At this point, the async iterator has a read request in the stream's queue for its pending next() promise.
-      // Closing the stream now causes two things to happen *synchronously*:
-      //  1. ReadableStreamClose resolves reader.[[closedPromise]] with undefined.
-      //  2. ReadableStreamClose calls the read request's close steps, which calls ReadableStreamReaderGenericRelease,
-      //     which replaces reader.[[closedPromise]] with a rejected promise.
       c.close();
     }
   });

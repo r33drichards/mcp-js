@@ -1,8 +1,6 @@
-// META: title=Blob/Unicode interaction: normalization and encoding
-
 'use strict';
 
-const OMICRON_WITH_OXIA = '\u1F79'; // NFC normalized to U+3CC
+const OMICRON_WITH_OXIA = '\u1F79';
 const CONTAINS_UNPAIRED_SURROGATES = 'abc\uDC00def\uD800ghi';
 const REPLACED = 'abc\uFFFDdef\uFFFDghi';
 

@@ -1,5 +1,4 @@
 const createBuffer = (() => {
-  // See https://github.com/whatwg/html/issues/5380 for why not `new SharedArrayBuffer()`
   let sabConstructor;
   try {
     sabConstructor = new WebAssembly.Memory({ shared:true, initial:0, maximum:0 }).buffer.constructor;

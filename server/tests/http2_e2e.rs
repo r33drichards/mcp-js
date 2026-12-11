@@ -1,11 +1,3 @@
-/// Integration tests for the policy-gated HTTP/2 ops and the `node:http2`
-/// shim — the transport for stock gRPC clients.
-///
-/// Uses an in-process `h2::server` that speaks gRPC-style framing (response
-/// headers → DATA echo → trailers with grpc-status), plus local Rego
-/// policies. JS runs through the real Engine and imports `node:http2` via
-/// the module loader; thrown errors fail the execution.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Once};
 
@@ -26,7 +18,6 @@ fn ensure_v8() {
 
 #[derive(Clone, Default)]
 struct GrpcServerState {
-    /// Request headers per accepted stream, name → value.
     requests: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
 }
 
@@ -41,13 +32,6 @@ impl GrpcServer {
     }
 }
 
-/// gRPC-flavored h2 test server:
-/// - `/echo.Service/Echo` — 200 + content-type, echoes DATA, trailers
-///   `grpc-status: 0`, `grpc-message: ok`, echoes back `x-echo-meta` request
-///   metadata as `x-echoed-meta` in the response headers.
-/// - `/trailers.Only/Call` — trailers-only response: single HEADERS frame
-///   with `grpc-status: 12`, end_stream.
-/// - `/reset.Service/Refuse` — RST_STREAM with REFUSED_STREAM.
 async fn start_grpc_server() -> GrpcServer {
     let state = GrpcServerState::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -195,7 +179,6 @@ async fn run_js(engine: &Engine, code: String) -> Result<String, String> {
     Err("timeout waiting for execution".to_string())
 }
 
-/// JS prelude shared by tests: gRPC frame helpers over node:buffer.
 const GRPC_HELPERS: &str = r#"
 import http2 from 'node:http2';
 import { Buffer } from 'node:buffer';
@@ -324,7 +307,6 @@ async fn rst_stream_surfaces_as_stream_error_with_code() {
         const outcome = await collectCall(stream).then(
             () => "completed",
             (err) => "error:" + stream.rstCode);
-        // NGHTTP2_REFUSED_STREAM = 7
         if (outcome !== "error:7") throw new Error("expected refused stream, got " + outcome);
         session.close();
         "#,
@@ -339,7 +321,6 @@ async fn rst_stream_surfaces_as_stream_error_with_code() {
 async fn stream_denied_by_policy_while_connect_allowed() {
     ensure_v8();
     let server = start_grpc_server().await;
-    // Connects are allowed; only the /echo.Service methods may be called.
     let engine = build_engine(Http2Config::new_with_chain(chain_from_rego(
         r#"
 package mcp.http2
@@ -386,7 +367,6 @@ allow if {
 
     run_js(&engine, code).await.expect("per-stream policy should gate individual calls");
 
-    // The denied stream never reached the server.
     let requests = server.requests().await;
     assert_eq!(requests.len(), 1);
     assert_eq!(
@@ -423,9 +403,6 @@ async fn header_injection_applies_per_stream_for_matching_host() {
         stream.end();
         const result = await done;
         if (result.trailers['grpc-status'] !== '0') throw new Error("call should succeed");
-        // The injected credential must not be observable in the response
-        // (the server does not echo x-api-key), and there is no request
-        // header read-back API — nothing to assert JS-side by design.
         session.close();
         "#,
         helpers = GRPC_HELPERS,
@@ -516,20 +493,10 @@ async fn http2_shim_reports_capability_disabled_without_config() {
     run_js(&engine, code).await.expect("check should succeed");
 }
 
-/// Regression test for the rustls CryptoProvider panic. This dependency
-/// graph compiles rustls 0.23 with both backends (aws-lc-rs via
-/// tokio-rustls's defaults, ring via reqwest's rustls-tls), and with both
-/// present `ClientConfig::builder()` panics — "Could not automatically
-/// determine the process-level CryptoProvider" — unless a default provider
-/// was installed first. `initialize_v8()` installs ring, so an `https://`
-/// connect must get past the config builder and fail at the TLS handshake
-/// (the listener below speaks no TLS), not die in a panicked task.
 #[tokio::test]
 async fn https_connect_reaches_tls_handshake_instead_of_crypto_provider_panic() {
     ensure_v8();
 
-    // Plain TCP listener that accepts and immediately closes: enough to get
-    // the client past TCP connect and into the rustls config builder.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {

@@ -1,5 +1,3 @@
-//! Type-aware content merge: detection + line-level text 3-way (diffy).
-
 use server::engine::fs_content_merge::{
     default_mergers, detect_kind, merge_content, ContentKind, ContentMergeResult,
 };
@@ -19,8 +17,8 @@ fn detects_text_binary_and_sqlite() {
 #[test]
 fn text_edits_to_different_lines_merge_cleanly() {
     let base = b"line1\nline2\nline3\n";
-    let ours = b"OURS\nline2\nline3\n"; // changed line 1
-    let theirs = b"line1\nline2\nTHEIRS\n"; // changed line 3
+    let ours = b"OURS\nline2\nline3\n";
+    let theirs = b"line1\nline2\nTHEIRS\n";
     match merge(Some(base), ours, theirs) {
         ContentMergeResult::Clean(bytes) => {
             let s = String::from_utf8(bytes).unwrap();

@@ -1,9 +1,5 @@
-// META: global=window,worker
-// META: script=../resources/rs-utils.js
-// META: script=../resources/test-utils.js
 'use strict';
 
-// View buffers are detached after pull() returns, so record the information at the time that pull() was called.
 function extractViewInfo(view) {
   return {
     constructor: view.constructor,

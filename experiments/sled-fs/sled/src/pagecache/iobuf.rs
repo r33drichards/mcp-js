@@ -13,11 +13,8 @@ macro_rules! io_fail {
             debug_delay();
             if crate::fail::is_active($e) {
                 $self.config.set_global_error(Error::FailPoint);
-                // wake up any waiting threads so they don't stall forever
                 let _mu = $self.intervals.lock();
 
-                // having held the mutex makes this linearized
-                // with the notify below.
                 drop(_mu);
 
                 let _notified = $self.interval_updated.notify_all();
@@ -72,28 +69,6 @@ unsafe impl Sync for IoBuf {}
 unsafe impl Send for IoBuf {}
 
 impl IoBuf {
-    /// # Safety
-    ///
-    /// This operation provides access to a mutable buffer of
-    /// uninitialized memory. For this to be correct, we must
-    /// ensure that:
-    /// 1. overlapping mutable slices are never created.
-    /// 2. a read to any subslice of this slice only happens
-    ///    after a write has initialized that memory
-    ///
-    /// It is intended that the log reservation code guarantees
-    /// that no two `Reservation` objects will hold overlapping
-    /// mutable slices to our io buffer.
-    ///
-    /// It is intended that the `write_to_log` function only
-    /// tries to write initialized bytes to the underlying storage.
-    ///
-    /// It is intended that the `write_to_log` function will
-    /// initialize any yet-to-be-initialized bytes before writing
-    /// the buffer to storage. #1040 added logic that was intended
-    /// to meet this requirement.
-    ///
-    /// The safety of this method was discussed in #1044.
     pub(crate) fn get_mut_range(
         &self,
         at: usize,
@@ -110,10 +85,6 @@ impl IoBuf {
         }
     }
 
-    // This is called upon the initialization of a fresh segment.
-    // We write a new segment header to the beginning of the buffer
-    // for assistance during recovery. The caller is responsible
-    // for ensuring that the IoBuf's capacity has been set properly.
     fn store_segment_header(
         &mut self,
         last: Header,
@@ -139,7 +110,6 @@ impl IoBuf {
             );
         }
 
-        // ensure writes to the buffer land after our header.
         let last_salt = header::salt(last);
         let new_salt = header::bump_salt(last_salt);
         let bumped = header::bump_offset(new_salt, SEG_HEADER_LEN);
@@ -217,7 +187,6 @@ impl StabilityIntervals {
             self
         );
 
-        // reverse sort
         self.fsynced_ranges
             .sort_unstable_by_key(|&range| std::cmp::Reverse(range));
 
@@ -243,11 +212,6 @@ impl StabilityIntervals {
 
         let mut batch_stable_lsn = None;
 
-        // batches must be atomically recoverable, which
-        // means that we should wait until the entire
-        // batch has been stabilized before any parts
-        // of the batch are allowed to be reused
-        // due to having marked them as stable.
         while let Some((low, high)) =
             self.batches.iter().map(|(l, h)| (*l, *h)).next()
         {
@@ -259,9 +223,6 @@ impl StabilityIntervals {
             );
 
             if high <= self.stable_lsn {
-                // the entire batch has been written to disk
-                // and fsynced, so we can propagate its stability
-                // through the `batch_stable_lsn` variable.
                 if let Some(bsl) = batch_stable_lsn {
                     assert!(bsl < high);
                 }
@@ -269,10 +230,6 @@ impl StabilityIntervals {
                 self.batches.remove(&low).unwrap();
             } else {
                 if low <= self.stable_lsn {
-                    // the batch has not been fully written
-                    // to disk, but we can communicate that
-                    // the region before the batch has
-                    // stabilized.
                     batch_stable_lsn = Some(low - 1);
                 }
                 break;
@@ -290,24 +247,11 @@ impl StabilityIntervals {
 pub(crate) struct IoBufs {
     pub config: RunningConfig,
 
-    // A pointer to the current IoBuf. This relies on crossbeam-epoch
-    // for garbage collection when it gets swapped out, to ensure that
-    // no witnessing threads experience use-after-free.
-    // mutated from the maybe_seal_and_write_iobuf method.
-    // finally dropped in the Drop impl, without using crossbeam-epoch,
-    // because if this drops, all witnessing threads should be done.
     pub iobuf: AtomicPtr<IoBuf>,
 
-    // Pending intervals that have been written to stable storage, but may be
-    // higher than the current value of `stable` due to interesting thread
-    // interleavings.
     pub intervals: Mutex<StabilityIntervals>,
     pub interval_updated: Condvar,
 
-    // The highest CONTIGUOUS log sequence number that has been written to
-    // stable storage. This may be lower than the length of the underlying
-    // file, and there may be buffers that have been written out-of-order
-    // to stable storage due to interesting thread interleavings.
     pub stable_lsn: AtomicLsn,
     pub max_reserved_lsn: AtomicLsn,
     pub max_header_stable_lsn: Arc<AtomicLsn>,
@@ -330,8 +274,6 @@ impl Drop for IoBufs {
     }
 }
 
-/// `IoBufs` is a set of lock-free buffers for coordinating
-/// writes to underlying storage.
 impl IoBufs {
     pub fn start(config: RunningConfig, snapshot: &Snapshot) -> Result<IoBufs> {
         let segment_cleaner = SegmentCleaner::default();
@@ -382,11 +324,8 @@ impl IoBufs {
             next_lsn, next_lid
         );
 
-        // we want stable to begin at -1 if the 0th byte
-        // of our file has not yet been written.
         let stable = next_lsn - 1;
 
-        // the tip offset is not completely full yet, reuse it
         let base = assert_usize(next_lid % segment_size as LogOffset);
 
         let mut iobuf = IoBuf {
@@ -476,7 +415,6 @@ impl IoBufs {
         })
     }
 
-    /// `SegmentAccountant` access for coordination with the `PageCache`
     pub(in crate::pagecache) fn with_sa<B, F>(&self, f: F) -> B
     where
         F: FnOnce(&mut SegmentAccountant) -> B,
@@ -499,8 +437,6 @@ impl IoBufs {
         ret
     }
 
-    /// Return an iterator over the log, starting with
-    /// a specified offset.
     pub(crate) fn iter_from(&self, lsn: Lsn) -> LogIter {
         trace!("iterating from lsn {}", lsn);
         let segments = self.with_sa(|sa| sa.segment_snapshot_iter_from(lsn));
@@ -515,13 +451,11 @@ impl IoBufs {
         }
     }
 
-    /// Returns the last stable offset in storage.
     pub(in crate::pagecache) fn stable(&self) -> Lsn {
         debug_delay();
         self.stable_lsn.load(Acquire)
     }
 
-    // Adds a header to the front of the buffer
     #[allow(clippy::mut_mut)]
     pub(crate) fn encapsulate<T: Serialize + Debug>(
         &self,
@@ -530,9 +464,6 @@ impl IoBufs {
         mut out_buf: &mut [u8],
         blob_id: Option<Lsn>,
     ) -> Result<()> {
-        // we create this double ref to allow scooting
-        // the slice forward without doing anything
-        // to the argument
         let out_buf_ref: &mut &mut [u8] = &mut out_buf;
         {
             let _ = Measure::new(&M.serialize);
@@ -540,7 +471,6 @@ impl IoBufs {
         }
 
         if let Some(blob_id) = blob_id {
-            // write blob to file
             io_fail!(self, "blob blob write");
             write_blob(&self.config, header.kind, blob_id, item)?;
 
@@ -564,8 +494,6 @@ impl IoBufs {
         Ok(())
     }
 
-    // Write an IO buffer's data to stable storage and set up the
-    // next IO buffer for writing.
     pub(crate) fn write_to_log(&self, iobuf: &IoBuf) -> Result<()> {
         let _measure = Measure::new(&M.write_to_log);
         let header = iobuf.get_header();
@@ -601,8 +529,6 @@ impl IoBufs {
         let unused_space = capacity - bytes_to_write;
         let should_pad = maxed && unused_space >= MAX_MSG_HEADER_LEN;
 
-        // a pad is a null message written to the end of a buffer
-        // to signify that nothing else will be written into it
         if should_pad {
             let pad_len = unused_space - MAX_MSG_HEADER_LEN;
             let data = iobuf.get_mut_range(bytes_to_write, unused_space);
@@ -622,8 +548,6 @@ impl IoBufs {
 
             let header_bytes = header.serialize();
 
-            // initialize the remainder of this buffer (only pad_len of this
-            // will be part of the Cap message)
             let padding_bytes = vec![
                 MessageKind::Corrupted.into();
                 unused_space - header_bytes.len()
@@ -643,7 +567,6 @@ impl IoBufs {
                 );
             }
 
-            // this as to stay aligned with the hashing
             let crc32_arr = u32_to_arr(calculate_message_crc32(
                 &header_bytes,
                 &padding_bytes[..pad_len],
@@ -653,18 +576,15 @@ impl IoBufs {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     crc32_arr.as_ptr(),
-                    // the crc32 is the first part of the buffer
                     data.as_mut_ptr(),
                     std::mem::size_of::<u32>(),
                 );
             }
         } else if maxed {
-            // initialize the remainder of this buffer's red zone
             let data = iobuf.get_mut_range(bytes_to_write, unused_space);
 
             #[allow(unsafe_code)]
             unsafe {
-                // note: this could use slice::fill() if it stabilizes
                 std::ptr::write_bytes(
                     data.as_mut_ptr(),
                     MessageKind::Corrupted.into(),
@@ -686,20 +606,8 @@ impl IoBufs {
                 let to_write = &data[wrote..];
                 let offset = log_offset + wrote as u64;
 
-                // we take out this mutex to guarantee
-                // that our `Link` write operation below
-                // is serialized with the following sync.
-                // we don't put the `Rio` instance into
-                // the `Mutex` because we want to drop the
-                // `Mutex` right after beginning the async
-                // submission.
                 let link_mu = self.submission_mutex.lock();
 
-                // using the `Link` ordering, we specify
-                // that `io_uring` should not begin
-                // the following `sync_file_range`
-                // until the previous write is
-                // complete.
                 let wrote_completion = self.io_uring.write_at_ordered(
                     &*self.config.file,
                     &to_write,
@@ -715,10 +623,6 @@ impl IoBufs {
 
                 sync_completion.wait()?;
 
-                // TODO we want to move this above the previous `wait`
-                // but there seems to be an issue in `rio` that is
-                // triggered when multiple threads are submitting
-                // events while events from other threads are in play.
                 drop(link_mu);
 
                 wrote += wrote_completion.wait()?;
@@ -757,10 +661,6 @@ impl IoBufs {
 
         M.written_bytes.measure(total_len as u64);
 
-        // NB the below deferred logic is important to ensure
-        // that we never actually free a segment until all threads
-        // that may have witnessed a DiskPtr that points into it
-        // have completed their (crossbeam-epoch)-pinned operations.
         let guard = pin();
         let max_header_stable_lsn = self.max_header_stable_lsn.clone();
         guard.defer(move || {
@@ -776,13 +676,6 @@ impl IoBufs {
         self.sa_stabilize(current_max_header_stable_lsn, &guard)
     }
 
-    // It's possible that IO buffers are written out of order!
-    // So we need to use this to keep track of them, and only
-    // increment self.stable. If we didn't do this, then we would
-    // accidentally decrement self.stable sometimes, or bump stable
-    // above an offset that corresponds to a buffer that hasn't actually
-    // been written yet! It's OK to use a mutex here because it is pretty
-    // fast, compared to the other operations on shared state.
     fn mark_interval(&self, whence: Lsn, len: usize) {
         debug!("mark_interval({}, {})", whence, len);
         assert!(
@@ -802,26 +695,15 @@ impl IoBufs {
 
             #[cfg(feature = "event_log")]
             {
-                // We add 1 because we want it to stay monotonic with recovery
-                // LSN, which deals with the next LSN after the last stable one.
-                // We need to do this while intervals is held otherwise it
-                // may race with another thread that stabilizes something
-                // lower.
                 self.config.event_log.stabilized_lsn(new_stable_lsn + 1);
             }
 
-            // having held the mutex makes this linearized
-            // with the notify below.
             drop(intervals);
         }
         let _notified = self.interval_updated.notify_all();
     }
 
     pub(in crate::pagecache) fn current_iobuf(&self) -> Arc<IoBuf> {
-        // we bump up the ref count, and forget the arc to retain a +1.
-        // If we didn't forget it, it would then go back down again,
-        // even though we just created a new reference to it, leading
-        // to double-frees.
         let arc = unsafe { Arc::from_raw(self.iobuf.load(Acquire)) };
         #[allow(clippy::mem_forget)]
         std::mem::forget(arc.clone());
@@ -846,10 +728,6 @@ pub(crate) fn roll_iobuf(iobufs: &Arc<IoBufs>) -> Result<usize> {
     Ok(header::offset(header))
 }
 
-/// Blocks until the specified log sequence number has
-/// been made stable on disk. Returns the number of
-/// bytes written. Suitable as a full consistency
-/// barrier.
 pub(in crate::pagecache) fn make_stable(
     iobufs: &Arc<IoBufs>,
     lsn: Lsn,
@@ -857,15 +735,6 @@ pub(in crate::pagecache) fn make_stable(
     make_stable_inner(iobufs, lsn, false)
 }
 
-/// Blocks until the specified log sequence number
-/// has been written to disk. it's assumed that
-/// log messages are always written contiguously
-/// due to the way reservations manage io buffer
-/// tenancy. this is only suitable for use
-/// before trying to read a message from the log,
-/// so that the system can avoid a full barrier
-/// if the desired item has already been made
-/// durable.
 pub(in crate::pagecache) fn make_durable(
     iobufs: &Arc<IoBufs>,
     lsn: Lsn,
@@ -880,7 +749,6 @@ pub(in crate::pagecache) fn make_stable_inner(
 ) -> Result<usize> {
     let _measure = Measure::new(&M.make_stable);
 
-    // NB before we write the 0th byte of the file, stable  is -1
     let first_stable = iobufs.stable();
     if first_stable >= lsn {
         return Ok(0);
@@ -892,8 +760,6 @@ pub(in crate::pagecache) fn make_stable_inner(
         if let Err(e) = iobufs.config.global_error() {
             let intervals = iobufs.intervals.lock();
 
-            // having held the mutex makes this linearized
-            // with the notify below.
             drop(intervals);
 
             let _notified = iobufs.interval_updated.notify_all();
@@ -906,25 +772,15 @@ pub(in crate::pagecache) fn make_stable_inner(
             || header::is_sealed(header)
             || iobuf.lsn > lsn
         {
-            // nothing to write, don't bother sealing
-            // current IO buffer.
         } else {
             maybe_seal_and_write_iobuf(iobufs, &iobuf, header, false)?;
             stable = iobufs.stable();
-            // NB we have to continue here to possibly clear
-            // the next io buffer, which may have dirty
-            // data we need to flush (and maybe no other
-            // thread is still alive to do so)
             continue;
         }
 
-        // block until another thread updates the stable lsn
         let mut waiter = iobufs.intervals.lock();
 
-        // check global error again now that we are holding a mutex
         if let Err(e) = iobufs.config.global_error() {
-            // having held the mutex makes this linearized
-            // with the notify below.
             drop(waiter);
 
             let _notified = iobufs.interval_updated.notify_all();
@@ -981,18 +837,12 @@ pub(in crate::pagecache) fn make_stable_inner(
     Ok(assert_usize(stable - first_stable))
 }
 
-/// Called by users who wish to force the current buffer
-/// to flush some pending writes. Returns the number
-/// of bytes written during this call.
 pub(in crate::pagecache) fn flush(iobufs: &Arc<IoBufs>) -> Result<usize> {
     let _cc = concurrency_control::read();
     let max_reserved_lsn = iobufs.max_reserved_lsn.load(Acquire);
     make_stable(iobufs, max_reserved_lsn)
 }
 
-/// Attempt to seal the current IO buffer, possibly
-/// writing it to disk if there are no other writers
-/// operating on it.
 pub(in crate::pagecache) fn maybe_seal_and_write_iobuf(
     iobufs: &Arc<IoBufs>,
     iobuf: &Arc<IoBuf>,
@@ -1000,19 +850,15 @@ pub(in crate::pagecache) fn maybe_seal_and_write_iobuf(
     from_reserve: bool,
 ) -> Result<()> {
     if header::is_sealed(header) {
-        // this buffer is already sealed. nothing to do here.
         return Ok(());
     }
 
-    // NB need to do this before CAS because it can get
-    // written and reset by another thread afterward
     let lid = iobuf.offset;
     let lsn = iobuf.lsn;
     let capacity = iobuf.capacity;
     let segment_size = iobufs.config.segment_size;
 
     if header::offset(header) > capacity {
-        // a race happened, nothing we can do
         return Ok(());
     }
 
@@ -1048,17 +894,14 @@ pub(in crate::pagecache) fn maybe_seal_and_write_iobuf(
         iobufs
     );
 
-    // open new slot
     let mut next_lsn = lsn;
 
     let measure_assign_offset = Measure::new(&M.assign_offset);
 
     let next_offset = if maxed {
-        // roll lsn to the next offset
         let lsn_idx = lsn / segment_size as Lsn;
         next_lsn = (lsn_idx + 1) * segment_size as Lsn;
 
-        // mark unused as clear
         debug!(
             "rolling to new segment after clearing {}-{}",
             lid,
@@ -1071,8 +914,6 @@ pub(in crate::pagecache) fn maybe_seal_and_write_iobuf(
                 iobufs.config.set_global_error(e.clone());
                 let intervals = iobufs.intervals.lock();
 
-                // having held the mutex makes this linearized
-                // with the notify below.
                 drop(intervals);
 
                 let _notified = iobufs.interval_updated.notify_all();
@@ -1090,10 +931,6 @@ pub(in crate::pagecache) fn maybe_seal_and_write_iobuf(
         lid + res_len as LogOffset
     };
 
-    // NB as soon as the "sealed" bit is 0, this allows new threads
-    // to start writing into this buffer, so do that after it's all
-    // set up. expect this thread to block until the buffer completes
-    // its entire life cycle as soon as we do that.
     let next_iobuf = if maxed {
         let mut next_iobuf = IoBuf {
             buf: Arc::new(UnsafeCell::new(AlignedBuf::new(segment_size))),
@@ -1115,7 +952,6 @@ pub(in crate::pagecache) fn maybe_seal_and_write_iobuf(
         let new_salt = header::bump_salt(last_salt);
 
         IoBuf {
-            // reuse the previous io buffer
             buf: iobuf.buf.clone(),
             header: CachePadded::new(AtomicU64::new(new_salt)),
             base: iobuf.base + res_len,
@@ -1126,9 +962,6 @@ pub(in crate::pagecache) fn maybe_seal_and_write_iobuf(
         }
     };
 
-    // we acquire this mutex to guarantee that any threads that
-    // are going to wait on the condition variable will observe
-    // the change.
     debug_delay();
     let intervals = iobufs.intervals.lock();
     let old_ptr = iobufs
@@ -1139,15 +972,12 @@ pub(in crate::pagecache) fn maybe_seal_and_write_iobuf(
 
     pin().defer(move || drop(old_arc));
 
-    // having held the mutex makes this linearized
-    // with the notify below.
     drop(intervals);
 
     let _notified = iobufs.interval_updated.notify_all();
 
     drop(measure_assign_offset);
 
-    // if writers is 0, it's our responsibility to write the buffer.
     if header::n_writers(sealed) == 0 {
         iobufs.config.global_error()?;
         trace!(
@@ -1163,14 +993,10 @@ pub(in crate::pagecache) fn maybe_seal_and_write_iobuf(
                     lsn, e
                 );
 
-                // store error before notifying so that waiting threads will see
-                // it
                 iobufs.config.set_global_error(e);
 
                 let intervals = iobufs.intervals.lock();
 
-                // having held the mutex makes this linearized
-                // with the notify below.
                 drop(intervals);
 
                 let _notified = iobufs.interval_updated.notify_all();

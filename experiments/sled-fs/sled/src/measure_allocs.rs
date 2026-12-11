@@ -2,8 +2,6 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering::Release};
 
-// define a passthrough allocator that tracks alloc calls.
-// adapted from the flatbuffer codebase
 use std::alloc::{GlobalAlloc, Layout, System};
 
 pub(crate) struct TrackingAllocator;
