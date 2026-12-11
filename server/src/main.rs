@@ -22,7 +22,10 @@ use server::engine::mcp_client::{McpServerConfig, McpServerTransport, StubConfig
 use server::engine::wasm_stub::WasmStubConfig;
 use server::engine::{Engine, HardeningConfig, McpRequestHeaders, WasmModule};
 use server::mcp::{McpService, StatelessMcpService};
-use server::session::{JwksKeyStore, SessionVerifier, apply_auth_enforcement};
+use server::session::{
+    JwksKeyStore, SessionVerifier, apply_auth_enforcement,
+    apply_auth_enforcement_with_origins,
+};
 use server::{api, bootstrap, cli, cluster, mcp_sse, sandbox};
 use std::fmt;
 use std::sync::Arc;
@@ -736,6 +739,7 @@ where
 {
     let bind: std::net::SocketAddr = resolve_bind_addr(&host, port)?;
     let ct = CancellationToken::new();
+    let auth_allowed_origins = allowed_origins.clone();
 
     // The Streamable HTTP transport is a tower service mounted at /mcp. With
     // `legacy_session_mode` (the default) it serves BOTH legacy stateful
@@ -775,16 +779,17 @@ where
     // bearer-auth layer; the openapi spec route stays public.
     let app = if server::scheduled_worker::configured() {
         // Dedicated mode: the scheduled credential has no legacy API/MCP path.
-        apply_auth_enforcement(
+        apply_auth_enforcement_with_origins(
             api::scheduled_router(runtime.clone()).map_err(anyhow::Error::msg)?,
             &verifier,
+            &auth_allowed_origins,
         )
     } else {
         let protected = axum::Router::new()
             .nest_service("/mcp", mcp_service)
             .merge(api::api_router(runtime.clone()))
             .merge(server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?);
-        apply_auth_enforcement(protected, &verifier)
+        apply_auth_enforcement_with_origins(protected, &verifier, &auth_allowed_origins)
             .merge(openapi_route)
             .merge(api::artifact_upload_router(runtime.clone()))
     };

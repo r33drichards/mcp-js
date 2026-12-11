@@ -2,9 +2,10 @@
 //! Streamable HTTP transport, covering session-less requests.
 //!
 //! When a JWKS URL is configured, `enforce_bearer_auth` sits in front of
-//! `/mcp` and the REST API and rejects any request without a JWKS-verified
-//! bearer token with `401 Unauthorized` — before the MCP service (and its
-//! header capture) runs. Session-less per-request-negotiated POSTs
+//! `/mcp` and the REST API and rejects any routed request without a
+//! JWKS-verified bearer token with `401 Unauthorized` — before the MCP service
+//! (and its header capture) runs. Genuine CORS preflights terminate in the
+//! middleware without reaching an application handler. Session-less POSTs
 //! (protocol `2026-07-28`) never send `initialize`, so this pins the
 //! fail-closed behavior for them specifically: no token and bad token are
 //! rejected, a valid token executes.
@@ -110,6 +111,8 @@ impl HttpServer {
                 "--jwks-url",
                 jwks_url,
                 "--allow-insecure-loopback-jwks",
+                "--allowed-origins",
+                "https://client.example",
             ])
             .env("MCP_V8_HTTP_FUNCTIONS_DIR", data.path().join("functions"))
             .args(["--heap-store", "none", "--session-db-path"])
@@ -286,7 +289,7 @@ async fn sessionless_requests_fail_closed_without_valid_token() {
 
     let definition_url = format!("{}/api/http-functions/v1/definitions/echo", server.base_url);
     let invoke_url = format!("{}/functions/v1/echo", server.base_url);
-    let definition = json!({"version":1,"methods":["POST"],"export":"handler",
+    let definition = json!({"version":1,"methods":["POST","OPTIONS"],"export":"handler",
         "source":"async function handler(r) { return {status:200,body:r.method}; }"});
     for token in [None, Some("not.a.jwt")] {
         for (method, endpoint) in [
@@ -327,6 +330,62 @@ async fn sessionless_requests_fail_closed_without_valid_token() {
         .unwrap();
     assert_eq!(invoked.status().as_u16(), 200);
     assert_eq!(invoked.text().await.unwrap(), "POST");
+    for token in [None, Some("not.a.jwt")] {
+        let mut request = client
+            .request(reqwest::Method::OPTIONS, &invoke_url)
+            .header("origin", "https://client.example");
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        assert_eq!(request.send().await.unwrap().status().as_u16(), 401);
+    }
+    let invoked = client
+        .request(reqwest::Method::OPTIONS, &invoke_url)
+        .header("origin", "https://client.example")
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invoked.status().as_u16(), 200);
+    assert_eq!(invoked.text().await.unwrap(), "OPTIONS");
+
+    // A genuine preflight is answered by auth middleware and never executes
+    // the registered OPTIONS handler.
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, &invoke_url)
+        .header("origin", "https://client.example")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "authorization")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status().as_u16(), 204);
+    assert_eq!(
+        preflight.headers()["access-control-allow-origin"],
+        "https://client.example"
+    );
+    assert_eq!(preflight.text().await.unwrap(), "");
+
+    let rejected_origin = client
+        .request(reqwest::Method::OPTIONS, &invoke_url)
+        .header("origin", "https://attacker.example")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected_origin.status().as_u16(), 403);
+
+    for malformed in [
+        client
+            .request(reqwest::Method::OPTIONS, &invoke_url)
+            .header("origin", "https://client.example"),
+        client
+            .request(reqwest::Method::OPTIONS, &invoke_url)
+            .header("origin", "https://client.example")
+            .header("access-control-request-method", "not a method"),
+    ] {
+        assert_eq!(malformed.send().await.unwrap().status().as_u16(), 401);
+    }
     assert_eq!(
         client
             .delete(&definition_url)
