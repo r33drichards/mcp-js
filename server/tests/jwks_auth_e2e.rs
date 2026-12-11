@@ -122,6 +122,7 @@ struct TestStorage {
     port: u16,
     sqlite: Option<std::path::PathBuf>,
     object_store: Option<Arc<s3::S3>>,
+    sandbox: bool,
 }
 
 impl TestStorage {
@@ -131,6 +132,7 @@ impl TestStorage {
             port: find_available_port(),
             sqlite: None,
             object_store: None,
+            sandbox: false,
         })
     }
 }
@@ -200,6 +202,9 @@ impl HttpServer {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log.try_clone()?));
+        if storage.sandbox {
+            command.args(["--sandbox-manifest", r#"{"version":"0.1.0","network":{"mode":"unrestricted"}}"#]);
+        }
         if let Some(objects) = &storage.object_store {
             objects.configure(&mut command);
             command
@@ -693,7 +698,15 @@ async fn single_owner_is_permanent_across_restarts() {
         let mut storage = TestStorage::new().unwrap();
         if sqlite {
             storage.sqlite = Some(storage.directory.path().join("metadata.sqlite"));
-            storage.object_store = Some(Arc::new(s3::S3::start().await));
+            let s3 = Arc::new(s3::S3::start().await);
+            s3.objects
+                .hide_missing_owner
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            storage.object_store = Some(s3);
+            let mut unprotected = HttpServer::start_at("", false, "", "", &storage)
+                .await
+                .unwrap();
+            unprotected.stop().await;
         }
         if !sqlite {
             let mut legacy = HttpServer::start_at("", false, "", "", &storage)
@@ -909,6 +922,53 @@ async fn single_owner_is_permanent_across_restarts() {
                     .all(|k| k.starts_with("/runtime-test/owners/v1/"))
             );
         }
+    }
+    jwks_task.abort();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn sandboxed_owner_reopens_its_bound_storage_when_the_kernel_supports_confinement() {
+    let (jwks_url, jwks_task) = start_jwks_server().await;
+    let mut storage = TestStorage::new().unwrap();
+    storage.sandbox = true;
+    let first = HttpServer::start_at(
+        &jwks_url,
+        false,
+        EXPECTED_ISSUER,
+        EXPECTED_SUBJECT,
+        &storage,
+    )
+    .await;
+    if !nono::Sandbox::support_info().is_supported {
+        let error = first
+            .err()
+            .expect("unsupported confinement must reject startup");
+        assert!(error.to_string().contains("cannot enforce"), "{error}");
+    } else {
+        let mut first = first.unwrap();
+        first.stop().await;
+        let mut reopened = HttpServer::start_at(
+            &jwks_url,
+            false,
+            EXPECTED_ISSUER,
+            EXPECTED_SUBJECT,
+            &storage,
+        )
+        .await
+        .unwrap();
+        reopened.stop().await;
+        let err = HttpServer::start_at(
+            &jwks_url,
+            false,
+            EXPECTED_ISSUER,
+            "second-account",
+            &storage,
+        )
+        .await
+        .err()
+        .expect("confined startup must reject a different owner");
+        assert!(err.to_string().contains("storage owner mismatch"), "{err}");
     }
     jwks_task.abort();
 }

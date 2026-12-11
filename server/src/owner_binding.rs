@@ -1,7 +1,7 @@
 //! Bind the configured backing stores to one deployment owner before serving.
 use crate::cli::{Cli, StoreKind};
 use crate::cluster::ClusterNode;
-use crate::engine::heap_storage::S3HeapStorage;
+use crate::engine::heap_storage::{S3DeploymentMarker, S3HeapStorage};
 use crate::owner_storage::OwnerStorage;
 use anyhow::{Context, Result, bail};
 use mcp_metadata_store::{MetadataStore, Write};
@@ -15,6 +15,7 @@ const MARKER: &str = ".mcp-js-owner-v1";
 const MISMATCH: &str =
     "storage owner mismatch: use the original JWT issuer and subject or fresh storage";
 const MAX_MARKER: usize = 128;
+const UNPROTECTED: &str = "unprotected";
 
 pub(crate) fn prepare_marker_dir(root: &Path) -> Result<PathBuf> {
     let directory = root.join(".mcp-js-deployment");
@@ -169,17 +170,27 @@ impl OwnerStorage {
                 .await
                 .map_err(anyhow::Error::msg)?
             {
-                Some(data) => self.verify_marker(&data).context("S3 deployment binding")?,
-                None => new_bucket = Some(storage),
+                S3DeploymentMarker::Stored { bytes, etag } if bytes == UNPROTECTED.as_bytes() => {
+                    if self.is_authenticated() {
+                        let tag = etag.context("S3 unprotected marker has no ETag")?;
+                        new_bucket = Some((storage, Some(tag)));
+                    }
+                }
+                S3DeploymentMarker::Stored { bytes, .. } => self
+                    .verify_marker(&bytes)
+                    .context("S3 deployment binding")?,
+                S3DeploymentMarker::Absent if !self.is_authenticated() => (),
+                S3DeploymentMarker::Absent | S3DeploymentMarker::Forbidden => {
+                    // Only a conditional create and successful readback can resolve a 403.
+                    new_bucket = Some((storage, None));
+                }
             }
         }
         if let Some(node) = cluster {
             self.bind_cluster(node).await?;
         }
-        let Some(expected) = self.expected_marker() else {
-            return Ok(());
-        };
-        if let Some((store, label)) = new_metadata {
+        let expected = self.expected_marker().unwrap_or_else(|| UNPROTECTED.into());
+        if let Some((store, label)) = new_metadata.filter(|_| self.is_authenticated()) {
             let binding = Write::new(TREE, KEY, expected.as_bytes());
             if store
                 .compare_and_swap(binding, None, vec![])
@@ -197,25 +208,26 @@ impl OwnerStorage {
                 self.verify_marker(&winner).context(label)?;
             }
         }
-        if let Some(storage) = new_bucket {
+        if let Some((storage, unbound_etag)) = new_bucket {
             storage
-                .claim_deployment_marker(MARKER, expected.as_bytes())
+                .claim_deployment_marker(MARKER, expected.as_bytes(), unbound_etag)
                 .await
                 .map_err(anyhow::Error::msg)?;
-            let data = storage
+            match storage
                 .read_deployment_marker(MARKER, MAX_MARKER)
                 .await
                 .map_err(anyhow::Error::msg)?
-                .context("S3 deployment binding disappeared")?;
-            self.verify_marker(&data).context("S3 deployment binding")?;
+            {
+                S3DeploymentMarker::Stored { bytes, .. } if bytes == expected.as_bytes() => (),
+                S3DeploymentMarker::Stored { .. } => bail!("S3 deployment binding: {MISMATCH}"),
+                _ => bail!("unable to verify S3 deployment binding after conditional write"),
+            }
         }
         Ok(())
     }
 
     async fn bind_cluster(&self, node: &ClusterNode) -> Result<()> {
-        let expected = self
-            .expected_marker()
-            .unwrap_or_else(|| "unprotected".into());
+        let expected = self.expected_marker().unwrap_or_else(|| UNPROTECTED.into());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let bind = async {
             loop {
@@ -231,7 +243,7 @@ impl OwnerStorage {
                         && node
                             .cas_or_forward(
                                 MARKER.into(),
-                                Some("unprotected".into()),
+                                Some(UNPROTECTED.into()),
                                 expected.clone(),
                             )
                             .await?

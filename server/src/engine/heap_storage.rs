@@ -858,6 +858,13 @@ pub struct S3HeapStorage {
     runtime: tokio::runtime::Handle,
 }
 
+pub(crate) enum S3DeploymentMarker {
+    Absent,
+    // S3 can return 403 for a missing key when ListBucket is not granted.
+    Forbidden,
+    Stored { bytes: Vec<u8>, etag: Option<String> },
+}
+
 impl S3HeapStorage {
     pub async fn new(bucket: impl Into<String>) -> Self {
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
@@ -897,23 +904,59 @@ impl S3HeapStorage {
         }
     }
 
-    pub(crate) async fn read_deployment_marker(&self, key: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
-        match self.client.get_object().bucket(&self.bucket).key(key).send().await {
+    pub(crate) async fn read_deployment_marker(
+        &self,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<S3DeploymentMarker, String> {
+        match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
             Ok(output) => {
+                let etag = output.e_tag().map(str::to_owned);
                 let length = output.content_length();
-                collect_s3_body(key, output.body, length, Some(max_bytes)).await.map(Some)
+                let bytes = collect_s3_body(key, output.body, length, Some(max_bytes)).await?;
+                Ok(S3DeploymentMarker::Stored { bytes, etag })
             }
-            Err(error) if error.raw_response().is_some_and(|response| response.status().as_u16() == 404) => Ok(None),
-            Err(error) => Err(format!("read S3 deployment binding: {error}")),
+            Err(error) => match error.raw_response().map(|r| r.status().as_u16()) {
+                Some(404) => Ok(S3DeploymentMarker::Absent),
+                Some(403) => Ok(S3DeploymentMarker::Forbidden),
+                _ => Err(format!("read S3 deployment binding: {error}")),
+            },
         }
     }
 
-    pub(crate) async fn claim_deployment_marker(&self, key: &str, value: &[u8]) -> Result<(), String> {
-        match self.client.put_object().bucket(&self.bucket).key(key).if_none_match("*")
-            .body(ByteStream::from(value.to_vec())).send().await {
+    pub(crate) async fn claim_deployment_marker(
+        &self,
+        key: &str,
+        value: &[u8],
+        unbound_etag: Option<String>,
+    ) -> Result<(), String> {
+        let put = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(ByteStream::from(value.to_vec()));
+        let conditional = match unbound_etag {
+            Some(tag) => put.if_match(tag),
+            None => put.if_none_match("*"),
+        };
+        match conditional.send().await {
             Ok(_) => Ok(()),
-            // The caller reads back the winner before opening any data.
-            Err(error) if error.raw_response().is_some_and(|response| response.status().as_u16() == 412) => Ok(()),
+            // Compare the winning value on readback.
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|r| r.status().as_u16() == 412) =>
+            {
+                Ok(())
+            }
             Err(error) => Err(format!("claim S3 deployment binding: {error}")),
         }
     }
