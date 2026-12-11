@@ -77,10 +77,10 @@ impl Launch {
 }
 impl Worker {
     pub fn new(config: Config) -> Result<Arc<Self>, String> {
-        Self::new_for_owner(config, &crate::owner_storage::OwnerStorage::default())
+        Self::new_for_owner(config, None)
     }
 
-    fn new_for_owner(config: Config, owner: &crate::owner_storage::OwnerStorage) -> Result<Arc<Self>, String> {
+    pub(crate) fn new_for_owner(config: Config, owner: Option<&str>) -> Result<Arc<Self>, String> {
         if config.namespace.is_empty()
             || config.worker_id.is_empty()
             || config.admission_urls.is_empty()
@@ -105,11 +105,12 @@ impl Worker {
         let db = sled::open(&config.data_dir).map_err(|e| e.to_string())?;
         // Keep the scheduler's replay ledger tied to its original identity.
         // Restarting with another owner must never forget an existing receipt.
-        let binding = if owner.is_authenticated() {
-            serde_json::to_vec(&(2, &config.namespace, &config.worker_id, owner.key("")))
+        let binding = if let Some(owner) = owner {
+            serde_json::to_vec(&(2, &config.namespace, &config.worker_id, owner))
         } else {
             serde_json::to_vec(&(1, &config.namespace, &config.worker_id))
-        }.map_err(|error| error.to_string())?;
+        }
+        .map_err(|error| error.to_string())?;
         match db.get("binding").map_err(|e| e.to_string())? {
             Some(old) if old.as_ref() != binding => {
                 return Err("worker store identity/version mismatch".into());
@@ -415,10 +416,10 @@ pub fn configured() -> bool {
     std::env::var_os("MCP_SCHEDULED_WORKER_CONFIG").is_some()
 }
 pub fn from_environment() -> Result<Arc<Worker>, String> {
-    from_environment_for_owner(&crate::owner_storage::OwnerStorage::default())
+    from_environment_for_owner(None)
 }
 
-pub(crate) fn from_environment_for_owner(owner: &crate::owner_storage::OwnerStorage) -> Result<Arc<Worker>, String> {
+pub(crate) fn from_environment_for_owner(owner: Option<&str>) -> Result<Arc<Worker>, String> {
     let path = std::env::var_os("MCP_SCHEDULED_WORKER_CONFIG").ok_or("worker config missing")?;
     let config = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;

@@ -28,7 +28,7 @@ pub(crate) fn prepare_marker_dir(root: &Path) -> Result<PathBuf> {
 }
 
 impl OwnerStorage {
-    fn expected_marker(&self) -> Option<String> {
+    pub(crate) fn expected_marker(&self) -> Option<String> {
         self.is_authenticated().then(|| self.key(""))
     }
 
