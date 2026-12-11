@@ -4,7 +4,7 @@ This repository publishes two public npm packages.
 
 | Package | Source directory | License | Supported release target |
 | --- | --- | --- | --- |
-| `@wholelottahoopla/mcp-js-node` | `node/` | AGPL-3.0-only; verbatim root text in `node/LICENSE` | Linux x64 with glibc or musl |
+| `@wholelottahoopla/mcp-js-node` | `node/` | AGPL-3.0-only (verbatim root text in `node/LICENSE`) | Linux x64 with glibc or musl |
 | `@wholelottahoopla/mcp-js-client` | `clients/typescript/` | MIT; scoped text in `clients/typescript/LICENSE` | Node.js 18+ HTTP client |
 
 Do not publish either package until every gate in this document is satisfied.
@@ -31,10 +31,9 @@ attribution is grounded in the repository's pre-AGPL license commit
    native Linux exact-Nix-tarball consumer gate on its final commit. The native package's `prepack`
    rejects missing/non-x64 ELF files, RPATH/RUNPATH, absolute `DT_NEEDED`,
    unresolved libraries, Nix-store dependency resolutions, and Nix-store or CI
-   workspace references in runtime loader metadata. Run **Publish npm Packages**
-   with the `both` selection on the intended commit on `main` to verify the
-   native builds and the exact combined npm tarball with Node.js and Bun on
-   glibc and Alpine.
+   workspace references in runtime loader metadata. **Publish npm Packages**
+   must verify the native builds and test the exact combined npm tarball with
+   Node.js and Bun on glibc and Alpine before publishing.
 2. **Configure trusted publishing for both packages.** For a new package name,
    follow [First publication bootstrap](#first-publication-bootstrap) to create
    the package before adding its trusted publisher.
