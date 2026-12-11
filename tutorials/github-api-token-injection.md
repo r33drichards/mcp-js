@@ -26,10 +26,10 @@ Here is a full example using an environment variable for the token:
 ```yaml
 services:
   opa:
-    image: openpolicyagent/opa:latest
+    image: openpolicyagent/opa:1.23.0@sha256:e9feba5a5a7c563f8f2f99a14561f0eb828a49b952ef1f4be1a7a8260c7341c0
     command: ["run", "--server", "--addr", "0.0.0.0:8181", "/policies"]
     ports:
-      - "8181:8181"
+      - "127.0.0.1:8181:8181"
     volumes:
       - ./policies:/policies:ro
 
