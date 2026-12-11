@@ -133,6 +133,7 @@ impl HttpServer {
                 &port.to_string(),
                 "--jwks-url",
                 jwks_url,
+                "--allow-insecure-loopback-jwks",
                 "--jwks-issuer",
                 EXPECTED_ISSUER,
                 "--jwks-audience",

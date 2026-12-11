@@ -8,6 +8,7 @@ JWKS verification is optional. It activates only when `--jwks-url` is supplied
 (or the `JWKS_URL` environment variable is set). Enabling it also requires the
 exact token issuer, service audience, and accepted signature algorithm. The
 server refuses to start if any of these trust-domain settings is missing.
+Use HTTPS for the JWKS endpoint. The local example below opts into HTTP on a literal loopback address.
 
 **CLI flag:**
 
@@ -34,6 +35,8 @@ with an unknown `kid`, the keys are refreshed automatically from the same URL.
 Accepted tokens must carry the configured `iss` and `aud`, include `exp` and
 `iat`, use the configured algorithm, and have a valid signature. `nbf` is
 validated when present, with 60 seconds of clock skew.
+
+For local development, plain HTTP can be enabled with `--allow-insecure-loopback-jwks` (or `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true`). This exception accepts only literal loopback IPs such as `http://127.0.0.1:8080/...` and `http://[::1]:8080/...`; remote addresses and hostnames remain rejected.
 
 ## Pass a token via Authorization: Bearer
 
@@ -81,11 +84,15 @@ If both `Authorization: Bearer` and `agent-session` are present, `Authorization:
 
 ## Use Keycloak as the JWKS issuer
 
-The repository ships a pre-built Keycloak realm at `keycloak/mcp-realm.json`. The realm is named `mcp` and contains a confidential client `mcp-client`.
+The repository ships a pre-built Keycloak realm at
+`keycloak/mcp-realm.json`. The realm is named `mcp` and contains a confidential
+client `mcp-client`. Set a unique client secret and a separate administrator password before the first realm import. Keep these values in your shell for the commands below.
 
 **Start the stack:**
 
 ```bash
+export MCP_CLIENT_SECRET="$(openssl rand -hex 32)"
+export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
 docker compose -f docker-compose.secure-sessions.yml up --build -d
 ```
 
@@ -111,7 +118,7 @@ TOKEN=$(curl -s \
   -X POST http://localhost:8080/realms/mcp/protocol/openid-connect/token \
   -d grant_type=client_credentials \
   -d client_id=mcp-client \
-  -d client_secret="$MCP_CLIENT_SECRET" \
+  --data-urlencode "client_secret=${MCP_CLIENT_SECRET}" \
   | jq -r .access_token)
 ```
 
@@ -125,7 +132,7 @@ import { ClientCredentialsProvider } from "./scripts/oauth-client-credentials-pr
 const provider = new ClientCredentialsProvider({
   tokenUrl: "http://localhost:8080/realms/mcp/protocol/openid-connect/token",
   clientId: "mcp-client",
-  clientSecret: process.env.MCP_CLIENT_SECRET!,
+  clientSecret: Deno.env.get("MCP_CLIENT_SECRET")!,
 });
 
 const transport = new StreamableHTTPClientTransport(

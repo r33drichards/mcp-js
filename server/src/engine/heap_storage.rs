@@ -1,6 +1,5 @@
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
-use futures::TryStreamExt;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -14,7 +13,10 @@ use std::sync::{Arc, Mutex};
 pub use mcp_metadata_store::blob::BlobStorage as HeapStorage;
 
 fn validate_blob_key(name: &str) -> Result<(), String> {
-    if name.is_empty()
+    // Blob keys use slash separators on every backend. Path::components alone
+    // normalizes repeated separators, embedded dots, and trailing separators.
+    if name.contains('\\')
+        || name.split('/').any(|part| matches!(part, "" | "." | ".."))
         || Path::new(name)
             .components()
             .any(|component| !matches!(component, Component::Normal(_)))
@@ -1432,7 +1434,8 @@ mod prefetch_cache_tests {
         storage.put("nested/object", b"inside").await.unwrap();
         assert_eq!(storage.get("nested/object").await.unwrap(), b"inside");
 
-        for invalid in ["", "../outside", "/tmp/outside", "nested/../../outside"] {
+        for invalid in ["", "../outside", "/tmp/outside", "nested/../../outside",
+            "nested/./object", "nested//object", "nested/object/", r"nested\object"] {
             assert!(storage.put(invalid, b"data").await.is_err());
             assert!(storage.get(invalid).await.is_err());
             assert!(storage.get_bounded(invalid, 4).await.is_err());
@@ -1447,7 +1450,8 @@ mod prefetch_cache_tests {
         let root = tempfile::tempdir().unwrap();
         let cache =
             WriteThroughCacheHeapStorage::new(MemoryHeapStorage::new(), root.path().join("cache"));
-        for invalid in ["../outside", "/tmp/outside", "nested/../../outside"] {
+        for invalid in ["../outside", "/tmp/outside", "nested/../../outside",
+            "nested/./object", "nested//object", "nested/object/", r"nested\object"] {
             assert!(cache.put(invalid, b"data").await.is_err());
             assert!(cache.get(invalid).await.is_err());
             assert!(cache.get_bounded(invalid, 4).await.is_err());

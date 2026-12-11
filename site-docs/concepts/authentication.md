@@ -113,7 +113,8 @@ When `--jwks-url` is configured:
 
 - `--jwks-issuer`, `--jwks-audience`, and `--jwks-algorithm` are mandatory; authenticated mode fails startup without them.
 - mcp-v8 trusts only current, correctly signed tokens whose issuer and audience match that configuration.
-- The JWKS endpoint itself is fetched over plain HTTP or HTTPS; in production, the URL should point to an HTTPS endpoint to prevent key substitution.
+- The JWKS endpoint must use HTTPS. Plain HTTP is rejected unless `--allow-insecure-loopback-jwks` is set and the URL uses a literal loopback IP, which is intended only for local development.
+- JWKS redirects are not followed, non-success responses are rejected, and response bodies are limited to 1 MiB before parsing.
 - Verification is an access-control gate: a request without a valid token is rejected with `401` (see [Enforcement behavior](#enforcement-behavior)).
 
 ## See also

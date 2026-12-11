@@ -85,7 +85,8 @@ def committed_leader(candidates, management="/api/http-functions/v1/definitions"
     while time.monotonic() < deadline:
         for node in candidates:
             try:
-                status = http(node, "GET", "/raft/status", port=4000)
+                status = http(node, "GET", "/raft/status", port=4000,
+                              headers={"Authorization": "Bearer vm-only-raft"})
                 if json.loads(status["body"])["role"] != "Leader":
                     continue
                 # A reported role is insufficient: fence admission with a committed read.

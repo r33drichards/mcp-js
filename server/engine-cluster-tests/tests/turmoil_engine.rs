@@ -15,7 +15,7 @@ use server::engine::fs::FsConfig;
 use server::engine::fs_labels::CaId;
 use server::engine::fs_labels::LabelStore;
 use server::engine::fs_store::FsStore;
-use server::engine::opa::{EvalMode, PolicyChain};
+use server::engine::opa::PolicyChain;
 use server::engine::parse_ca_hex;
 use std::{
     cell::RefCell, collections::HashMap, future::Future, pin::Pin, rc::Rc, sync::Arc,
@@ -92,7 +92,7 @@ async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
 
 fn engine_with_cluster(node: Arc<ClusterNode>, registry_path: &std::path::Path) -> Arc<Engine> {
     let registry = ExecutionRegistry::new(registry_path.to_str().unwrap()).expect("registry");
-    let fs_config = FsConfig::new(Arc::new(PolicyChain::new(vec![], EvalMode::All)));
+    let fs_config = FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy");
     let store = Arc::new(FsStore::in_memory());
     let labels = LabelStore::in_memory().with_cluster(node);
     Engine::from_engine(

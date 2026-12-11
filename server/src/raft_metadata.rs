@@ -84,16 +84,20 @@ impl MetadataStore for RaftMetadataStore {
         true
     }
     async fn get(&self, tree: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.node
-            .get(&self.key(tree, key))
-            .await?
-            .map(hex::decode)
-            .transpose()
-            .map_err(|e| e.to_string())
+        match self.node.get(&self.key(tree, key)).await? {
+            Some(value) if value == "-" => Ok(None),
+            Some(value) => hex::decode(value).map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
     }
     async fn put(&self, write: Write) -> Result<()> {
         let (key, value, extra) = self.prepare(write, vec![])?;
         self.node.put_with_or_forward(key, value, extra).await
+    }
+    async fn delete(&self, tree: &str, key: &[u8]) -> Result<()> {
+        self.node
+            .put_or_forward(self.key(tree, key), "-".into())
+            .await
     }
     async fn scan(
         &self,
@@ -108,15 +112,18 @@ impl MetadataStore for RaftMetadataStore {
             .scan_prefix_window(
                 &format!("{}{}", tree_prefix, hex::encode(prefix)),
                 reverse,
-                limit,
+                None,
             )?
             .into_iter()
-            .map(|(key, value)| {
-                Ok((
-                    hex::decode(&key[tree_prefix.len()..]).map_err(|e| e.to_string())?,
-                    hex::decode(value).map_err(|e| e.to_string())?,
-                ))
+            .filter_map(|(key, value)| {
+                (value != "-").then(|| {
+                    Ok((
+                        hex::decode(&key[tree_prefix.len()..]).map_err(|e| e.to_string())?,
+                        hex::decode(value).map_err(|e| e.to_string())?,
+                    ))
+                })
             })
+            .take(limit.unwrap_or(usize::MAX))
             .collect::<Result<Vec<_>>>()?;
 
         Ok(rows)
@@ -128,7 +135,11 @@ impl MetadataStore for RaftMetadataStore {
         companions: Vec<Write>,
     ) -> Result<bool> {
         let (key, value, extra) = self.prepare(primary, companions)?;
-        let expected = expected.map(hex::encode);
+        let expected = match expected {
+            Some(expected) => Some(hex::encode(expected)),
+            None if self.node.get(&key).await?.as_deref() == Some("-") => Some("-".into()),
+            None => None,
+        };
         let request = CasRequest {
             key: key.clone(),
             expected: expected.clone(),
@@ -179,7 +190,8 @@ impl MetadataStore for RaftMetadataStore {
         self.node
             .scan_prefix(&format!("{}t:", self.prefix))?
             .into_iter()
-            .map(|(key, _)| {
+            .filter_map(|(key, value)| (value != "-").then_some(key))
+            .map(|key| {
                 let tree = key
                     .strip_prefix(&format!("{}t:", self.prefix))
                     .and_then(|s| s.split_once(":k:"))

@@ -29,6 +29,8 @@ let
           node_id = nodeId;
           http_port = 3000;
           cluster_port = 4000;
+          cluster_bind_host = "0.0.0.0";
+          cluster_token = "vm-only-raft";
           heap_store = "dir";
           heap_dir = "/var/lib/mcp-js";
           session_db_path = "/var/lib/mcp-js/sessions";
@@ -63,7 +65,7 @@ in
 
     def get_status(node):
         """Query the Raft status endpoint on a node."""
-        raw = node.succeed("curl -sf http://localhost:4000/raft/status")
+        raw = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/raft/status")
         return json.loads(raw)
 
     def find_leader(nodes):
@@ -105,12 +107,12 @@ in
 
     with subtest("should replicate data to all nodes"):
         leader.succeed(
-            "curl -sf -X POST http://localhost:4000/data/put "
+            "curl -sf -H 'Authorization: Bearer vm-only-raft' -X POST http://localhost:4000/data/put "
             "-H 'Content-Type: application/json' "
             "-d '{\"key\":\"foo\",\"value\":\"Hello cluster\"}'"
         )
         leader.succeed(
-            "curl -sf -X POST http://localhost:4000/data/put "
+            "curl -sf -H 'Authorization: Bearer vm-only-raft' -X POST http://localhost:4000/data/put "
             "-H 'Content-Type: application/json' "
             "-d '{\"key\":\"bar\",\"value\":\"42\"}'"
         )
@@ -119,12 +121,12 @@ in
         time.sleep(3)
 
         for i, node in enumerate(all_nodes):
-            result = node.succeed("curl -sf http://localhost:4000/data/get/foo")
+            result = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/foo")
             data = json.loads(result)
             assert data["value"] == "Hello cluster", \
                 f"{node_names[i]}: expected 'Hello cluster', got {data}"
 
-            result2 = node.succeed("curl -sf http://localhost:4000/data/get/bar")
+            result2 = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/bar")
             data2 = json.loads(result2)
             assert data2["value"] == "42", \
                 f"{node_names[i]}: expected '42', got {data2}"
@@ -163,26 +165,26 @@ in
 
         # Verify NO data was lost
         for i, node in enumerate(surviving):
-            result = node.succeed("curl -sf http://localhost:4000/data/get/foo")
+            result = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/foo")
             data = json.loads(result)
             assert data["value"] == "Hello cluster", \
                 f"{surviving_names[i]}: data lost for key 'foo': {data}"
 
-            result2 = node.succeed("curl -sf http://localhost:4000/data/get/bar")
+            result2 = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/bar")
             data2 = json.loads(result2)
             assert data2["value"] == "42", \
                 f"{surviving_names[i]}: data lost for key 'bar': {data2}"
 
         # Write new data to verify the degraded cluster still works
         new_leader.succeed(
-            "curl -sf -X POST http://localhost:4000/data/put "
+            "curl -sf -H 'Authorization: Bearer vm-only-raft' -X POST http://localhost:4000/data/put "
             "-H 'Content-Type: application/json' "
             "-d '{\"key\":\"after-crash\",\"value\":\"still-works\"}'"
         )
         time.sleep(2)
 
         for i, node in enumerate(surviving):
-            result = node.succeed("curl -sf http://localhost:4000/data/get/after-crash")
+            result = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/after-crash")
             data = json.loads(result)
             assert data["value"] == "still-works", \
                 f"{surviving_names[i]}: post-crash write not replicated: {data}"
@@ -203,12 +205,12 @@ in
             st = get_status(node)
             print(f"{node_names[i]}: role={st['role']}, term={st['term']}, commit={st['commit_index']}")
 
-            result = node.succeed("curl -sf http://localhost:4000/data/get/foo")
+            result = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/foo")
             data = json.loads(result)
             assert data["value"] == "Hello cluster", \
                 f"{node_names[i]}: data inconsistent after rejoin: {data}"
 
-            result2 = node.succeed("curl -sf http://localhost:4000/data/get/after-crash")
+            result2 = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/after-crash")
             data2 = json.loads(result2)
             assert data2["value"] == "still-works", \
                 f"{node_names[i]}: post-crash data missing after rejoin: {data2}"

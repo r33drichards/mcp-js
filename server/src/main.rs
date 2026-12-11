@@ -43,6 +43,9 @@ fn main() -> Result<()> {
         .init();
 
     let mut cli = cli::parse();
+    if cli.allow_insecure_loopback_jwks && cli.jwks_url.is_none() {
+        anyhow::bail!("--allow-insecure-loopback-jwks requires --jwks-url");
+    }
     let worker_headers = match worker_environment.as_ref() {
         Some(environment) => configure_execution_worker(&mut cli, environment)?,
         None => None,
@@ -116,6 +119,7 @@ fn configure_execution_worker(
     cli.session_fork_from = None;
     cli.session_id = environment.session.clone();
     cli.jwks_url = None;
+    cli.allow_insecure_loopback_jwks = false;
     cli.print_openapi = false;
     cli.max_concurrent_executions = 1;
 
@@ -472,6 +476,7 @@ async fn async_main(
         allow_external_modules: cli.allow_external_modules,
         run_js_file_access,
     };
+    let has_mcp_tools_authorization = policy_config.mcp_tools.is_some();
     let runtime_builder = runtime_builder.with_policy_config(policy_config, capability_config)?;
 
     // ── MCP server modules ────────────────────────────────────────────────
@@ -498,9 +503,15 @@ async fn async_main(
         )
         .await?;
     if has_upstream_mcp_servers {
-        tracing::info!(
-            "All MCP servers connected. JS code can use mcp.callTool(), mcp.listTools(), mcp.servers"
-        );
+        if has_mcp_tools_authorization {
+            tracing::info!(
+                "All MCP servers connected. JS access is gated by the mcp_tools authorization chain"
+            );
+        } else {
+            tracing::warn!(
+                "All MCP servers connected but unavailable to JS because no mcp_tools authorization chain is configured"
+            );
+        }
     }
 
     // ── Embedded runtime features ────────────────────────────────────────
@@ -559,7 +570,7 @@ async fn async_main(
     };
     let runtime_builder = runtime_builder.with_feature_config(feature_config)?;
     let runtime_builder = if execution_worker {
-        runtime_builder
+        runtime_builder.with_worker_stdio()
     } else {
         let command = std::env::current_exe()?
             .into_os_string()
@@ -601,9 +612,12 @@ async fn async_main(
             .jwks_algorithm
             .ok_or_else(|| anyhow::anyhow!("--jwks-url requires --jwks-algorithm"))?;
         tracing::info!("Fetching JWKS keys from {}", jwks_url);
-        let key_store = JwksKeyStore::new(jwks_url.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
+        let key_store = if cli.allow_insecure_loopback_jwks {
+            JwksKeyStore::new_for_loopback_development(jwks_url.clone()).await
+        } else {
+            JwksKeyStore::new(jwks_url.clone()).await
+        }
+        .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
         Some(Arc::new(SessionVerifier::new(
             Arc::new(key_store),
             expected_issuer.to_string(),
@@ -770,27 +784,46 @@ impl RequestSecurityPolicy {
     }
 }
 
-fn authority_matches_allowed_host(authority: &axum::http::uri::Authority, allowed: &str) -> bool {
-    // Bare hostnames and the configured bare IPv6 loopback address match any
-    // listener port. An allowed authority containing a port must match it.
-    if allowed.eq_ignore_ascii_case(authority.host()) {
-        return true;
+fn host_and_port(authority: &axum::http::uri::Authority) -> Option<(&str, Option<u16>)> {
+    // HTTP Host and :authority contain only a host and an optional numeric port.
+    let host = authority.host();
+    let suffix = authority.as_str().strip_prefix(host)?;
+    if host.is_empty() {
+        return None;
     }
+    let port = if suffix.is_empty() {
+        None
+    } else {
+        let raw = suffix.strip_prefix(':')?;
+        if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        Some(raw.parse().ok()?)
+    };
+    Some((host, port))
+}
 
-    let Ok(allowed_authority) = allowed.parse::<axum::http::uri::Authority>() else {
+fn bracketed_ipv6(host: &str) -> Option<std::net::Ipv6Addr> {
+    host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
+}
+
+fn authority_matches_allowed_host(authority: &axum::http::uri::Authority, allowed: &str) -> bool {
+    let Some((host, port)) = host_and_port(authority) else {
         return false;
     };
-    if !allowed_authority
-        .host()
-        .eq_ignore_ascii_case(authority.host())
-    {
+    // CLI defaults use a bare IPv6 address. HTTP brackets the same address.
+    if let Ok(address) = allowed.parse::<std::net::Ipv6Addr>() {
+        return bracketed_ipv6(host) == Some(address);
+    }
+    let Ok(rule) = allowed.parse::<axum::http::uri::Authority>() else {
         return false;
-    }
-
-    match allowed_authority.port_u16() {
-        Some(port) => authority.port_u16() == Some(port),
-        None => allowed_authority.port().is_none(),
-    }
+    };
+    let Some((allowed_host, allowed_port)) = host_and_port(&rule) else {
+        return false;
+    };
+    let host_matches = host.eq_ignore_ascii_case(allowed_host)
+        || bracketed_ipv6(host).is_some_and(|address| bracketed_ipv6(allowed_host) == Some(address));
+    host_matches && allowed_port.is_none_or(|expected| port == Some(expected))
 }
 
 fn request_host_is_allowed(request: &axum::extract::Request, allowed_hosts: &[String]) -> bool {
@@ -876,7 +909,6 @@ async fn enforce_request_security(
     if !request_host_is_allowed(&request, &policy.allowed_hosts) {
         tracing::warn!(
             method = %request.method(),
-            uri = %request.uri(),
             "rejecting request with an unlisted or invalid Host"
         );
         return forbidden_header("Host");
@@ -884,7 +916,6 @@ async fn enforce_request_security(
     if !request_origin_is_allowed(&request, &policy.allowed_origins) {
         tracing::warn!(
             method = %request.method(),
-            uri = %request.uri(),
             "rejecting request with an unlisted or invalid Origin"
         );
         return forbidden_header("Origin");
@@ -1097,6 +1128,21 @@ mod request_security_tests {
             StatusCode::NO_CONTENT
         );
         assert_eq!(ipv6_calls.load(Ordering::SeqCst), 1);
+
+        let (ipv6_port_app, _) = guarded_app(&["[::1]:7443"], &[]);
+        assert_eq!(
+            send(&ipv6_port_app, "/api/exec", Some("[0:0:0:0:0:0:0:1]:7443"), None).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(&ipv6_port_app, "/api/exec", Some("[::1]:7444"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        let (bare_host_app, _) = guarded_app(&["localhost"], &[]);
+        for invalid in ["user@localhost", "localhost:", "localhost:abc", "localhost:65536"] {
+            assert_eq!(send(&bare_host_app, "/api/exec", Some(invalid), None).await,
+                StatusCode::FORBIDDEN, "{invalid}");
+        }
     }
 
     #[tokio::test]
@@ -1509,6 +1555,10 @@ fn validate_wasm_name(name: &str) -> Result<()> {
 struct FetchHeaderConfigRule {
     host: String,
     #[serde(default)]
+    scheme: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
     methods: Vec<String>,
     #[serde(default)]
     headers: Option<StaticHeadersConfig>,
@@ -1612,8 +1662,10 @@ impl FetchHeaderConfigRule {
                 })
             }
         };
-        server::bootstrap::fetch_header_rule(
+        server::bootstrap::fetch_header_rule_for_origin(
             self.host,
+            self.scheme,
+            self.port,
             self.methods,
             self.headers.map(|headers| headers.0),
             oauth,
@@ -1660,10 +1712,12 @@ fn load_fetch_header_rules(
 }
 
 /// Parse a `--fetch-header` CLI string into a `HeaderRule`.
-/// Format: host=<host>,header=<name>,value=<val>[,methods=GET;POST]
-/// Or:     host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[,scope=<scope>][,methods=GET;POST][,refresh_buffer_secs=30]
+/// Format: host=<host>,header=<name>,value=<val>[,scheme=https][,port=443][,methods=GET;POST]
+/// Or:     host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[,scope=<scope>][,scheme=https][,port=443][,methods=GET;POST][,refresh_buffer_secs=30]
 fn parse_fetch_header_cli(s: &str) -> Result<server::engine::fetch::HeaderRule> {
     let mut host = None;
+    let mut scheme = None;
+    let mut port = None;
     let mut methods = Vec::new();
     let mut header_name = None;
     let mut header_value = None;
@@ -1690,6 +1744,12 @@ fn parse_fetch_header_cli(s: &str) -> Result<server::engine::fetch::HeaderRule> 
         })?;
         match parsed_key {
             FetchHeaderKey::Host => host = Some(val.trim().to_string()),
+            FetchHeaderKey::Scheme => scheme = Some(val.trim().to_string()),
+            FetchHeaderKey::Port => {
+                port = Some(val.trim().parse::<u16>().map_err(|e| {
+                    anyhow::anyhow!("Invalid 'port' value '{}': {}", val.trim(), e)
+                })?)
+            }
             FetchHeaderKey::Methods => methods = val.split(';').map(|m| m.to_string()).collect(),
             FetchHeaderKey::Header => header_name = Some(val.trim().to_string()),
             FetchHeaderKey::Value => header_value = Some(val.to_string()),
@@ -1761,12 +1821,19 @@ fn parse_fetch_header_cli(s: &str) -> Result<server::engine::fetch::HeaderRule> 
             "--fetch-header must provide either 'value' for a static rule or the full dynamic oauth key set: token_url, client_id, client_secret"
         ),
     };
-    server::bootstrap::fetch_header_rule(host, methods, static_headers, oauth)
-        .map(|rule| match override_existing {
-            Some(value) => rule.with_override_existing(value),
-            None => rule,
-        })
-        .map_err(Into::into)
+    server::bootstrap::fetch_header_rule_for_origin(
+        host,
+        scheme,
+        port,
+        methods,
+        static_headers,
+        oauth,
+    )
+    .map(|rule| match override_existing {
+        Some(value) => rule.with_override_existing(value),
+        None => rule,
+    })
+    .map_err(Into::into)
 }
 
 // ── MCP server module loading ────────────────────────────────────────────
@@ -2134,8 +2201,41 @@ mod tests {
         );
         assert!(rule.dynamic_auth().is_none());
         assert_eq!(rule.methods(), &["GET".to_string(), "POST".to_string()]);
+        assert_eq!(rule.scheme(), "https");
+        assert_eq!(rule.port(), 443);
         // Static rules overwrite a caller-set header of the same name by default.
         assert!(rule.override_existing);
+    }
+
+    #[test]
+    fn parse_fetch_header_cli_supports_explicit_origin() {
+        let rule = parse_fetch_header_cli(
+            "scheme=http,host=127.0.0.1,port=8080,header=Authorization,value=Bearer fixed",
+        )
+        .expect("explicit origin should parse");
+
+        assert_eq!(rule.scheme(), "http");
+        assert_eq!(rule.port(), 8080);
+    }
+
+    #[test]
+    fn load_fetch_header_rules_json_supports_explicit_origin() {
+        let json = r#"[{"scheme":"https","host":"api.example.com","port":8443,"headers":{"Authorization":"Bearer fixed"}}]"#;
+        let rules = load_fetch_header_rules(&[], &Some(json.to_string()))
+            .expect("JSON origin should parse");
+
+        assert_eq!(rules[0].scheme(), "https");
+        assert_eq!(rules[0].port(), 8443);
+    }
+
+    #[test]
+    fn parse_fetch_header_cli_rejects_unsupported_scheme() {
+        let error = parse_fetch_header_cli(
+            "scheme=ftp,host=api.example.com,header=Authorization,value=Bearer fixed",
+        )
+        .expect_err("unsupported credential scheme should fail");
+
+        assert!(error.to_string().contains("unsupported scheme"));
     }
 
     #[test]
