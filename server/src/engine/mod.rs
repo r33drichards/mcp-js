@@ -226,14 +226,44 @@ pub fn unwrap_snapshot(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(payload.to_vec())
 }
 
+fn parse_heap_snapshot_key(key: &str) -> Result<[u8; 32], String> {
+    if key.len() != 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(
+            "Invalid heap snapshot key: expected 64 lowercase hexadecimal characters".into(),
+        );
+    }
+    let mut digest = [0u8; 32];
+    hex::decode_to_slice(key, &mut digest).map_err(|_| "Invalid heap snapshot key".to_string())?;
+    Ok(digest)
+}
+
 fn unwrap_snapshot_for_id(data: &[u8], requested_id: &str) -> Result<Vec<u8>, String> {
+    let expected = parse_heap_snapshot_key(requested_id)?;
     let payload = unwrap_snapshot(data)?;
-    let expected = parse_ca_hex(requested_id)
-        .ok_or_else(|| "Invalid snapshot: malformed content ID".to_string())?;
     if sha256_hash(&payload) != expected {
         return Err("Invalid snapshot: content ID mismatch".to_string());
     }
     Ok(payload)
+}
+
+fn snapshot_read_limit(
+    configured_max_bytes: usize,
+    requested_max_mb: Option<usize>,
+) -> Result<usize, String> {
+    let payload_limit = match requested_max_mb {
+        Some(mb) => mb
+            .max(MIN_HEAP_MEMORY_MB)
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "heap_memory_max_mb is too large for this platform".to_string())?,
+        None => configured_max_bytes.max(MIN_HEAP_MEMORY_MB * 1024 * 1024),
+    };
+    payload_limit
+        .checked_add(SNAPSHOT_HEADER_LEN)
+        .ok_or_else(|| "heap snapshot read limit is too large for this platform".to_string())
 }
 
 // ── Bounded ArrayBuffer allocator ────────────────────────────────────────
@@ -2917,6 +2947,10 @@ impl Engine {
         mcp_headers: Option<serde_json::Value>,
         host_tools: Option<Arc<host_tools::HostToolRun>>,
     ) -> Result<ExecutionId, String> {
+        if let Some(key) = heap.as_deref().filter(|key| !key.is_empty()) {
+            // Validate caller input before resolving source files or touching storage.
+            parse_heap_snapshot_key(key)?;
+        }
         let registry = self
             .execution_registry
             .as_ref()
@@ -2937,13 +2971,6 @@ impl Engine {
 
         // Strip TypeScript types before V8 execution (no-op for plain JS)
         let code = strip_typescript_types(&code)?;
-
-        let id = uuid::Uuid::new_v4().to_string();
-        let console_tree = registry.register(&id)?;
-        let host_console_writer = self
-            .host_console_bridge
-            .as_ref()
-            .map(|bridge| bridge.for_execution(id.clone()));
 
         // Resolve which heap snapshot to restore. An explicit `heap` always
         // wins. Otherwise, when a `session` is given, fall back to that
@@ -3005,17 +3032,31 @@ impl Engine {
             None
         } else if let Some(storage) = &self.heap_storage {
             match &heap {
-                Some(h) if !h.is_empty() => match storage.get(h).await.ok() {
-                    Some(data) if !data.is_empty() => {
-                        Some(unwrap_snapshot_for_id(&data, h)?)
-                    }
-                    _ => None,
-                },
+                Some(h) if !h.is_empty() => {
+                    // Reject non-canonical external identifiers before any
+                    // backend operation. In particular, absolute and parent
+                    // paths never reach a filesystem-backed store.
+                    parse_heap_snapshot_key(h)?;
+                    let max_bytes =
+                        snapshot_read_limit(self.heap_memory_max_bytes, heap_memory_max_mb)?;
+                    let data = storage
+                        .get_bounded(h, max_bytes)
+                        .await
+                        .map_err(|error| format!("Failed to restore heap snapshot: {error}"))?;
+                    Some(unwrap_snapshot_for_id(&data, h)?)
+                }
                 _ => None,
             }
         } else {
             None
         };
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let console_tree = registry.register(&id)?;
+        let host_console_writer = self
+            .host_console_bridge
+            .as_ref()
+            .map(|bridge| bridge.for_execution(id.clone()));
 
         let engine = self.clone();
         let id_bg = id.clone();
@@ -3737,6 +3778,31 @@ pub use ffi::*;
 mod snapshot_content_id_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn explicit_missing_or_empty_snapshot_does_not_start_a_fresh_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let heap = heap_storage::FileHeapStorage::new(dir.path().join("heaps"));
+        let empty = "a".repeat(64);
+        heap.put(&empty, b"").await.unwrap();
+        let registry = Arc::new(
+            ExecutionRegistry::new(dir.path().join("registry").to_str().unwrap()).unwrap(),
+        );
+        let engine = Engine::new_stateful(
+            AnyHeapStorage::File(heap), None, None, 16 * 1024 * 1024, 10, 1,
+        )
+        .with_execution_registry(registry.clone());
+
+        for (key, expected) in [
+            (String::from("invalid"), "Invalid heap snapshot key"),
+            ("b".repeat(64), "Failed to restore heap snapshot"),
+            (empty, "Snapshot data too small"),
+        ] {
+            let error = engine.run_js("1").heap(key).execute().await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(registry.list().unwrap().is_empty());
+    }
+
     #[test]
     fn snapshot_payload_must_match_requested_content_id() {
         let payload = vec![0x5a; MIN_SNAPSHOT_PAYLOAD + 1];
@@ -3755,6 +3821,34 @@ mod snapshot_content_id_tests {
         )
         .unwrap_err();
         assert!(error.contains("content ID mismatch"));
+    }
+
+    #[test]
+    fn heap_keys_require_canonical_lowercase_sha256_text() {
+        let canonical = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(parse_heap_snapshot_key(canonical).is_ok());
+        for invalid in [
+            "",
+            "../snapshot",
+            "/tmp/snapshot",
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+            "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "00123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                parse_heap_snapshot_key(invalid).is_err(),
+                "non-canonical heap key must be rejected before storage: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_read_limit_includes_the_envelope_and_rejects_overflow() {
+        assert_eq!(
+            snapshot_read_limit(64 * 1024 * 1024, None).unwrap(),
+            64 * 1024 * 1024 + SNAPSHOT_HEADER_LEN
+        );
+        assert!(snapshot_read_limit(64 * 1024 * 1024, Some(usize::MAX)).is_err());
     }
 }
 
