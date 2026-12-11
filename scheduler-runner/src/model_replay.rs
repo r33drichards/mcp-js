@@ -83,6 +83,7 @@ impl Network {
             candidate_id: self.configs[node].node_id.clone(),
             last_log_index: state.last_log_index(),
             last_log_term: state.last_log_term(),
+            signature: None,
         };
         drop(state);
         let mut votes = 0;
@@ -118,6 +119,9 @@ impl Network {
                 leader_commit: state.commit_index,
                 peer_addrs: None,
                 learner_addrs: None,
+                election_proof: vec![],
+                commit_proof: vec![],
+                signature: None,
             };
             drop(state);
             for peer in (0..3).rev() {

@@ -20,6 +20,7 @@ use super::mcp_client::EphemeralMcpClient;
 
 const WORKER_MODE_ENV: &str = "MCP_V8_EXECUTION_WORKER";
 const WORKER_DATA_DIR_ENV: &str = "MCP_V8_EXECUTION_WORKER_DATA_DIR";
+const WORKER_IO_POOL_ENV: &str = "MCP_V8_EXECUTION_WORKER_NATIVE_IO_POOL";
 const WORKER_HEADERS_ENV: &str = "MCP_V8_EXECUTION_WORKER_HEADERS";
 const WORKER_SESSION_ENV: &str = "MCP_V8_EXECUTION_WORKER_SESSION";
 const WORKER_FS_LABEL_ENV: &str = "MCP_V8_EXECUTION_WORKER_FS_LABEL";
@@ -46,6 +47,9 @@ pub fn take_child_environment() -> Result<Option<ChildEnvironment>, String> {
     let data_dir = std::env::var_os(WORKER_DATA_DIR_ENV)
         .map(PathBuf::from)
         .ok_or_else(|| "Execution worker data directory is missing".to_string())?;
+    let io_pool = std::env::var_os(WORKER_IO_POOL_ENV)
+        .ok_or_else(|| "Execution worker native I/O pool is missing".to_string())?;
+    super::native_io::install_child_pool(PathBuf::from(io_pool))?;
     let headers = std::env::var(WORKER_HEADERS_ENV)
         .ok()
         .map(|encoded| {
@@ -69,6 +73,7 @@ pub fn take_child_environment() -> Result<Option<ChildEnvironment>, String> {
         std::env::remove_var(WORKER_MODE_ENV);
         std::env::remove_var(WORKER_DATA_DIR_ENV);
         std::env::remove_var(WORKER_HEADERS_ENV);
+        std::env::remove_var(WORKER_IO_POOL_ENV);
         std::env::remove_var(WORKER_SESSION_ENV);
         std::env::remove_var(WORKER_FS_LABEL_ENV);
     }
@@ -132,7 +137,6 @@ impl CrashBudget {
     }
 }
 
-/// Launch information shared by every execution submitted to this server.
 /// The supervisor delegates execution. Its child serves a private stdio protocol.
 #[derive(Clone)]
 pub(super) enum ExecutionProcess {
@@ -148,6 +152,7 @@ pub struct ExecutionWorkerConfig {
     args: Arc<Vec<String>>,
     data_root: Arc<PathBuf>,
     crashes: Arc<Mutex<CrashBudget>>,
+    io_pool: Arc<tokio::sync::OnceCell<Arc<tempfile::TempDir>>>,
 }
 
 impl ExecutionWorkerConfig {
@@ -161,6 +166,7 @@ impl ExecutionWorkerConfig {
             args: Arc::new(args),
             data_root: Arc::new(data_root.into()),
             crashes: Arc::new(Mutex::new(CrashBudget::default())),
+            io_pool: Arc::default(),
         }
     }
 
@@ -199,7 +205,7 @@ impl ExecutionWorkerConfig {
         &self,
         registry: &ExecutionRegistry,
         execution_id: &str,
-        artifact_store: Option<&ArtifactStore>,
+        artifact_store: Result<&ArtifactStore, &str>,
         code: String,
         heap: Option<String>,
         fs: Option<String>,
@@ -218,12 +224,21 @@ impl ExecutionWorkerConfig {
                 self.data_root.display()
             )
         })?;
-        let data_dir = tempfile::Builder::new()
-            .prefix("worker-")
-            .tempdir_in(self.data_root.as_ref())
+        let data_dir = private_worker_dir(&self.data_root, "worker-")
             .map_err(|error| format!("Failed to create execution worker directory: {error}"))?;
 
+        let io_pool = self
+            .io_pool
+            .get_or_try_init(|| super::native_io::worker_io_pool(&self.data_root))
+            .await
+            .map_err(|error| {
+                format!("Failed to prepare execution worker native I/O budget: {error}")
+            })?;
         let mut env = HashMap::from([
+            (
+                WORKER_IO_POOL_ENV.to_string(),
+                path_string(io_pool.path())?,
+            ),
             (WORKER_MODE_ENV.to_string(), "1".to_string()),
             (
                 WORKER_DATA_DIR_ENV.to_string(),
@@ -250,21 +265,49 @@ impl ExecutionWorkerConfig {
             env,
         )
         .await?;
-        seed_artifacts(&client, artifact_store).await?;
+        let mut seeded_artifacts = seed_artifacts(&client, artifact_store.ok()).await?;
         let request = json!({
             "code": code,
             "heap": heap,
             "fs": fs,
-            "wait": true,
+            "wait": false,
             "heap_memory_max_mb": heap_memory_max_mb,
             "execution_timeout_secs": execution_timeout_secs,
         });
 
-        let call = client.call_tool("run_js", request);
-        tokio::pin!(call);
-        let response = loop {
+        let disconnected = |error: String| {
+            self.record_crash(&principal);
+            format!("Execution worker terminated before returning a result: {error}")
+        };
+        let run = async {
+            let response = client
+                .call_tool("run_js", request)
+                .await
+                .map_err(&disconnected)?;
+            let submitted = tool_json(&response)?;
+            if let Some(error) = submitted.get("error").and_then(Value::as_str) {
+                return Err(error.to_string());
+            }
+            let child_id = submitted
+                .get("execution_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Execution worker response omitted execution_id".to_string())?;
+            copy_console(&client, child_id, registry, execution_id, &disconnected).await?;
+            let response = client
+                .call_tool("get_execution", json!({"execution_id": child_id}))
+                .await
+                .map_err(&disconnected)?;
+            let body = tool_json(&response)?;
+            if body.get("status").is_none() {
+                return Err(body["error"].as_str()
+                    .unwrap_or("Execution worker omitted its terminal status").to_owned());
+            }
+            Ok(body)
+        };
+        tokio::pin!(run);
+        let body = loop {
             tokio::select! {
-                result = &mut call => break result,
+                result = &mut run => break result?,
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {
                     if registry.get_status(execution_id).as_deref() != Some("running") {
                         return Ok(WorkerRun::Cancelled);
@@ -272,22 +315,21 @@ impl ExecutionWorkerConfig {
                 }
             }
         };
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                self.record_crash(&principal);
-                return Err(format!(
-                    "Execution worker terminated before returning a result: {error}"
-                ));
+        if let Ok(store) = artifact_store {
+            // Output writes update the parent's recency when copied below.
+            for meta in body["artifacts"].as_array().into_iter().flatten() {
+                if let Some(key) = meta["key"].as_str() {
+                    seeded_artifacts.remove(key);
+                }
             }
-        };
-        let body = tool_json(&response)?;
-        let child_id = body
-            .get("execution_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Execution worker response omitted execution_id".to_string())?;
-
-        copy_console(&client, child_id, registry, execution_id).await?;
+            let accessed: Vec<String> = serde_json::from_value(body["worker_artifact_accesses"].clone())
+                .map_err(|error| format!("Invalid execution worker artifact access list: {error}"))?;
+            for key in accessed {
+                if let Some(created_at) = seeded_artifacts.get(&key) {
+                    store.read_with_recency(&key, |meta| meta.created_at == *created_at)?;
+                }
+            }
+        }
         let artifacts = copy_artifacts(&client, &body, artifact_store, execution_id).await?;
         registry.set_artifacts(execution_id, artifacts);
 
@@ -314,20 +356,21 @@ impl ExecutionWorkerConfig {
 async fn seed_artifacts(
     client: &EphemeralMcpClient,
     artifact_store: Option<&ArtifactStore>,
-) -> Result<(), String> {
+) -> Result<HashMap<String, String>, String> {
+    let mut seeded = HashMap::new();
     let Some(store) = artifact_store else {
-        return Ok(());
+        return Ok(seeded);
     };
-    for meta in store.list()? {
-        let artifact = store
-            .get(&meta.key)?
-            .ok_or_else(|| format!("Artifact '{}' disappeared during worker setup", meta.key))?;
+    for key in store.worker_seed_keys()? {
+        let Some(artifact) = store.read_with_recency(&key, |_| false)? else {
+            continue; // It was evicted after listing.
+        };
         let result = client
             .call_tool(
                 "execution_worker_seed_artifact",
                 json!({
-                    "key": meta.key,
-                    "mime_type": meta.mime_type,
+                    "key": key,
+                    "mime_type": artifact.meta.mime_type,
                     "data_base64": base64::engine::general_purpose::STANDARD.encode(artifact.bytes),
                 }),
             )
@@ -336,8 +379,20 @@ async fn seed_artifacts(
         if let Some(error) = body.get("error").and_then(Value::as_str) {
             return Err(format!("Execution worker artifact setup failed: {error}"));
         }
+        seeded.insert(key, artifact.meta.created_at);
     }
-    Ok(())
+    Ok(seeded)
+}
+
+pub(super) fn private_worker_dir(root: &Path, prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(root)
 }
 
 fn path_string(path: &Path) -> Result<String, String> {
@@ -374,6 +429,7 @@ async fn copy_console(
     child_id: &str,
     registry: &ExecutionRegistry,
     execution_id: &str,
+    disconnected: &impl Fn(String) -> String,
 ) -> Result<(), String> {
     let mut offset = 0u64;
     let mut sequence = 0u64;
@@ -387,7 +443,8 @@ async fn copy_console(
                     "byte_limit": CONSOLE_PAGE_BYTES,
                 }),
             )
-            .await?;
+            .await
+            .map_err(disconnected)?;
         let body = tool_json(&result)?;
         if let Some(error) = body.get("error").and_then(Value::as_str) {
             return Err(format!("Execution worker console copy failed: {error}"));
@@ -401,20 +458,30 @@ async fn copy_console(
             .get("next_byte_offset")
             .and_then(Value::as_u64)
             .unwrap_or(offset);
-        if body.get("has_more").and_then(Value::as_bool) != Some(true) {
-            return Ok(());
-        }
-        if next <= offset {
+        let has_more = body.get("has_more").and_then(Value::as_bool) == Some(true);
+        if next < offset || (next == offset && (has_more || !data.is_empty())) {
             return Err("Execution worker console pagination made no progress".to_string());
         }
         offset = next;
+        if !has_more {
+            let stopped = body
+                .get("worker_stopped")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    "Execution worker output omitted its completion state".to_string()
+                })?;
+            if stopped {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }
 
 async fn copy_artifacts(
     client: &EphemeralMcpClient,
     body: &Value,
-    artifact_store: Option<&ArtifactStore>,
+    artifact_store: Result<&ArtifactStore, &str>,
     execution_id: &str,
 ) -> Result<Vec<ArtifactMeta>, String> {
     let metas: Vec<ArtifactMeta> = serde_json::from_value(
@@ -426,8 +493,8 @@ async fn copy_artifacts(
     if metas.is_empty() {
         return Ok(Vec::new());
     }
-    let store = artifact_store.ok_or_else(|| {
-        "Execution worker emitted artifacts but the host store is unavailable".to_string()
+    let store = artifact_store.map_err(|error| {
+        format!("Execution worker could not store its artifacts: {error}")
     })?;
     let mut stored = Vec::with_capacity(metas.len());
     for meta in metas {

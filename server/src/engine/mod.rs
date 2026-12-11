@@ -70,8 +70,8 @@ use swc_core::ecma::visit::swc_ecma_ast::Pass;
 use tokio::sync::Semaphore;
 
 use self::artifacts::{
-    Artifact, ArtifactMeta, ArtifactState, ArtifactStore, UploadGrant, UploadGrants,
-    UploadReservation,
+    Artifact, ArtifactMeta, ArtifactState, ArtifactStore, DEFAULT_ARTIFACT_MAX_TOTAL_BYTES,
+    UploadGrant, UploadGrants, UploadReservation,
 };
 use self::console::{ConsoleLogState, HostConsoleBridge, HostConsoleWriter};
 use self::execution::{
@@ -1525,6 +1525,10 @@ pub fn execute_stateless(
             validate_import_attributes_cb: Some(Box::new(validate_node_import_attributes)),
             ..Default::default()
         });
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(compression::DecompressionBudget::new(heap_memory_max_bytes));
 
         // Current-thread runtime that drives this isolate's async ops (see
         // `execute_module` / `isolate_runtime`).
@@ -1869,6 +1873,10 @@ pub fn execute_stateful(
             validate_import_attributes_cb: Some(Box::new(validate_node_import_attributes)),
             ..Default::default()
         });
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(compression::DecompressionBudget::new(heap_memory_max_bytes));
 
         // Current-thread runtime that drives this isolate's async ops (see
         // `execute_module` / `isolate_runtime`).
@@ -2183,6 +2191,7 @@ pub struct Engine {
     execution_registry: Option<Arc<ExecutionRegistry>>,
     execution_process: execution_worker::ExecutionProcess,
     artifact_store_override: Option<ArtifactStore>,
+    default_artifact_store: Arc<std::sync::OnceLock<Result<ArtifactStore, String>>>,
     host_console_bridge: Option<Arc<HostConsoleBridge>>,
     /// Module loader configuration controlling external module access and OPA auditing.
     module_loader_config: Arc<module_loader::ModuleLoaderConfig>,
@@ -2418,6 +2427,7 @@ impl Engine {
             execution_registry: None,
             execution_process: execution_worker::ExecutionProcess::Embedded,
             artifact_store_override: None,
+            default_artifact_store: Arc::new(std::sync::OnceLock::new()),
             host_console_bridge: None,
             module_loader_config: Arc::new(module_loader::ModuleLoaderConfig {
                 allow_external: false,
@@ -2477,6 +2487,7 @@ impl Engine {
             execution_registry: None,
             execution_process: execution_worker::ExecutionProcess::Embedded,
             artifact_store_override: None,
+            default_artifact_store: Arc::new(std::sync::OnceLock::new()),
             host_console_bridge: None,
             module_loader_config: Arc::new(module_loader::ModuleLoaderConfig {
                 allow_external: false,
@@ -2587,6 +2598,7 @@ impl Engine {
     /// Set the execution registry for async execution tracking.
     pub fn with_execution_registry(mut self, registry: Arc<ExecutionRegistry>) -> Self {
         self.execution_registry = Some(registry);
+        self.default_artifact_store = Arc::new(std::sync::OnceLock::new());
         self
     }
 
@@ -2938,6 +2950,10 @@ impl Engine {
         mcp_headers: Option<serde_json::Value>,
         host_tools: Option<Arc<host_tools::HostToolRun>>,
     ) -> Result<ExecutionId, String> {
+        if let Some(key) = heap.as_deref().filter(|key| !key.is_empty()) {
+            // Validate caller input before resolving source files or touching storage.
+            parse_heap_snapshot_key(key)?;
+        }
         let registry = self
             .execution_registry
             .as_ref()
@@ -2958,13 +2974,6 @@ impl Engine {
 
         // Strip TypeScript types before V8 execution (no-op for plain JS)
         let code = strip_typescript_types(&code)?;
-
-        let id = uuid::Uuid::new_v4().to_string();
-        let console_tree = registry.register(&id)?;
-        let host_console_writer = self
-            .host_console_bridge
-            .as_ref()
-            .map(|bridge| bridge.for_execution(id.clone()));
 
         // Resolve which heap snapshot to restore. An explicit `heap` always
         // wins. Otherwise, when a `session` is given, fall back to that
@@ -3033,18 +3042,24 @@ impl Engine {
                     parse_heap_snapshot_key(h)?;
                     let max_bytes =
                         snapshot_read_limit(self.heap_memory_max_bytes, heap_memory_max_mb)?;
-                    match storage.get_bounded(h, max_bytes).await.ok() {
-                        Some(data) if !data.is_empty() => {
-                            Some(unwrap_snapshot_for_id(&data, h)?)
-                        }
-                        _ => None,
-                    }
+                    let data = storage
+                        .get_bounded(h, max_bytes)
+                        .await
+                        .map_err(|error| format!("Failed to restore heap snapshot: {error}"))?;
+                    Some(unwrap_snapshot_for_id(&data, h)?)
                 }
                 _ => None,
             }
         } else {
             None
         };
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let console_tree = registry.register(&id)?;
+        let host_console_writer = self
+            .host_console_bridge
+            .as_ref()
+            .map(|bridge| bridge.for_execution(id.clone()));
 
         let engine = self.clone();
         let id_bg = id.clone();
@@ -3257,7 +3272,7 @@ impl Engine {
                 }
                 None => (None, None),
             };
-            let artifact_store = self.artifact_store().ok();
+            let artifact_store = self.artifact_store();
             // Preserve stateful execution ordering even though workers have
             // independent V8 globals; callers have historically observed one
             // snapshot-creator execution at a time.
@@ -3272,7 +3287,7 @@ impl Engine {
                 worker.execute(
                     &registry,
                     &id,
-                    artifact_store.as_ref(),
+                    artifact_store.as_ref().map_err(String::as_str),
                     code.clone(),
                     heap.clone(),
                     worker_fs,
@@ -3400,9 +3415,11 @@ impl Engine {
                             .cloned()
                             .map(mcp_client::McpToolProvider::Upstream)
                     })
-                    .map(|provider| mcp_client::McpConfig {
-                        provider,
-                        hooks: self.mcp_tools_hooks.clone(),
+                    .and_then(|provider| {
+                        mcp_client::McpConfig::for_provider(
+                            provider,
+                            self.mcp_tools_hooks.clone(),
+                        )
                     });
                 let fm = fs_mount.clone();
                 let ast = artifact_state.clone();
@@ -3541,9 +3558,11 @@ impl Engine {
                 let mc = self
                     .mcp_client_manager
                     .as_ref()
-                    .map(|m| mcp_client::McpConfig {
-                        provider: mcp_client::McpToolProvider::Upstream((**m).clone()),
-                        hooks: self.mcp_tools_hooks.clone(),
+                    .and_then(|m| {
+                        mcp_client::McpConfig::for_provider(
+                            mcp_client::McpToolProvider::Upstream((**m).clone()),
+                            self.mcp_tools_hooks.clone(),
+                        )
                     });
 
                 let snap_mutex = self.snapshot_mutex.clone();
@@ -3687,7 +3706,7 @@ impl Engine {
         (cancelled_executions, closed_mcp_connections)
     }
 
-    fn artifact_store(&self) -> Result<ArtifactStore, String> {
+    pub(crate) fn artifact_store(&self) -> Result<ArtifactStore, String> {
         if let Some(store) = &self.artifact_store_override {
             return Ok(store.clone());
         }
@@ -3695,7 +3714,12 @@ impl Engine {
             .execution_registry
             .as_ref()
             .ok_or_else(|| "Execution registry not configured".to_string())?;
-        Ok(ArtifactStore::new(registry.artifacts_tree()?))
+        self.default_artifact_store
+            .get_or_init(|| {
+                ArtifactStore::new(registry.artifacts_tree()?)
+                    .with_lru(DEFAULT_ARTIFACT_MAX_TOTAL_BYTES, None)
+            })
+            .clone()
     }
 
     /// Fetch an artifact stored via the `artifact(key, mime, bytes)` global.
@@ -3757,6 +3781,31 @@ pub use ffi::*;
 mod snapshot_content_id_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn explicit_missing_or_empty_snapshot_does_not_start_a_fresh_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let heap = heap_storage::FileHeapStorage::new(dir.path().join("heaps"));
+        let empty = "a".repeat(64);
+        heap.put(&empty, b"").await.unwrap();
+        let registry = Arc::new(
+            ExecutionRegistry::new(dir.path().join("registry").to_str().unwrap()).unwrap(),
+        );
+        let engine = Engine::new_stateful(
+            AnyHeapStorage::File(heap), None, None, 16 * 1024 * 1024, 10, 1,
+        )
+        .with_execution_registry(registry.clone());
+
+        for (key, expected) in [
+            (String::from("invalid"), "Invalid heap snapshot key"),
+            ("b".repeat(64), "Failed to restore heap snapshot"),
+            (empty, "Snapshot data too small"),
+        ] {
+            let error = engine.run_js("1").heap(key).execute().await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(registry.list().unwrap().is_empty());
+    }
+
     #[test]
     fn snapshot_payload_must_match_requested_content_id() {
         let payload = vec![0x5a; MIN_SNAPSHOT_PAYLOAD + 1];
@@ -3809,6 +3858,23 @@ mod snapshot_content_id_tests {
 #[cfg(test)]
 mod execution_activity_tests {
     use super::*;
+
+    #[test]
+    fn ordinary_artifact_store_has_default_retention_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ExecutionRegistry::new(dir.path().to_str().unwrap()).unwrap());
+        let engine = Engine::new_stateless(64 * 1024 * 1024, 30, 1)
+            .with_execution_registry(registry);
+
+        assert_eq!(
+            engine
+                .artifact_store()
+                .unwrap()
+                .retention_limit_for_test()
+                .unwrap(),
+            Some(DEFAULT_ARTIFACT_MAX_TOTAL_BYTES)
+        );
+    }
 
     fn deny_all_filesystem_access(
         dir: &std::path::Path,

@@ -71,7 +71,7 @@ struct Registry {
 }
 impl Registry {
     async fn load(&self) -> Result<(Option<String>, Records), Failure> {
-        let raw = match &self.backend {
+        let serialized = match &self.backend {
             Backend::Local(tree) => tree
                 .get(KEY)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -89,8 +89,10 @@ impl Registry {
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             }
         };
-        let records = match &raw {
-            Some(raw) => serde_json::from_str(raw).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        let records = match &serialized {
+            Some(value) => {
+                serde_json::from_str(value).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            }
             None => Records::new(),
         };
         if records.len() > MAX_DEFINITIONS
@@ -105,7 +107,7 @@ impl Registry {
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        Ok((raw, records))
+        Ok((serialized, records))
     }
     async fn cas(&self, old: Option<String>, records: &Records) -> Result<bool, Failure> {
         let new = serde_json::to_string(records).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -976,6 +978,9 @@ mod tests {
                     leader_commit: commit,
                     peer_addrs: None,
                     learner_addrs: None,
+                    election_proof: vec![],
+                    commit_proof: vec![],
+                    signature: None,
                 })
                 .await
                 .success

@@ -5686,6 +5686,7 @@ dependencies = [
  "rand 0.8.6",
  "regorus",
  "reqwest 0.12.28",
+ "ring",
  "rmcp 0.1.5",
  "rmcp 3.5.1",
  "serde",

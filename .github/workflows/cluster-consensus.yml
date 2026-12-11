@@ -1,6 +1,6 @@
 name: Cluster consensus regressions
 on:
-  push:
+  push: &main_consensus_changes
     branches: [main]
     paths:
       - 'server/src/cluster*'
@@ -11,6 +11,7 @@ on:
       - '.github/actions/**'
       - 'server/engine-cluster-tests/**'
       - '.github/workflows/cluster-consensus.yml'
+  pull_request: *main_consensus_changes
 jobs:
   consensus:
     runs-on: ubuntu-latest

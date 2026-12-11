@@ -139,6 +139,7 @@ def run_test(server_binary: str) -> None:
         gateway_log_path = temp_path / "fastapi.log"
 
         upstream = f"python=stdio:{sys.executable}:{SCRIPT_PATH}:fastmcp"
+        policy_url = (SCRIPT_PATH.parent / "fixtures" / "mcp_e2e.rego").as_uri()
         with (
             mcp_log_path.open("wb") as mcp_log,
             gateway_log_path.open("wb") as gateway_log,
@@ -150,6 +151,8 @@ def run_test(server_binary: str) -> None:
                     str(mcp_port),
                     "--mcp-server",
                     upstream,
+                    "--policies-json",
+                    json.dumps({"mcp_tools": {"policies": [{"url": policy_url}]}}),
                 ],
                 stdout=mcp_log,
                 stderr=subprocess.STDOUT,

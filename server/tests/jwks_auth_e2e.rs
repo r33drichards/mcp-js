@@ -183,6 +183,7 @@ impl HttpServer {
             command.args([
                 "--jwks-url",
                 jwks_url,
+                "--allow-insecure-loopback-jwks",
                 "--jwks-issuer",
                 issuer,
                 "--jwks-audience",

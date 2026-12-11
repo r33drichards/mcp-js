@@ -3,22 +3,27 @@ services:
     image: quay.io/keycloak/keycloak:26.0
     command: ["start-dev", "--features=scripts", "--import-realm"]
     environment:
+      KC_HOSTNAME: http://localhost:8080
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
-      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?set KC_BOOTSTRAP_ADMIN_PASSWORD}
+      MCP_CLIENT_SECRET: ${MCP_CLIENT_SECRET:?set MCP_CLIENT_SECRET}
     volumes:
       - ./keycloak/mcp-realm.json:/opt/keycloak/data/import/mcp-realm.json:ro
     ports:
       - "8080:8080"
+      - "3000:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8080"]
       interval: 10s
       retries: 15
 
   opa:
-    image: openpolicyagent/opa:latest
+    image: openpolicyagent/opa:1.23.0@sha256:e9feba5a5a7c563f8f2f99a14561f0eb828a49b952ef1f4be1a7a8260c7341c0
     command: ["run", "--server", "--addr", "0.0.0.0:8181", "/policies"]
     ports:
-      - "8181:8181"
+      - "127.0.0.1:8181:8181"
     volumes:
       - ./policies:/policies:ro
 
@@ -27,7 +32,12 @@ services:
       context: .
       dockerfile: Dockerfile.source
     environment:
-      - JWKS_URL=http://keycloak:8080/realms/mcp/protocol/openid-connect/certs
+      - JWKS_URL=http://127.0.0.1:8080/realms/mcp/protocol/openid-connect/certs
+      - MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true
+      - JWKS_ISSUER=http://localhost:8080/realms/mcp
+      - JWKS_AUDIENCE=mcp-client
+      - JWKS_ALGORITHM=RS256
+    network_mode: "service:keycloak"
     command:
       - --http-port=3000
       - --jwks-subject=b58a0271-1732-43b4-a640-1227a1b205a1
@@ -35,13 +45,9 @@ services:
       - --heap-dir=/data/heaps
       - --session-db-path=/data/sessions
       - --policies-json={"fetch":{"policies":[{"url":"http://opa:8181"}]},"filesystem":{"policies":[{"url":"http://opa:8181"}]}}
-      - --fetch-header=host=host.docker.internal,header=Authorization,token_url=http://keycloak:8080/realms/mcp/protocol/openid-connect/token,client_id=mcp-client,client_secret=mcp-client-secret
+      - --fetch-header=scheme=http,host=host.docker.internal,port=4010,header=Authorization,token_url=http://keycloak:8080/realms/mcp/protocol/openid-connect/token,client_id=mcp-client,client_secret=${MCP_CLIENT_SECRET:?set MCP_CLIENT_SECRET}
     tmpfs:
       - /data:uid=1000,gid=1000
-    ports:
-      - "3000:3000"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     depends_on:
       keycloak:
         condition: service_healthy
