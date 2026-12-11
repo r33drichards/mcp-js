@@ -1,16 +1,3 @@
-//! Transport-agnostic MCP tool dispatch.
-//!
-//! Both the primary rmcp handler (`mcp.rs`, Streamable HTTP + stdio + native
-//! tasks) and the legacy SSE handler (`mcp_sse.rs`, backed by the vendored rmcp
-//! 0.1.5 SSE server transport) route tool calls through here, so the actual
-//! tool logic lives in exactly one place regardless of which rmcp version
-//! frames the request/response.
-//!
-//! Each function takes the tool arguments as a `serde_json::Value` object and
-//! returns the tool's result as a `ToolResponse` (a JSON body plus any
-//! rendered artifact content blocks); the per-transport handlers map that
-//! into their respective `CallToolResult` types.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -23,10 +10,6 @@ use crate::engine::artifacts::{
 use crate::engine::heap_tags::HeapTagEntry;
 use crate::engine::host_tools::HostToolRun;
 
-/// Transport-agnostic tool result: a JSON body plus extra content blocks
-/// (rendered artifacts) the transport appends after the JSON. Image and audio
-/// artifacts become MCP `ImageContent`/`AudioContent` blocks — the spec's way
-/// to put an image in front of the model — everything else becomes text.
 pub struct ToolResponse {
     pub json: Value,
     pub artifacts: Vec<ArtifactContent>,
@@ -41,7 +24,6 @@ impl From<Value> for ToolResponse {
     }
 }
 
-/// Dispatch a tool call by name. `args` is the arguments object (may be null).
 pub async fn call_tool(
     runtime: &Engine,
     session_id: Option<&str>,
@@ -159,8 +141,6 @@ pub async fn run_js(
     json!({ "execution_id": execution_id })
 }
 
-/// Wait without holding the engine lifecycle lock. Cancellation changes the
-/// visible status before V8 and persistence stop; the activity guard is authoritative.
 pub(crate) async fn wait_for_execution(runtime: &Engine, execution_id: String) -> Value {
     let settled = tokio::time::timeout(std::time::Duration::from_secs(305), async {
         loop {
@@ -175,7 +155,6 @@ pub(crate) async fn wait_for_execution(runtime: &Engine, execution_id: String) -
     let mut response = get_execution(runtime, &json!({"execution_id": execution_id}));
     response["execution_id"] = json!(execution_id.clone());
     if settled {
-        // Byte offset selects byte mode; line mode ignores the byte limit.
         if let Ok(page) = runtime.get_execution_output(
             execution_id, None, None, Some(0), Some(1024 * 1024),
         ) {
@@ -184,19 +163,13 @@ pub(crate) async fn wait_for_execution(runtime: &Engine, execution_id: String) -
         }
     }
     if !settled {
-        // Never resubmit: retain the original id on a bounded wait timeout.
         response["wait_timed_out"] = json!(true);
     }
     response
 }
 
-/// Cap on artifact payload bytes attached inline to a stateless `run_js`
-/// result. Artifacts beyond the cap stay retrievable via `get_artifact`.
 const MAX_INLINE_ARTIFACT_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Render an execution's emitted artifacts for inline attachment, up to
-/// `MAX_INLINE_ARTIFACT_BYTES` total. Returns the rendered content blocks and
-/// a JSON metadata list marking which artifacts were inlined.
 fn render_inline_artifacts(
     engine: &Engine,
     metas: &[ArtifactMeta],
@@ -227,10 +200,6 @@ fn render_inline_artifacts(
     (contents, meta_json)
 }
 
-/// Stateless run_js: submit, poll to completion, and return console output
-/// directly (used by the stateless MCP service and the stateless SSE handler).
-/// Artifacts emitted via `artifact(key, mime, bytes)` are attached as extra
-/// content blocks (images as ImageContent, etc.) up to an inline size cap.
 pub async fn run_js_blocking(
     runtime: &Engine,
     mcp_headers: Option<&Value>,
@@ -255,7 +224,7 @@ pub async fn run_js_blocking(
     };
 
     let poll_interval = tokio::time::Duration::from_millis(50);
-    let max_polls = 6000; // 5 minutes at 50ms intervals
+    let max_polls = 6000;
     let mut status = String::new();
     let mut error_msg: Option<String> = None;
     let mut artifact_metas: Vec<ArtifactMeta> = Vec::new();
@@ -327,13 +296,10 @@ fn get_execution(runtime: &Engine, args: &Value) -> Value {
     response
 }
 
-/// Fetch an artifact by key; the payload is returned as an extra content
-/// block (ImageContent for image/*, AudioContent for audio/*, text otherwise).
 pub fn get_artifact(runtime: &Engine, args: &Value) -> ToolResponse {
     let key = string_arg(args, "key").unwrap_or_default();
     match runtime.get_artifact(&key) {
         Ok(artifact) => {
-            // Render once — content() base64-encodes media payloads.
             let content = artifact.content();
             ToolResponse {
                 json: json!({
@@ -351,8 +317,6 @@ pub fn get_artifact(runtime: &Engine, args: &Value) -> ToolResponse {
     }
 }
 
-/// Issue a one-time URL the client can `PUT` a file's raw bytes to, storing
-/// them as an artifact without passing them through a tool call.
 pub fn get_artifact_upload_url(runtime: &Engine, args: &Value) -> Value {
     let key = string_arg(args, "key").unwrap_or_default();
     let ttl_secs = args
@@ -391,7 +355,6 @@ pub fn get_artifact_upload_url(runtime: &Engine, args: &Value) -> Value {
     out
 }
 
-/// List metadata for all stored artifacts.
 pub fn list_artifacts(runtime: &Engine) -> Value {
     match runtime.list_artifacts() {
         Ok(artifacts) => json!({ "artifacts": artifacts }),
@@ -401,8 +364,6 @@ pub fn list_artifacts(runtime: &Engine) -> Value {
 
 fn get_execution_output(runtime: &Engine, args: &Value) -> Value {
     let id = string_arg(args, "execution_id").unwrap_or_default();
-    // Sample before reading the page. Once the activity guard has stopped,
-    // this page and its successors include the final persisted output.
     let worker_stopped = runtime
         .is_execution_worker()
         .then(|| runtime.scheduled_execution_stopped(&id));

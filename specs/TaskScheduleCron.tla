@@ -1,7 +1,4 @@
 -------------------------- MODULE TaskScheduleCron ---------------------------
-(* Selected design: dispatch each observed new occurrence independently.  *)
-(* Overlap is allowed. A prior running/unknown/failed execution does not   *)
-(* delay the schedule or trigger retries. Missed periodic slots are lost. *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Schedules, FirstDue, Interval, MaxTime, MaxTasks,
@@ -42,8 +39,6 @@ Disable(s) ==
     /\ enabled' = [enabled EXCEPT ![s] = FALSE]
     /\ UNCHANGED <<now, created, nextDue, running, fires>>
 
-(* Atomic logical dispatch + occurrence consumption, not a distributed    *)
-(* exactly-once delivery protocol. Crucially, running is NOT a guard.     *)
 Fire(s) ==
     /\ Due(s) /\ enabled[s] /\ Len(fires) < MaxTasks
     /\ fires' = Append(fires, [schedule |-> s, due |-> nextDue[s],
@@ -53,15 +48,11 @@ Fire(s) ==
                   THEN [nextDue EXCEPT ![s] = NextSlot(s, @)] ELSE nextDue
     /\ UNCHANGED <<now, created, enabled>>
 
-(* Only disabled occurrences are skipped here; running/unknown attempts  *)
-(* never cause a skip. Clock jumps below drop missed periodic slots.     *)
 SkipDisabled(s) ==
     /\ Due(s) /\ ~enabled[s]
     /\ nextDue' = [nextDue EXCEPT ![s] = NextSlot(s, @)]
     /\ UNCHANGED <<now, created, enabled, running, fires>>
 
-(* Success or failure may finish an execution, without rearming its slot. *)
-(* Unknown/nonterminating executions may remain running forever.         *)
 Finish(s) ==
     /\ running[s] > 0
     /\ running' = [running EXCEPT ![s] = @ - 1]
@@ -75,7 +66,6 @@ ObservedDue(s, t) ==
 Advance(t) ==
     /\ t \in (now + 1)..MaxTime
     /\ \A s \in Schedules : ~Due(s)
-    (* Retain TaskSchedule's undecided overdue-one-time scope restriction. *)
     /\ \A s \in Schedules :
            created[s] /\ enabled[s] /\ Interval[s] = 0 => nextDue[s] >= t
     /\ now' = t
@@ -87,7 +77,6 @@ Next ==
                               \/ SkipDisabled(s) \/ Finish(s)
     \/ \E t \in 1..MaxTime : Advance(t)
 
-(* Fair scheduler service, but NO assumed execution termination.         *)
 Fairness ==
     /\ \A s \in Schedules : WF_vars(Fire(s)) /\ WF_vars(SkipDisabled(s))
     /\ WF_vars(\E t \in 1..MaxTime : Advance(t))
@@ -107,7 +96,6 @@ TypeOK ==
 NoEarlyFire == \A i \in 1..Len(fires) : fires[i].at >= fires[i].due
 NoCatchUp == \A i \in 1..Len(fires) : fires[i].at = fires[i].due
 NoDisabledFire == \A i \in 1..Len(fires) : fires[i].allowed
-(* An execution outcome never redispatches the same logical occurrence. *)
 NoAutomaticRetry ==
     \A o \in Occurrences :
         Cardinality({i \in 1..Len(fires) :
@@ -120,7 +108,5 @@ CadencePreserved ==
         (nextDue[s] - FirstDue[s]) % Interval[s] = 0
 DueEventuallyProcessed == \A s \in Schedules : Due(s) ~> ~Due(s)
 
-(* Diagnostic only: expected to FAIL, witnessing intentionally allowed    *)
-(* overlap between distinct periodic occurrences. Not a design invariant.*)
 NoOverlapDiagnostic == \A s \in Schedules : running[s] <= 1
 =============================================================================

@@ -30,13 +30,12 @@ pub(crate) struct Flusher {
 }
 
 impl Flusher {
-    /// Spawns a thread that periodically calls `callback` until dropped.
     pub(crate) fn new(
         name: String,
         pagecache: Arc<PageCache>,
         flush_every_ms: u64,
     ) -> Self {
-        #[allow(clippy::mutex_atomic)] // mutex used in CondVar below
+        #[allow(clippy::mutex_atomic)]
         let shutdown = Arc::new(Mutex::new(ShutdownState::Running));
         let sc = Arc::new(Condvar::new());
 
@@ -75,9 +74,6 @@ fn run(
             Ok(_) => {
                 wrote_data = true;
                 if !shutdown.is_running() {
-                    // loop right away if we're in
-                    // shutdown mode, to flush data
-                    // more quickly.
                     continue;
                 }
             }
@@ -89,8 +85,6 @@ fn run(
 
                 *shutdown = ShutdownState::ShutDown;
 
-                // having held the mutex makes this linearized
-                // with the notify below.
                 drop(shutdown);
 
                 let _notified = sc.notify_all();
@@ -99,13 +93,6 @@ fn run(
         }
         drop(cc);
 
-        // so we can spend a little effort
-        // cleaning up the segments. try not to
-        // spend more than half of our sleep
-        // time rewriting pages though.
-        //
-        // this looks weird because it's a rust-style do-while
-        // where the conditional is the full body
         while {
             let made_progress = match pagecache.attempt_gc() {
                 Err(e) => {
@@ -119,8 +106,6 @@ fn run(
 
                     *shutdown = ShutdownState::ShutDown;
 
-                    // having held the mutex makes this linearized
-                    // with the notify below.
                     drop(shutdown);
 
                     let _notified = sc.notify_all();
@@ -143,17 +128,12 @@ fn run(
             .unwrap_or_else(|| Duration::from_millis(1));
 
         if shutdown.is_running() {
-            // only sleep before the next flush if we are
-            // running normally. if we're shutting down,
-            // flush faster.
             sc.wait_for(&mut shutdown, sleep_duration);
         }
     }
 
     *shutdown = ShutdownState::ShutDown;
 
-    // having held the mutex makes this linearized
-    // with the notify below.
     drop(shutdown);
 
     let _notified = sc.notify_all();

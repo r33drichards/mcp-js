@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/wasm-module-builder.js
-
 function assert_ModuleImportDescriptor(import_, expected) {
   assert_equals(Object.getPrototypeOf(import_), Object.prototype, "Prototype");
   assert_true(Object.isExtensible(import_), "isExtensible");

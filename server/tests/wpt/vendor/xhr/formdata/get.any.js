@@ -1,5 +1,3 @@
-// META: title=FormData: get and getAll
-
     test(function() {
         assert_equals(create_formdata(['key', 'value1'], ['key', 'value2']).get('key'), "value1");
     }, 'testFormDataGet');

@@ -1,18 +1,3 @@
-//! Policy-gated WebSocket client for the JavaScript runtime.
-//!
-//! Exposes the WHATWG `WebSocket` global (the JS class lives in
-//! `web_compat/websocket.js`) backed by four async ops over
-//! tokio-tungstenite. Like `fetch`, the capability is off by default and
-//! unlocked by a `websocket` section in `--policies-json`; the policy is
-//! evaluated once per connection at handshake time with input
-//! `{operation: "connect", url, protocols, headers, url_parsed}`.
-//!
-//! Fetch header-injection rules (`--fetch-header` / `--fetch-header-config`)
-//! are applied to the handshake request for matching hosts, so credentials
-//! can ride the `Upgrade` request without ever being visible to JS — the
-//! browser WebSocket API has no way to set or read handshake headers, which
-//! keeps the injected values structurally out of the isolate.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -34,19 +19,14 @@ use super::fetch::{HeaderRule, apply_header_rules, b64_decode, b64_encode};
 use super::hooks::{HookChain, PreOutcome};
 use super::opa::PolicyChain;
 
-// ── Configuration ────────────────────────────────────────────────────────
 
-/// Configuration for the WebSocket capability. Stored in deno_core's
-/// `OpState`; its presence is what turns the ops on.
 #[derive(Clone)]
 pub struct WebSocketConfig {
     pub hooks: Arc<HookChain>,
-    /// Handshake header injection rules (shared vocabulary with fetch).
     pub header_rules: Vec<HeaderRule>,
 }
 
 impl WebSocketConfig {
-    /// Create from a full [`HookChain`] (used with `--policies-json`).
     pub fn new_with_hooks(hooks: Arc<HookChain>) -> Self {
         Self {
             hooks,
@@ -54,7 +34,6 @@ impl WebSocketConfig {
         }
     }
 
-    /// Create from a bare [`PolicyChain`], wrapped as the sole pre hook.
     pub fn new_with_chain(chain: Arc<PolicyChain>) -> Self {
         Self::new_with_hooks(Arc::new(HookChain::from_policy("websocket", chain)))
     }
@@ -67,14 +46,12 @@ impl WebSocketConfig {
 
 impl std::fmt::Debug for WebSocketConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Header rules can carry static credentials; keep them out of logs.
         f.debug_struct("WebSocketConfig")
             .field("header_rules", &format!("<{} rule(s)>", self.header_rules.len()))
             .finish_non_exhaustive()
     }
 }
 
-// ── Connection registry ──────────────────────────────────────────────────
 
 type WsSink = Arc<tokio::sync::Mutex<SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>>>;
 type WsSource = Arc<tokio::sync::Mutex<SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>>>;
@@ -83,16 +60,9 @@ type WsSource = Arc<tokio::sync::Mutex<SplitStream<WebSocketStream<MaybeTlsStrea
 struct WsHandle {
     sink: WsSink,
     source: WsSource,
-    /// Cancelled by `op_ws_drop`; a pending `op_ws_recv` holds its own Arc
-    /// clones, so removing the map entry alone would not wake it and the
-    /// execution's event loop would hang until the timeout.
     cancel: tokio_util::sync::CancellationToken,
 }
 
-/// Live connections for one isolate, keyed by resource id. Connections are
-/// per-execution: OpState is dropped when the run ends, which drops the
-/// streams and closes the sockets. (A heap snapshot cannot carry a live
-/// socket across turns; the JS side surfaces that as a closed socket.)
 #[derive(Default)]
 struct WsConnections {
     next_id: u32,
@@ -111,7 +81,6 @@ fn take_handle(state: &Rc<RefCell<OpState>>, rid: u32) -> Result<WsHandle, JsErr
         .ok_or_else(|| JsErrorBox::generic(format!("websocket: unknown connection id {rid}")))
 }
 
-// ── OPA policy input ─────────────────────────────────────────────────────
 
 #[derive(Serialize)]
 struct WsPolicyInput {
@@ -131,12 +100,9 @@ struct WsUrlParsed {
     query: String,
 }
 
-// ── Ops ──────────────────────────────────────────────────────────────────
 
 const CONNECT_TIMEOUT_SECS: u64 = 30;
 
-/// Async op: policy-gated WebSocket connect. Returns JSON
-/// `{"rid": <u32>, "protocol": "<accepted subprotocol or empty>"}`.
 #[op2]
 #[string]
 async fn op_ws_connect(
@@ -144,7 +110,6 @@ async fn op_ws_connect(
     #[string] url: String,
     #[string] protocols_json: String,
 ) -> Result<String, JsErrorBox> {
-    // Clone config out of OpState before any .await (Rc is !Send).
     let (hooks, header_rules) = {
         let state = state.borrow();
         let config = state.try_borrow::<WebSocketConfig>().ok_or_else(|| {
@@ -156,8 +121,6 @@ async fn op_ws_connect(
     let protocols: Vec<String> = serde_json::from_str(&protocols_json)
         .map_err(|e| JsErrorBox::generic(format!("websocket: invalid protocols JSON: {e}")))?;
 
-    // Same spawn pattern as op_fetch: keep the deeply nested async state
-    // machine off deno_core's op driver (RefCell re-entrancy, see fetch.rs).
     let (ws, accepted_protocol) = tokio::spawn(async move {
         do_ws_connect(url, protocols, hooks, header_rules).await
     })
@@ -204,9 +167,6 @@ async fn do_ws_connect(
     }
     let url_host = parsed_url.host_str().unwrap_or("").to_string();
 
-    // Handshake header injection. The JS WebSocket API cannot set headers, so
-    // this map is exclusively server-side rule output; user precedence rules
-    // are moot but the shared rule matcher still enforces origin and method.
     let mut headers: HashMap<String, String> = HashMap::new();
     apply_header_rules(
         &header_rules,
@@ -234,8 +194,6 @@ async fn do_ws_connect(
     };
     let input_value = serde_json::to_value(&policy_input)
         .map_err(|e| format!("websocket: failed to serialize policy input: {e}"))?;
-    // Gate-only: websocket does not apply input mutation, so a pre hook that
-    // attempts one fails the connect (enforced by the chain / gate stack).
     if hooks.has_stack() {
         hooks.run_stack_gate(input_value, |_| Ok(())).await?;
     } else if let PreOutcome::Deny(deny) = hooks.run_pre(input_value).await? {
@@ -285,8 +243,6 @@ async fn do_ws_connect(
     Ok((ws, accepted_protocol))
 }
 
-/// Async op: send one frame. `kind` is "text" (data is the text) or
-/// "binary" (data is base64).
 #[op2]
 async fn op_ws_send(
     state: Rc<RefCell<OpState>>,
@@ -310,11 +266,6 @@ async fn op_ws_send(
         .map_err(|e| JsErrorBox::generic(format!("websocket: send failed: {e}")))
 }
 
-/// Async op: receive the next data or close event as JSON. Ping/pong frames
-/// are handled by tungstenite and skipped. Shapes:
-/// `{"kind":"text","data":...}`, `{"kind":"binary","data":<b64>}`,
-/// `{"kind":"close","code":u16,"reason":...,"wasClean":bool}`,
-/// `{"kind":"error","message":...}`.
 #[op2]
 #[string]
 async fn op_ws_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
@@ -325,8 +276,6 @@ async fn op_ws_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<Stri
             let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    // op_ws_drop: surface as an abnormal close; the JS side
-                    // swallows it when it initiated the drop itself.
                     return serde_json::json!({
                         "kind": "close", "code": 1006, "reason": "", "wasClean": false,
                     });
@@ -340,8 +289,6 @@ async fn op_ws_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<Stri
                 Some(Ok(Message::Binary(bytes))) => {
                     return serde_json::json!({"kind": "binary", "data": b64_encode(&bytes)});
                 }
-                // Ping/pong are auto-answered by tungstenite; not surfaced to
-                // JS (the browser API has no ping/pong access either).
                 Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
                 Some(Ok(Message::Close(frame))) => {
                     let (code, reason) = match frame {
@@ -356,7 +303,6 @@ async fn op_ws_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<Stri
                 Some(Err(e)) => {
                     return serde_json::json!({"kind": "error", "message": e.to_string()});
                 }
-                // Stream ended without a close frame: abnormal closure.
                 None => {
                     return serde_json::json!({
                         "kind": "close", "code": 1006, "reason": "", "wasClean": false,
@@ -371,7 +317,6 @@ async fn op_ws_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<Stri
     Ok(event.to_string())
 }
 
-/// Async op: send a close frame. `code == 0` means "no code" (bare close).
 #[op2]
 async fn op_ws_close(
     state: Rc<RefCell<OpState>>,
@@ -391,41 +336,31 @@ async fn op_ws_close(
     tokio::spawn(async move { sink.lock().await.send(Message::Close(frame)).await })
         .await
         .map_err(|e| JsErrorBox::generic(format!("websocket task join error: {e}")))?
-        // A close race (peer already closed) is not an error worth surfacing.
         .or(Ok(()))
 }
 
-/// Fast op: drop a connection's handles, closing the socket if it is still
-/// open. Called by the JS side once the close event has been delivered.
 #[op2(fast)]
 fn op_ws_drop(state: &mut OpState, #[smi] rid: u32) {
     if let Some(conns) = state.try_borrow_mut::<WsConnections>() {
         if let Some(handle) = conns.conns.remove(&rid) {
-            // Wake any pending recv so the execution's event loop can drain.
             handle.cancel.cancel();
         }
     }
 }
 
-// ── Extension registration ──────────────────────────────────────────────
 
 deno_core::extension!(
     websocket_ext,
     ops = [op_ws_connect, op_ws_send, op_ws_recv, op_ws_close, op_ws_drop],
 );
 
-/// Create the websocket extension for use in `RuntimeOptions::extensions`.
 pub fn create_extension() -> deno_core::Extension {
     websocket_ext::init()
 }
 
-// ── Inject the WebSocket class into the global scope ────────────────────
 
 const WEBSOCKET_JS: &str = include_str!("web_compat/websocket.js");
 
-/// Inject the `globalThis.WebSocket` class. Must run after the web-compat
-/// layer (EventTarget, MessageEvent, DOMException, Blob) and before sandbox
-/// hardening.
 pub fn inject_websocket(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
         .execute_script("<websocket-setup>", WEBSOCKET_JS.to_string())
@@ -433,7 +368,6 @@ pub fn inject_websocket(runtime: &mut JsRuntime) -> Result<(), String> {
     Ok(())
 }
 
-/// Snapshot-path twin of [`inject_websocket`].
 pub fn inject_websocket_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {

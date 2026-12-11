@@ -94,7 +94,6 @@ mod simulated {
             sim.client("host", async move {
                 let db = config("/full").open()?;
                 db.flush()?;
-                // Consume free space through the simulated disk, not a sled failpoint.
                 let filler = fs::OpenOptions::new()
                     .create(true)
                     .write(true)
@@ -115,7 +114,6 @@ mod simulated {
                         }
                         other => panic!("expected ENOSPC in sled log I/O: {other:?}"),
                     }
-                    // Failed Db drop can itself retry I/O; this test models abrupt disposal.
                     std::mem::forget(db);
                 } else {
                     result?;
@@ -149,8 +147,6 @@ mod simulated {
                         db.flush()?;
                         assert!(fs::read_dir("/crash/blobs")?.next().is_some());
 
-                        // The small pending write remains in the log buffer.
-                        // No fixture-side sync and no leaked handles.
                         db.insert("unflushed-control", b"must disappear")?;
                         assert!(db.get("unflushed-control")?.is_some());
                         p.store(1, Ordering::SeqCst);
@@ -205,7 +201,6 @@ mod simulated {
                     std::future::pending::<()>().await;
                     drop(db);
                 } else {
-                    // Blob name and bytes were synced before the reference.
                     let blobs: Vec<_> =
                         fs::read_dir("/blob-crash/blobs")?.collect::<Result<_, _>>()?;
                     assert_eq!(blobs.len(), 1);

@@ -1,12 +1,3 @@
-//! Descriptor-bound host filesystem operations.
-//!
-//! Policy evaluation happens before these helpers are called.  Policy paths are
-//! first normalized with [`normalize_follow`] or [`normalize_nofollow`]; every
-//! helper then opens that normalized object (or its parent directory), verifies
-//! the descriptor's effective path, and performs the operation through the same
-//! descriptor.  This prevents a pathname from being redirected by `..`, a
-//! symlink replacement, or an ancestor replacement between policy and use.
-
 use std::fs::{File, Metadata};
 use std::io;
 
@@ -88,8 +79,6 @@ mod imp {
         match std::fs::canonicalize(path) {
             Ok(canonical) => Ok(canonical),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // Preserve normal follow semantics for a dangling final symlink:
-                // policy receives the target candidate, not the link's pathname.
                 if let Ok(metadata) = std::fs::symlink_metadata(path) {
                     if metadata.file_type().is_symlink() {
                         let target = std::fs::read_link(path)?;
@@ -107,14 +96,10 @@ mod imp {
         }
     }
 
-    /// Resolve `..` and every currently existing symlink.  A missing suffix is
-    /// appended only after its deepest existing ancestor has been canonicalized.
     pub fn normalize_follow(path: &str) -> io::Result<String> {
         path_string(normalize_follow_inner(&absolute(path)?, 0)?)
     }
 
-    /// Resolve the parent directory but retain the final component itself.
-    /// This matches lstat/readlink/remove/rename and creation semantics.
     pub fn normalize_nofollow(path: &str) -> io::Result<String> {
         let absolute = absolute(path)?;
         let Some(name) = absolute.file_name() else {
@@ -127,8 +112,6 @@ mod imp {
         path_string(parent.join(name))
     }
 
-    /// Resolve a symlink target using the directory containing the link, while
-    /// retaining the caller's original target string for the eventual symlink.
     pub fn normalize_symlink_target(link: &str, target: &str) -> io::Result<String> {
         let target = Path::new(target);
         let candidate = if target.is_absolute() {
@@ -159,12 +142,9 @@ mod imp {
     #[cfg(target_os = "macos")]
     fn descriptor_path(file: &File) -> io::Result<PathBuf> {
         let mut buffer = vec![0_i8; libc::PATH_MAX as usize];
-        // SAFETY: `buffer` is writable for PATH_MAX bytes and `file` owns a
-        // valid descriptor for the duration of the fcntl call.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } == -1 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: F_GETPATH writes a NUL-terminated path on success.
         let bytes = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_bytes();
         Ok(PathBuf::from(OsString::from_vec(bytes.to_vec())))
     }
@@ -192,7 +172,6 @@ mod imp {
 
     fn open_raw(path: &Path, flags: libc::c_int) -> io::Result<File> {
         let path = c_path(path)?;
-        // SAFETY: the path is NUL-terminated and callers only open existing files.
         let fd = unsafe {
             libc::open(
                 path.as_ptr(),
@@ -202,7 +181,6 @@ mod imp {
         if fd == -1 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: open returned a new owned descriptor.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
@@ -269,8 +247,6 @@ mod imp {
         flags: libc::c_int,
         mode: libc::c_int,
     ) -> io::Result<File> {
-        // SAFETY: `parent` and `name` remain valid for the call; O_NOFOLLOW
-        // prevents a raced final symlink from redirecting the operation.
         let fd = unsafe {
             libc::openat(
                 parent.as_raw_fd(),
@@ -282,7 +258,6 @@ mod imp {
         if fd == -1 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: openat returned a new owned descriptor.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
@@ -314,17 +289,13 @@ mod imp {
     }
 
     fn raw_directory_names(file: &File) -> io::Result<Vec<CString>> {
-        // SAFETY: dup returns a separate descriptor owned by fdopendir below.
         let fd = unsafe { libc::dup(file.as_raw_fd()) };
         if fd == -1 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: fd is an owned directory descriptor. fdopendir takes
-        // ownership on success.
         let dir = unsafe { libc::fdopendir(fd) };
         if dir.is_null() {
             let error = io::Error::last_os_error();
-            // SAFETY: fdopendir failed, so `fd` is still ours.
             unsafe { libc::close(fd) };
             return Err(error);
         }
@@ -332,11 +303,9 @@ mod imp {
         let mut names = Vec::new();
         loop {
             set_errno(0);
-            // SAFETY: `dir` is live until closed below.
             let entry = unsafe { libc::readdir(dir) };
             if entry.is_null() {
                 let error = errno();
-                // SAFETY: `dir` is live and closed exactly once.
                 unsafe { libc::closedir(dir) };
                 return if error == 0 {
                     Ok(names)
@@ -344,7 +313,6 @@ mod imp {
                     Err(io::Error::from_raw_os_error(error))
                 };
             }
-            // SAFETY: d_name is NUL-terminated for every successful readdir.
             let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
             if name.to_bytes() != b"." && name.to_bytes() != b".." {
                 names.push(name.to_owned());
@@ -354,25 +322,21 @@ mod imp {
 
     #[cfg(target_os = "linux")]
     fn errno() -> libc::c_int {
-        // SAFETY: libc exposes thread-local errno through this pointer.
         unsafe { *libc::__errno_location() }
     }
 
     #[cfg(target_os = "linux")]
     fn set_errno(value: libc::c_int) {
-        // SAFETY: libc exposes thread-local errno through this pointer.
         unsafe { *libc::__errno_location() = value };
     }
 
     #[cfg(target_os = "macos")]
     fn errno() -> libc::c_int {
-        // SAFETY: libc exposes thread-local errno through this pointer.
         unsafe { *libc::__error() }
     }
 
     #[cfg(target_os = "macos")]
     fn set_errno(value: libc::c_int) {
-        // SAFETY: libc exposes thread-local errno through this pointer.
         unsafe { *libc::__error() = value };
     }
 
@@ -397,8 +361,6 @@ mod imp {
         let mut size = 256_usize;
         loop {
             let mut buffer = vec![0_u8; size];
-            // SAFETY: the parent/name pair is valid and buffer is writable for
-            // its declared length.
             let read = unsafe {
                 libc::readlinkat(
                     parent.as_raw_fd(),
@@ -425,7 +387,6 @@ mod imp {
     pub fn symlink(target: &str, link: &str) -> io::Result<()> {
         let (parent, name) = open_parent(Path::new(link))?;
         let target = c_path(Path::new(target))?;
-        // SAFETY: all descriptors and C strings remain valid for the call.
         if unsafe { libc::symlinkat(target.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } == -1 {
             Err(io::Error::last_os_error())
         } else {
@@ -437,8 +398,6 @@ mod imp {
         let path = Path::new(path);
         if !recursive {
             let (parent, name) = open_parent(path)?;
-            // SAFETY: parent/name are valid and mkdirat does not follow the
-            // final component.
             return if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) } == -1 {
                 Err(io::Error::last_os_error())
             } else {
@@ -472,8 +431,6 @@ mod imp {
         };
 
         for name in suffix.iter().rev() {
-            // SAFETY: directory/name are valid. EEXIST is handled by opening
-            // the component without following symlinks.
             if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o777) } == -1 {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::AlreadyExists {
@@ -487,11 +444,6 @@ mod imp {
 
     fn remove_entry(parent: &File, name: &CStr, recursive: bool) -> io::Result<()> {
         if !recursive {
-            // Try the non-directory form first so removing an unreadable file
-            // or symlink needs only the parent-directory capability. If the
-            // entry is a directory, retry with AT_REMOVEDIR without opening it.
-            // SAFETY: parent/name are descriptor-bound and flags=0 never
-            // follows a final symlink.
             if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } == 0 {
                 return Ok(());
             }
@@ -501,7 +453,6 @@ mod imp {
             {
                 return Err(error);
             }
-            // SAFETY: AT_REMOVEDIR removes only the named directory entry.
             return if unsafe {
                 libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR)
             } == -1
@@ -518,7 +469,6 @@ mod imp {
                 for child in raw_directory_names(&directory)? {
                     remove_entry(&directory, &child, true)?;
                 }
-                // SAFETY: parent/name remain descriptor-bound and valid.
                 if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }
                     == -1
                 {
@@ -531,8 +481,6 @@ mod imp {
                 if error.kind() == io::ErrorKind::NotADirectory
                     || error.raw_os_error() == Some(libc::ELOOP) =>
             {
-                // SAFETY: unlinkat with flags=0 removes the entry itself and
-                // never follows a final symlink.
                 if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } == -1 {
                     Err(io::Error::last_os_error())
                 } else {
@@ -551,8 +499,6 @@ mod imp {
     pub fn rename(from: &str, to: &str) -> io::Result<()> {
         let (from_parent, from_name) = open_parent(Path::new(from))?;
         let (to_parent, to_name) = open_parent(Path::new(to))?;
-        // SAFETY: both parent descriptors and names are valid and remain bound
-        // for the complete rename operation.
         if unsafe {
             libc::renameat(
                 from_parent.as_raw_fd(),

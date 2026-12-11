@@ -1,9 +1,3 @@
-// node:zlib — one-shot gzip/deflate (de)compression over the web
-// CompressionStream / DecompressionStream already in the runtime. Covers the
-// callback API gRPC compression filters use (often via util.promisify).
-// Includes synchronous gzip/deflate APIs and the legacy Deflate/Inflate
-// stream surface used by pngjs. Advanced tuning and backpressure are partial.
-
 import { Buffer } from 'node:buffer';
 import { Stream } from 'node:stream';
 
@@ -110,8 +104,6 @@ export const deflateRaw = callbackified('deflate-raw', CompressionStream);
 export const inflateRaw = callbackified('deflate-raw', DecompressionStream);
 export const unzip = gunzip;
 
-// The flate2 resources are synchronous ops, so Node's sync API does not
-// have to block on a web-stream Promise. Each call closes its native resource.
 const core = Deno.core;
 const ops = core.ops;
 
@@ -150,8 +142,6 @@ export const inflateSync = (input, options) => syncBytes('deflate', true, input,
 export const deflateRawSync = (input, options) => syncBytes('deflate-raw', false, input, options);
 export const inflateRawSync = (input, options) => syncBytes('deflate-raw', true, input, options);
 
-// Function-style constructors preserve legacy subclasses such as pngjs's
-// bounded Inflate adapter, which invokes zlib.Inflate.call(this, options).
 function initZlib(self, format, decompress, options) {
     Stream.call(self);
     const { level, chunkSize } = compressionOptions(options);
@@ -185,8 +175,6 @@ function initZlib(self, format, decompress, options) {
                 pending = pending.subarray(count);
                 self._writeState[0] = outLength - count;
                 self._writeState[1] = inLength - consumed;
-                // pngjs supports both the pre-Node-9 return value and the
-                // modern _writeState layout (output remaining, input remaining).
                 return [inLength - consumed, outLength - count];
             } catch (error) {
                 self._hadError = true;

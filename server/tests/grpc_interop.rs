@@ -1,19 +1,3 @@
-/// Official gRPC interoperability test cases, driven by stock
-/// `@grpc/grpc-js` running unmodified inside the sandbox.
-///
-/// The server side is an in-process `h2::server` implementing
-/// `grpc.testing.TestService` semantics (messages hand-encoded/decoded —
-/// the wire format is what matters, not codegen): EmptyCall, UnaryCall with
-/// response sizes and EchoStatus, StreamingInputCall, StreamingOutputCall,
-/// FullDuplexCall, custom-metadata echo, and unimplemented-method handling,
-/// per https://github.com/grpc/grpc/blob/master/doc/interop-test-descriptions.md
-///
-/// The client side imports `npm:@grpc/grpc-js?target=node` through the
-/// module loader (esm.sh) and builds a client with
-/// `makeGenericClientConstructor` + hand protobuf serializers, then runs the
-/// official case list. Network-dependent tests are `#[ignore]`d, matching
-/// this repo's convention (see module_imports.rs); run them with
-/// `cargo test --test grpc_interop -- --ignored`.
 use std::sync::{Arc, Once};
 
 use bytes::Bytes;
@@ -31,7 +15,6 @@ fn ensure_v8() {
     });
 }
 
-// ── Minimal protobuf wire helpers ────────────────────────────────────────
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     let mut result: u64 = 0;
@@ -78,7 +61,6 @@ enum ProtoValue<'a> {
     Bytes(&'a [u8]),
 }
 
-/// Iterate `(field_number, value)` pairs, skipping unknown wire types.
 fn proto_fields<'a>(buf: &'a [u8]) -> Vec<(u64, ProtoValue<'a>)> {
     let mut fields = Vec::new();
     let mut pos = 0;
@@ -132,7 +114,6 @@ fn parse_echo_status(buf: &[u8]) -> EchoStatus {
 }
 
 fn payload_body_len(buf: &[u8]) -> usize {
-    // Payload { bytes body = 2; }
     proto_fields(buf)
         .into_iter()
         .find_map(|(field, value)| match (field, value) {
@@ -142,7 +123,6 @@ fn payload_body_len(buf: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
-/// SimpleRequest → (response_size, response_status)
 fn parse_simple_request(buf: &[u8]) -> (usize, Option<EchoStatus>) {
     let mut size = 0;
     let mut status = None;
@@ -156,14 +136,12 @@ fn parse_simple_request(buf: &[u8]) -> (usize, Option<EchoStatus>) {
     (size, status)
 }
 
-/// StreamingOutputCallRequest → (response sizes, response_status)
 fn parse_streaming_output_request(buf: &[u8]) -> (Vec<usize>, Option<EchoStatus>) {
     let mut sizes = Vec::new();
     let mut status = None;
     for (field, value) in proto_fields(buf) {
         match (field, value) {
             (2, ProtoValue::Bytes(params)) => {
-                // ResponseParameters { int32 size = 1; }
                 for (pfield, pvalue) in proto_fields(params) {
                     if let (1, ProtoValue::Varint(v)) = (pfield, pvalue) {
                         sizes.push(v as usize);
@@ -177,7 +155,6 @@ fn parse_streaming_output_request(buf: &[u8]) -> (Vec<usize>, Option<EchoStatus>
     (sizes, status)
 }
 
-/// StreamingInputCallRequest → payload body length
 fn parse_streaming_input_request(buf: &[u8]) -> usize {
     proto_fields(buf)
         .into_iter()
@@ -189,7 +166,6 @@ fn parse_streaming_input_request(buf: &[u8]) -> usize {
 }
 
 fn encode_payload_message(outer_field: u64, body_len: usize) -> Vec<u8> {
-    // <outer> { Payload { type = 1 (COMPRESSABLE=0, omitted); bytes body = 2; } }
     let mut payload = Vec::with_capacity(body_len + 8);
     write_len_delim(&mut payload, 2, &vec![0u8; body_len]);
     let mut out = Vec::with_capacity(payload.len() + 8);
@@ -205,7 +181,6 @@ fn grpc_frame(message: &[u8]) -> Bytes {
     Bytes::from(frame)
 }
 
-/// Incremental gRPC length-prefixed message parser.
 #[derive(Default)]
 struct FrameReader {
     buffer: Vec<u8>,
@@ -235,7 +210,6 @@ impl FrameReader {
     }
 }
 
-// ── grpc.testing.TestService server on h2 ───────────────────────────────
 
 async fn send_all_data(
     send: &mut h2::SendStream<Bytes>,
@@ -248,7 +222,7 @@ async fn send_all_data(
     while !data.is_empty() {
         send.reserve_capacity(data.len());
         let Some(granted) = futures::future::poll_fn(|cx| send.poll_capacity(cx)).await else {
-            return Ok(()); // stream gone (cancelled); nothing to do
+            return Ok(());
         };
         let granted = granted?;
         let chunk = data.split_to(granted.min(data.len()));
@@ -262,8 +236,6 @@ fn trailers(status: u64, message: &str, trailing_bin: Option<&str>) -> http::Hea
     let mut map = http::HeaderMap::new();
     map.insert("grpc-status", status.to_string().parse().unwrap());
     if !message.is_empty() {
-        // Values here are ASCII in the interop cases; percent-encoding of
-        // exotic characters is not needed.
         map.insert("grpc-message", message.parse().unwrap());
     }
     if let Some(value) = trailing_bin {
@@ -319,7 +291,6 @@ async fn handle_stream(
             | "/grpc.testing.TestService/FullDuplexCall"
     );
     if !known {
-        // Trailers-only UNIMPLEMENTED, the official unimplemented_method shape.
         let response = http::Response::builder()
             .status(200)
             .header("content-type", "application/grpc")
@@ -327,8 +298,6 @@ async fn handle_stream(
             .body(())
             .unwrap();
         let _ = respond.send_response(response, true);
-        // Drain the request body so dropping it does not reset the stream
-        // before the client processes the trailers-only response.
         let mut body = request.into_body();
         while let Some(chunk) = futures::future::poll_fn(|cx| body.poll_data(cx)).await {
             let Ok(chunk) = chunk else { break };
@@ -351,8 +320,6 @@ async fn handle_stream(
     let mut reader = FrameReader::default();
     let mut input_total: usize = 0;
 
-    // Deliver messages as they arrive (FullDuplexCall must answer each
-    // request before the next one is sent — the ping_pong case).
     loop {
         let data = futures::future::poll_fn(|cx| body.poll_data(cx)).await;
         let end = match data {
@@ -432,10 +399,8 @@ async fn handle_stream(
         }
     }
 
-    // Client half-closed.
     match path.as_str() {
         "/grpc.testing.TestService/StreamingInputCall" => {
-            // StreamingInputCallResponse { int32 aggregated_payload_size = 1; }
             let mut reply = Vec::new();
             write_varint_field(&mut reply, 1, input_total as u64);
             if send_all_data(&mut send, grpc_frame(&reply), false)
@@ -447,13 +412,11 @@ async fn handle_stream(
             let _ = send.send_trailers(trailers(0, "", echo_trailing.as_deref()));
         }
         _ => {
-            // EmptyCall/FullDuplexCall (and empty_stream): finish OK.
             let _ = send.send_trailers(trailers(0, "", echo_trailing.as_deref()));
         }
     }
 }
 
-// ── Engine plumbing ─────────────────────────────────────────────────────
 
 fn build_engine(allow_external_modules: bool) -> Engine {
     let chain = Arc::new(PolicyChain::new(vec![], EvalMode::All));
@@ -502,7 +465,6 @@ async fn run_js(engine: &Engine, code: String) -> Result<String, String> {
     Err("timeout waiting for execution".to_string())
 }
 
-// ── Hermetic: the new node compat shims load and behave ─────────────────
 
 #[tokio::test]
 async fn node_compat_shims_smoke() {
@@ -536,7 +498,6 @@ async fn node_compat_shims_smoke() {
         if (fs.existsSync('/etc/passwd') !== false) throw new Error('fs existsSync');
         if (typeof http.globalAgent !== 'object') throw new Error('http agent');
 
-        // Object-mode Writable: serial _write with callbacks, then _final.
         const written = [];
         let finalized = false;
         const w = new (class extends Writable {
@@ -549,7 +510,6 @@ async fn node_compat_shims_smoke() {
         if (written.join('') !== 'abc') throw new Error('writable order: ' + written.join(''));
         if (!finalized) throw new Error('writable _final');
 
-        // Object-mode Readable: push + flowing data + end.
         const r = new Readable({ objectMode: true, read() {} });
         const got = [];
         const ended = new Promise((resolve) => r.on('end', resolve));
@@ -558,7 +518,6 @@ async fn node_compat_shims_smoke() {
         await ended;
         if (got.join(',') !== '1,2') throw new Error('readable flow: ' + got.join(','));
 
-        // Duplex round trip.
         const d = new (class extends Duplex {
             _read() {}
             _write(chunk, _enc, cb) { this.push(chunk.toUpperCase()); cb(); }
@@ -569,7 +528,6 @@ async fn node_compat_shims_smoke() {
         await new Promise((resolve) => setTimeout(resolve, 10));
         if (dGot.join('') !== 'XY') throw new Error('duplex: ' + dGot.join(''));
 
-        // zlib round trip over CompressionStream.
         const gzip = promisify(zlib.gzip);
         const gunzip = promisify(zlib.gunzip);
         const original = Buffer.from('hello '.repeat(100));
@@ -585,14 +543,12 @@ async fn node_compat_shims_smoke() {
         .expect("node compat shims should work");
 }
 
-// ── The official interop cases with stock @grpc/grpc-js ─────────────────
 
 const GRPC_JS_SPECIFIER: &str = "npm:@grpc/grpc-js@1.12.6?target=node";
 
 fn interop_client_js(addr: &str) -> String {
     let prelude = format!(
         r#"
-// Node-global bridge: packages built for Node reference these as globals.
 globalThis.Buffer = (await import('node:buffer')).Buffer;
 globalThis.process = (await import('node:process')).default;
 const grpcModule = await import('{GRPC_JS_SPECIFIER}');
@@ -603,7 +559,6 @@ const SERVER = '{addr}';
     );
 
     let body = r#"
-// ── protobuf wire helpers (grpc.testing messages, hand-encoded) ─────────
 function varintBytes(n) {
     const out = [];
     let v = n >>> 0;
@@ -691,7 +646,6 @@ function decStreamingInputResponse(buf) {
     return { aggregated: 0 };
 }
 
-// ── stock grpc-js client via makeGenericClientConstructor ───────────────
 const service = {
     EmptyCall: {
         path: '/grpc.testing.TestService/EmptyCall',
@@ -742,10 +696,7 @@ function assert(cond, label) {
     if (!cond) throw new Error(label);
 }
 
-// ── the official cases ──────────────────────────────────────────────────
 const results = [];
-// Each case is bounded: a case that never settles fails itself rather than
-// wedging the whole suite (and tells us which one).
 const CASE_TIMEOUT_MS = 10000;
 async function runCase(name, fn) {
     let timer;
@@ -807,7 +758,6 @@ await runCase('status_code_and_message', async () => {
     assert(err.code === 2, 'code ' + err.code);
     assert(err.details === MESSAGE, 'details "' + err.details + '"');
 
-    // Full-duplex variant of the same case.
     const call = client.FullDuplexCall();
     const duplexStatus = await new Promise((resolve) => {
         let e = null;
@@ -874,7 +824,7 @@ await runCase('ping_pong', async () => {
     for (const round of REQUESTS) {
         const arrived = new Promise((resolve) => { resolveNext = resolve; });
         call.write({ sizes: [round.respSize], payloadSize: round.payload });
-        await arrived; // response must come back before the next request
+        await arrived;
     }
     call.end();
     const status = await statusPromise;
@@ -920,7 +870,6 @@ const failures = results.filter((line) => !line.endsWith(': PASS'));
 if (failures.length > 0) {
     throw new Error('INTEROP FAILURES\n' + results.join('\n'));
 }
-// Surfaced by the Rust side so the gate's coverage is visible in CI output.
 globalThis.__interopResults = results.join('\n');
 console.log(globalThis.__interopResults);
 "#;
@@ -928,7 +877,6 @@ console.log(globalThis.__interopResults);
     format!("{prelude}\n{body}")
 }
 
-/// Network-dependent (esm.sh): run with `cargo test --test grpc_interop -- --ignored`.
 #[tokio::test]
 #[ignore]
 async fn grpc_interop_official_cases_with_stock_grpc_js() {

@@ -1,4 +1,3 @@
-//! Real three-node elections over turmoil TCP, not reqwest's OS sockets.
 use scheduler_raft_audit::cluster::{
     AppendEntriesRequest, AppendEntriesResponse, CasRequest, CasResponse, ClusterConfig,
     ClusterNode, ForwardAck, JoinRequest, LeaveRequest, PeerRpc, PutRequest,
@@ -79,8 +78,6 @@ pub(crate) async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
 }
 
 pub type Nodes = Rc<RefCell<HashMap<String, Arc<ClusterNode>>>>;
-/// Per-node restart triggers: sending makes the host process "crash" (tasks
-/// aborted, listener closed) and come back by reopening its durable sled path.
 pub type Restarts = Rc<RefCell<HashMap<String, watch::Sender<()>>>>;
 
 pub fn run_cluster<F, Fut>(seed: u64, test: F)
@@ -89,8 +86,6 @@ where
     Fut: Future<Output = turmoil::Result> + 'static,
 {
     run_cluster_inner(seed, move |nodes, restarts| async move {
-        // Keep the restart senders alive for the whole simulation: a dropped
-        // watch sender makes every host's changed() fire spuriously.
         let _keep_restarts_alive = restarts;
         test(nodes).await
     })
@@ -111,8 +106,6 @@ where
 {
     let shared = Rc::new(RefCell::new(HashMap::<String, Arc<ClusterNode>>::new()));
     let restarts = Rc::new(RefCell::new(HashMap::<String, watch::Sender<()>>::new()));
-    // Declare the directory first so the simulated hosts and sled handles
-    // are dropped before it, including when the scenario panics.
     let db_root = tempfile::tempdir().expect("create peer simulation directory");
     let mut sim = turmoil::Builder::new()
         .rng_seed(seed)
@@ -149,8 +142,6 @@ where
             learner: false,
         };
         let shared = shared.clone();
-        // Durable store: the same path is reopened after a crash, so committed
-        // state survives the restart like a real process restart would.
         let db_path = db_root.path().join(name);
         let (tx, rx) = watch::channel(());
         restarts.borrow_mut().insert(name.to_owned(), tx);
@@ -161,9 +152,6 @@ where
             let mut rx = rx.clone();
             async move {
                 loop {
-                    // After a crash the previous incarnation's tasks may still
-                    // hold the sled file lock for a few ticks; retry until the
-                    // teardown completes (bounded, so a stuck node fails loud).
                     let db = {
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                         loop {
@@ -205,13 +193,9 @@ where
                                 }
                             }
                             _ = rx.changed() => {
-                                // Crash: stop everything this host is running.
                                 node.shutdown();
                                 connections.abort_all();
                                 drop(listener);
-                                // Drop the registry reference too, or it would
-                                // pin the old incarnation's sled file lock and
-                                // the restart could never reopen the store.
                                 shared.borrow_mut().remove(&name.to_owned());
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                                 break;
@@ -227,8 +211,6 @@ where
         .unwrap_or_else(|e| panic!("peer simulation seed={seed}: {e}"));
 }
 
-/// LibFuzzer/CI entry point: first eight bytes seed the scheduler, the rest
-/// select up to twelve network faults or client proposals.
 pub fn run_fault_case(input: &[u8]) {
     if input.len() < 8 {
         return;

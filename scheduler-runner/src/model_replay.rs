@@ -1,5 +1,3 @@
-//! Deterministic TLC trace adapter. Production Core/Replicated/Raft transitions;
-//! explicit in-memory transport and worker semantics, no sockets or wall sleeps.
 use super::{Replicated, cluster::*};
 use chrono::{TimeZone, Utc};
 use futures::{FutureExt, poll};
@@ -106,8 +104,6 @@ impl Network {
         if !self.quorum || !self.up[self.leader] {
             return;
         }
-        // Reversed delivery order and duplicate AppendEntries exercise real
-        // idempotence; the second round propagates the new commit index.
         for _ in 0..2 {
             let state = self.nodes[self.leader].state.read().await;
             let request = AppendEntriesRequest {
@@ -131,7 +127,6 @@ impl Network {
                 let first = self.nodes[peer]
                     .handle_append_entries(request.clone())
                     .await;
-                // Lose the first reply, then deliver a duplicate request/reply.
                 assert!(first.success);
                 let response = self.nodes[peer]
                     .handle_append_entries(request.clone())
@@ -311,7 +306,7 @@ async fn replay(trace: &Value) -> std::result::Result<(), String> {
                             });
                             assert!(matches!(poll!(completion.as_mut()), Poll::Pending));
                             net.replicate().await;
-                            drop(completion); // Durable receipt, caller never observes commit ACK.
+                            drop(completion);
                             assert!(owner.lock().await.observe(now(logical)).await.is_err());
                             owners[n] = None;
                         } else {
@@ -421,7 +416,7 @@ async fn replay_tlc_generated_states_against_production_transitions() {
         }
     }
     eprintln!("TLC action coverage: {actions:?}");
-    assert_eq!(actions.len(), 19); // init + all 18 executable actions
+    assert_eq!(actions.len(), 19);
 }
 
 #[tokio::test(start_paused = true)]

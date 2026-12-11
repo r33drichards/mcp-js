@@ -1,6 +1,3 @@
-// self / navigator / performance — the remaining Minimum Common API
-// globals that need no host support. Last file in the web_compat
-// injection sequence: cleans up the internal hook object.
 (function () {
     'use strict';
     if (typeof globalThis.performance === 'object' && globalThis.performance !== null &&
@@ -9,7 +6,6 @@
         return;
     }
 
-    // ── self ────────────────────────────────────────────────────────────
     if (typeof globalThis.self === 'undefined') {
         Object.defineProperty(globalThis, 'self', {
             get: function () { return globalThis; },
@@ -23,14 +19,12 @@
         });
     }
 
-    // ── crossOriginIsolated ─────────────────────────────────────────────
     if (typeof globalThis.crossOriginIsolated === 'undefined') {
         Object.defineProperty(globalThis, 'crossOriginIsolated', {
             value: false, writable: false, enumerable: true, configurable: true,
         });
     }
 
-    // ── navigator ───────────────────────────────────────────────────────
     var UA = typeof globalThis.__mcpV8UserAgent === 'string'
         ? globalThis.__mcpV8UserAgent
         : 'mcp-v8';
@@ -57,15 +51,14 @@
     });
     globalThis.Navigator = Navigator;
     globalThis.navigator = new Navigator();
-    navigatorBrand.set(Navigator, true); // further construction is illegal
+    navigatorBrand.set(Navigator, true);
 
-    // ── performance ─────────────────────────────────────────────────────
     var timeOrigin = Date.now();
     var lastNow = 0;
 
     function nowFromOrigin() {
         var t = Date.now() - timeOrigin;
-        if (t < lastNow) t = lastNow; // clamp: monotonic even if wall clock steps back
+        if (t < lastNow) t = lastNow;
         lastNow = t;
         return t;
     }
@@ -212,7 +205,7 @@
     });
     globalThis.Performance = Performance;
     globalThis.performance = new Performance();
-    perfBrand.set(Performance, true); // further construction is illegal
+    perfBrand.set(Performance, true);
 
     Object.defineProperty(globalThis, '__mcpV8Performance', {
         value: Object.freeze({

@@ -1,4 +1,3 @@
-//! Real binary contract between the HTTP registry and its MCP management tools.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -209,7 +208,6 @@ async fn escaped_source_limits_match_for_http_and_mcp_registration() {
         assert_eq!(invoked["body_base64"], STANDARD.encode("escaped"));
     }
 
-    // An envelope that fits must still obey the decoded 64 KiB source quota.
     let mut oversized_source = definition();
     oversized_source["source"] = json!(format!("/*{}*/{handler}", "\u{0001}".repeat(padding + 1)));
     assert_eq!(
@@ -272,8 +270,6 @@ async fn escaped_source_limits_match_for_http_and_mcp_registration() {
         .unwrap();
     assert_eq!(rejected.status().as_u16(), 400);
 
-    // MCP canonicalizes JSON before calling the same PUT operation. Oversized
-    // metadata must still hit its envelope bound, not reach source validation.
     let mut oversized_envelope = definition();
     oversized_envelope["export"] = json!("x".repeat(ENVELOPE_LIMIT));
     let rejected = server
@@ -337,7 +333,6 @@ async fn http_and_mcp_share_revisions_validation_and_invocation() {
     let list = server.call("http_function_list", json!({}), false).await;
     assert_eq!(list.as_array().unwrap(), &[created.clone()]);
 
-    // Concurrent protocols compete on one exact revision; exactly one commits.
     let http = server
         .client
         .put(&url)
@@ -466,7 +461,6 @@ async fn http_and_mcp_share_revisions_validation_and_invocation() {
         .call("http_function_lookup", json!({"name":"echo"}), true)
         .await;
     assert_eq!(missing["status"], 404);
-    // Delete/recreate must not resurrect any old precondition.
     let recreated = server
         .call(
             "http_function_create",

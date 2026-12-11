@@ -1,4 +1,3 @@
-//! Per-execution request/response channel for tools implemented by a foreign host.
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,7 +44,6 @@ impl HostToolRun {
         Self::create_with_max_payload_bytes(server, tools, DEFAULT_MAX_PAYLOAD_BYTES)
     }
 
-    /// Set the per-message UTF-8 limit for arguments and responses on this run.
     #[uniffi::constructor]
     pub fn create_with_max_payload_bytes(
         server: String,
@@ -280,7 +278,6 @@ mod tests {
 
     #[tokio::test]
     async fn configurable_payload_limit_counts_utf8_and_includes_boundary() {
-        // {"x":"é"} is 10 UTF-8 bytes, while {"x":"éé"} is 12.
         let channel =
             HostToolRun::create_with_max_payload_bytes("host".into(), echo(), 10).unwrap();
         let too_large = serde_json::from_str(r#"{"x":"éé"}"#).unwrap();

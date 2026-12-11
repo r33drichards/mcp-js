@@ -1,30 +1,8 @@
-// Copyright Joyent, Inc. and other Node contributors.
-//
-// Permission is hereby granted, free of charge, to any person obtaining a
-// copy of this software and associated documentation files (the
-// "Software"), to deal in the Software without restriction, including
-// without limitation the rights to use, copy, modify, merge, publish,
-// distribute, sublicense, and/or sell copies of the Software, and to permit
-// persons to whom the Software is furnished to do so, subject to the
-// following conditions:
-//
-// The above copyright notice and this permission notice shall be included
-// in all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
-// NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
-// DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
-// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
-// USE OR OTHER DEALINGS IN THE SOFTWARE.
-
 'use strict';
 require('../common');
 const assert = require('assert');
 const inspect = require('util').inspect;
 
-// test using assert
 const qs = require('querystring');
 
 function createWithNoPrototype(properties) {
@@ -34,9 +12,6 @@ function createWithNoPrototype(properties) {
   });
   return noProto;
 }
-// Folding block, commented to pass gjslint
-// {{{
-// [ wonkyQS, canonicalQS, obj ]
 const qsTestCases = [
   ['__proto__=1',
    '__proto__=1',
@@ -64,14 +39,12 @@ const qsTestCases = [
   [' foo = bar ', '%20foo%20=%20bar%20', { ' foo ': ' bar ' }],
   ['foo=%zx', 'foo=%25zx', { 'foo': '%zx' }],
   ['foo=%EF%BF%BD', 'foo=%EF%BF%BD', { 'foo': '\ufffd' }],
-  // See: https://github.com/joyent/node/issues/1707
   ['hasOwnProperty=x&toString=foo&valueOf=bar&__defineGetter__=baz',
    'hasOwnProperty=x&toString=foo&valueOf=bar&__defineGetter__=baz',
    { hasOwnProperty: 'x',
      toString: 'foo',
      valueOf: 'bar',
      __defineGetter__: 'baz' }],
-  // See: https://github.com/joyent/node/issues/3058
   ['foo&bar=baz', 'foo=&bar=baz', { foo: '', bar: 'baz' }],
   ['a=b&c&d=e', 'a=b&c=&d=e', { a: 'b', c: '', d: 'e' }],
   ['a=b&c=&d=e', 'a=b&c=&d=e', { a: 'b', c: '', d: 'e' }],
@@ -110,7 +83,6 @@ const qsTestCases = [
   [undefined, '', {}],
 ];
 
-// [ wonkyQS, canonicalQS, obj ]
 const qsColonTestCases = [
   ['foo:bar', 'foo:bar', { 'foo': 'bar' }],
   ['foo:bar;foo:quux', 'foo:bar;foo:quux', { 'foo': ['bar', 'quux'] }],
@@ -121,13 +93,10 @@ const qsColonTestCases = [
   ['foo:baz:bar', 'foo:baz%3Abar', { 'foo': 'baz:bar' }],
 ];
 
-// [wonkyObj, qs, canonicalObj]
 function extendedFunction() {}
 extendedFunction.prototype = { a: 'b' };
 const qsWeirdObjects = [
-  // eslint-disable-next-line node-core/no-unescaped-regexp-dot
   [{ regexp: /./g }, 'regexp=', { 'regexp': '' }],
-  // eslint-disable-next-line node-core/no-unescaped-regexp-dot
   [{ regexp: new RegExp('.', 'g') }, 'regexp=', { 'regexp': '' }],
   [{ fn: () => {} }, 'fn=', { 'fn': '' }],
   [{ fn: new Function('') }, 'fn=', { 'fn': '' }],
@@ -147,7 +116,6 @@ const qsWeirdObjects = [
   [{ a: [], b: [] }, '', {}],
   [{ a: 1, b: [] }, 'a=1', { 'a': '1' }],
 ];
-// }}}
 
 const vm = require('vm');
 const foreignObject = vm.runInNewContext('({"foo": ["bar", "baz"]})');
@@ -208,17 +176,14 @@ function check(actual, expected, input) {
   });
 }
 
-// Test that the canonical qs is parsed properly.
 qsTestCases.forEach((testCase) => {
   check(qs.parse(testCase[0]), testCase[2], testCase[0]);
 });
 
-// Test that the colon test cases can do the same
 qsColonTestCases.forEach((testCase) => {
   check(qs.parse(testCase[0], ';', ':'), testCase[2], testCase[0]);
 });
 
-// Test the weird objects, that they get parsed properly
 qsWeirdObjects.forEach((testCase) => {
   check(qs.parse(testCase[1]), testCase[2], testCase[1]);
 });
@@ -227,7 +192,6 @@ qsNoMungeTestCases.forEach((testCase) => {
   assert.deepStrictEqual(qs.stringify(testCase[1], '&', '='), testCase[0]);
 });
 
-// Test the nested qs-in-qs case
 {
   const f = qs.parse('a=b&q=x%3Dy%26y%3Dz');
   check(f, createWithNoPrototype([
@@ -243,7 +207,6 @@ qsNoMungeTestCases.forEach((testCase) => {
   check(f.q, expectedInternal);
 }
 
-// nested in colon
 {
   const f = qs.parse('a:b;q:x%3Ay%3By%3Az', ';', ':');
   check(f, createWithNoPrototype([
@@ -258,9 +221,7 @@ qsNoMungeTestCases.forEach((testCase) => {
   check(f.q, expectedInternal);
 }
 
-// Now test stringifying
 
-// basic
 qsTestCases.forEach((testCase) => {
   assert.strictEqual(qs.stringify(testCase[2]), testCase[1]);
 });
@@ -273,7 +234,6 @@ qsWeirdObjects.forEach((testCase) => {
   assert.strictEqual(qs.stringify(testCase[0]), testCase[1]);
 });
 
-// BigInt values
 
 assert.strictEqual(qs.stringify({ foo: 2n ** 1023n }),
                    'foo=' + 2n ** 1023n);
@@ -291,7 +251,6 @@ assert.strictEqual(qs.stringify([0n, 1n, 2n],
                                 { encodeURIComponent: (c) => c }),
                    '0=0&1=1&2=2');
 
-// Invalid surrogate pair throws URIError
 assert.throws(
   () => qs.stringify({ foo: '\udc00' }),
   {
@@ -301,7 +260,6 @@ assert.throws(
   }
 );
 
-// Coerce numbers to string
 assert.strictEqual(qs.stringify({ foo: 0 }), 'foo=0');
 assert.strictEqual(qs.stringify({ foo: -0 }), 'foo=0');
 assert.strictEqual(qs.stringify({ foo: 3 }), 'foo=3');
@@ -310,7 +268,6 @@ assert.strictEqual(qs.stringify({ foo: NaN }), 'foo=');
 assert.strictEqual(qs.stringify({ foo: 1e21 }), 'foo=1e%2B21');
 assert.strictEqual(qs.stringify({ foo: Infinity }), 'foo=');
 
-// nested
 {
   const f = qs.stringify({
     a: 'b',
@@ -322,9 +279,8 @@ assert.strictEqual(qs.stringify({ foo: Infinity }), 'foo=');
   assert.strictEqual(f, 'a=b&q=x%3Dy%26y%3Dz');
 }
 
-qs.parse(undefined); // Should not throw.
+qs.parse(undefined);
 
-// nested in colon
 {
   const f = qs.stringify({
     a: 'b',
@@ -336,7 +292,6 @@ qs.parse(undefined); // Should not throw.
   assert.strictEqual(f, 'a:b;q:x%3Ay%3By%3Az');
 }
 
-// empty string
 assert.strictEqual(qs.stringify(), '');
 assert.strictEqual(qs.stringify(0), '');
 assert.strictEqual(qs.stringify([]), '');
@@ -345,23 +300,18 @@ assert.strictEqual(qs.stringify(true), '');
 
 check(qs.parse(), {});
 
-// empty sep
 check(qs.parse('a', []), { a: '' });
 
-// empty eq
 check(qs.parse('a', null, []), { '': 'a' });
 
-// Test limiting
 assert.strictEqual(
   Object.keys(qs.parse('a=1&b=1&c=1', null, null, { maxKeys: 1 })).length,
   1);
 
-// Test limiting with a case that starts from `&`
 assert.strictEqual(
   Object.keys(qs.parse('&a', null, null, { maxKeys: 1 })).length,
   0);
 
-// Test removing limit
 {
   function testUnlimitedKeys() {
     const query = {};
@@ -381,7 +331,6 @@ assert.strictEqual(
 {
   const b = qs.unescapeBuffer('%d3%f2Ug%1f6v%24%5e%98%cb' +
     '%0d%ac%a2%2f%9d%eb%d8%a2%e6');
-  // <Buffer d3 f2 55 67 1f 36 76 24 5e 98 cb 0d ac a2 2f 9d eb d8 a2 e6>
   assert.strictEqual(b[0], 0xd3);
   assert.strictEqual(b[1], 0xf2);
   assert.strictEqual(b[2], 0x55);
@@ -412,10 +361,8 @@ assert.strictEqual(qs.unescapeBuffer('a%20').toString(), 'a ');
 assert.strictEqual(qs.unescapeBuffer('a%2g').toString(), 'a%2g');
 assert.strictEqual(qs.unescapeBuffer('a%%').toString(), 'a%%');
 
-// Test invalid encoded string
 check(qs.parse('%\u0100=%\u0101'), { '%Ā': '%ā' });
 
-// Test custom decode
 {
   function demoDecode(str) {
     return str + str;
@@ -429,7 +376,6 @@ check(qs.parse('%\u0100=%\u0101'), { '%Ā': '%ā' });
     { 'a=a': '', 'b=b': '', 'c=c': '' });
 }
 
-// Test QueryString.unescape
 {
   function errDecode(str) {
     throw new Error('To jump to the catch scope');
@@ -439,7 +385,6 @@ check(qs.parse('%\u0100=%\u0101'), { '%Ā': '%ā' });
         { a: 'a' });
 }
 
-// Test custom encode
 {
   function demoEncode(str) {
     return str[0];
@@ -451,7 +396,6 @@ check(qs.parse('%\u0100=%\u0101'), { '%Ā': '%ā' });
     'a=a&b=b&c=c');
 }
 
-// Test custom encode for different types
 {
   const obj = { number: 1, bigint: 2n, true: true, false: false, object: {} };
   assert.strictEqual(
@@ -459,13 +403,11 @@ check(qs.parse('%\u0100=%\u0101'), { '%Ā': '%ā' });
     'number=1&bigint=2&true=true&false=false&object=');
 }
 
-// Test QueryString.unescapeBuffer
 qsUnescapeTestCases.forEach((testCase) => {
   assert.strictEqual(qs.unescape(testCase[0]), testCase[1]);
   assert.strictEqual(qs.unescapeBuffer(testCase[0]).toString(), testCase[1]);
 });
 
-// Test overriding .unescape
 {
   const prevUnescape = qs.unescape;
   qs.unescape = (str) => {
@@ -476,5 +418,4 @@ qsUnescapeTestCases.forEach((testCase) => {
     createWithNoPrototype([{ key: 'f__', value: 'b_r' }]));
   qs.unescape = prevUnescape;
 }
-// Test separator and "equals" parsing order
 check(qs.parse('foo&bar', '&', '&'), { foo: '', bar: '' });

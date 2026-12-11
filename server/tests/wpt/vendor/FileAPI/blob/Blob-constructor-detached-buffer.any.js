@@ -1,9 +1,6 @@
-// META: title=Blob constructor with detached ArrayBuffer/ArrayBufferView
-// META: script=../support/Blob.js
 'use strict';
 
 function detachBuffer(buffer) {
-  // Transfer the buffer to detach it. Works in both window and worker contexts.
   new MessageChannel().port1.postMessage(buffer, [buffer]);
 }
 
@@ -24,7 +21,7 @@ test_blob(function() {
 
 test_blob(function() {
   const buffer = new ArrayBuffer(4);
-  const view = new Uint8Array(buffer, 1, 2); // offset=1, length=2
+  const view = new Uint8Array(buffer, 1, 2);
   view[0] = 0x41;
   view[1] = 0x42;
   detachBuffer(buffer);
@@ -50,7 +47,6 @@ test_blob(function() {
   const view = new Uint8Array(buffer);
   view[0] = 0x41;
   detachBuffer(buffer);
-  // Mix detached view with a string
   return new Blob([view, 'hello']);
 }, {
   expected: 'hello',

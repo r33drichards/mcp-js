@@ -1,5 +1,3 @@
-// META: title=AddEventListenerOptions.once
-
 "use strict";
 
 test(function() {

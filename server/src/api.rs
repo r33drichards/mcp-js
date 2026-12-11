@@ -11,29 +11,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
 
-/// Maximum size of an `/api/exec` request body (16 MiB), for both the JSON
-/// body and raw script uploads.
 const MAX_EXEC_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::engine::fs_merge::Prefer;
 use crate::engine::FsPushOutcome;
 use crate::engine::{Engine, ExecutionRequest, FsEntryKind, FsErrorKind, FsView, RuntimeError};
 
-// ── Embedded agent-discovery content ─────────────────────────────────
 
-/// llms.txt — machine-readable guide for AI agents (https://llmstxt.org/)
 const LLMS_TXT: &str = include_str!("llms_txt.md");
 
-/// Full README for the /docs endpoint
 const README_MD: &str = include_str!("../README.md");
 
-// ── CLI download helpers ──────────────────────────────────────────────
 
-/// The version of this server binary, from Cargo.toml at compile time.
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// Embedded CLI binaries — populated at compile time by build.rs.
-// Each is an empty slice in dev builds (no MCP_V8_CLI_* env vars set).
 static CLI_LINUX_X86_64:  &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli-linux-x86_64.bin"));
 static CLI_LINUX_AARCH64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli-linux-aarch64.bin"));
 static CLI_MACOS_AARCH64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli-macos-aarch64.bin"));
@@ -53,115 +44,72 @@ const PLATFORMS: &[PlatformCli] = &[
 fn find_platform(platform: &str) -> Option<&'static PlatformCli> {
     PLATFORMS.iter().find(|p| p.platform == platform)
 }
-// ── Request / Response types ─────────────────────────────────────────────
 
-/// Request body for executing JavaScript code.
 #[derive(Deserialize, ToSchema)]
 pub struct ExecRequest {
-    /// JavaScript (or TypeScript) source code to execute.
     pub code: String,
-    /// Serialised heap snapshot key to restore before execution.
     #[serde(default)]
     pub heap: Option<String>,
-    /// Filesystem snapshot handle to mount: a label name or 64-hex CA id.
-    /// Independent of `heap`.
     #[serde(default)]
     pub fs: Option<String>,
-    /// Session identifier used for tagging / logging.
     #[serde(default)]
     pub session: Option<String>,
-    /// Per-execution V8 heap memory cap in megabytes.
     #[serde(default)]
     pub heap_memory_max_mb: Option<usize>,
-    /// Per-execution timeout in seconds (overrides server default).
     #[serde(default)]
     pub execution_timeout_secs: Option<u64>,
-    /// Arbitrary key/value tags attached to the resulting heap snapshot.
     #[serde(default)]
     pub tags: Option<HashMap<String, String>>,
 }
 
-/// Accepted response containing the new execution's ID.
 #[derive(Serialize, ToSchema)]
 pub struct ExecAccepted {
-    /// Unique identifier for the queued execution.
     pub execution_id: String,
 }
 
-/// Detailed status of a single execution.
 #[derive(Serialize, ToSchema)]
 pub struct ExecutionInfo {
     pub execution_id: String,
-    /// Current status: `running`, `completed`, `failed`, `cancelled`, `timed_out`.
     pub status: String,
-    /// Final return value serialised to JSON (present when `status` is `completed`).
     pub result: Option<String>,
-    /// Heap snapshot key produced after execution.
     pub heap: Option<String>,
-    /// Filesystem snapshot CA id produced after execution (when a mount was
-    /// attached), independent of the heap.
     pub fs: Option<String>,
-    /// Error message (present when `status` is `failed`).
     pub error: Option<String>,
-    /// ISO-8601 timestamp when execution started.
     pub started_at: String,
-    /// ISO-8601 timestamp when execution finished (absent while running).
     pub completed_at: Option<String>,
-    /// Artifacts emitted via `artifact(key, mime, bytes)` during this
-    /// execution. Fetch payloads with `GET /api/artifacts/{key}`.
     pub artifacts: Vec<ArtifactMeta>,
 }
 
-/// Metadata for one stored artifact (payload not included).
 #[derive(Serialize, ToSchema)]
 pub struct ArtifactMeta {
-    /// Caller-chosen key, as passed to `artifact(key, mime, bytes)`.
     pub key: String,
-    /// Mime type, e.g. `image/png`.
     pub mime_type: String,
-    /// Payload size in bytes.
     pub size_bytes: u64,
-    /// ISO-8601 timestamp when the artifact was (last) written.
     pub created_at: String,
-    /// Execution that (last) wrote this artifact, when known.
     pub execution_id: Option<String>,
 }
 
-/// List of stored artifacts.
 #[derive(Serialize, ToSchema)]
 pub struct ArtifactList {
     pub artifacts: Vec<ArtifactMeta>,
 }
 
-/// A page of console output from an execution.
 #[derive(Serialize, ToSchema)]
 pub struct ExecutionOutput {
     pub execution_id: String,
-    /// Text content for the requested window.
     pub data: String,
-    /// First line number in this page (0-indexed).
     pub start_line: u64,
-    /// Last line number in this page (exclusive).
     pub end_line: u64,
-    /// Line offset to use for the next page (pass as `line_offset`).
     pub next_line_offset: u64,
-    /// Total lines written so far.
     pub total_lines: u64,
-    /// First byte offset in this page.
     pub start_byte: u64,
-    /// Last byte offset in this page (exclusive).
     pub end_byte: u64,
-    /// Byte offset to use for the next page (pass as `byte_offset`).
     pub next_byte_offset: u64,
-    /// Total bytes written so far.
     pub total_bytes: u64,
-    /// Whether more output is available beyond this page.
     pub has_more: bool,
-    /// Execution status at the time of this query.
     pub status: String,
 }
 
-/// A brief summary of a single execution (used in list responses).
 #[derive(Serialize, ToSchema)]
 pub struct ExecutionSummary {
     pub execution_id: String,
@@ -170,13 +118,11 @@ pub struct ExecutionSummary {
     pub completed_at: Option<String>,
 }
 
-/// List of execution summaries.
 #[derive(Serialize, ToSchema)]
 pub struct ExecutionList {
     pub executions: Vec<serde_json::Value>,
 }
 
-/// Result of a cancel request.
 #[derive(Serialize, ToSchema)]
 pub struct CancelResult {
     pub ok: bool,
@@ -184,60 +130,43 @@ pub struct CancelResult {
     pub error: Option<String>,
 }
 
-/// A single entry in the CLI download index.
 #[derive(Serialize, ToSchema)]
 pub struct CliAsset {
-    /// Platform identifier (e.g. `linux-x86_64`).
     pub platform: String,
-    /// Download URL for this binary via the server itself.
     pub url: String,
-    /// Whether the binary is embedded in this server build.
     pub available: bool,
 }
 
-/// Index of available CLI binary downloads for the running server version.
 #[derive(Serialize, ToSchema)]
 pub struct CliIndex {
-    /// Server (and CLI) version string, e.g. `"0.1.0"`.
     pub version: String,
-    /// Available platform binaries.
     pub assets: Vec<CliAsset>,
 }
 
-/// Generic error body.
 #[derive(Serialize, ToSchema)]
 pub struct ApiError {
     pub error: String,
 }
 
-// ── Query params ─────────────────────────────────────────────────────────
 
-/// Optional pagination query parameters for console output.
 #[derive(Deserialize, ToSchema, utoipa::IntoParams)]
 pub struct OutputQuery {
-    /// Return output starting at this line number (0-indexed).
     #[serde(default)]
     pub line_offset: Option<u64>,
-    /// Maximum number of lines to return.
     #[serde(default)]
     pub line_limit: Option<u64>,
-    /// Return output starting at this byte offset.
     #[serde(default)]
     pub byte_offset: Option<u64>,
-    /// Maximum number of bytes to return.
     #[serde(default)]
     pub byte_limit: Option<u64>,
 }
 
-/// Optional query parameters for a label reflog read.
 #[derive(Deserialize, ToSchema, utoipa::IntoParams)]
 pub struct FsLogQuery {
-    /// Return only the most recent N reflog entries (oldest-first). Omit for the full history.
     #[serde(default)]
     pub limit: Option<usize>,
 }
 
-// ── OpenAPI document ─────────────────────────────────────────────────────
 
 #[derive(OpenApi)]
 #[openapi(
@@ -314,21 +243,7 @@ pub struct FsLogQuery {
 )]
 pub struct ApiDoc;
 
-// ── Handlers ─────────────────────────────────────────────────────────────
 
-/// Submit JavaScript code for asynchronous execution.
-///
-/// Returns immediately with an `execution_id`. Use `GET /api/executions/{id}`
-/// to poll status and `GET /api/executions/{id}/output` to read console output.
-///
-/// Two request encodings are accepted, selected by `Content-Type`:
-/// - `application/json` (or no `Content-Type`): a JSON `ExecRequest` body (the
-///   schema below).
-/// - any other type (e.g. `application/javascript`, `text/plain`): the raw
-///   request body is taken as the script source — i.e. a file upload (`curl
-///   --data-binary @script.js`). Optional `heap`, `session`,
-///   `heap_memory_max_mb`, and `execution_timeout_secs` may be passed as
-///   query-string parameters.
 #[utoipa::path(
     post,
     path = "/api/exec",
@@ -353,8 +268,6 @@ async fn exec_handler(
         .unwrap_or("")
         .to_string();
 
-    // multipart/form-data would require a multipart-parser dependency; steer
-    // callers to the simpler raw-body upload instead.
     if content_type.starts_with("multipart/form-data") {
         return (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -374,8 +287,6 @@ async fn exec_handler(
         }
     };
 
-    // JSON (or no Content-Type) → structured body; anything else → the raw body
-    // is the script source, with optional params taken from the query string.
     let exec_req = if content_type.is_empty() || content_type.contains("json") {
         match serde_json::from_slice::<ExecRequest>(&bytes) {
             Ok(req) => req,
@@ -410,9 +321,6 @@ async fn exec_handler(
     submit_exec(runtime, exec_req).await
 }
 
-/// Query-string parameters accepted alongside a raw-body script upload to
-/// `POST /api/exec`. They mirror the optional fields of [`ExecRequest`]
-/// (`tags` is only available via the JSON body).
 #[derive(Deserialize)]
 struct ExecUploadParams {
     #[serde(default)]
@@ -427,8 +335,6 @@ struct ExecUploadParams {
     execution_timeout_secs: Option<u64>,
 }
 
-/// Queue an [`ExecRequest`] on the engine and map the result to an HTTP
-/// response. Shared by the JSON and raw-upload code paths.
 async fn submit_exec(
     runtime: Arc<Engine>,
     req: ExecRequest,
@@ -456,7 +362,6 @@ async fn submit_exec(
     }
 }
 
-/// Get the status and result of an execution.
 #[utoipa::path(
     get,
     path = "/api/executions/{id}",
@@ -495,7 +400,6 @@ async fn get_execution_handler(
     }
 }
 
-/// List metadata for all stored artifacts.
 #[utoipa::path(
     get,
     path = "/api/artifacts",
@@ -520,12 +424,6 @@ async fn list_artifacts_handler(
     }
 }
 
-/// Upload a file as an artifact.
-///
-/// The request body is stored verbatim as the payload and the request's
-/// `Content-Type` becomes its mime type (`application/octet-stream` when
-/// absent). The same key overwrites. Scripts read it back with
-/// `artifact.get(key)`.
 #[utoipa::path(
     put,
     path = "/api/artifacts/{key}",
@@ -546,8 +444,6 @@ async fn put_artifact_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    // Drop parameters ("; charset=utf-8", multipart boundaries): the stored
-    // mime type is a bare "type/subtype".
     let mime_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -560,9 +456,6 @@ async fn put_artifact_handler(
 
 type JsonReply = (StatusCode, Json<serde_json::Value>);
 
-/// Store an uploaded artifact, separating a bad request (400) from a store
-/// failure (500): the input is validated first, so whatever `put_artifact`
-/// then reports is the server's fault and worth retrying.
 fn store_uploaded_artifact(
     engine: &Engine,
     key: &str,
@@ -584,14 +477,6 @@ fn store_uploaded_artifact(
     Ok((StatusCode::OK, Json(serde_json::json!(meta))))
 }
 
-/// Upload a file to a one-time URL from the `get_artifact_upload_url` tool.
-///
-/// The token in the path is the only credential — this route is not behind
-/// bearer auth. The request body is stored verbatim under the key the URL
-/// was issued for; the mime type is the one fixed at issue time, else the
-/// request's `Content-Type`. A token stores one upload and expires; while
-/// an upload is in flight, other requests with the same token get 404, and
-/// an upload that is rejected or abandoned leaves the token usable.
 #[utoipa::path(
     put,
     path = "/api/artifact-uploads/{token}",
@@ -619,10 +504,6 @@ async fn redeem_artifact_upload_handler(
             Json(serde_json::json!({ "error": "upload URL is unknown, expired, or already used" })),
         )
     };
-    // Claim the token before reading the body: this route is unauthenticated,
-    // so neither a bogus token nor a second request racing a valid one may
-    // make the server buffer an upload. Every early return below drops the
-    // reservation, which hands the URL back for a retry.
     let Some(reservation) = engine.reserve_artifact_upload(&token) else {
         return gone();
     };
@@ -664,8 +545,6 @@ async fn redeem_artifact_upload_handler(
     }
 }
 
-/// Router for one-time artifact upload URLs. Kept separate from
-/// [`api_router`] because it must sit outside the bearer-auth layer.
 pub fn artifact_upload_router(runtime: Arc<Engine>) -> Router {
     Router::new()
         .route(
@@ -676,10 +555,6 @@ pub fn artifact_upload_router(runtime: Arc<Engine>) -> Router {
         .with_state(runtime)
 }
 
-/// Download an artifact's raw payload bytes.
-///
-/// The response body is the artifact's payload verbatim, served with the
-/// stored mime type as `Content-Type` — no base64, unlike the MCP tool.
 #[utoipa::path(
     get,
     path = "/api/artifacts/{key}",
@@ -697,9 +572,6 @@ async fn get_artifact_handler(
     Path(key): Path<String>,
 ) -> Response {
     match engine.get_artifact(&key) {
-        // nosniff + attachment: the payload and its Content-Type are script-
-        // controlled, so keep browsers from rendering active content (e.g.
-        // text/html) in the API's origin.
         Ok(artifact) => (
             StatusCode::OK,
             [
@@ -718,11 +590,6 @@ async fn get_artifact_handler(
     }
 }
 
-/// Read paginated console output from an execution.
-///
-/// Supports both line-based (`line_offset` / `line_limit`) and byte-based
-/// (`byte_offset` / `byte_limit`) pagination.  Use `has_more` and
-/// `next_line_offset` / `next_byte_offset` to iterate.
 #[utoipa::path(
     get,
     path = "/api/executions/{id}/output",
@@ -770,7 +637,6 @@ async fn get_execution_output_handler(
     }
 }
 
-/// Cancel a running execution.
 #[utoipa::path(
     post,
     path = "/api/executions/{id}/cancel",
@@ -799,7 +665,6 @@ async fn cancel_execution_handler(
     }
 }
 
-/// List all known executions (running and recently completed).
 #[utoipa::path(
     get,
     path = "/api/executions",
@@ -824,12 +689,7 @@ async fn list_executions_handler(
     }
 }
 
-// ── CLI download endpoints ────────────────────────────────────────────────
 
-/// List available CLI binary downloads for the running server version.
-///
-/// Each `url` is a direct download from this server. `available: false` means
-/// the binary was not embedded at build time (dev/local builds).
 #[utoipa::path(
     get,
     path = "/api/cli",
@@ -861,13 +721,6 @@ async fn cli_index_handler(
     }))
 }
 
-/// Download the CLI binary for a specific platform directly from this server.
-///
-/// The binary is embedded at build time and always matches the running server
-/// version. Returns 404 if the server was built without embedded binaries
-/// (dev/local builds).
-///
-/// Supported platforms: `linux-x86_64`, `linux-aarch64`, `macos-aarch64`.
 #[utoipa::path(
     get,
     path = "/api/cli/{platform}",
@@ -919,9 +772,7 @@ async fn cli_download_handler(
     }
 }
 
-// ── Version endpoint ──────────────────────────────────────────────────────
 
-/// Return the running server version.
 #[utoipa::path(
     get,
     path = "/api/version",
@@ -934,17 +785,11 @@ async fn version_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "version": SERVER_VERSION }))
 }
 
-// ── Agent-discovery endpoints ─────────────────────────────────────────────
 
-/// Redirect / → /llms.txt so agents that follow RFC 7231 redirects land on
-/// the machine-readable guide immediately.
 async fn root_redirect_handler() -> Response {
     axum::response::Redirect::permanent("/llms.txt").into_response()
 }
 
-/// Serve the embedded llms.txt (https://llmstxt.org/) as plain Markdown.
-/// Agents can fetch this to understand the API, available MCP tools, and
-/// how to connect before making any other requests.
 async fn llms_txt_handler() -> Response {
     axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -954,8 +799,6 @@ async fn llms_txt_handler() -> Response {
         .unwrap()
 }
 
-/// Serve the full README as Markdown at /docs.
-/// Useful for agents that want deep context before exploring the API.
 async fn docs_handler() -> Response {
     axum::response::Response::builder()
         .status(StatusCode::OK)
@@ -965,56 +808,40 @@ async fn docs_handler() -> Response {
         .unwrap()
 }
 
-// ── fs snapshot endpoints ─────────────────────────────────────────────────
 
-/// Request body for advancing a filesystem snapshot label (`POST /api/fs/push`).
 #[derive(Deserialize, ToSchema)]
 pub struct FsPushRequest {
-    /// The CA id (hex) to point the label at — typically the `fs` value from a
-    /// completed execution.
     pub ca_id: String,
-    /// Label to advance. Omit only when `detach` is true.
     #[serde(default)]
     pub label: Option<String>,
-    /// The head the caller pulled. The push is rejected if the label has moved
-    /// since (reject-and-rebase). Ignored when `force` is true.
     #[serde(default)]
     pub expected: Option<String>,
-    /// Override the conflict check and move the label unconditionally.
     #[serde(default)]
     pub force: bool,
-    /// Do not touch any label; just echo the CA id back.
     #[serde(default)]
     pub detach: bool,
-    /// Optional human note recorded on the reflog entry, like a commit message.
     #[serde(default)]
     pub message: Option<String>,
 }
 
-/// Request body for `POST /api/fs/labels` (create or repoint a label).
 #[derive(Deserialize, ToSchema)]
 pub struct FsLabelRequest {
     pub name: String,
     pub ca_id: String,
-    /// Optional human note recorded on the reflog entry, like a commit message.
     #[serde(default)]
     pub message: Option<String>,
 }
 
-/// Request body for `POST /api/fs/reset`.
 #[derive(Deserialize, ToSchema)]
 pub struct FsResetRequest {
     pub label: String,
     pub ca_id: String,
-    /// Allow resetting to a CA id that is not in the label's reflog.
     #[serde(default)]
     pub allow_unlogged: bool,
-    /// Optional human note recorded on the reflog entry, like a commit message.
     #[serde(default)]
     pub message: Option<String>,
 }
 
-/// List filesystem snapshot labels.
 #[utoipa::path(
     get,
     path = "/api/fs/labels",
@@ -1030,7 +857,6 @@ async fn fs_labels_handler(
     }
 }
 
-/// Create or repoint a filesystem snapshot label.
 #[utoipa::path(
     post,
     path = "/api/fs/labels",
@@ -1051,7 +877,6 @@ async fn fs_set_label_handler(
     }
 }
 
-/// Resolve a label to its current head CA id.
 #[utoipa::path(
     get,
     path = "/api/fs/labels/{label}",
@@ -1079,7 +904,6 @@ async fn fs_resolve_handler(
     }
 }
 
-/// Show the reflog for a label.
 #[utoipa::path(
     get,
     path = "/api/fs/labels/{label}/log",
@@ -1104,7 +928,6 @@ async fn fs_log_handler(
     }
 }
 
-/// Advance a label to a CA id (reject-and-rebase by default).
 #[utoipa::path(
     post,
     path = "/api/fs/push",
@@ -1143,7 +966,6 @@ async fn fs_push_handler(
     }
 }
 
-/// Reset a label to an earlier CA id from its reflog.
 #[utoipa::path(
     post,
     path = "/api/fs/reset",
@@ -1167,22 +989,16 @@ async fn fs_reset_handler(
     }
 }
 
-/// Request body for `POST /api/fs/merge`.
 #[derive(Deserialize, ToSchema)]
 pub struct FsMergeRequest {
-    /// One side of the merge (CA id, e.g. an execution's `fs` result).
     pub ours: String,
-    /// The other side (CA id).
     pub theirs: String,
-    /// The common ancestor both sides diverged from. Omit for a 2-way merge.
     #[serde(default)]
     pub base: Option<String>,
-    /// `ours` or `theirs` to auto-resolve conflicts; omit to report them.
     #[serde(default)]
     pub prefer: Option<String>,
 }
 
-/// Three-way merge two snapshots into a new one.
 #[utoipa::path(
     post,
     path = "/api/fs/merge",
@@ -1217,44 +1033,29 @@ async fn fs_merge_handler(
     }
 }
 
-// ── Session file views ───────────────────────────────────────────────────
-//
-// The HTTP counterpart of the native `Engine::fs_view(session)`: the same
-// typed operations on a session's filesystem snapshot, so a remote client can
-// use one engine session for `run_js` and its file tools exactly as an
-// embedded client does. Bytes travel as raw request/response bodies.
 
-/// Query for `GET /api/sessions/{session}/files/{path}`.
 #[derive(Deserialize, ToSchema, utoipa::IntoParams)]
 pub struct SessionFileReadQuery {
-    /// Start reading at this byte offset (with `max_bytes`).
     #[serde(default)]
     pub offset: Option<u64>,
-    /// Read at most this many bytes; fewer are returned only at end of file.
     #[serde(default)]
     pub max_bytes: Option<u64>,
 }
 
-/// Query for `PUT /api/sessions/{session}/files/{path}`.
 #[derive(Deserialize, ToSchema, utoipa::IntoParams)]
 pub struct SessionFileWriteQuery {
-    /// Append to the file instead of replacing it.
     #[serde(default)]
     pub append: bool,
 }
 
-/// Query for `DELETE /api/sessions/{session}/files/{path}`.
 #[derive(Deserialize, ToSchema, utoipa::IntoParams)]
 pub struct SessionFileRemoveQuery {
-    /// Remove a directory and its contents.
     #[serde(default)]
     pub recursive: bool,
 }
 
-/// Query for `GET /api/sessions/{session}/entries/{path}`.
 #[derive(Deserialize, ToSchema, utoipa::IntoParams)]
 pub struct SessionEntryQuery {
-    /// Follow a final symlink (Node `fs.stat`); `false` is `fs.lstat`.
     #[serde(default = "default_true")]
     pub follow: bool,
 }
@@ -1263,41 +1064,30 @@ fn default_true() -> bool {
     true
 }
 
-/// Metadata for one path in a session snapshot.
 #[derive(Serialize, ToSchema)]
 pub struct SessionFileEntry {
-    /// `file`, `directory`, `symlink`, or `other`.
     pub kind: String,
     pub size: u64,
     pub readonly: bool,
-    /// Unix mode bits, type bits included.
     pub mode: u32,
-    /// Modification time in milliseconds since the Unix epoch, when known.
     pub modified_ms: Option<f64>,
 }
 
-/// Names of a directory's direct children.
 #[derive(Serialize, ToSchema)]
 pub struct SessionDirListing {
     pub names: Vec<String>,
 }
 
-/// Request body for `POST /api/sessions/{session}/fs`: the operations that
-/// carry no file bytes.
 #[derive(Deserialize, ToSchema)]
 pub struct SessionFsOpRequest {
-    /// `mkdir`, `rename`, `exists`, `readlink`, or `canonical`.
     pub op: String,
     pub path: String,
-    /// `rename` only: the destination path.
     #[serde(default)]
     pub to: Option<String>,
-    /// `mkdir` only: create missing parents.
     #[serde(default)]
     pub recursive: bool,
 }
 
-/// One session-log entry.
 #[derive(Serialize, ToSchema)]
 pub struct SessionSnapshotEntry {
     pub index: u64,
@@ -1308,14 +1098,10 @@ pub struct SessionSnapshotEntry {
     pub timestamp: String,
 }
 
-/// Runtime capabilities of this server.
 #[derive(Serialize, ToSchema)]
 pub struct Capabilities {
-    /// Heap persistence is configured.
     pub heap: bool,
-    /// Filesystem snapshots are configured.
     pub filesystem: bool,
-    /// Per-session state (heap and/or filesystem) is available.
     pub sessions: bool,
 }
 
@@ -1337,8 +1123,6 @@ fn fs_kind_name(kind: FsErrorKind) -> &'static str {
     }
 }
 
-/// Map a native failure to a status and a JSON body carrying the same
-/// message and classification the native binding would report.
 fn fs_error_response(error: RuntimeError) -> Response {
     match error {
         RuntimeError::FileSystem { kind, message } => {
@@ -1363,7 +1147,6 @@ fn session_view(runtime: Arc<Engine>, session: &str) -> Result<Arc<FsView>, Resp
     runtime.fs_view(Some(session.to_string())).map_err(fs_error_response)
 }
 
-/// Read a file from a session's filesystem snapshot.
 #[utoipa::path(
     get,
     path = "/api/sessions/{session}/files/{path}",
@@ -1401,8 +1184,6 @@ async fn session_file_get_handler(
     }
 }
 
-/// Create, replace, or append to a file in a session's filesystem snapshot.
-/// The raw request body is the file content.
 #[utoipa::path(
     put,
     path = "/api/sessions/{session}/files/{path}",
@@ -1440,7 +1221,6 @@ async fn session_file_put_handler(
     }
 }
 
-/// Remove a file or directory from a session's filesystem snapshot.
 #[utoipa::path(
     delete,
     path = "/api/sessions/{session}/files/{path}",
@@ -1470,7 +1250,6 @@ async fn session_file_delete_handler(
     }
 }
 
-/// Metadata for a path in a session's filesystem snapshot.
 #[utoipa::path(
     get,
     path = "/api/sessions/{session}/entries/{path}",
@@ -1515,7 +1294,6 @@ async fn session_entry_handler(
     }
 }
 
-/// Names of a directory's direct children in a session's filesystem snapshot.
 #[utoipa::path(
     get,
     path = "/api/sessions/{session}/dir/{path}",
@@ -1543,7 +1321,6 @@ async fn session_dir_handler(
     }
 }
 
-/// List the root directory of a session's filesystem snapshot.
 async fn session_root_dir_handler(
     State(runtime): State<Arc<Engine>>,
     Path(session): Path<String>,
@@ -1551,8 +1328,6 @@ async fn session_root_dir_handler(
     session_dir_handler(State(runtime), Path((session, String::new()))).await
 }
 
-/// Filesystem operations on a session snapshot that carry no file bytes:
-/// `mkdir`, `rename`, `exists`, `readlink`, and `canonical`.
 #[utoipa::path(
     post,
     path = "/api/sessions/{session}/fs",
@@ -1607,8 +1382,6 @@ async fn session_fs_op_handler(
     }
 }
 
-/// The session log: every run and native mutation recorded for a session,
-/// oldest first, with the heap and filesystem snapshot each produced.
 #[utoipa::path(
     get,
     path = "/api/sessions/{session}/snapshots",
@@ -1646,7 +1419,6 @@ async fn session_snapshots_handler(
     }
 }
 
-/// Which per-session state this server offers.
 #[utoipa::path(
     get,
     path = "/api/capabilities",
@@ -1662,12 +1434,7 @@ async fn capabilities_handler(State(runtime): State<Arc<Engine>>) -> Json<Capabi
     })
 }
 
-// ── Router builders ──────────────────────────────────────────────────────
 
-/// Build the plain Axum router (no OpenAPI metadata attached).
-///
-/// Used when running in stdio mode where no HTTP server is present, and
-/// for merging into SSE / Streamable-HTTP transport servers.
 pub fn api_router(runtime: Arc<Engine>) -> Router {
     Router::new()
         .route("/", get(root_redirect_handler))
@@ -1684,8 +1451,6 @@ pub fn api_router(runtime: Arc<Engine>) -> Router {
             "/api/artifacts/{key}",
             get(get_artifact_handler)
                 .put(put_artifact_handler)
-                // Let a full-size artifact through axum's 2 MiB default; the
-                // store enforces the exact cap.
                 .layer(DefaultBodyLimit::max(
                     crate::engine::artifacts::MAX_ARTIFACT_BYTES + 1,
                 )),
@@ -1788,7 +1553,6 @@ mod session_view_tests {
         assert_eq!(capabilities["filesystem"], true);
         assert_eq!(capabilities["heap"], true);
 
-        // Write through HTTP, read back whole and ranged.
         let (status, _) = send(
             &router,
             request("PUT", "/api/sessions/s1/files/work/a.txt", Body::from("hello world")),
@@ -1811,7 +1575,6 @@ mod session_view_tests {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
 
-        // An execution in the same session sees the file and writes another.
         let (status, body) = send(
             &router,
             json_request(
@@ -1839,7 +1602,6 @@ mod session_view_tests {
         let (_, body) = send(&router, request("GET", "/api/sessions/s1/files/work/b.txt", Body::empty())).await;
         assert_eq!(body, b"hello world!");
 
-        // Metadata, bytes-free operations, and the session log.
         let (status, body) = send(
             &router,
             request("GET", "/api/sessions/s1/entries/work/b.txt?follow=false", Body::empty()),
@@ -1929,8 +1691,6 @@ pub fn scheduled_router(runtime: Arc<Engine>) -> Result<Router, String> {
 #[cfg(test)]
 mod scheduled_runtime_tests {
     use super::*;
-    // Keep these engine-backed tests sequential while exercising cancellation
-    // and launch in separate engine instances.
     static ENGINE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]

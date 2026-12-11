@@ -1,5 +1,3 @@
-// META: title=FormData: has
-
     test(function() {
         assert_equals(create_formdata(['key', 'value1'], ['key', 'value2']).has('key'), true);
     }, 'testFormDataHas');

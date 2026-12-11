@@ -1,7 +1,3 @@
-//! Web Crypto ops: getRandomValues / randomUUID / SubtleCrypto digest +
-//! HMAC sign/verify. Randomness comes from the OS CSPRNG (rand::rngs::OsRng);
-//! digests from the RustCrypto sha1/sha2 crates.
-
 use deno_core::{JsRuntime, op2};
 use deno_error::JsErrorBox;
 use hmac::Mac;
@@ -23,8 +19,8 @@ fn op_crypto_random_uuid() -> Result<String, JsErrorBox> {
     rand::rngs::OsRng
         .try_fill_bytes(&mut bytes)
         .map_err(|e| JsErrorBox::generic(format!("OS RNG failure: {}", e)))?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
-    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let h = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
     Ok(format!(
         "{}-{}-{}-{}-{}",

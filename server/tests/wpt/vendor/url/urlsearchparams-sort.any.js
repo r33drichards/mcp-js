@@ -8,7 +8,7 @@
     "output": [["\uFFFC", ""], ["\uFFFD", "x"], ["\uFFFD", "a"]]
   },
   {
-    "input": "ﬃ&🌈", // 🌈 > code point, but < code unit because two code units
+    "input": "ﬃ&🌈",
     "output": [["🌈", ""], ["ﬃ", ""]]
   },
   {

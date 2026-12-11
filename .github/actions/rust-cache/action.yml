@@ -13,12 +13,10 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+    - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a
       with:
         shared-key: ${{ inputs.shared-key }}
         workspaces: ${{ inputs.workspaces }}
         cmd-format: ${{ inputs.cmd-format }}
-        # Persist compiled dependencies even when an actual test fails.
         cache-on-failure: true
-        # rusty_v8 can reuse its download after a compiler/target cache miss.
         cache-directories: ~/.cargo/.rusty_v8

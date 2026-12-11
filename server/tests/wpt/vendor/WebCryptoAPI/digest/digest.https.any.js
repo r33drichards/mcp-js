@@ -1,10 +1,4 @@
-// META: title=WebCryptoAPI: digest()
-// META: script=../util/helpers.js
-// META: script=digest_test_data.js
-// META: script=digest.js
-// META: timeout=long
-
-    var subtle = crypto.subtle; // Change to test prefixed implementations
+    var subtle = crypto.subtle;
 
     var sourceData = getDigestSourceData(true);
 
@@ -35,8 +29,6 @@
         },
     }
 
-    // Try every combination of hash with source data size. Variations tested are
-    // hash name in upper, lower, or mixed case, plus buffer mutation and transfer.
     runDigestTests(subtle, sourceData, function (size) {
         var vectors = [];
         Object.keys(digestedData).forEach(function (alg) {
@@ -66,7 +58,6 @@
         });
         return vectors;
     });
-    // Call digest() with bad algorithm names to get an error
     var badNames = ["AES-GCM", "RSA-OAEP", "PBKDF2", "AES-KW"];
     Object.keys(sourceData).forEach(function(size) {
         badNames.forEach(function(badName) {
@@ -85,7 +76,6 @@
         });
     });
 
-    // Call digest() with empty algorithm object
     Object.keys(sourceData).forEach(function(size) {
         promise_test(function(test) {
             var promise = subtle.digest({}, sourceData[size])

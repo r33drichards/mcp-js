@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/rs-utils.js
 'use strict';
 
 const error1 = new Error('error1');
@@ -8,13 +5,13 @@ error1.name = 'error1';
 
 test(() => {
 
-  new ReadableStream(); // ReadableStream constructed with no parameters
-  new ReadableStream({ }); // ReadableStream constructed with an empty object as parameter
-  new ReadableStream({ type: undefined }); // ReadableStream constructed with undefined type
-  new ReadableStream(undefined); // ReadableStream constructed with undefined as parameter
+  new ReadableStream();
+  new ReadableStream({ });
+  new ReadableStream({ type: undefined });
+  new ReadableStream(undefined);
 
   let x;
-  new ReadableStream(x); // ReadableStream constructed with an undefined variable as parameter
+  new ReadableStream(x);
 
 }, 'ReadableStream can be constructed with no errors');
 
@@ -249,7 +246,6 @@ promise_test(() => {
 
   const rs = new ReadableStream({
     pull(c) {
-      // Don't enqueue immediately after start. We want the stream to be empty when we call .read() on it.
       if (pullCount > 0) {
         c.enqueue(pullCount);
       }
@@ -468,7 +464,6 @@ promise_test(() => {
 
     return delay(10);
   }).then(() => {
-    // Once for after start, and once for every read.
     assert_equals(timesCalled, 4, 'pull() should be called exactly four times');
   });
 
@@ -531,11 +526,6 @@ promise_test(() => {
   );
 
   return ready.then(() => {
-    // after start: size = 0, pull()
-    // after enqueue(1): size = 1, pull()
-    // after enqueue(2): size = 2, pull()
-    // after enqueue(3): size = 3, pull()
-    // after enqueue(4): size = 4, do not pull
     assert_equals(timesCalled, 4, 'pull() should have been called four times');
   });
 
@@ -630,7 +620,6 @@ promise_test(() => {
   let pullCalled = 0;
   let cancelCalled = 0;
 
-  /* eslint-disable no-use-before-define */
   class Source {
     start(c) {
       startCalled++;
@@ -648,10 +637,9 @@ promise_test(() => {
       assert_equals(this, theSource, 'cancel() should be called with the correct this');
     }
   }
-  /* eslint-enable no-use-before-define */
 
   const theSource = new Source();
-  theSource.debugName = 'the source object passed to the constructor'; // makes test failures easier to diagnose
+  theSource.debugName = 'the source object passed to the constructor';
 
   const rs = new ReadableStream(theSource);
   const reader = rs.getReader();

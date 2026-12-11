@@ -1,15 +1,3 @@
-//! End-to-end tests for bearer-token enforcement (`--jwks-url`) on the
-//! Streamable HTTP transport, covering session-less requests.
-//!
-//! When a JWKS URL is configured, `enforce_bearer_auth` sits in front of
-//! `/mcp` and the REST API and rejects any routed request without a
-//! JWKS-verified bearer token with `401 Unauthorized` — before the MCP service
-//! (and its header capture) runs. Genuine CORS preflights terminate in the
-//! middleware without reaching an application handler. Session-less POSTs
-//! (protocol `2026-07-28`) never send `initialize`, so this pins the
-//! fail-closed behavior for them specifically: no token and bad token are
-//! rejected, a valid token executes.
-
 #[path = "support/s3.rs"]
 mod s3;
 
@@ -29,11 +17,6 @@ const EXPECTED_ISSUER: &str = "https://issuer.example/";
 const EXPECTED_AUDIENCE: &str = "mcp-v8";
 const EXPECTED_SUBJECT: &str = "service-account-mcp-v8";
 
-// ── Minimal JWKS endpoint ──────────────────────────────────────────────────
-//
-// Serves one symmetric (oct / HS256) JWK over hand-rolled HTTP/1.1 — enough
-// for the server's `JwksKeyStore` (a plain reqwest GET) without pulling a
-// web framework into dev-dependencies.
 
 fn jwks_body() -> String {
     use base64::Engine as _;
@@ -62,7 +45,6 @@ async fn start_jwks_server() -> (String, tokio::task::JoinHandle<()>) {
             };
             let body = body.clone();
             tokio::spawn(async move {
-                // Drain the request head; the path doesn't matter.
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf).await;
                 let response = format!(
@@ -104,7 +86,6 @@ fn token(
     encode(&header, &claims, &EncodingKey::from_secret(HMAC_SECRET)).expect("encode jwt")
 }
 
-/// Mint an HS256 token bound to this test service's issuer and audience.
 fn valid_token() -> String {
     token(
         EXPECTED_ISSUER,
@@ -115,7 +96,6 @@ fn valid_token() -> String {
     )
 }
 
-// ── Server harness ─────────────────────────────────────────────────────────
 
 struct TestStorage {
     directory: Arc<tempfile::TempDir>,
@@ -230,8 +210,6 @@ impl HttpServer {
 
         let base_url = format!("http://127.0.0.1:{}", port);
         let client = Client::new();
-        // The REST API sits behind auth too: readiness is "the socket
-        // answers", whatever the status code.
         let health = format!("{}/api/executions", base_url);
         for _ in 0..150 {
             if let Some(status) = child.try_wait()? {
@@ -268,7 +246,6 @@ impl HttpServer {
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             if let Some(pid) = child.id() {
-                // Match a normal service shutdown so sled flushes pending writes.
                 unsafe {
                     libc::kill(pid as libc::pid_t, libc::SIGINT);
                 }
@@ -299,7 +276,6 @@ fn find_available_port() -> u16 {
         .port()
 }
 
-// ── Session-less request helper ────────────────────────────────────────────
 
 fn sessionless_run_js_body() -> Value {
     json!({
@@ -342,11 +318,7 @@ fn management_request(
     req
 }
 
-// ── Tests ──────────────────────────────────────────────────────────────────
 
-/// With JWKS enforcement on, a session-less POST fails closed: no token and
-/// an unverifiable token are both rejected with 401 before any execution,
-/// while a JWKS-verified token executes normally.
 #[tokio::test]
 async fn sessionless_requests_fail_closed_without_valid_token() {
     let (jwks_url, jwks_task) = start_jwks_server().await;
@@ -357,7 +329,6 @@ async fn sessionless_requests_fail_closed_without_valid_token() {
         .expect("client");
     let url = server.mcp_url();
 
-    // No token → 401, no JSON-RPC result.
     let resp = sessionless_request(&client, &url, None)
         .send()
         .await
@@ -373,7 +344,6 @@ async fn sessionless_requests_fail_closed_without_valid_token() {
         "rejected request must not carry a tool result: {body}"
     );
 
-    // Garbage token → 401.
     let resp = sessionless_request(&client, &url, Some("not.a.jwt"))
         .send()
         .await
@@ -384,8 +354,6 @@ async fn sessionless_requests_fail_closed_without_valid_token() {
         "unverifiable token must be rejected"
     );
 
-    // Tokens signed by the same JWKS key but intended for another application
-    // or trust domain must not cross the authentication boundary.
     for token in [
         token(
             EXPECTED_ISSUER,
@@ -434,8 +402,6 @@ async fn sessionless_requests_fail_closed_without_valid_token() {
         );
     }
 
-    // A current token with the configured issuer, audience, subject, and
-    // algorithm remains authorized and reaches the ordinary execution path.
     let resp = sessionless_request(&client, &url, Some(&valid_token()))
         .send()
         .await
@@ -513,8 +479,6 @@ async fn sessionless_requests_fail_closed_without_valid_token() {
     assert_eq!(invoked.status().as_u16(), 200);
     assert_eq!(invoked.text().await.unwrap(), "OPTIONS");
 
-    // A genuine preflight is answered by auth middleware and never executes
-    // the registered OPTIONS handler.
     let preflight = client
         .request(reqwest::Method::OPTIONS, &invoke_url)
         .header("origin", "https://client.example")
@@ -639,7 +603,6 @@ async fn function_mcp_management_requires_transport_authorization_for_every_tool
             assert!(!response.text().await.unwrap().contains("function handler"));
         }
     }
-    // Denied create did not mutate the shared registry.
     let token = valid_token();
     let url = format!(
         "{}/api/http-functions/v1/definitions/protected",
@@ -694,8 +657,6 @@ async fn single_owner_is_permanent_across_restarts() {
         .build()
         .unwrap();
     for sqlite in [false, true] {
-        // The sled execution registry includes the port in its path. Reuse the entire
-        // configuration so only the authenticated identity changes across launches.
         let mut storage = TestStorage::new().unwrap();
         if sqlite {
             storage.sqlite = Some(storage.directory.path().join("metadata.sqlite"));
@@ -718,7 +679,6 @@ async fn single_owner_is_permanent_across_restarts() {
                 .await
                 .unwrap();
             unprotected.stop().await;
-            // The neutral marker is visible, but promoting it can still be denied.
             s3.objects.fail_put.store(true, SeqCst);
             let failed = HttpServer::start_at(
                 &jwks_url, false, EXPECTED_ISSUER, "second-account", &storage,
@@ -914,7 +874,6 @@ async fn single_owner_is_permanent_across_restarts() {
                 .as_u16(),
             200
         );
-        // SQLite persists execution records. The local sled adapter keeps the status index in memory.
         if sqlite {
             assert_eq!(
                 client

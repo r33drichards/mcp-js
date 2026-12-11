@@ -1,4 +1,3 @@
-//! Bind the configured backing stores to one deployment owner before serving.
 use crate::cli::{Cli, StoreKind};
 use crate::cluster::ClusterNode;
 use crate::engine::heap_storage::{S3DeploymentMarker, S3HeapStorage};
@@ -39,7 +38,6 @@ impl OwnerStorage {
         }
     }
 
-    /// Check existing roots first. Only an authenticated server claims an unbound root.
     pub fn local_roots(&self, cli: &Cli) -> BTreeSet<PathBuf> {
         let mut roots = BTreeSet::from([PathBuf::from(&cli.session_db_path)]);
         if cli.heap_store == StoreKind::Dir {
@@ -148,7 +146,6 @@ impl OwnerStorage {
     pub async fn bind_shared_stores(&self, cli: &Cli, cluster: Option<&ClusterNode>) -> Result<()> {
         const TREE: &str = "deployment";
         const KEY: &[u8] = b"owner-v1";
-        // Preflight all configured backends before writing a binding to a fresh one.
         let metadata = Self::metadata_binding(cli).await?;
         let mut new_metadata = None;
         if let Some((store, label)) = metadata.as_ref() {
@@ -170,8 +167,6 @@ impl OwnerStorage {
                 .await
                 .map_err(anyhow::Error::msg)?;
             if matches!(marker, S3DeploymentMarker::Forbidden) {
-                // Without ListBucket, absence and denied reads can look identical.
-                // Probe with a neutral conditional create before binding any other store.
                 storage
                     .claim_deployment_marker(MARKER, UNPROTECTED.as_bytes(), None)
                     .await
@@ -203,7 +198,6 @@ impl OwnerStorage {
             self.bind_cluster(node).await?;
         }
         let expected = self.expected_marker().unwrap_or_else(|| UNPROTECTED.into());
-        // Confirm access to the bucket before permanently assigning a fresh metadata store.
         if let Some((storage, unbound_etag)) = new_bucket {
             storage
                 .claim_deployment_marker(MARKER, expected.as_bytes(), unbound_etag)
@@ -252,7 +246,6 @@ impl OwnerStorage {
                     {
                         return Ok(true);
                     }
-                    // Allow a legacy unprotected cluster to acquire its first JWT owner.
                     if self.is_authenticated()
                         && node
                             .cas_or_forward(
@@ -264,7 +257,6 @@ impl OwnerStorage {
                     {
                         return Ok(true);
                     }
-                    // A follower's local read can be stale. Confirm the same binding at quorum.
                     node.cas_or_forward(MARKER.into(), Some(expected.clone()), expected.clone())
                         .await
                 }

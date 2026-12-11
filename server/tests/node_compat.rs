@@ -1,18 +1,3 @@
-//! Node.js core test harness.
-//!
-//! Runs the vendored subset of nodejs/node test/parallel files (see
-//! tools/compat/vendor-node-tests.sh) inside the real engine via
-//! `execute_stateless`, against the `node:` compat modules served by the
-//! module loader. Each file runs in a fresh isolate: an ESM prelude
-//! provides the CJS shell (require over the node: registry, the
-//! `../common` module with mustCall tracking, process/Buffer globals),
-//! then the test body runs through a CommonJS function wrapper and a
-//! drain-time reporter prints a JSON result under a sentinel.
-//!
-//! Results are locked against tests/node_compat/expectations.json with the
-//! same drift model as the WPT harness: any change — regression OR
-//! improvement — fails until re-recorded with NODE_COMPAT_UPDATE=1.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -155,19 +140,11 @@ fn assemble(test_path: &Path) -> Result<String, String> {
         serde_json::to_string(name.as_ref()).unwrap()
     ));
     source.push_str(PRELUDE_JS);
-    // Run the test in Node's CommonJS function shell so top-level return
-    // and module-scoped declarations behave like a real .js test file.
     source.push_str(&format!(
         "try {{\n  globalThis.__NODE_TEST_RUN_CJS__({});\n}} catch (e) {{\n\
          \x20 if (!(e && e.__nodeTestSkip)) throw e;\n}}\n",
         serde_json::to_string(&body).unwrap()
     ));
-    // Report after timers drain, via the prelude's stashed setTimeout so
-    // tests that delete the timer globals can still report. 300ms keeps the
-    // loop alive past the repeating-timer tests: the runtime implements the
-    // HTML spec's nesting clamp (a timer nested more than 5 deep gets a 4ms
-    // floor), so test-timers-non-integer-delay's 50 ticks of a ~1ms
-    // interval take ~190ms here versus ~55ms in Node.
     source.push_str(&format!(
         "globalThis.__NODE_TEST_SCHEDULE_REPORT__({:?});\n",
         RESULT_SENTINEL
@@ -200,8 +177,6 @@ fn run_file(test_path: &Path) -> Outcome {
 
     let fetch_config =
         FetchConfig::new_with_chain(Arc::new(PolicyChain::new(vec![], EvalMode::All)));
-    // The Node test prelude intentionally exercises internal resolution helpers.
-    // Expose them only to this harness, with an empty virtual-file namespace.
     let module_loader = server::engine::module_loader::ModuleLoaderConfig {
         allow_external: false,
         hooks: None,

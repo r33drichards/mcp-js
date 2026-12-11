@@ -9,9 +9,6 @@ use std::{
 };
 use tokio::task::JoinSet;
 
-/// Complete only when execution has actually stopped. Report lost acknowledgements,
-/// timeout without termination, and uncertain external execution as Unknown.
-/// Integrators must preserve their normal execution authorization and resource limits.
 pub trait Executor: Send + Sync + 'static {
     fn execute(&self, invocation: Invocation)
     -> Pin<Box<dyn Future<Output = Outcome> + Send + '_>>;
@@ -21,17 +18,12 @@ struct Lease(Arc<Mutex<Core>>);
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Ok(mut core) = self.0.lock() {
-            // Cancellation/panic cannot make a consumed attempt executable again.
             let _ = core.interrupt_running();
             core.runner_active = false;
         }
     }
 }
 
-/// Run one driver per core. Shutdown stops admission, then drains executing futures.
-/// There is no forced termination deadline; aborting this future makes its in-flight
-/// receipts Unknown. Unknown work holds overlap/capacity slots until explicitly resolved.
-/// Sled writes and flushes are synchronous; this comparison core targets small local workloads.
 pub async fn run_until(
     core: Arc<Mutex<Core>>,
     executor: Arc<dyn Executor>,

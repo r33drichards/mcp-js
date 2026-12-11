@@ -16,7 +16,6 @@ fn init() -> Mutex<HM> {
     Mutex::new(HM::default())
 }
 
-/// Returns `true` if the given failpoint is active.
 pub fn is_active(name: &'static str) -> bool {
     let mut active = ACTIVE.lock();
     if let Some(bitset) = active.get_mut(&name) {
@@ -31,12 +30,10 @@ pub fn is_active(name: &'static str) -> bool {
     }
 }
 
-/// Enable a particular failpoint
 pub fn set(name: &'static str, bitset: u64) {
     ACTIVE.lock().insert(name, bitset);
 }
 
-/// Clear all active failpoints.
 pub fn reset() {
     ACTIVE.lock().clear();
 }

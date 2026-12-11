@@ -1,11 +1,3 @@
-/// Tests that dangerous deno_core built-in ops are neutralized.
-///
-/// 1. Deno.core.ops.op_panic() should throw a JS exception instead of panicking.
-/// 2. Deno.core.print() should not write to stdout (captured or discarded).
-///
-/// Since all code runs as ES modules (no expression return values), tests use
-/// console.log() to capture output via sled and assert on the captured content.
-
 use std::sync::Once;
 use server::engine::{ExecutionConfig, HardeningConfig};
 
@@ -17,7 +9,6 @@ fn ensure_v8() {
     });
 }
 
-/// Create a temp sled tree for console capture.
 fn console_tree() -> (sled::Tree, std::path::PathBuf) {
     let tmp = std::env::temp_dir().join(format!(
         "mcp-sandbox-test-{}-{}",
@@ -32,7 +23,6 @@ fn console_tree() -> (sled::Tree, std::path::PathBuf) {
     (tree, tmp)
 }
 
-/// Read all console output from a sled tree.
 fn read_console(tree: &sled::Tree) -> String {
     let mut buf = Vec::new();
     for entry in tree.iter() {
@@ -78,7 +68,6 @@ fn test_op_panic_uncaught_is_js_error() {
         r#"Deno.core.ops.op_panic("deliberate panic")"#,
         ExecutionConfig::new(heap_bytes),
     );
-    // Should be an Err (JS exception), but the process should NOT crash.
     assert!(result.is_err(), "Uncaught panic should be a JS error");
     let err = result.unwrap_err();
     assert!(
@@ -173,10 +162,8 @@ fn test_print_prototype_bypass_is_neutralized() {
     let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateless(
         r#"
-        // Attempt prototype-chain bypass: accessing the original core via prototype
         var origCore = Object.getPrototypeOf(Deno.core);
         if (origCore === null) {
-            // Prototype is null — bypass is not possible, print via safe path
             Deno.core.print("proto_bypass_test\n", false);
         } else {
             origCore.print("proto_bypass_test\n", false);
@@ -187,7 +174,6 @@ fn test_print_prototype_bypass_is_neutralized() {
     );
     assert!(result.is_ok(), "Should succeed, got: {:?}", result);
 
-    // The print output should appear in captured console (not raw stdout).
     let output = read_console(&tree);
     assert!(
         output.contains("proto_bypass_test"),
@@ -254,14 +240,12 @@ fn test_process_survives_after_panic_interception() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
 
-    // First execution triggers the intercepted panic.
     let (result1, _) = server::engine::execute_stateless(
         r#"Deno.core.ops.op_panic("test")"#,
         ExecutionConfig::new(heap_bytes),
     );
     assert!(result1.is_err());
 
-    // Second execution should work fine -- V8 is not corrupted.
     let (tree, tmp) = console_tree();
     let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
     let (result2, _) = server::engine::execute_stateless(
@@ -278,7 +262,6 @@ fn test_process_survives_after_panic_interception() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-// ── Sandbox hardening tests ─────────────────────────────────────────────
 
 #[test]
 fn test_ops_are_frozen() {
@@ -360,7 +343,6 @@ fn test_ops_not_replaceable() {
         .console_tree(tree.clone())
         .hardening(HardeningConfig::all());
     let (result, _oom) = server::engine::execute_stateless(
-        // ES modules run in strict mode — assigning to a frozen property throws
         r#"
         try {
             Deno.core.ops.op_console_write = function() {};
@@ -410,17 +392,12 @@ fn test_shared_array_buffer_disabled() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-// ── Opt-in defaults: with no HardeningConfig, mitigations are OFF ────────────
-// These lock in the opt-in posture: a default ExecutionConfig leaves the
-// runtime unhardened, so each primitive is present until a `--harden-*` flag
-// (HardeningConfig field) enables its removal.
 
 #[test]
 fn test_shared_array_buffer_available_by_default() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    // No .hardening(...) — default is all-off.
     let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateless(
         r#"
@@ -468,7 +445,6 @@ fn test_only_requested_mitigation_applies() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    // Enable ONLY remove_shared_memory: SAB goes away but ops stay unfrozen.
     let config = ExecutionConfig::new(heap_bytes)
         .console_tree(tree.clone())
         .hardening(HardeningConfig {
@@ -491,6 +467,3 @@ fn test_only_requested_mitigation_applies() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
-
-// Note: ReDoS (catastrophic regex backtracking) is mitigated by the
-// per-execution timeout. V8 145 does not support --regexp-backtrace-limit.

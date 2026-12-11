@@ -1,7 +1,3 @@
-// node:tty — minimal subset. The sandbox has no controlling terminal, so
-// isatty is always false and the stream classes exist mainly so code (and
-// tests) can probe the prototype chain; they extend net.Socket like Node's.
-
 import { Socket } from 'node:net';
 
 export function isatty(_fd) {

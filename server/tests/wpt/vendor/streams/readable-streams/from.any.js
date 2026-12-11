@@ -1,5 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
 'use strict';
 
 const iterableFactories = [
@@ -296,7 +294,7 @@ promise_test(async t => {
 
   const iterable = {
     next() {
-      return 42; // not a promise or an iterator result
+      return 42;
     },
     [Symbol.asyncIterator]: () => iterable
   };
@@ -315,7 +313,7 @@ promise_test(async t => {
 
   const iterable = {
     next() {
-      return Promise.resolve(42); // not an iterator result
+      return Promise.resolve(42);
     },
     [Symbol.asyncIterator]: () => iterable
   };
@@ -453,7 +451,6 @@ promise_test(async t => {
   const iterable = {
     next: t.unreached_func('next() should not be called'),
     throw: t.unreached_func('throw() should not be called'),
-    // no return method
     [Symbol.asyncIterator]: () => iterable
   };
 

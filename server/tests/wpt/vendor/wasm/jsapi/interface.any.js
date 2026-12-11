@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/assertions.js
-
 function test_operations(object, object_name, operations) {
   for (const [name, length] of operations) {
     test(() => {

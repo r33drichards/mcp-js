@@ -1,6 +1,3 @@
-// META: title=Headers structure
-// META: global=window,worker
-
 "use strict";
 
 test(function() {

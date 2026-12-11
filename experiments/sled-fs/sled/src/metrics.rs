@@ -16,8 +16,6 @@ use crate::Lazy;
 
 use super::*;
 
-/// A metric collector for all pagecache users running in this
-/// process.
 pub static M: Lazy<Metrics, fn() -> Metrics> = Lazy::new(Metrics::default);
 
 #[allow(clippy::cast_precision_loss)]
@@ -40,7 +38,6 @@ pub(crate) fn clock() -> u64 {
     }
 }
 
-// not correct, since it starts counting at the first observance...
 #[cfg(not(target_arch = "x86_64"))]
 pub(crate) fn uptime() -> Duration {
     static START: Lazy<Instant, fn() -> Instant> = Lazy::new(Instant::now);
@@ -52,7 +49,6 @@ pub(crate) fn uptime() -> Duration {
     }
 }
 
-/// Measure the duration of an event, and call `Histogram::measure()`.
 pub struct Measure<'h> {
     _start: u64,
     #[cfg(not(feature = "no_metrics"))]
@@ -62,7 +58,6 @@ pub struct Measure<'h> {
 }
 
 impl<'h> Measure<'h> {
-    /// The time delta from ctor to dtor is recorded in `histo`.
     #[inline]
     pub fn new(_histo: &'h Histogram) -> Measure<'h> {
         Measure {

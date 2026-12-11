@@ -1,7 +1,3 @@
-// node:fs — import-compatible surface backed by the policy-gated `fs`
-// capability when enabled. Without that capability, operations retain the
-// rejecting stub behavior used by the default sandbox.
-
 import { Buffer } from 'node:buffer';
 import path from 'node:path';
 
@@ -25,8 +21,6 @@ function hostFs(name) {
     return typeof method === 'function' ? method.bind(globalThis.fs) : null;
 }
 
-// Wrap a host promise method as Node's callback style: trailing callback,
-// options argument optional.
 function callbackify(name, promiseMethod, pathCount = 1) {
     if (!promiseMethod) return unsupported(name);
     return function (...args) {
@@ -74,8 +68,6 @@ function syncDelegate(name, pathCount = 1) {
             return method(...args.map(
                 (value, index) => (index < pathCount ? normalizePath(value) : value)));
         } catch (error) {
-            // Host errors embed the errno code in the message
-            // ("fs.rm: /path: ENOENT: ...") but do not set error.code.
             if (error && !error.code) {
                 const msg = String(error.message || '');
                 const codeMatch = /\b(E[A-Z]+)\b/.exec(msg);
@@ -106,9 +98,6 @@ export const existsSync = hostExistsSync
     ? (path) => hostExistsSync(normalizePath(path))
     : () => false;
 
-// Recursive copy built on the sync surface. Subset semantics: recursive,
-// errorOnExist, and symlink preservation; filters and mode flags are not
-// implemented.
 function cpSyncImpl(src, dest, options) {
     const stats = lstatSync(src);
     if (stats.isDirectory()) {
@@ -171,7 +160,6 @@ export const watch = unsupported('watch');
 export const createReadStream = unsupported('createReadStream');
 export const createWriteStream = unsupported('createWriteStream');
 
-// Node-style callback API over the host promise surface.
 export const readFile = hostFs('readFile')
     ? function readFile(path, optionsOrCallback, maybeCallback) {
         const callback = typeof optionsOrCallback === 'function'
@@ -206,8 +194,6 @@ export const copyFile = callbackify('copyFile', hostFs('copyFile'), 2);
 export const readlink = callbackify('readlink', hostFs('readlink'));
 export const symlink = callbackify('symlink', hostFs('symlink'), 2);
 
-// The method set fs-consuming libraries bind at load time (isomorphic-git,
-// globby, config loaders). node:fs/promises re-exports these names.
 const PROMISE_METHODS = [
     'access', 'appendFile', 'chmod', 'chown', 'copyFile', 'cp', 'glob',
     'lchown', 'link', 'lstat', 'lutimes', 'mkdir', 'mkdtemp', 'open',

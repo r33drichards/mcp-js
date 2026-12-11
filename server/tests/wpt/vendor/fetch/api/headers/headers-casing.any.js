@@ -1,6 +1,3 @@
-// META: title=Headers case management
-// META: global=window,worker
-
 "use strict";
 
 var headerDictCase = {"UPPERCASE": "value1",

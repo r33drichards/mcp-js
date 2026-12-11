@@ -1,8 +1,4 @@
-// META: global=window,dedicatedworker,jsshell
-
 "use strict";
-// https://webidl.spec.whatwg.org/#es-namespaces
-// https://webassembly.github.io/spec/js-api/#namespacedef-webassembly
 
 test(() => {
   assert_own_property(WebAssembly, Symbol.toStringTag);

@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/assertions.js
-
 function testfunc(n) {}
 
 test(() => {

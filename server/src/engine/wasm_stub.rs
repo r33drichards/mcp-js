@@ -1,45 +1,14 @@
-//! WASM module stubs for the MCPJS MCP surface.
-//!
-//! Pre-loaded WASM modules (`--wasm-module`, `--wasm-config`) are injected
-//! into the JavaScript runtime as globals (`__wasm_<name>`, and for
-//! import-free modules an instantiated `<name>` exports object). On their own
-//! they are invisible to a downstream MCP client: the agent has no way to know
-//! a module is available without reading server configuration.
-//!
-//! Mirroring the upstream MCP server tool stubs (see `mcp_client.rs`), this
-//! module lets MCPJS advertise each loaded WASM module as a stub tool on its
-//! own MCP surface. The stub:
-//!
-//!   * appears in `tools/list` / tool search with a name like
-//!     `runjs__wasm__<name>`,
-//!   * carries a description explaining the module's globals, exports, and
-//!     whether it needs an imports object, and
-//!   * when called, returns instructional text telling the agent to use the
-//!     module from JavaScript via `run_js` rather than executing directly.
-//!
-//! The stub is intentionally not an executable proxy — WASM exports have no
-//! MCP-level schema, so the agent drives them through `run_js`.
-
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::json;
 use std::sync::Arc;
 
 use super::WasmModule;
 
-// ── Configuration ────────────────────────────────────────────────────────
 
-/// Default prefix for WASM stub tool names. Shared with the MCP tool stubs:
-/// `runjs__` signals to a calling agent that the capability executes through
-/// the JavaScript runtime rather than dispatching directly.
 pub const DEFAULT_WASM_STUB_PREFIX: &str = "runjs__";
 
-/// Infix that distinguishes WASM module stubs from upstream MCP server stubs.
-/// A full stub name is `<prefix>wasm__<module>`, e.g. `runjs__wasm__sqlite`.
 const WASM_INFIX: &str = "wasm__";
 
-/// Configuration for the auto-generated WASM module stubs MCPJS exposes to its
-/// own clients. The default prefix `runjs__` makes it obvious that these tools
-/// execute indirectly through the JavaScript runtime (`run_js`).
 #[derive(Debug, Clone)]
 pub struct WasmStubConfig {
     pub prefix: String,
@@ -55,17 +24,11 @@ impl Default for WasmStubConfig {
     }
 }
 
-// ── Stub name helpers ────────────────────────────────────────────────────
 
-/// Build the stub tool name for a WASM module under the given `prefix`.
 pub fn wasm_stub_tool_name(prefix: &str, module: &str) -> String {
     format!("{}{}{}", prefix, WASM_INFIX, module)
 }
 
-/// Inverse of `wasm_stub_tool_name`. Returns the module name, or `None` if
-/// `name` does not start with `prefix` followed by the `wasm__` infix, or if
-/// the remaining module segment is empty. An empty `prefix` is treated as "no
-/// stub recognition" and always returns `None`.
 pub fn parse_wasm_stub_tool_name(prefix: &str, name: &str) -> Option<String> {
     if prefix.is_empty() {
         return None;
@@ -78,17 +41,12 @@ pub fn parse_wasm_stub_tool_name(prefix: &str, name: &str) -> Option<String> {
     Some(module.to_string())
 }
 
-// ── Module introspection ─────────────────────────────────────────────────
 
-/// Lightweight summary of a WASM module's surface, parsed from its bytes.
 struct ModuleSurface {
     has_imports: bool,
     exports: Vec<String>,
 }
 
-/// Parse export names and detect imports without instantiating the module.
-/// Parse failures degrade gracefully (treated as "no imports, no exports")
-/// because the bytes were already validated when the module was loaded.
 fn module_surface(bytes: &[u8]) -> ModuleSurface {
     use wasmparser::{Parser, Payload};
 
@@ -115,18 +73,12 @@ fn module_surface(bytes: &[u8]) -> ModuleSurface {
     }
 }
 
-// ── Stub tool / response construction ────────────────────────────────────
 
-/// Build a stub `Tool` describing a loaded WASM module. Calling the tool only
-/// returns usage instructions; it does not execute the module.
 pub fn make_wasm_stub_tool(prefix: &str, module: &WasmModule) -> Tool {
     let stub_name = wasm_stub_tool_name(prefix, &module.name);
     let surface = module_surface(&module.bytes);
     let description = stub_description(&module.name, &surface, module.description.as_deref());
 
-    // WASM exports have no MCP-level argument schema, so the stub advertises an
-    // empty object schema. Arguments passed to the stub are echoed back into
-    // the run_js instructions, but the agent drives the module from JS.
     let input_schema = json!({
         "type": "object",
         "properties": {},
@@ -138,15 +90,9 @@ pub fn make_wasm_stub_tool(prefix: &str, module: &WasmModule) -> Tool {
             .expect("object literal is an object"),
     );
 
-    // Stubs are discovery mechanisms, not executable tools, so they carry no
-    // behavioral annotations (Tool::new defaults annotations to None).
     Tool::new(stub_name, description, input_schema)
 }
 
-/// Human-readable description placed on the stub tool, explaining how to use
-/// the module from JavaScript. An operator-supplied `custom` description (from
-/// `--wasm-stub-description` / `--wasm-config`) is shown prominently right
-/// after the stub header, before the auto-generated usage hint.
 fn stub_description(name: &str, surface: &ModuleSurface, custom: Option<&str>) -> String {
     let module_global = format!("__wasm_{}", name);
     let mut desc = format!(
@@ -194,7 +140,6 @@ fn stub_description(name: &str, surface: &ModuleSurface, custom: Option<&str>) -
     desc
 }
 
-/// Render the instructional text returned when a client calls a WASM stub.
 pub fn wasm_stub_instructions(
     module: &WasmModule,
     arguments: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -204,7 +149,7 @@ pub fn wasm_stub_instructions(
 
     let example = if surface.has_imports {
         format!(
-            "const instance = new WebAssembly.Instance({module_global}, {{ /* imports */ }});\n\
+            "const instance = new WebAssembly.Instance({module_global}, {{ }});\n\
              const result = instance.exports.someFunction(/* args */);\n\
              console.log(result);",
             module_global = module_global,
@@ -247,10 +192,7 @@ pub fn wasm_stub_instructions(
     text
 }
 
-// ── Collection-level helpers ─────────────────────────────────────────────
 
-/// Generate stub `Tool` definitions for every loaded WASM module. Returns an
-/// empty vec when stub exposure is disabled in the config.
 pub fn stub_tools(modules: &[WasmModule], config: &WasmStubConfig) -> Vec<Tool> {
     if !config.enabled {
         return Vec::new();
@@ -261,10 +203,6 @@ pub fn stub_tools(modules: &[WasmModule], config: &WasmStubConfig) -> Vec<Tool> 
         .collect()
 }
 
-/// If `name` is a stub for a known WASM module, build the instructional
-/// `CallToolResult`. Returns `None` if stubs are disabled or if `name` does
-/// not match any known module — callers should fall through to their normal
-/// tool dispatcher in that case.
 pub fn stub_call_response(
     modules: &[WasmModule],
     config: &WasmStubConfig,
@@ -281,39 +219,31 @@ pub fn stub_call_response(
     )]))
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Import-free WASM module exporting `add(i32, i32) -> i32`. Hand-assembled
-    /// bytes (same style as `server/tests/wasm.rs`) so tests need no extra deps.
     fn module_with_export() -> Vec<u8> {
         vec![
-            0x00, 0x61, 0x73, 0x6d, // magic
-            0x01, 0x00, 0x00, 0x00, // version
-            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // type: (i32,i32)->i32
-            0x03, 0x02, 0x01, 0x00, // function section
-            0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, // export "add"
-            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b, // body
+            0x00, 0x61, 0x73, 0x6d,
+            0x01, 0x00, 0x00, 0x00,
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
         ]
     }
 
-    /// Module importing `env.log(i32)` and exporting `run(i32)` — requires an
-    /// imports object, so it exercises the `has_imports` branch.
     fn module_with_import() -> Vec<u8> {
         vec![
-            0x00, 0x61, 0x73, 0x6d, // magic
-            0x01, 0x00, 0x00, 0x00, // version
-            0x01, 0x05, 0x01, 0x60, 0x01, 0x7f, 0x00, // type: (i32)->()
-            // import section: env.log : func type 0
+            0x00, 0x61, 0x73, 0x6d,
+            0x01, 0x00, 0x00, 0x00,
+            0x01, 0x05, 0x01, 0x60, 0x01, 0x7f, 0x00,
             0x02, 0x0b, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x03, 0x6c, 0x6f, 0x67, 0x00, 0x00,
-            0x03, 0x02, 0x01, 0x00, // function section: one func of type 0
-            // export "run" -> func index 1
+            0x03, 0x02, 0x01, 0x00,
             0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x01,
-            // code: local.get 0; call 0; end
             0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0b,
         ]
     }
@@ -349,22 +279,17 @@ mod tests {
         let n = wasm_stub_tool_name("rj_", "math");
         assert_eq!(n, "rj_wasm__math");
         assert_eq!(parse_wasm_stub_tool_name("rj_", &n), Some("math".to_string()));
-        // Default prefix does not match a custom-prefixed name.
         assert_eq!(parse_wasm_stub_tool_name("runjs__", &n), None);
     }
 
     #[test]
     fn parse_rejects_non_stub_names() {
-        // Native MCPJS tools.
         assert_eq!(parse_wasm_stub_tool_name("runjs__", "run_js"), None);
-        // MCP server stubs (no `wasm__` infix).
         assert_eq!(
             parse_wasm_stub_tool_name("runjs__", "runjs__github__create_issue"),
             None
         );
-        // Right prefix + infix but empty module segment.
         assert_eq!(parse_wasm_stub_tool_name("runjs__", "runjs__wasm__"), None);
-        // Empty prefix means "no recognition".
         assert_eq!(parse_wasm_stub_tool_name("", "wasm__math"), None);
     }
 
@@ -390,10 +315,8 @@ mod tests {
         let desc = stub.description.unwrap();
         assert!(desc.contains("__wasm_math"), "desc: {}", desc);
         assert!(desc.contains("run_js"), "desc: {}", desc);
-        // Import-free modules mention the auto-bound global and exports.
         assert!(desc.contains("auto-instantiated"), "desc: {}", desc);
         assert!(desc.contains("add"), "desc should list exports: {}", desc);
-        // Empty object schema.
         let schema = serde_json::to_value(stub.input_schema.as_ref()).unwrap();
         assert_eq!(schema["type"], json!("object"));
     }
@@ -404,13 +327,11 @@ mod tests {
         m.description = Some("Fast fixed-point arithmetic helpers.".to_string());
         let stub = make_wasm_stub_tool("runjs__", &m);
         let desc = stub.description.unwrap();
-        // Operator description appears prominently...
         assert!(
             desc.contains("Fast fixed-point arithmetic helpers."),
             "desc: {}",
             desc
         );
-        // ...but the auto-generated usage hint is still present.
         assert!(desc.contains("__wasm_math"), "desc: {}", desc);
         assert!(desc.contains("run_js"), "desc: {}", desc);
         assert!(desc.contains("add"), "desc: {}", desc);
@@ -477,11 +398,8 @@ mod tests {
     fn stub_call_response_returns_none_for_unknowns() {
         let modules = vec![module("math", module_with_export())];
         let config = WasmStubConfig::default();
-        // Native tool name.
         assert!(stub_call_response(&modules, &config, "run_js", None).is_none());
-        // Stub-shaped but unknown module.
         assert!(stub_call_response(&modules, &config, "runjs__wasm__other", None).is_none());
-        // MCP server stub shape (no wasm__ infix).
         assert!(
             stub_call_response(&modules, &config, "runjs__github__create_issue", None).is_none()
         );
@@ -495,7 +413,6 @@ mod tests {
             enabled: true,
         };
         assert!(stub_call_response(&modules, &config, "rj_wasm__math", None).is_some());
-        // Default-prefix name no longer recognised.
         assert!(stub_call_response(&modules, &config, "runjs__wasm__math", None).is_none());
     }
 }

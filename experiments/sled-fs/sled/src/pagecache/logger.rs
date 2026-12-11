@@ -11,34 +11,23 @@ use super::{
 
 use crate::*;
 
-/// A sequential store which allows users to create
-/// reservations placed at known log offsets, used
-/// for writing persistent data structures that need
-/// to know where to find persisted bits in the future.
 #[derive(Debug)]
 pub struct Log {
-    /// iobufs is the underlying lock-free IO write buffer.
     pub(crate) iobufs: Arc<IoBufs>,
     pub(crate) config: RunningConfig,
 }
 
 impl Log {
-    /// Start the log, open or create the configured file,
-    /// and optionally start the periodic buffer flush thread.
     pub fn start(config: RunningConfig, snapshot: &Snapshot) -> Result<Self> {
         let iobufs = Arc::new(IoBufs::start(config.clone(), snapshot)?);
 
         Ok(Self { iobufs, config })
     }
 
-    /// Flushes any pending IO buffers to disk to ensure durability.
-    /// Returns the number of bytes written during this call.
     pub fn flush(&self) -> Result<usize> {
         iobuf::flush(&self.iobufs)
     }
 
-    /// Return an iterator over the log, starting with
-    /// a specified offset.
     pub fn iter_from(&self, lsn: Lsn) -> super::LogIter {
         self.iobufs.iter_from(lsn)
     }
@@ -47,7 +36,6 @@ impl Log {
         roll_iobuf(&self.iobufs)
     }
 
-    /// read a buffer from the disk
     pub fn read(&self, pid: PageId, lsn: Lsn, ptr: DiskPtr) -> Result<LogRead> {
         trace!("reading log lsn {} ptr {}", lsn, ptr);
 
@@ -61,9 +49,6 @@ impl Log {
             let f = &self.config.file;
             read_message(&**f, ptr.lid(), expected_segment_number, &self.config)
         } else {
-            // we short-circuit the inline read
-            // here because it might not still
-            // exist in the inline log.
             let (_, blob_ptr) = ptr.blob();
             iobuf::make_durable(&self.iobufs, blob_ptr)?;
             read_blob(blob_ptr, &self.config).map(|(kind, buf)| {
@@ -79,23 +64,14 @@ impl Log {
         }
     }
 
-    /// returns the current stable offset written to disk
     pub fn stable_offset(&self) -> Lsn {
         self.iobufs.stable()
     }
 
-    /// blocks until the specified log sequence number has
-    /// been made stable on disk. Returns the number of
-    /// bytes written during this call. this is appropriate
-    /// as a full consistency-barrier for all data written
-    /// up until this point.
     pub fn make_stable(&self, lsn: Lsn) -> Result<usize> {
         iobuf::make_stable(&self.iobufs, lsn)
     }
 
-    /// Reserve a replacement buffer for a previously written
-    /// blob write. This ensures the message header has the
-    /// proper blob flag set.
     pub(super) fn rewrite_blob_pointer(
         &self,
         pid: PageId,
@@ -111,11 +87,6 @@ impl Log {
         )
     }
 
-    /// Tries to claim a reservation for writing a buffer to a
-    /// particular location in stable storge, which may either be
-    /// completed or aborted later. Useful for maintaining
-    /// linearizability across CAS operations that may need to
-    /// persist part of their operation.
     #[allow(unused)]
     pub fn reserve<T: Serialize + Debug>(
         &self,
@@ -212,30 +183,22 @@ impl Log {
         loop {
             M.log_reservation_attempted();
 
-            // don't continue if the system
-            // has encountered an issue.
             if let Err(e) = self.config.global_error() {
                 let intervals = self.iobufs.intervals.lock();
 
-                // having held the mutex makes this linearized
-                // with the notify below.
                 drop(intervals);
 
                 let _notified = self.iobufs.interval_updated.notify_all();
                 return Err(e);
             }
 
-            // load current header value
             let iobuf = self.iobufs.current_iobuf();
             let header = iobuf.get_header();
             let buf_offset = header::offset(header);
             let reservation_lsn =
                 iobuf.lsn + Lsn::try_from(buf_offset).unwrap();
 
-            // skip if already sealed
             if header::is_sealed(header) {
-                // already sealed, start over and hope cur
-                // has already been bumped by sealer.
                 trace_once!("io buffer already sealed, spinning");
 
                 backoff.snooze();
@@ -243,9 +206,6 @@ impl Log {
                 continue;
             }
 
-            // figure out how big the header + buf will be.
-            // this is variable because of varints used
-            // in the header.
             let message_header = MessageHeader {
                 crc32: 0,
                 kind,
@@ -276,18 +236,10 @@ impl Log {
 
             trace!("reserving buf of len {}", inline_buf_len);
 
-            // try to claim space
             let prospective_size = buf_offset + inline_buf_len;
-            // we don't reserve anything if we're within the last
-            // MAX_MSG_HEADER_LEN bytes of the buffer. during
-            // recovery, we assume that nothing can begin here,
-            // because headers are dynamically sized.
             let red_zone = iobuf.capacity - buf_offset < MAX_MSG_HEADER_LEN;
             let would_overflow = prospective_size > iobuf.capacity || red_zone;
             if would_overflow {
-                // This buffer is too full to accept our write!
-                // Try to seal the buffer, and maybe write it if
-                // there are zero writers.
                 trace_once!("io buffer too full, spinning");
                 iobuf::maybe_seal_and_write_iobuf(
                     &self.iobufs,
@@ -299,10 +251,8 @@ impl Log {
                 continue;
             }
 
-            // attempt to claim by incrementing an unsealed header
             let bumped_offset = header::bump_offset(header, inline_buf_len);
 
-            // check for maxed out IO buffer writers
             if header::n_writers(bumped_offset) == header::MAX_WRITERS {
                 trace_once!(
                     "spinning because our buffer has {} writers already",
@@ -315,7 +265,6 @@ impl Log {
             let claimed = header::incr_writers(bumped_offset);
 
             if iobuf.cas_header(header, claimed).is_err() {
-                // CAS failed, start over
                 trace_once!("CAS failed while claiming buffer slot, spinning");
                 backoff.spin();
                 continue;
@@ -323,18 +272,10 @@ impl Log {
 
             let log_offset = iobuf.offset;
 
-            // if we're giving out a reservation,
-            // the writer count should be positive
             assert_ne!(header::n_writers(claimed), 0);
 
-            // should never have claimed a sealed buffer
             assert!(!header::is_sealed(claimed));
 
-            // MAX is used to signify unreadiness of
-            // the underlying IO buffer, and if it's
-            // still set here, the buffer counters
-            // used to choose this IO buffer
-            // were incremented in a racy way.
             assert_ne!(
                 log_offset,
                 LogOffset::max_value(),
@@ -392,13 +333,9 @@ impl Log {
         }
     }
 
-    /// Called by Reservation on termination (completion or abort).
-    /// Handles departure from shared state, and possibly writing
-    /// the buffer to stable storage if necessary.
     pub(super) fn exit_reservation(&self, iobuf: &Arc<IoBuf>) -> Result<()> {
         let mut header = iobuf.get_header();
 
-        // Decrement writer count, retrying until successful.
         loop {
             let new_hv = header::decr_writers(header);
             match iobuf.cas_header(header, new_hv) {
@@ -407,20 +344,15 @@ impl Log {
                     break;
                 }
                 Err(new) => {
-                    // we failed to decr, retry
                     header = new;
                 }
             }
         }
 
-        // Succeeded in decrementing writers, if we decremented writn
-        // to 0 and it's sealed then we should write it to storage.
         if header::n_writers(header) == 0 && header::is_sealed(header) {
             if let Err(e) = self.config.global_error() {
                 let intervals = self.iobufs.intervals.lock();
 
-                // having held the mutex makes this linearized
-                // with the notify below.
                 drop(intervals);
 
                 let _notified = self.iobufs.interval_updated.notify_all();
@@ -454,7 +386,6 @@ impl Log {
 
 impl Drop for Log {
     fn drop(&mut self) {
-        // don't do any more IO if we're crashing
         if self.config.global_error().is_err() {
             return;
         }
@@ -471,7 +402,6 @@ impl Drop for Log {
     }
 }
 
-/// All log messages are prepended with this header
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct MessageHeader {
     pub crc32: u32,
@@ -481,7 +411,6 @@ pub struct MessageHeader {
     pub len: u64,
 }
 
-/// A number representing a segment number.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(transparent)]
 pub struct SegmentNumber(pub u64);
@@ -494,8 +423,6 @@ impl std::ops::Deref for SegmentNumber {
     }
 }
 
-/// A segment's header contains the new base LSN and a reference
-/// to the previous log segment.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct SegmentHeader {
     pub lsn: Lsn,
@@ -503,27 +430,18 @@ pub struct SegmentHeader {
     pub ok: bool,
 }
 
-/// The result of a read of a log message
 #[derive(Debug)]
 pub enum LogRead {
-    /// Successful read, entirely on-log
     Inline(MessageHeader, Vec<u8>, u32),
-    /// Successful read, spilled to its own blob file
     Blob(MessageHeader, Vec<u8>, BlobPointer, u32),
-    /// A cancelled message was encountered
     Canceled(u32),
-    /// A padding message used to show that a segment was filled
     Cap(SegmentNumber),
-    /// This log message was not readable due to corruption
     Corrupted,
-    /// This blob file is no longer available
     DanglingBlob(MessageHeader, BlobPointer, u32),
-    /// This data may only be read if at least this future location is stable
     BatchManifest(Lsn, u32),
 }
 
 impl LogRead {
-    /// Return true if we read a successful Inline or Blob value.
     pub fn is_successful(&self) -> bool {
         match *self {
             LogRead::Inline(..) | LogRead::Blob(..) => true,
@@ -531,7 +449,6 @@ impl LogRead {
         }
     }
 
-    /// Return the underlying data read from a log read, if successful.
     pub fn into_data(self) -> Option<Vec<u8>> {
         match self {
             LogRead::Blob(_, buf, _, _) | LogRead::Inline(_, buf, _) => {
@@ -700,7 +617,6 @@ impl ReadAt for BasedBuf {
     }
 }
 
-/// read a buffer from the disk
 pub(crate) fn read_message<R: ReadAt>(
     file: &R,
     lid: LogOffset,
@@ -752,14 +668,11 @@ pub(crate) fn read_message<R: ReadAt>(
         return Ok(LogRead::Corrupted);
     }
 
-    // perform crc check on everything that isn't Corrupted
     let mut buf = vec![0; header_len];
 
     if header_len > len_after {
-        // we have to read more data from disk
         file.pread_exact(&mut buf, lid + message_offset as LogOffset)?;
     } else {
-        // we already read this data in the initial read
         buf.copy_from_slice(header_cursor[..header_len].as_ref());
     }
 

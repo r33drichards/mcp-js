@@ -1,13 +1,3 @@
-# NixOS module for the MCP JS server.
-#
-# All server configuration lives under `services.mcp-js.settings`, whose
-# per-key option set is NOT written by hand: it is generated into
-# ./options.nix from the server's own Clap definition and `--config` loader
-# tables (see server/src/bin/generate-nix-options.rs), so every server flag
-# is automatically configurable here and CI fails if the two drift. Non-null
-# settings are rendered to a TOML file and passed via `--config`; the server
-# validates every key at startup (unknown keys are fatal and list the
-# accepted vocabulary), so the module cannot silently accept stale options.
 { config, lib, pkgs, ... }:
 
 let
@@ -15,16 +5,10 @@ let
 
   settingsFormat = pkgs.formats.toml { };
 
-  # The server picks the parser by file extension, so the name must end in
-  # ".toml". Keys left at null mean "not set": the server's built-in default
-  # and any MCP_V8_* environment variable apply unchanged.
   configFile = settingsFormat.generate "mcp-js-config.toml"
     (lib.filterAttrs (_: value: value != null) cfg.settings);
 in
 {
-  # The pre-`settings` options are deprecated: keys with a 1:1 config-file
-  # twin are renamed onto it (they keep working, with a warning), the rest
-  # are removed with a pointer to their replacement.
   imports = lib.mapAttrsToList
     (old: new: lib.mkRenamedOptionModule
       [ "services" "mcp-js" old ]
@@ -94,7 +78,6 @@ in
       };
     };
 
-    # Open exactly the ports the merged settings bind.
     networking.firewall.allowedTCPPorts = lib.filter (port: port != null) [
       cfg.settings.cluster_port
       cfg.settings.http_port

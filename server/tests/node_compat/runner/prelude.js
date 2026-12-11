@@ -1,11 +1,3 @@
-// Prelude for running Node.js core tests inside the mcp-v8 engine.
-//
-// Runs as ESM before the test body, which the Rust harness invokes through
-// a CommonJS function wrapper. Provides require() over the
-// node: compat registry, module/exports, __filename/__dirname, the process
-// and Buffer globals, and the `../common` module with mustCall tracking.
-// The harness prints a JSON result under a sentinel once timers drain.
-
 import assert, { strict as assertStrict } from 'node:assert';
 import asyncHooks from 'node:async_hooks';
 import buffer, { Buffer } from 'node:buffer';
@@ -81,8 +73,6 @@ const common = {
     printSkipMessage(msg) { console.log('1..0 # Skipped: ' + msg); },
     skip(msg) {
         globalThis.__NODE_TEST_SKIPPED__ = String(msg || 'skipped');
-        // Throwing aborts the rest of the test body; the harness treats a
-        // skip marker as success.
         const err = new Error('__NODE_TEST_SKIP__');
         err.__nodeTestSkip = true;
         throw err;
@@ -131,7 +121,7 @@ const common = {
             context.actual++;
             return fn.call(this, ...args);
         }
-        wrapped.__proto__ = fn.__proto__; // eslint-disable-line no-proto
+        wrapped.__proto__ = fn.__proto__;
         return wrapped;
     },
     mustNotCall(msg) {
@@ -187,9 +177,6 @@ const common = {
 
     invalidArgTypeHelper(input) {
         if (input == null) return ` Received ${input}`;
-        // Matches Node's helper: only a *named* function uses this form;
-        // an anonymous function has no name and falls through to the
-        // generic "Received type function (...)" branch below.
         if (typeof input === 'function' && input.name) {
             return ` Received function ${input.name}`;
         }
@@ -257,7 +244,6 @@ const common = {
     },
 
     escapePOSIXShell(cmdParts, ...args) {
-        // POSIX-only port: pass interpolated values through the environment.
         const env = { ...process.env };
         let cmd = cmdParts[0];
         for (let i = 0; i < args.length; i++) {
@@ -299,8 +285,6 @@ const modules = {
     assert: assert,
     async_hooks: asyncHooks,
     vm: {
-        // Same-realm approximation: enough for tests that only need an
-        // object created "elsewhere".
         runInNewContext(code) { return (0, eval)(code); },
         runInThisContext(code) { return (0, eval)(code); },
     },
@@ -338,9 +322,6 @@ const modules = {
     zlib: zlib,
 };
 
-// Port of test/common/child_process.js over the node:child_process compat
-// module. spawnSync self-hosts process.execPath children and translates
-// corpus paths, so the upstream logic carries over unchanged.
 const commonChildProcess = (() => {
     const { spawnSync } = childProcess;
 
@@ -351,7 +332,6 @@ const commonChildProcess = (() => {
 
     function logAfterTime(time) {
         setTimeout(() => {
-            // The following console statements are part of the test.
             console.log('child stdout');
             console.error('child stderr');
         }, time);
@@ -473,7 +453,6 @@ const commonChildProcess = (() => {
     };
 })();
 
-// Port of test/common/countdown.js.
 const kCountdownLimit = Symbol('limit');
 const kCountdownCallback = Symbol('callback');
 class Countdown {
@@ -495,8 +474,6 @@ class Countdown {
     }
 }
 
-// Port of test/common/crypto.js over the node:crypto compat module. The
-// OpenSSL version probe tolerates a runtime without process.versions.openssl.
 const commonCrypto = (() => {
     const { createSign, createVerify, publicEncrypt, privateDecrypt, sign, verify } = crypto;
 
@@ -665,7 +642,6 @@ function nodeRequire(id) {
         || name === '../common/dns' || name === '../common/dns.js'
         || name === '../common/internet' || name === '../common/internet.js'
         || name === '../common/udp' || name === '../common/udp.js') {
-        // Capability the sandbox does not provide; the test cannot run.
         common.skip('missing common submodule ' + name);
     }
     if (name.startsWith('../common/')) {
@@ -678,14 +654,10 @@ nodeRequire.resolve = virtualRequire.resolve;
 nodeRequire.cache = virtualRequire.cache;
 nodeRequire.main = virtualRequire.main;
 
-// The harness schedules its drain-time report through this stash so tests
-// that delete the timer globals (test-timers-api-refs) can still report.
 globalThis.__NODE_TEST_SETTIMEOUT__ = globalThis.setTimeout;
 
 globalThis.__NODE_TEST_RUN_CJS__ = function runCommonJS(source) {
     const testModule = { exports: {} };
-    // The dynamic-import helpers are wrapper parameters rather than prepended
-    // statements so a leading 'use strict' directive keeps its force.
     const compiled = Function(
         'exports', 'require', 'module', '__filename', '__dirname',
         '__nodeCompatImport', '__nodeCompatImportWithLoaders', String(source),
@@ -711,8 +683,6 @@ globalThis.__NODE_TEST_SCHEDULE_REPORT__ = function scheduleReport(sentinel) {
         }
         console.log(String(sentinel) + globalThis.__NODE_TEST_REPORT__());
     }
-    // Preserve the original settle window for promise-only work, then wait
-    // until all referenced resources supported by the runtime have drained.
     scheduleCheck(300);
 };
 

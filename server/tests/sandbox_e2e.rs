@@ -1,15 +1,3 @@
-//! End-to-end tests for the OS sandbox layer (`--sandbox-manifest`, nono:
-//! Landlock/Seatbelt).
-//!
-//! The sandbox needs kernel support (Landlock on Linux 5.13+, Seatbelt on
-//! macOS), which CI containers may lack. Each test probes support first:
-//!
-//! - unsupported host → assert the fail-closed contract: `--sandbox-manifest`
-//!   must abort startup with a clear error instead of running unconfined.
-//! - supported host → assert the server still executes JS while confined, and
-//!   that the kernel actually denies reads outside the granted capability set
-//!   (via `run_js`'s `file` parameter pointed at an ungranted path).
-
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
@@ -29,11 +17,6 @@ fn sandbox_supported() -> bool {
     false
 }
 
-/// Write a nono capability manifest that grants only the given extra read
-/// paths, with all network access blocked. Everything the server itself
-/// needs (storage dirs, system paths) comes from the composed baseline, so
-/// the manifest stays this small on purpose — the tests double as proof
-/// that composition works.
 fn write_manifest(dest: &Path, read: &[&Path]) -> String {
     let grants: Vec<_> = read
         .iter()
@@ -49,9 +32,6 @@ fn write_manifest(dest: &Path, read: &[&Path]) -> String {
     file.to_str().unwrap().to_string()
 }
 
-/// On hosts that cannot enforce the sandbox, `--sandbox-manifest` must fail
-/// closed: startup aborts with an explanatory error rather than serving
-/// unconfined.
 #[tokio::test]
 async fn sandbox_fails_closed_when_unsupported() {
     if sandbox_supported() {
@@ -85,8 +65,6 @@ async fn sandbox_fails_closed_when_unsupported() {
     );
 }
 
-/// Manifest options that only work under nono's CLI supervisor must abort
-/// startup on every host — never be silently ignored.
 #[tokio::test]
 async fn supervisor_only_manifest_options_abort_startup() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -172,10 +150,6 @@ impl StdioServer {
             .await;
     }
 
-    /// Call run_js and return `(is_error, text)`. Handles both response
-    /// shapes: a synchronous inline result (`{"output":"..."}` in the tool
-    /// content) and an asynchronous `execution_id`, which is polled to a
-    /// terminal state and resolved to its console output.
     async fn run_js_text(&mut self, id: u64, arguments: Value) -> (bool, String) {
         let response = self
             .send(json!({
@@ -189,8 +163,6 @@ impl StdioServer {
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| response.to_string());
-            // Inline failures come back as {"error":"..."} in the tool
-            // content (without isError), successes as {"output":"..."}.
             let body_error = serde_json::from_str::<Value>(&text)
                 .is_ok_and(|body| body.get("error").is_some());
             let is_error = response["result"]["isError"].as_bool().unwrap_or(false)
@@ -236,8 +208,6 @@ impl StdioServer {
     }
 }
 
-/// While confined, the server must keep executing JS normally, read `run_js`
-/// scripts from granted paths, and be *kernel-denied* on ungranted paths.
 #[tokio::test]
 async fn sandboxed_server_executes_js_and_kernel_denies_ungranted_reads() {
     if !sandbox_supported() {
@@ -254,8 +224,6 @@ async fn sandboxed_server_executes_js_and_kernel_denies_ungranted_reads() {
     std::fs::write(allowed.join("ok.js"), "console.log('granted-file-ran');").unwrap();
     std::fs::write(blocked.join("secret.js"), "console.log('SECRET-CONTENT');").unwrap();
 
-    // The manifest grants only the script root; the session db and system
-    // paths come from the composed server baseline.
     let manifest = write_manifest(tmp.path(), &[&allowed]);
     let mut server = StdioServer::start(&[
         "--sandbox-manifest",
@@ -267,21 +235,16 @@ async fn sandboxed_server_executes_js_and_kernel_denies_ungranted_reads() {
     .await;
     server.initialize().await;
 
-    // Plain execution still works under confinement (V8, sled, transports).
     let (is_error, text) = server.run_js_text(2, json!({"code": "console.log(6 * 7);"})).await;
     assert!(!is_error, "sandboxed run_js failed: {text}");
     assert!(text.contains("42"), "expected console output, got: {text:?}");
 
-    // A script inside the granted read path loads and runs.
     let (is_error, text) = server
         .run_js_text(4, json!({"file": allowed.join("ok.js").to_str().unwrap()}))
         .await;
     assert!(!is_error, "granted-path run_js failed: {text}");
     assert!(text.contains("granted-file-ran"), "granted file did not run: {text:?}");
 
-    // A script outside every grant is denied by the KERNEL, not by policy:
-    // --allow-run-js-file makes the server itself willing to read any path,
-    // so the only thing standing between run_js and the file is the sandbox.
     let (is_error, text) = server
         .run_js_text(6, json!({"file": blocked.join("secret.js").to_str().unwrap()}))
         .await;

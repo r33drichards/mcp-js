@@ -1,12 +1,3 @@
-//! Cleared timers must not hold the event loop open.
-//!
-//! `clearTimeout` cannot abort the underlying `op_timer_sleep`, but it must
-//! unref the pending op promise so `run_event_loop` can drain immediately.
-//! Regression coverage for wedged isolates: packages written for Node arm
-//! very long keep-alive timers and clear them when done (e.g. `@ubjs/core`
-//! wraps every async Rust call in a ~25-day `setTimeout`), which previously
-//! left the execution pending until the sleep fired.
-
 use server::engine::execution::ExecutionRegistry;
 use server::engine::{Engine, initialize_v8};
 use std::sync::{Arc, Once};
@@ -25,8 +16,6 @@ fn rand_id() -> u64 {
         .as_nanos() as u64
 }
 
-/// Stateless engine with a short execution timeout: a wedged event loop
-/// surfaces as `timed_out` instead of stalling the suite.
 fn create_test_engine(timeout_secs: u64) -> Engine {
     let tmp = std::env::temp_dir().join(format!(
         "mcp-timer-test-{}-{}",
@@ -103,7 +92,7 @@ async fn ref_after_clear_does_not_rewedge() {
         r#"
         const handle = setTimeout(() => { throw new Error("must not fire"); }, 2147483647);
         clearTimeout(handle);
-        handle.ref(); // a cleared timer must stay unref'd
+        handle.ref();
         console.log("drained");
         "#,
     )

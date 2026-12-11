@@ -1,30 +1,3 @@
-//! Copied from my historian crate. - Tyler Neely
-//!
-//! A zero-config simple histogram collector
-//!
-//! for use in instrumented optimization.
-//! Uses logarithmic bucketing rather than sampling,
-//! and has bounded (generally <0.5%) error on percentiles.
-//! Performs no allocations after initial creation.
-//! Uses Relaxed atomics during collection.
-//!
-//! When you create it, it allocates 65k `AtomicUsize`'s
-//! that it uses for incrementing. Generating reports
-//! after running workloads on dozens of `Histogram`'s
-//! does not result in a perceptible delay, but it
-//! might not be acceptable for use in low-latency
-//! reporting paths.
-//!
-//! The trade-offs taken in this are to minimize latency
-//! during collection, while initial allocation and
-//! postprocessing delays are acceptable.
-//!
-//! Future work to further reduce collection latency
-//! may include using thread-local caches that perform
-//! no atomic operations until they are dropped, when
-//! they may atomically aggregate their measurements
-//! into the shared collector that will be used for
-//! reporting.
 #![allow(unused)]
 #![allow(unused_results)]
 #![allow(clippy::print_stdout)]
@@ -37,7 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const PRECISION: f64 = 100.;
 const BUCKETS: usize = 1 << 16;
 
-/// A histogram collector that uses zero-configuration logarithmic buckets.
 pub struct Histogram {
     vals: Vec<AtomicUsize>,
     sum: AtomicUsize,
@@ -61,9 +33,6 @@ impl Default for Histogram {
 
         #[cfg(feature = "miri_optimizations")]
         {
-            // Avoid calling Vec::resize_with with a large length because its
-            // internals cause stacked borrows tracking information to add an
-            // item for each element of the vector.
             let mut vals = std::mem::ManuallyDrop::new(vec![0_usize; BUCKETS]);
             let ptr: *mut usize = vals.as_mut_ptr();
             let len = vals.len();
@@ -102,7 +71,6 @@ impl Debug for Histogram {
 }
 
 impl Histogram {
-    /// Record a value.
     #[inline]
     pub fn measure(&self, raw_value: u64) {
         #[cfg(not(feature = "no_metrics"))]
@@ -112,17 +80,12 @@ impl Histogram {
 
             self.count.fetch_add(1, Ordering::Relaxed);
 
-            // compress the value to one of 2**16 values
-            // using logarithmic bucketing
             let compressed: u16 = compress(value_float);
 
-            // increment the counter for this compressed value
             self.vals[compressed as usize].fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Retrieve a percentile [0-100]. Returns NAN if no metrics have been
-    /// collected yet.
     pub fn percentile(&self, p: f64) -> f64 {
         #[cfg(not(feature = "no_metrics"))]
         {
@@ -154,26 +117,19 @@ impl Histogram {
         std::f64::NAN
     }
 
-    /// Dump out some common percentiles.
     pub fn print_percentiles(&self) {
         println!("{:?}", self);
     }
 
-    /// Return the sum of all observations in this histogram.
     pub fn sum(&self) -> usize {
         self.sum.load(Ordering::Acquire)
     }
 
-    /// Return the count of observations in this histogram.
     pub fn count(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
 }
 
-// compress takes a value and lossily shrinks it to an u16 to facilitate
-// bucketing of histogram values, staying roughly within 1% of the true
-// value. This fails for large values of 1e142 and above, and is
-// inaccurate for values closer to 0 than +/- 0.51 or +/- math.Inf.
 #[allow(clippy::cast_sign_loss)]
 #[allow(clippy::cast_possible_truncation)]
 #[inline]
@@ -188,8 +144,6 @@ fn compress<T: Into<f64>>(input_value: T) -> u16 {
     compressed as u16
 }
 
-// decompress takes a lossily shrunken u16 and returns an f64 within 1% of
-// the original passed to compress.
 #[inline]
 fn decompress(compressed: u16) -> f64 {
     let unboosted = f64::from(compressed) / PRECISION;

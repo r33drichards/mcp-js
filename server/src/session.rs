@@ -24,8 +24,6 @@ struct ReqwestJwksKeyLoader {
     client: reqwest::Client,
 }
 
-/// JWT signature algorithm selected by the operator for JWKS authentication.
-/// The token header cannot select a different algorithm at verification time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
 pub enum JwtAlgorithm {
     #[value(name = "HS256")]
@@ -75,7 +73,6 @@ impl JwtAlgorithm {
 
 const JWT_CLOCK_SKEW_SECS: u64 = 60;
 
-/// Cached JWKS key store that fetches public keys from a JWKS endpoint.
 pub struct JwksKeyStore {
     key_loader: Arc<dyn JwksKeyLoader>,
     keys: RwLock<JwksKeys>,
@@ -89,13 +86,10 @@ enum JwksTransportPolicy {
 }
 
 impl JwksKeyStore {
-    /// Create a new key store from an HTTPS endpoint and perform an initial fetch.
     pub async fn new(jwks_url: String) -> Result<Self, String> {
         Self::new_with_policy(jwks_url, JwksTransportPolicy::HttpsOnly).await
     }
 
-    /// Create a key store for local development, permitting HTTP only when the
-    /// endpoint host is a literal loopback IP address.
     pub async fn new_for_loopback_development(jwks_url: String) -> Result<Self, String> {
         Self::new_with_policy(jwks_url, JwksTransportPolicy::AllowLoopbackHttp).await
     }
@@ -106,10 +100,8 @@ impl JwksKeyStore {
     ) -> Result<Self, String> {
         let jwks_url = validate_jwks_url(&jwks_url, transport_policy)?;
         let mut client_builder = reqwest::Client::builder()
-            // A validated URL must not redirect to an unvalidated transport or host.
             .redirect(reqwest::redirect::Policy::none());
         if jwks_url.scheme() == "http" {
-            // A proxy could otherwise carry a loopback URL over plaintext to another host.
             client_builder = client_builder.no_proxy();
         }
         let client = client_builder
@@ -199,7 +191,6 @@ impl JwksKeyStore {
         Ok(map)
     }
 
-    /// Get a cached key by kid, or refresh from the JWKS endpoint on cache miss.
     async fn get_key(&self, kid: &str) -> Option<DecodingKey> {
         {
             let cache = self.keys.read().await;
@@ -208,9 +199,6 @@ impl JwksKeyStore {
             }
         }
 
-        // Hold this lock through the fetch so concurrent misses share one
-        // refresh. Recheck the cache after waiting in case that refresh loaded
-        // the requested key.
         let mut last_refresh_attempt = self.last_refresh_attempt.lock().await;
         {
             let cache = self.keys.read().await;
@@ -219,9 +207,6 @@ impl JwksKeyStore {
             }
         }
 
-        // This global cooldown is also a bounded negative cache: repeated and
-        // rotating unknown kids cannot grow attacker-controlled cache state or
-        // trigger another outbound request until the interval expires.
         if last_refresh_attempt.elapsed() < JWKS_REFRESH_INTERVAL {
             tracing::debug!("Unknown kid during JWKS refresh cooldown");
             return None;
@@ -277,9 +262,6 @@ fn validate_jwks_url(
     )
 }
 
-/// The only principal admitted by a configured verifier. Keeping the issuer
-/// and subject together prevents callers from accidentally treating a bare,
-/// IdP-local subject as a globally unique identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthenticatedPrincipal {
     issuer: Arc<str>,
@@ -296,9 +278,6 @@ impl AuthenticatedPrincipal {
     }
 }
 
-/// Verifies JWTs against a JWKS endpoint and an operator-configured trust
-/// domain. Authenticated mode admits exactly one issuer/subject owner; session
-/// IDs select that owner's state and are not themselves authorization tokens.
 pub struct SessionVerifier {
     key_store: Arc<JwksKeyStore>,
     expected_audience: String,
@@ -326,8 +305,6 @@ impl SessionVerifier {
         }
     }
 
-    /// Verify a JWT signature and its trust-domain and ownership claims. The
-    /// returned type proves that the request belongs to the configured owner.
     pub async fn verify(&self, token: &str) -> Option<AuthenticatedPrincipal> {
         let header = decode_header(token).ok()?;
         let kid = header.kid.as_deref()?;
@@ -372,7 +349,6 @@ impl SessionVerifier {
     }
 }
 
-// ── HTTP bearer-token enforcement ────────────────────────────────────────
 
 #[derive(Clone)]
 struct BearerAuthState {
@@ -380,9 +356,6 @@ struct BearerAuthState {
     allowed_origins: Arc<[String]>,
 }
 
-/// Extract the session JWT from an incoming request. `Authorization: Bearer
-/// <jwt>` takes precedence; otherwise the raw `agent-session` header is used
-/// (matching the MCP header-capture precedence).
 pub fn extract_session_token(headers: &axum::http::HeaderMap) -> Option<String> {
     if let Some(bearer) = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -415,9 +388,6 @@ fn valid_cors_origin(origin: &str) -> bool {
     })
 }
 
-/// Build a terminal response only for a well-formed CORS preflight. Returning
-/// the response here, rather than forwarding the request, keeps unauthenticated
-/// `OPTIONS` requests out of application handlers that use it as a real method.
 fn cors_preflight_response(
     request: &axum::extract::Request,
     allowed_origins: &[String],
@@ -518,12 +488,6 @@ async fn enforce_bearer_auth_inner(
     }
 }
 
-/// Axum middleware that rejects any request lacking a JWKS-verified bearer
-/// token with `401 Unauthorized`. Installed only when a [`SessionVerifier`]
-/// exists (i.e. `--jwks-url` / `JWKS_URL` is configured), so servers with no
-/// JWKS configured are unaffected. A valid CORS preflight receives a terminal
-/// response here; every request forwarded to an application handler, including
-/// an application-level `OPTIONS`, must authenticate.
 pub async fn enforce_bearer_auth(
     axum::extract::State(verifier): axum::extract::State<Arc<SessionVerifier>>,
     request: axum::extract::Request,
@@ -540,7 +504,6 @@ async fn enforce_bearer_auth_with_origins(
     enforce_bearer_auth_inner(&state.verifier, &state.allowed_origins, request, next).await
 }
 
-/// Wrap `router` with [`enforce_bearer_auth`] when a verifier is present.
 pub fn apply_auth_enforcement(
     router: axum::Router,
     verifier: &Option<Arc<SessionVerifier>>,
@@ -548,9 +511,6 @@ pub fn apply_auth_enforcement(
     apply_auth_enforcement_with_origins(router, verifier, &[])
 }
 
-/// Apply bearer authentication and terminate valid preflights according to the
-/// transport's configured Origin allowlist. This is how `--jwks-url` turns from
-/// audit logging into hard enforcement without routing preflight requests.
 pub fn apply_auth_enforcement_with_origins(
     router: axum::Router,
     verifier: &Option<Arc<SessionVerifier>>,
@@ -669,9 +629,7 @@ mod tests {
     #[test]
     fn extract_session_token_none_when_absent_or_empty() {
         assert_eq!(extract_session_token(&header_map(&[])), None);
-        // A bare "Bearer" with no token is not a token.
         assert_eq!(extract_session_token(&header_map(&[("authorization", "Bearer ")])), None);
-        // A non-bearer Authorization scheme is ignored (no agent-session fallback present).
         assert_eq!(extract_session_token(&header_map(&[("authorization", "Basic xyz")])), None);
     }
 

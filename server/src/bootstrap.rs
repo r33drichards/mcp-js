@@ -1,5 +1,3 @@
-//! Runtime storage bootstrap shared by the CLI and embedded library hosts.
-
 use crate::owner_storage::{ClusterStorage, OwnerStorage};
 use std::sync::Arc;
 
@@ -28,8 +26,6 @@ use crate::engine::{
     strip_typescript_types,
 };
 
-/// Embedded-feature configuration (hardening, WASM modules, prompt overrides),
-/// expressed directly in the engine's native types.
 pub struct FeatureBootstrapConfig {
     pub wasm_default_max_bytes: usize,
     pub hardening: HardeningConfig,
@@ -58,8 +54,6 @@ impl Default for FeatureBootstrapConfig {
     }
 }
 
-/// Per-operation OPA policy chains, in the engine's native policy types.
-/// Deserializes the same JSON shape `--policies-json` always used.
 #[derive(Default, Deserialize)]
 pub struct PolicyBootstrapConfig {
     pub fetch: Option<OperationPolicies>,
@@ -73,7 +67,6 @@ pub struct PolicyBootstrapConfig {
     pub run_js_file: Option<OperationPolicies>,
 }
 
-/// How `run_js` may read code from server-side file paths.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum RunJsFileAccess {
     #[default]
@@ -82,7 +75,6 @@ pub enum RunJsFileAccess {
     Policy,
 }
 
-/// Sandbox capabilities granted to executions.
 #[derive(Default)]
 pub struct CapabilityBootstrapConfig {
     pub fetch_header_rules: Vec<HeaderRule>,
@@ -178,9 +170,6 @@ impl RuntimeBootstrap {
     ) -> Result<Self, RuntimeError> {
         use crate::engine::hooks::HookCaps;
 
-        // Per-operation capabilities: which executors apply a hook-mutated
-        // input, and which produce a hookable output. Gate-only operations
-        // still run pre hooks but fail closed if a hook attempts a mutation.
         const CAPS_GATE_ONLY: HookCaps = HookCaps {
             input_mutation: false,
             post: false,
@@ -278,9 +267,6 @@ impl RuntimeBootstrap {
                     .with_header_rules(header_rules.clone()),
             );
         }
-        // Handshake/per-stream header injection reuses the fetch header rules
-        // (the JS WebSocket and http2 APIs cannot read these headers, so
-        // injected credentials stay outside the isolate).
         if let Some(chain) = websocket_hooks {
             self.engine = self.engine.with_websocket_config(
                 crate::engine::websocket::WebSocketConfig::new_with_hooks(chain)
@@ -412,7 +398,6 @@ impl RuntimeBootstrap {
     }
 }
 
-/// Guest upstream tools must have a gate that can authorize the call before dispatch.
 fn build_mcp_tools_hooks(
     config: Option<OperationPolicies>,
 ) -> Result<Option<Arc<crate::engine::hooks::HookChain>>, RuntimeError> {
@@ -431,8 +416,6 @@ fn build_mcp_tools_hooks(
     Ok(hooks)
 }
 
-/// Build a hook chain (pre hooks → policies-as-final-pre-hook → post hooks,
-/// or a layered stack) for one operation from its parsed config.
 fn build_op_hooks(
     policies: Option<OperationPolicies>,
     operation: &str,
@@ -465,8 +448,6 @@ fn build_op_hooks(
     Ok(Some(Arc::new(chain)))
 }
 
-/// Build a validated fetch header rule from its parts. Exactly one of
-/// `static_headers` or `oauth` must be provided.
 pub fn fetch_header_rule(
     host: String,
     methods: Vec<String>,
@@ -476,8 +457,6 @@ pub fn fetch_header_rule(
     fetch_header_rule_for_origin(host, None, None, methods, static_headers, oauth)
 }
 
-/// Build a validated fetch header rule bound to an explicit origin. Missing
-/// origin fields use the secure HTTPS default.
 pub fn fetch_header_rule_for_origin(
     host: String,
     scheme: Option<String>,
@@ -677,8 +656,6 @@ async fn configured_metadata(config: &StorageBootstrapConfig, domain: &str, owne
     let namespace = owner.metadata(&format!("{}/{domain}", config.dynamodb_namespace));
     let store = mcp_metadata_store::DynamoDbStore::new(aws_sdk_dynamodb::Client::new(&sdk), table, &namespace)
         .map_err(|e| anyhow!(e))?;
-    // Probe permissions/table existence now, so an explicit backend fails
-    // startup rather than silently falling back to a local store.
     mcp_metadata_store::MetadataStore::get(&store, "__probe", b"ready").await.map_err(|e| anyhow!(e))?;
     Ok(Some(Arc::new(store)))
 }

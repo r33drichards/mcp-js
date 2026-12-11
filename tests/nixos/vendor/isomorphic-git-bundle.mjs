@@ -28,15 +28,10 @@ var __copyProps = (to, from, except, desc) => {
   return to;
 };
 var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
-  // If the importer is in node compatibility mode or this is not an ESM
-  // file that has been converted to a CommonJS file using a Babel-
-  // compatible transform (i.e. "__esModule" has not been set), then set
-  // "default" to the CommonJS "module.exports" for node compatibility.
   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
   mod
 ));
 
-// node_modules/base64-js/index.js
 var require_base64_js = __commonJS({
   "node_modules/base64-js/index.js"(exports) {
     "use strict";
@@ -138,7 +133,6 @@ var require_base64_js = __commonJS({
   }
 });
 
-// node_modules/ieee754/index.js
 var require_ieee754 = __commonJS({
   "node_modules/ieee754/index.js"(exports) {
     init_bufinject();
@@ -222,7 +216,6 @@ var require_ieee754 = __commonJS({
   }
 });
 
-// node_modules/buffer/index.js
 var require_buffer = __commonJS({
   "node_modules/buffer/index.js"(exports) {
     "use strict";
@@ -1215,7 +1208,7 @@ var require_buffer = __commonJS({
       if (first === void 0 || last === void 0) {
         boundsError(offset, this.length - 8);
       }
-      const val = (first << 24) + // Overflow
+      const val = (first << 24) +
       this[++offset] * 2 ** 16 + this[++offset] * 2 ** 8 + this[++offset];
       return (BigInt(val) << BigInt(32)) + BigInt(this[++offset] * 2 ** 24 + this[++offset] * 2 ** 16 + this[++offset] * 2 ** 8 + last);
     });
@@ -1815,7 +1808,6 @@ var require_buffer = __commonJS({
   }
 });
 
-// bufinject.js
 var import_buffer, process;
 var init_bufinject = __esm({
   "bufinject.js"() {
@@ -1824,7 +1816,6 @@ var init_bufinject = __esm({
   }
 });
 
-// node_modules/async-lock/lib/index.js
 var require_lib = __commonJS({
   "node_modules/async-lock/lib/index.js"(exports, module) {
     "use strict";
@@ -1832,7 +1823,7 @@ var require_lib = __commonJS({
     var AsyncLock2 = function(opts) {
       opts = opts || {};
       this.Promise = opts.Promise || Promise;
-      this.queues = /* @__PURE__ */ Object.create(null);
+      this.queues =   Object.create(null);
       this.domainReentrant = opts.domainReentrant || false;
       if (this.domainReentrant) {
         if (typeof process === "undefined" || typeof process.domain === "undefined") {
@@ -1840,7 +1831,7 @@ var require_lib = __commonJS({
             "Domain-reentrant locks require `process.domain` to exist. Please flip `opts.domainReentrant = false`, use a NodeJS version that still implements Domain, or install a browser polyfill."
           );
         }
-        this.domains = /* @__PURE__ */ Object.create(null);
+        this.domains =   Object.create(null);
       }
       this.timeout = opts.timeout || AsyncLock2.DEFAULT_TIMEOUT;
       this.maxOccupationTime = opts.maxOccupationTime || AsyncLock2.DEFAULT_MAX_OCCUPATION_TIME;
@@ -2050,7 +2041,6 @@ var require_lib = __commonJS({
   }
 });
 
-// node_modules/async-lock/index.js
 var require_async_lock = __commonJS({
   "node_modules/async-lock/index.js"(exports, module) {
     "use strict";
@@ -2059,7 +2049,6 @@ var require_async_lock = __commonJS({
   }
 });
 
-// node_modules/inherits/inherits_browser.js
 var require_inherits_browser = __commonJS({
   "node_modules/inherits/inherits_browser.js"(exports, module) {
     init_bufinject();
@@ -2092,7 +2081,6 @@ var require_inherits_browser = __commonJS({
   }
 });
 
-// node_modules/safe-buffer/index.js
 var require_safe_buffer = __commonJS({
   "node_modules/safe-buffer/index.js"(exports, module) {
     init_bufinject();
@@ -2151,7 +2139,6 @@ var require_safe_buffer = __commonJS({
   }
 });
 
-// node_modules/isarray/index.js
 var require_isarray = __commonJS({
   "node_modules/isarray/index.js"(exports, module) {
     init_bufinject();
@@ -2162,7 +2149,6 @@ var require_isarray = __commonJS({
   }
 });
 
-// node_modules/es-errors/type.js
 var require_type = __commonJS({
   "node_modules/es-errors/type.js"(exports, module) {
     "use strict";
@@ -2171,7 +2157,6 @@ var require_type = __commonJS({
   }
 });
 
-// node_modules/es-object-atoms/index.js
 var require_es_object_atoms = __commonJS({
   "node_modules/es-object-atoms/index.js"(exports, module) {
     "use strict";
@@ -2180,7 +2165,6 @@ var require_es_object_atoms = __commonJS({
   }
 });
 
-// node_modules/es-errors/index.js
 var require_es_errors = __commonJS({
   "node_modules/es-errors/index.js"(exports, module) {
     "use strict";
@@ -2189,7 +2173,6 @@ var require_es_errors = __commonJS({
   }
 });
 
-// node_modules/es-errors/eval.js
 var require_eval = __commonJS({
   "node_modules/es-errors/eval.js"(exports, module) {
     "use strict";
@@ -2198,7 +2181,6 @@ var require_eval = __commonJS({
   }
 });
 
-// node_modules/es-errors/range.js
 var require_range = __commonJS({
   "node_modules/es-errors/range.js"(exports, module) {
     "use strict";
@@ -2207,7 +2189,6 @@ var require_range = __commonJS({
   }
 });
 
-// node_modules/es-errors/ref.js
 var require_ref = __commonJS({
   "node_modules/es-errors/ref.js"(exports, module) {
     "use strict";
@@ -2216,7 +2197,6 @@ var require_ref = __commonJS({
   }
 });
 
-// node_modules/es-errors/syntax.js
 var require_syntax = __commonJS({
   "node_modules/es-errors/syntax.js"(exports, module) {
     "use strict";
@@ -2225,7 +2205,6 @@ var require_syntax = __commonJS({
   }
 });
 
-// node_modules/es-errors/uri.js
 var require_uri = __commonJS({
   "node_modules/es-errors/uri.js"(exports, module) {
     "use strict";
@@ -2234,7 +2213,6 @@ var require_uri = __commonJS({
   }
 });
 
-// node_modules/math-intrinsics/abs.js
 var require_abs = __commonJS({
   "node_modules/math-intrinsics/abs.js"(exports, module) {
     "use strict";
@@ -2243,7 +2221,6 @@ var require_abs = __commonJS({
   }
 });
 
-// node_modules/math-intrinsics/floor.js
 var require_floor = __commonJS({
   "node_modules/math-intrinsics/floor.js"(exports, module) {
     "use strict";
@@ -2252,7 +2229,6 @@ var require_floor = __commonJS({
   }
 });
 
-// node_modules/math-intrinsics/max.js
 var require_max = __commonJS({
   "node_modules/math-intrinsics/max.js"(exports, module) {
     "use strict";
@@ -2261,7 +2237,6 @@ var require_max = __commonJS({
   }
 });
 
-// node_modules/math-intrinsics/min.js
 var require_min = __commonJS({
   "node_modules/math-intrinsics/min.js"(exports, module) {
     "use strict";
@@ -2270,7 +2245,6 @@ var require_min = __commonJS({
   }
 });
 
-// node_modules/math-intrinsics/pow.js
 var require_pow = __commonJS({
   "node_modules/math-intrinsics/pow.js"(exports, module) {
     "use strict";
@@ -2279,7 +2253,6 @@ var require_pow = __commonJS({
   }
 });
 
-// node_modules/math-intrinsics/round.js
 var require_round = __commonJS({
   "node_modules/math-intrinsics/round.js"(exports, module) {
     "use strict";
@@ -2288,7 +2261,6 @@ var require_round = __commonJS({
   }
 });
 
-// node_modules/math-intrinsics/isNaN.js
 var require_isNaN = __commonJS({
   "node_modules/math-intrinsics/isNaN.js"(exports, module) {
     "use strict";
@@ -2299,7 +2271,6 @@ var require_isNaN = __commonJS({
   }
 });
 
-// node_modules/math-intrinsics/sign.js
 var require_sign = __commonJS({
   "node_modules/math-intrinsics/sign.js"(exports, module) {
     "use strict";
@@ -2314,7 +2285,6 @@ var require_sign = __commonJS({
   }
 });
 
-// node_modules/gopd/gOPD.js
 var require_gOPD = __commonJS({
   "node_modules/gopd/gOPD.js"(exports, module) {
     "use strict";
@@ -2323,7 +2293,6 @@ var require_gOPD = __commonJS({
   }
 });
 
-// node_modules/gopd/index.js
 var require_gopd = __commonJS({
   "node_modules/gopd/index.js"(exports, module) {
     "use strict";
@@ -2340,7 +2309,6 @@ var require_gopd = __commonJS({
   }
 });
 
-// node_modules/es-define-property/index.js
 var require_es_define_property = __commonJS({
   "node_modules/es-define-property/index.js"(exports, module) {
     "use strict";
@@ -2357,7 +2325,6 @@ var require_es_define_property = __commonJS({
   }
 });
 
-// node_modules/has-symbols/shams.js
 var require_shams = __commonJS({
   "node_modules/has-symbols/shams.js"(exports, module) {
     "use strict";
@@ -2370,7 +2337,7 @@ var require_shams = __commonJS({
         return true;
       }
       var obj = {};
-      var sym = /* @__PURE__ */ Symbol("test");
+      var sym =   Symbol("test");
       var symObj = Object(sym);
       if (typeof sym === "string") {
         return false;
@@ -2401,7 +2368,6 @@ var require_shams = __commonJS({
       }
       if (typeof Object.getOwnPropertyDescriptor === "function") {
         var descriptor = (
-          /** @type {PropertyDescriptor} */
           Object.getOwnPropertyDescriptor(obj, sym)
         );
         if (descriptor.value !== symVal || descriptor.enumerable !== true) {
@@ -2413,7 +2379,6 @@ var require_shams = __commonJS({
   }
 });
 
-// node_modules/has-symbols/index.js
 var require_has_symbols = __commonJS({
   "node_modules/has-symbols/index.js"(exports, module) {
     "use strict";
@@ -2430,7 +2395,7 @@ var require_has_symbols = __commonJS({
       if (typeof origSymbol("foo") !== "symbol") {
         return false;
       }
-      if (typeof /* @__PURE__ */ Symbol("bar") !== "symbol") {
+      if (typeof   Symbol("bar") !== "symbol") {
         return false;
       }
       return hasSymbolSham();
@@ -2438,7 +2403,6 @@ var require_has_symbols = __commonJS({
   }
 });
 
-// node_modules/get-proto/Reflect.getPrototypeOf.js
 var require_Reflect_getPrototypeOf = __commonJS({
   "node_modules/get-proto/Reflect.getPrototypeOf.js"(exports, module) {
     "use strict";
@@ -2447,7 +2411,6 @@ var require_Reflect_getPrototypeOf = __commonJS({
   }
 });
 
-// node_modules/get-proto/Object.getPrototypeOf.js
 var require_Object_getPrototypeOf = __commonJS({
   "node_modules/get-proto/Object.getPrototypeOf.js"(exports, module) {
     "use strict";
@@ -2457,7 +2420,6 @@ var require_Object_getPrototypeOf = __commonJS({
   }
 });
 
-// node_modules/function-bind/implementation.js
 var require_implementation = __commonJS({
   "node_modules/function-bind/implementation.js"(exports, module) {
     "use strict";
@@ -2534,7 +2496,6 @@ var require_implementation = __commonJS({
   }
 });
 
-// node_modules/function-bind/index.js
 var require_function_bind = __commonJS({
   "node_modules/function-bind/index.js"(exports, module) {
     "use strict";
@@ -2544,7 +2505,6 @@ var require_function_bind = __commonJS({
   }
 });
 
-// node_modules/call-bind-apply-helpers/functionCall.js
 var require_functionCall = __commonJS({
   "node_modules/call-bind-apply-helpers/functionCall.js"(exports, module) {
     "use strict";
@@ -2553,7 +2513,6 @@ var require_functionCall = __commonJS({
   }
 });
 
-// node_modules/call-bind-apply-helpers/functionApply.js
 var require_functionApply = __commonJS({
   "node_modules/call-bind-apply-helpers/functionApply.js"(exports, module) {
     "use strict";
@@ -2562,7 +2521,6 @@ var require_functionApply = __commonJS({
   }
 });
 
-// node_modules/call-bind-apply-helpers/reflectApply.js
 var require_reflectApply = __commonJS({
   "node_modules/call-bind-apply-helpers/reflectApply.js"(exports, module) {
     "use strict";
@@ -2571,7 +2529,6 @@ var require_reflectApply = __commonJS({
   }
 });
 
-// node_modules/call-bind-apply-helpers/actualApply.js
 var require_actualApply = __commonJS({
   "node_modules/call-bind-apply-helpers/actualApply.js"(exports, module) {
     "use strict";
@@ -2584,7 +2541,6 @@ var require_actualApply = __commonJS({
   }
 });
 
-// node_modules/call-bind-apply-helpers/index.js
 var require_call_bind_apply_helpers = __commonJS({
   "node_modules/call-bind-apply-helpers/index.js"(exports, module) {
     "use strict";
@@ -2602,7 +2558,6 @@ var require_call_bind_apply_helpers = __commonJS({
   }
 });
 
-// node_modules/dunder-proto/get.js
 var require_get = __commonJS({
   "node_modules/dunder-proto/get.js"(exports, module) {
     "use strict";
@@ -2611,7 +2566,7 @@ var require_get = __commonJS({
     var gOPD = require_gopd();
     var hasProtoAccessor;
     try {
-      hasProtoAccessor = /** @type {{ __proto__?: typeof Array.prototype }} */
+      hasProtoAccessor =
       [].__proto__ === Array.prototype;
     } catch (e) {
       if (!e || typeof e !== "object" || !("code" in e) || e.code !== "ERR_PROTO_ACCESS") {
@@ -2620,13 +2575,11 @@ var require_get = __commonJS({
     }
     var desc = !!hasProtoAccessor && gOPD && gOPD(
       Object.prototype,
-      /** @type {keyof typeof Object.prototype} */
       "__proto__"
     );
     var $Object = Object;
     var $getPrototypeOf = $Object.getPrototypeOf;
     module.exports = desc && typeof desc.get === "function" ? callBind([desc.get]) : typeof $getPrototypeOf === "function" ? (
-      /** @type {import('./get')} */
       function getDunder(value) {
         return $getPrototypeOf(value == null ? value : $Object(value));
       }
@@ -2634,7 +2587,6 @@ var require_get = __commonJS({
   }
 });
 
-// node_modules/get-proto/index.js
 var require_get_proto = __commonJS({
   "node_modules/get-proto/index.js"(exports, module) {
     "use strict";
@@ -2655,7 +2607,6 @@ var require_get_proto = __commonJS({
   }
 });
 
-// node_modules/hasown/index.js
 var require_hasown = __commonJS({
   "node_modules/hasown/index.js"(exports, module) {
     "use strict";
@@ -2667,7 +2618,6 @@ var require_hasown = __commonJS({
   }
 });
 
-// node_modules/get-intrinsic/index.js
 var require_get_intrinsic = __commonJS({
   "node_modules/get-intrinsic/index.js"(exports, module) {
     "use strict";
@@ -2744,7 +2694,6 @@ var require_get_intrinsic = __commonJS({
       "%encodeURIComponent%": encodeURIComponent,
       "%Error%": $Error,
       "%eval%": eval,
-      // eslint-disable-line no-eval
       "%EvalError%": $EvalError,
       "%Float16Array%": typeof Float16Array === "undefined" ? undefined2 : Float16Array,
       "%Float32Array%": typeof Float32Array === "undefined" ? undefined2 : Float32Array,
@@ -2760,7 +2709,7 @@ var require_get_intrinsic = __commonJS({
       "%IteratorPrototype%": hasSymbols && getProto ? getProto(getProto([][Symbol.iterator]())) : undefined2,
       "%JSON%": typeof JSON === "object" ? JSON : undefined2,
       "%Map%": typeof Map === "undefined" ? undefined2 : Map,
-      "%MapIteratorPrototype%": typeof Map === "undefined" || !hasSymbols || !getProto ? undefined2 : getProto((/* @__PURE__ */ new Map())[Symbol.iterator]()),
+      "%MapIteratorPrototype%": typeof Map === "undefined" || !hasSymbols || !getProto ? undefined2 : getProto((  new Map())[Symbol.iterator]()),
       "%Math%": Math,
       "%Number%": Number,
       "%Object%": $Object,
@@ -2774,7 +2723,7 @@ var require_get_intrinsic = __commonJS({
       "%Reflect%": typeof Reflect === "undefined" ? undefined2 : Reflect,
       "%RegExp%": RegExp,
       "%Set%": typeof Set === "undefined" ? undefined2 : Set,
-      "%SetIteratorPrototype%": typeof Set === "undefined" || !hasSymbols || !getProto ? undefined2 : getProto((/* @__PURE__ */ new Set())[Symbol.iterator]()),
+      "%SetIteratorPrototype%": typeof Set === "undefined" || !hasSymbols || !getProto ? undefined2 : getProto((  new Set())[Symbol.iterator]()),
       "%SharedArrayBuffer%": typeof SharedArrayBuffer === "undefined" ? undefined2 : SharedArrayBuffer,
       "%String%": String,
       "%StringIteratorPrototype%": hasSymbols && getProto ? getProto(""[Symbol.iterator]()) : undefined2,
@@ -2999,7 +2948,6 @@ var require_get_intrinsic = __commonJS({
   }
 });
 
-// node_modules/call-bound/index.js
 var require_call_bound = __commonJS({
   "node_modules/call-bound/index.js"(exports, module) {
     "use strict";
@@ -3009,12 +2957,10 @@ var require_call_bound = __commonJS({
     var $indexOf = callBindBasic([GetIntrinsic("%String.prototype.indexOf%")]);
     module.exports = function callBoundIntrinsic(name, allowMissing) {
       var intrinsic = (
-        /** @type {(this: unknown, ...args: unknown[]) => unknown} */
         GetIntrinsic(name, !!allowMissing)
       );
       if (typeof intrinsic === "function" && $indexOf(name, ".prototype.") > -1) {
         return callBindBasic(
-          /** @type {const} */
           [intrinsic]
         );
       }
@@ -3023,7 +2969,6 @@ var require_call_bound = __commonJS({
   }
 });
 
-// node_modules/is-callable/index.js
 var require_is_callable = __commonJS({
   "node_modules/is-callable/index.js"(exports, module) {
     "use strict";
@@ -3142,7 +3087,6 @@ var require_is_callable = __commonJS({
   }
 });
 
-// node_modules/for-each/index.js
 var require_for_each = __commonJS({
   "node_modules/for-each/index.js"(exports, module) {
     "use strict";
@@ -3203,7 +3147,6 @@ var require_for_each = __commonJS({
   }
 });
 
-// node_modules/possible-typed-array-names/index.js
 var require_possible_typed_array_names = __commonJS({
   "node_modules/possible-typed-array-names/index.js"(exports, module) {
     "use strict";
@@ -3225,7 +3168,6 @@ var require_possible_typed_array_names = __commonJS({
   }
 });
 
-// node_modules/available-typed-arrays/index.js
 var require_available_typed_arrays = __commonJS({
   "node_modules/available-typed-arrays/index.js"(exports, module) {
     "use strict";
@@ -3244,7 +3186,6 @@ var require_available_typed_arrays = __commonJS({
   }
 });
 
-// node_modules/define-data-property/index.js
 var require_define_data_property = __commonJS({
   "node_modules/define-data-property/index.js"(exports, module) {
     "use strict";
@@ -3293,7 +3234,6 @@ var require_define_data_property = __commonJS({
   }
 });
 
-// node_modules/has-property-descriptors/index.js
 var require_has_property_descriptors = __commonJS({
   "node_modules/has-property-descriptors/index.js"(exports, module) {
     "use strict";
@@ -3316,7 +3256,6 @@ var require_has_property_descriptors = __commonJS({
   }
 });
 
-// node_modules/set-function-length/index.js
 var require_set_function_length = __commonJS({
   "node_modules/set-function-length/index.js"(exports, module) {
     "use strict";
@@ -3349,7 +3288,6 @@ var require_set_function_length = __commonJS({
       if (functionLengthIsConfigurable || functionLengthIsWritable || !loose) {
         if (hasDescriptors) {
           define2(
-            /** @type {Parameters<define>[0]} */
             fn,
             "length",
             length,
@@ -3358,7 +3296,6 @@ var require_set_function_length = __commonJS({
           );
         } else {
           define2(
-            /** @type {Parameters<define>[0]} */
             fn,
             "length",
             length
@@ -3370,7 +3307,6 @@ var require_set_function_length = __commonJS({
   }
 });
 
-// node_modules/call-bind-apply-helpers/applyBind.js
 var require_applyBind = __commonJS({
   "node_modules/call-bind-apply-helpers/applyBind.js"(exports, module) {
     "use strict";
@@ -3384,7 +3320,6 @@ var require_applyBind = __commonJS({
   }
 });
 
-// node_modules/call-bind/index.js
 var require_call_bind = __commonJS({
   "node_modules/call-bind/index.js"(exports, module) {
     "use strict";
@@ -3410,7 +3345,6 @@ var require_call_bind = __commonJS({
   }
 });
 
-// node_modules/has-tostringtag/shams.js
 var require_shams2 = __commonJS({
   "node_modules/has-tostringtag/shams.js"(exports, module) {
     "use strict";
@@ -3422,7 +3356,6 @@ var require_shams2 = __commonJS({
   }
 });
 
-// node_modules/which-typed-array/index.js
 var require_which_typed_array = __commonJS({
   "node_modules/which-typed-array/index.js"(exports, module) {
     "use strict";
@@ -3460,7 +3393,6 @@ var require_which_typed_array = __commonJS({
           if (descriptor && descriptor.get) {
             var bound = callBind(descriptor.get);
             cache[
-              /** @type {`$${TypedArrayName}`} */
               "$" + typedArray
             ] = bound;
           }
@@ -3472,12 +3404,9 @@ var require_which_typed_array = __commonJS({
         var fn = arr.slice || arr.set;
         if (fn) {
           var bound = (
-            /** @type {BoundSlice | BoundSet} */
-            // @ts-expect-error TODO FIXME
             callBind(fn)
           );
           cache[
-            /** @type {`$${TypedArrayName}`} */
             "$" + typedArray
           ] = bound;
         }
@@ -3486,14 +3415,12 @@ var require_which_typed_array = __commonJS({
     function tryTypedArrays(value) {
       var found = false;
       forEach(
-        /** @type {Record<`$${TypedArrayName}`, Getter>} */
         cache,
-        /** @param {Getter} getter @param {`$${TypedArrayName}`} typedArray */
         function(getter, typedArray) {
           if (!found) {
             try {
               if ("$" + getter(value) === typedArray) {
-                found = /** @type {TypedArrayName} */
+                found =
                 $slice(typedArray, 1);
               }
             } catch (e) {
@@ -3506,14 +3433,12 @@ var require_which_typed_array = __commonJS({
     function trySlices(value) {
       var found = false;
       forEach(
-        /** @type {Record<`$${TypedArrayName}`, Getter>} */
         cache,
-        /** @param {Getter} getter @param {`$${TypedArrayName}`} name */
         function(getter, name) {
           if (!found) {
             try {
               getter(value);
-              found = /** @type {TypedArrayName} */
+              found =
               $slice(name, 1);
             } catch (e) {
             }
@@ -3547,7 +3472,6 @@ var require_which_typed_array = __commonJS({
   }
 });
 
-// node_modules/is-typed-array/index.js
 var require_is_typed_array = __commonJS({
   "node_modules/is-typed-array/index.js"(exports, module) {
     "use strict";
@@ -3559,7 +3483,6 @@ var require_is_typed_array = __commonJS({
   }
 });
 
-// node_modules/typed-array-buffer/index.js
 var require_typed_array_buffer = __commonJS({
   "node_modules/typed-array-buffer/index.js"(exports, module) {
     "use strict";
@@ -3577,7 +3500,6 @@ var require_typed_array_buffer = __commonJS({
   }
 });
 
-// node_modules/to-buffer/index.js
 var require_to_buffer = __commonJS({
   "node_modules/to-buffer/index.js"(exports, module) {
     "use strict";
@@ -3642,7 +3564,6 @@ var require_to_buffer = __commonJS({
   }
 });
 
-// node_modules/sha.js/hash.js
 var require_hash = __commonJS({
   "node_modules/sha.js/hash.js"(exports, module) {
     "use strict";
@@ -3704,7 +3625,6 @@ var require_hash = __commonJS({
   }
 });
 
-// node_modules/sha.js/sha1.js
 var require_sha1 = __commonJS({
   "node_modules/sha.js/sha1.js"(exports, module) {
     "use strict";
@@ -3792,7 +3712,6 @@ var require_sha1 = __commonJS({
   }
 });
 
-// node_modules/crc-32/crc32.js
 var require_crc32 = __commonJS({
   "node_modules/crc-32/crc32.js"(exports) {
     init_bufinject();
@@ -3891,7 +3810,6 @@ var require_crc32 = __commonJS({
   }
 });
 
-// node_modules/pako/lib/utils/common.js
 var require_common = __commonJS({
   "node_modules/pako/lib/utils/common.js"(exports) {
     "use strict";
@@ -3938,7 +3856,6 @@ var require_common = __commonJS({
           dest[dest_offs + i] = src[src_offs + i];
         }
       },
-      // Join array of chunks to single array.
       flattenChunks: function(chunks) {
         var i, l, len, pos, chunk, result;
         len = 0;
@@ -3961,7 +3878,6 @@ var require_common = __commonJS({
           dest[dest_offs + i] = src[src_offs + i];
         }
       },
-      // Join array of chunks to single array.
       flattenChunks: function(chunks) {
         return [].concat.apply([], chunks);
       }
@@ -3983,7 +3899,6 @@ var require_common = __commonJS({
   }
 });
 
-// node_modules/pako/lib/zlib/trees.js
 var require_trees = __commonJS({
   "node_modules/pako/lib/zlib/trees.js"(exports) {
     "use strict";
@@ -4018,15 +3933,12 @@ var require_trees = __commonJS({
     var REPZ_3_10 = 17;
     var REPZ_11_138 = 18;
     var extra_lbits = (
-      /* extra bits for each length code */
       [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
     );
     var extra_dbits = (
-      /* extra bits for each distance code */
       [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
     );
     var extra_blbits = (
-      /* extra bits for each bit length code */
       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7]
     );
     var bl_order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
@@ -4082,7 +3994,6 @@ var require_trees = __commonJS({
         s,
         tree[c * 2],
         tree[c * 2 + 1]
-        /*.Len*/
       );
     }
     function bi_reverse(code, len) {
@@ -4374,21 +4285,17 @@ var require_trees = __commonJS({
       do {
         n = s.heap[
           1
-          /*SMALLEST*/
         ];
         s.heap[
           1
-          /*SMALLEST*/
         ] = s.heap[s.heap_len--];
         pqdownheap(
           s,
           tree,
           1
-          /*SMALLEST*/
         );
         m = s.heap[
           1
-          /*SMALLEST*/
         ];
         s.heap[--s.heap_max] = n;
         s.heap[--s.heap_max] = m;
@@ -4397,18 +4304,15 @@ var require_trees = __commonJS({
         tree[n * 2 + 1] = tree[m * 2 + 1] = node;
         s.heap[
           1
-          /*SMALLEST*/
         ] = node++;
         pqdownheap(
           s,
           tree,
           1
-          /*SMALLEST*/
         );
       } while (s.heap_len >= 2);
       s.heap[--s.heap_max] = s.heap[
         1
-        /*SMALLEST*/
       ];
       gen_bitlen(s, desc);
       gen_codes(tree, max_code, s.bl_count);
@@ -4626,7 +4530,6 @@ var require_trees = __commonJS({
   }
 });
 
-// node_modules/pako/lib/zlib/adler32.js
 var require_adler32 = __commonJS({
   "node_modules/pako/lib/zlib/adler32.js"(exports, module) {
     "use strict";
@@ -4649,7 +4552,6 @@ var require_adler32 = __commonJS({
   }
 });
 
-// node_modules/pako/lib/zlib/crc32.js
 var require_crc322 = __commonJS({
   "node_modules/pako/lib/zlib/crc32.js"(exports, module) {
     "use strict";
@@ -4678,35 +4580,24 @@ var require_crc322 = __commonJS({
   }
 });
 
-// node_modules/pako/lib/zlib/messages.js
 var require_messages = __commonJS({
   "node_modules/pako/lib/zlib/messages.js"(exports, module) {
     "use strict";
     init_bufinject();
     module.exports = {
       2: "need dictionary",
-      /* Z_NEED_DICT       2  */
       1: "stream end",
-      /* Z_STREAM_END      1  */
       0: "",
-      /* Z_OK              0  */
       "-1": "file error",
-      /* Z_ERRNO         (-1) */
       "-2": "stream error",
-      /* Z_STREAM_ERROR  (-2) */
       "-3": "data error",
-      /* Z_DATA_ERROR    (-3) */
       "-4": "insufficient memory",
-      /* Z_MEM_ERROR     (-4) */
       "-5": "buffer error",
-      /* Z_BUF_ERROR     (-5) */
       "-6": "incompatible version"
-      /* Z_VERSION_ERROR (-6) */
     };
   }
 });
 
-// node_modules/pako/lib/zlib/deflate.js
 var require_deflate = __commonJS({
   "node_modules/pako/lib/zlib/deflate.js"(exports) {
     "use strict";
@@ -5228,27 +5119,16 @@ var require_deflate = __commonJS({
     }
     var configuration_table;
     configuration_table = [
-      /*      good lazy nice chain */
       new Config(0, 0, 0, 0, deflate_stored),
-      /* 0 store only */
       new Config(4, 4, 8, 4, deflate_fast),
-      /* 1 max speed, no lazy matches */
       new Config(4, 5, 16, 8, deflate_fast),
-      /* 2 */
       new Config(4, 6, 32, 32, deflate_fast),
-      /* 3 */
       new Config(4, 4, 16, 16, deflate_slow),
-      /* 4 lazy matches */
       new Config(8, 16, 32, 32, deflate_slow),
-      /* 5 */
       new Config(8, 16, 128, 128, deflate_slow),
-      /* 6 */
       new Config(8, 32, 128, 256, deflate_slow),
-      /* 7 */
       new Config(32, 128, 258, 1024, deflate_slow),
-      /* 8 */
       new Config(32, 258, 258, 4096, deflate_slow)
-      /* 9 max compression */
     ];
     function lm_init(s) {
       s.window_size = 2 * s.w_size;
@@ -5756,7 +5636,6 @@ var require_deflate = __commonJS({
   }
 });
 
-// node_modules/pako/lib/utils/strings.js
 var require_strings = __commonJS({
   "node_modules/pako/lib/utils/strings.js"(exports) {
     "use strict";
@@ -5899,7 +5778,6 @@ var require_strings = __commonJS({
   }
 });
 
-// node_modules/pako/lib/zlib/zstream.js
 var require_zstream = __commonJS({
   "node_modules/pako/lib/zlib/zstream.js"(exports, module) {
     "use strict";
@@ -5922,7 +5800,6 @@ var require_zstream = __commonJS({
   }
 });
 
-// node_modules/pako/lib/deflate.js
 var require_deflate2 = __commonJS({
   "node_modules/pako/lib/deflate.js"(exports) {
     "use strict";
@@ -6084,7 +5961,6 @@ var require_deflate2 = __commonJS({
   }
 });
 
-// node_modules/pako/lib/zlib/inffast.js
 var require_inffast = __commonJS({
   "node_modules/pako/lib/zlib/inffast.js"(exports, module) {
     "use strict";
@@ -6314,7 +6190,6 @@ var require_inffast = __commonJS({
   }
 });
 
-// node_modules/pako/lib/zlib/inftrees.js
 var require_inftrees = __commonJS({
   "node_modules/pako/lib/zlib/inftrees.js"(exports, module) {
     "use strict";
@@ -6327,7 +6202,6 @@ var require_inftrees = __commonJS({
     var LENS = 1;
     var DISTS = 2;
     var lbase = [
-      /* Length codes 257..285 base */
       3,
       4,
       5,
@@ -6361,7 +6235,6 @@ var require_inftrees = __commonJS({
       0
     ];
     var lext = [
-      /* Length codes 257..285 extra */
       16,
       16,
       16,
@@ -6395,7 +6268,6 @@ var require_inftrees = __commonJS({
       78
     ];
     var dbase = [
-      /* Distance codes 0..29 base */
       1,
       2,
       3,
@@ -6430,7 +6302,6 @@ var require_inftrees = __commonJS({
       0
     ];
     var dext = [
-      /* Distance codes 0..29 extra */
       16,
       16,
       16,
@@ -6631,7 +6502,6 @@ var require_inftrees = __commonJS({
   }
 });
 
-// node_modules/pako/lib/zlib/inflate.js
 var require_inflate = __commonJS({
   "node_modules/pako/lib/zlib/inflate.js"(exports) {
     "use strict";
@@ -6901,7 +6771,6 @@ var require_inflate = __commonJS({
       var opts;
       var n;
       var order = (
-        /* permutation of code lengths */
         [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
       );
       if (!strm || !strm.state || !strm.output || !strm.input && strm.avail_in !== 0) {
@@ -6952,7 +6821,7 @@ var require_inflate = __commonJS({
               if (state.head) {
                 state.head.done = false;
               }
-              if (!(state.wrap & 1) || /* check if zlib header allowed */
+              if (!(state.wrap & 1) ||
               (((hold & 255) << 8) + (hold >> 8)) % 31) {
                 strm.msg = "incorrect header check";
                 state.mode = BAD;
@@ -7010,7 +6879,6 @@ var require_inflate = __commonJS({
               hold = 0;
               bits = 0;
               state.mode = TIME;
-            /* falls through */
             case TIME:
               while (bits < 32) {
                 if (have === 0) {
@@ -7033,7 +6901,6 @@ var require_inflate = __commonJS({
               hold = 0;
               bits = 0;
               state.mode = OS;
-            /* falls through */
             case OS:
               while (bits < 16) {
                 if (have === 0) {
@@ -7055,7 +6922,6 @@ var require_inflate = __commonJS({
               hold = 0;
               bits = 0;
               state.mode = EXLEN;
-            /* falls through */
             case EXLEN:
               if (state.flags & 1024) {
                 while (bits < 16) {
@@ -7081,7 +6947,6 @@ var require_inflate = __commonJS({
                 state.head.extra = null;
               }
               state.mode = EXTRA;
-            /* falls through */
             case EXTRA:
               if (state.flags & 1024) {
                 copy = state.length;
@@ -7098,10 +6963,7 @@ var require_inflate = __commonJS({
                       state.head.extra,
                       input,
                       next,
-                      // extra field is limited to 65536 bytes
-                      // - no need for additional size check
                       copy,
-                      /*len + copy > state.head.extra_max - len ? state.head.extra_max : copy,*/
                       len
                     );
                   }
@@ -7118,7 +6980,6 @@ var require_inflate = __commonJS({
               }
               state.length = 0;
               state.mode = NAME;
-            /* falls through */
             case NAME:
               if (state.flags & 2048) {
                 if (have === 0) {
@@ -7144,7 +7005,6 @@ var require_inflate = __commonJS({
               }
               state.length = 0;
               state.mode = COMMENT;
-            /* falls through */
             case COMMENT:
               if (state.flags & 4096) {
                 if (have === 0) {
@@ -7169,7 +7029,6 @@ var require_inflate = __commonJS({
                 state.head.comment = null;
               }
               state.mode = HCRC;
-            /* falls through */
             case HCRC:
               if (state.flags & 512) {
                 while (bits < 16) {
@@ -7208,7 +7067,6 @@ var require_inflate = __commonJS({
               hold = 0;
               bits = 0;
               state.mode = DICT;
-            /* falls through */
             case DICT:
               if (state.havedict === 0) {
                 strm.next_out = put;
@@ -7221,12 +7079,10 @@ var require_inflate = __commonJS({
               }
               strm.adler = state.check = 1;
               state.mode = TYPE;
-            /* falls through */
             case TYPE:
               if (flush === Z_BLOCK || flush === Z_TREES) {
                 break inf_leave;
               }
-            /* falls through */
             case TYPEDO:
               if (state.last) {
                 hold >>>= bits & 7;
@@ -7291,10 +7147,8 @@ var require_inflate = __commonJS({
               if (flush === Z_TREES) {
                 break inf_leave;
               }
-            /* falls through */
             case COPY_:
               state.mode = COPY;
-            /* falls through */
             case COPY:
               copy = state.length;
               if (copy) {
@@ -7342,7 +7196,6 @@ var require_inflate = __commonJS({
               }
               state.have = 0;
               state.mode = LENLENS;
-            /* falls through */
             case LENLENS:
               while (state.have < state.ncode) {
                 while (bits < 3) {
@@ -7372,7 +7225,6 @@ var require_inflate = __commonJS({
               }
               state.have = 0;
               state.mode = CODELENS;
-            /* falls through */
             case CODELENS:
               while (state.have < state.nlen + state.ndist) {
                 for (; ; ) {
@@ -7490,10 +7342,8 @@ var require_inflate = __commonJS({
               if (flush === Z_TREES) {
                 break inf_leave;
               }
-            /* falls through */
             case LEN_:
               state.mode = LEN;
-            /* falls through */
             case LEN:
               if (have >= 6 && left >= 258) {
                 strm.next_out = put;
@@ -7575,7 +7425,6 @@ var require_inflate = __commonJS({
               }
               state.extra = here_op & 15;
               state.mode = LENEXT;
-            /* falls through */
             case LENEXT:
               if (state.extra) {
                 n = state.extra;
@@ -7594,7 +7443,6 @@ var require_inflate = __commonJS({
               }
               state.was = state.length;
               state.mode = DIST;
-            /* falls through */
             case DIST:
               for (; ; ) {
                 here = state.distcode[hold & (1 << state.distbits) - 1];
@@ -7645,7 +7493,6 @@ var require_inflate = __commonJS({
               state.offset = here_val;
               state.extra = here_op & 15;
               state.mode = DISTEXT;
-            /* falls through */
             case DISTEXT:
               if (state.extra) {
                 n = state.extra;
@@ -7668,7 +7515,6 @@ var require_inflate = __commonJS({
                 break;
               }
               state.mode = MATCH;
-            /* falls through */
             case MATCH:
               if (left === 0) {
                 break inf_leave;
@@ -7732,7 +7578,7 @@ var require_inflate = __commonJS({
                 strm.total_out += _out;
                 state.total += _out;
                 if (_out) {
-                  strm.adler = state.check = /*UPDATE(state.check, put - _out, _out);*/
+                  strm.adler = state.check =
                   state.flags ? crc322(state.check, output, _out, put - _out) : adler32(state.check, output, _out, put - _out);
                 }
                 _out = left;
@@ -7745,7 +7591,6 @@ var require_inflate = __commonJS({
                 bits = 0;
               }
               state.mode = LENGTH;
-            /* falls through */
             case LENGTH:
               if (state.wrap && state.flags) {
                 while (bits < 32) {
@@ -7765,7 +7610,6 @@ var require_inflate = __commonJS({
                 bits = 0;
               }
               state.mode = DONE;
-            /* falls through */
             case DONE:
               ret = Z_STREAM_END;
               break inf_leave;
@@ -7775,7 +7619,6 @@ var require_inflate = __commonJS({
             case MEM:
               return Z_MEM_ERROR;
             case SYNC:
-            /* falls through */
             default:
               return Z_STREAM_ERROR;
           }
@@ -7798,7 +7641,7 @@ var require_inflate = __commonJS({
       strm.total_out += _out;
       state.total += _out;
       if (state.wrap && _out) {
-        strm.adler = state.check = /*UPDATE(state.check, strm.next_out - _out, _out);*/
+        strm.adler = state.check =
         state.flags ? crc322(state.check, output, _out, strm.next_out - _out) : adler32(state.check, output, _out, strm.next_out - _out);
       }
       strm.data_type = state.bits + (state.last ? 64 : 0) + (state.mode === TYPE ? 128 : 0) + (state.mode === LEN_ || state.mode === COPY_ ? 256 : 0);
@@ -7871,13 +7714,11 @@ var require_inflate = __commonJS({
   }
 });
 
-// node_modules/pako/lib/zlib/constants.js
 var require_constants = __commonJS({
   "node_modules/pako/lib/zlib/constants.js"(exports, module) {
     "use strict";
     init_bufinject();
     module.exports = {
-      /* Allowed flush values; see deflate() and inflate() below for details */
       Z_NO_FLUSH: 0,
       Z_PARTIAL_FLUSH: 1,
       Z_SYNC_FLUSH: 2,
@@ -7885,19 +7726,13 @@ var require_constants = __commonJS({
       Z_FINISH: 4,
       Z_BLOCK: 5,
       Z_TREES: 6,
-      /* Return codes for the compression/decompression functions. Negative values
-      * are errors, positive values are used for special but normal events.
-      */
       Z_OK: 0,
       Z_STREAM_END: 1,
       Z_NEED_DICT: 2,
       Z_ERRNO: -1,
       Z_STREAM_ERROR: -2,
       Z_DATA_ERROR: -3,
-      //Z_MEM_ERROR:     -4,
       Z_BUF_ERROR: -5,
-      //Z_VERSION_ERROR: -6,
-      /* compression levels */
       Z_NO_COMPRESSION: 0,
       Z_BEST_SPEED: 1,
       Z_BEST_COMPRESSION: 9,
@@ -7907,19 +7742,14 @@ var require_constants = __commonJS({
       Z_RLE: 3,
       Z_FIXED: 4,
       Z_DEFAULT_STRATEGY: 0,
-      /* Possible values of the data_type field (though see inflate()) */
       Z_BINARY: 0,
       Z_TEXT: 1,
-      //Z_ASCII:                1, // = Z_TEXT (deprecated)
       Z_UNKNOWN: 2,
-      /* The deflate compression method */
       Z_DEFLATED: 8
-      //Z_NULL:                 null // Use -1 or null inline, depending on var type
     };
   }
 });
 
-// node_modules/pako/lib/zlib/gzheader.js
 var require_gzheader = __commonJS({
   "node_modules/pako/lib/zlib/gzheader.js"(exports, module) {
     "use strict";
@@ -7940,7 +7770,6 @@ var require_gzheader = __commonJS({
   }
 });
 
-// node_modules/pako/lib/inflate.js
 var require_inflate2 = __commonJS({
   "node_modules/pako/lib/inflate.js"(exports) {
     "use strict";
@@ -8115,7 +7944,6 @@ var require_inflate2 = __commonJS({
   }
 });
 
-// node_modules/pako/index.js
 var require_pako = __commonJS({
   "node_modules/pako/index.js"(exports, module) {
     "use strict";
@@ -8130,7 +7958,6 @@ var require_pako = __commonJS({
   }
 });
 
-// node_modules/pify/index.js
 var require_pify = __commonJS({
   "node_modules/pify/index.js"(exports, module) {
     "use strict";
@@ -8196,7 +8023,6 @@ var require_pify = __commonJS({
   }
 });
 
-// node_modules/ignore/index.js
 var require_ignore = __commonJS({
   "node_modules/ignore/index.js"(exports, module) {
     init_bufinject();
@@ -8215,7 +8041,7 @@ var require_ignore = __commonJS({
     var SLASH = "/";
     var TMP_KEY_IGNORE = "node-ignore";
     if (typeof Symbol !== "undefined") {
-      TMP_KEY_IGNORE = /* @__PURE__ */ Symbol.for("node-ignore");
+      TMP_KEY_IGNORE =   Symbol.for("node-ignore");
     }
     var KEY_IGNORE = TMP_KEY_IGNORE;
     var define2 = (object, key, value) => Object.defineProperty(object, key, { value });
@@ -8231,25 +8057,13 @@ var require_ignore = __commonJS({
     };
     var REPLACERS = [
       [
-        // remove BOM
-        // TODO:
-        // Other similar zero-width characters?
         /^\uFEFF/,
         () => EMPTY
       ],
-      // > Trailing spaces are ignored unless they are quoted with backslash ("\")
       [
-        // (a\ ) -> (a )
-        // (a  ) -> (a)
-        // (a ) -> (a)
-        // (a \ ) -> (a  )
         /((?:\\\\)*?)(\\?\s+)$/,
         (_, m1, m2) => m1 + (m2.indexOf("\\") === 0 ? SPACE : EMPTY)
       ],
-      // replace (\ ) with ' '
-      // (\ ) -> ' '
-      // (\\ ) -> '\\ '
-      // (\\\ ) -> '\\ '
       [
         /(\\+?)\s/g,
         (_, m1) => {
@@ -8257,126 +8071,59 @@ var require_ignore = __commonJS({
           return m1.slice(0, length - length % 2) + SPACE;
         }
       ],
-      // Escape metacharacters
-      // which is written down by users but means special for regular expressions.
-      // > There are 12 characters with special meanings:
-      // > - the backslash \,
-      // > - the caret ^,
-      // > - the dollar sign $,
-      // > - the period or dot .,
-      // > - the vertical bar or pipe symbol |,
-      // > - the question mark ?,
-      // > - the asterisk or star *,
-      // > - the plus sign +,
-      // > - the opening parenthesis (,
-      // > - the closing parenthesis ),
-      // > - and the opening square bracket [,
-      // > - the opening curly brace {,
-      // > These special characters are often called "metacharacters".
       [
         /[\\$.|*+(){^]/g,
         (match) => `\\${match}`
       ],
       [
-        // > a question mark (?) matches a single character
         /(?!\\)\?/g,
         () => "[^/]"
       ],
-      // leading slash
       [
-        // > A leading slash matches the beginning of the pathname.
-        // > For example, "/*.c" matches "cat-file.c" but not "mozilla-sha1/sha1.c".
-        // A leading slash matches the beginning of the pathname
         /^\//,
         () => "^"
       ],
-      // replace special metacharacter slash after the leading slash
       [
         /\//g,
         () => "\\/"
       ],
       [
-        // > A leading "**" followed by a slash means match in all directories.
-        // > For example, "**/foo" matches file or directory "foo" anywhere,
-        // > the same as pattern "foo".
-        // > "**/foo/bar" matches file or directory "bar" anywhere that is directly
-        // >   under directory "foo".
-        // Notice that the '*'s have been replaced as '\\*'
         /^\^*\\\*\\\*\\\//,
-        // '**/foo' <-> 'foo'
         () => "^(?:.*\\/)?"
       ],
-      // starting
       [
-        // there will be no leading '/'
-        //   (which has been replaced by section "leading slash")
-        // If starts with '**', adding a '^' to the regular expression also works
         /^(?=[^^])/,
         function startingReplacer() {
           return !/\/(?!$)/.test(this) ? "(?:^|\\/)" : "^";
         }
       ],
-      // two globstars
       [
-        // Use lookahead assertions so that we could match more than one `'/**'`
         /\\\/\\\*\\\*(?=\\\/|$)/g,
-        // Zero, one or several directories
-        // should not use '*', or it will be replaced by the next replacer
-        // Check if it is not the last `'/**'`
         (_, index3, str) => index3 + 6 < str.length ? "(?:\\/[^\\/]+)*" : "\\/.+"
       ],
-      // normal intermediate wildcards
       [
-        // Never replace escaped '*'
-        // ignore rule '\*' will match the path '*'
-        // 'abc.*/' -> go
-        // 'abc.*'  -> skip this rule,
-        //    coz trailing single wildcard will be handed by [trailing wildcard]
         /(^|[^\\]+)(\\\*)+(?=.+)/g,
-        // '*.js' matches '.js'
-        // '*.js' doesn't match 'abc'
         (_, p1, p2) => {
           const unescaped = p2.replace(/\\\*/g, "[^\\/]*");
           return p1 + unescaped;
         }
       ],
       [
-        // unescape, revert step 3 except for back slash
-        // For example, if a user escape a '\\*',
-        // after step 3, the result will be '\\\\\\*'
         /\\\\\\(?=[$.|*+(){^])/g,
         () => ESCAPE
       ],
       [
-        // '\\\\' -> '\\'
         /\\\\/g,
         () => ESCAPE
       ],
       [
-        // > The range notation, e.g. [a-zA-Z],
-        // > can be used to match one of the characters in a range.
-        // `\` is escaped by step 3
         /(\\)?\[([^\]/]*?)(\\*)($|\])/g,
         (match, leadEscape, range, endEscape, close) => leadEscape === ESCAPE ? `\\[${range}${cleanRangeBackSlash(endEscape)}${close}` : close === "]" ? endEscape.length % 2 === 0 ? `[${sanitizeRange(range)}${endEscape}]` : "[]" : "[]"
       ],
-      // ending
       [
-        // 'js' will not match 'js.'
-        // 'ab' will not match 'abc'
         /(?:[^*])$/,
-        // WTF!
-        // https://git-scm.com/docs/gitignore
-        // changes in [2.22.1](https://git-scm.com/docs/gitignore/2.22.1)
-        // which re-fixes #24, #38
-        // > If there is a separator at the end of the pattern then the pattern
-        // > will only match directories, otherwise the pattern can match both
-        // > files and directories.
-        // 'js*' will not match 'a.js'
-        // 'js/' will not match 'a.js'
-        // 'js' will match 'a.js' and 'a.js/'
         (match) => /\/$/.test(match) ? `${match}$` : `${match}(?=$|\\/$)`
       ],
-      // trailing wildcard
       [
         /(\^|\\\/)?\\\*$/,
         (_, p1) => {
@@ -8385,7 +8132,7 @@ var require_ignore = __commonJS({
         }
       ]
     ];
-    var regexCache = /* @__PURE__ */ Object.create(null);
+    var regexCache =   Object.create(null);
     var makeRegex = (pattern, ignoreCase) => {
       let source = regexCache[pattern];
       if (!source) {
@@ -8462,8 +8209,8 @@ var require_ignore = __commonJS({
         this._initCache();
       }
       _initCache() {
-        this._ignoreCache = /* @__PURE__ */ Object.create(null);
-        this._testCache = /* @__PURE__ */ Object.create(null);
+        this._ignoreCache =   Object.create(null);
+        this._testCache =   Object.create(null);
       }
       _addPattern(pattern) {
         if (pattern && pattern[KEY_IGNORE]) {
@@ -8477,7 +8224,6 @@ var require_ignore = __commonJS({
           this._rules.push(rule);
         }
       }
-      // @param {Array<string> | string | Ignore} pattern
       add(pattern) {
         this._added = false;
         makeArray(
@@ -8488,23 +8234,9 @@ var require_ignore = __commonJS({
         }
         return this;
       }
-      // legacy
       addPattern(pattern) {
         return this.add(pattern);
       }
-      //          |           ignored : unignored
-      // negative |   0:0   |   0:1   |   1:0   |   1:1
-      // -------- | ------- | ------- | ------- | --------
-      //     0    |  TEST   |  TEST   |  SKIP   |    X
-      //     1    |  TESTIF |  SKIP   |  TEST   |    X
-      // - SKIP: always skip
-      // - TEST: always test
-      // - TESTIF: only test if checkUnignored
-      // - X: that never happen
-      // @param {boolean} whether should check if the path is unignored,
-      //   setting `checkUnignored` to `false` could reduce additional
-      //   path matching.
-      // @returns {TestResult} true if a file is ignored
       _testOne(path, checkUnignored) {
         let ignored = false;
         let unignored = false;
@@ -8524,7 +8256,6 @@ var require_ignore = __commonJS({
           unignored
         };
       }
-      // @returns {TestResult}
       _test(originalPath, cache, checkUnignored, slices) {
         const path = originalPath && checkPath.convert(originalPath);
         checkPath(
@@ -8562,7 +8293,6 @@ var require_ignore = __commonJS({
       filter(paths) {
         return makeArray(paths).filter(this.createFilter());
       }
-      // @returns {TestResult}
       test(path) {
         return this._test(path, this._testCache, true);
       }
@@ -8573,7 +8303,6 @@ var require_ignore = __commonJS({
     factory.default = factory;
     module.exports = factory;
     if (
-      // Detect `process` so that it can run in browsers.
       typeof process !== "undefined" && (process.env && process.env.IGNORE_TEST_WIN32 || process.platform === "win32")
     ) {
       const makePosix = (str) => /^\\\\\?\\/.test(str) || /["<>|\u0000-\u001F]+/u.test(str) ? str : str.replace(/\\/g, "/");
@@ -8584,7 +8313,6 @@ var require_ignore = __commonJS({
   }
 });
 
-// node_modules/clean-git-ref/lib/index.js
 var require_lib2 = __commonJS({
   "node_modules/clean-git-ref/lib/index.js"(exports, module) {
     "use strict";
@@ -8618,7 +8346,6 @@ var require_lib2 = __commonJS({
   }
 });
 
-// node_modules/diff3/onp.js
 var require_onp = __commonJS({
   "node_modules/diff3/onp.js"(exports, module) {
     init_bufinject();
@@ -8748,7 +8475,6 @@ var require_onp = __commonJS({
   }
 });
 
-// node_modules/diff3/diff3.js
 var require_diff3 = __commonJS({
   "node_modules/diff3/diff3.js"(exports, module) {
     init_bufinject();
@@ -8951,10 +8677,8 @@ var require_diff3 = __commonJS({
   }
 });
 
-// entry.mjs
 init_bufinject();
 
-// node_modules/isomorphic-git/index.js
 init_bufinject();
 var import_async_lock = __toESM(require_async_lock(), 1);
 var import_sha1 = __toESM(require_sha1(), 1);
@@ -8991,9 +8715,6 @@ var BaseError = class _BaseError extends Error {
   }
 };
 var UnmergedPathsError = class _UnmergedPathsError extends BaseError {
-  /**
-   * @param {Array<string>} filepaths
-   */
   constructor(filepaths) {
     super(
       `Modifying the index is not possible because you have unmerged files: ${filepaths.toString}. Fix them up in the work tree, and then use 'git add/rm as appropriate to mark resolution and make a commit.`
@@ -9004,9 +8725,6 @@ var UnmergedPathsError = class _UnmergedPathsError extends BaseError {
 };
 UnmergedPathsError.code = "UnmergedPathsError";
 var InternalError = class _InternalError extends BaseError {
-  /**
-   * @param {string} message
-   */
   constructor(message) {
     super(
       `An internal error caused this command to fail. Please file a bug report at https://github.com/isomorphic-git/isomorphic-git/issues with this error message: ${message}`
@@ -9017,9 +8735,6 @@ var InternalError = class _InternalError extends BaseError {
 };
 InternalError.code = "InternalError";
 var UnsafeFilepathError = class _UnsafeFilepathError extends BaseError {
-  /**
-   * @param {string} filepath
-   */
   constructor(filepath) {
     super(`The filepath "${filepath}" contains unsafe character sequences`);
     this.code = this.name = _UnsafeFilepathError.code;
@@ -9147,8 +8862,6 @@ function normalizeStats(e) {
     mode: normalizeMode(e.mode % MAX_UINT32),
     uid: e.uid % MAX_UINT32,
     gid: e.gid % MAX_UINT32,
-    // size of -1 happens over a BrowserFS HTTP Backend that doesn't serve Content-Length headers
-    // (like the Karma webserver) because BrowserFS HTTP Backend uses HTTP HEAD requests to do fs.stat
     size: e.size > -1 ? e.size % MAX_UINT32 : 0
   };
 }
@@ -9197,14 +8910,10 @@ function renderCacheEntryFlags(entry) {
   return (flags.assumeValid ? 32768 : 0) + (flags.extended ? 16384 : 0) + ((flags.stage & 3) << 12) + (flags.nameLength & 4095);
 }
 var GitIndex = class _GitIndex {
-  /*::
-   _entries: Map<string, CacheEntry>
-   _dirty: boolean // Used to determine if index needs to be saved to filesystem
-   */
   constructor(entries, unmergedPaths) {
     this._dirty = false;
-    this._unmergedPaths = unmergedPaths || /* @__PURE__ */ new Set();
-    this._entries = entries || /* @__PURE__ */ new Map();
+    this._unmergedPaths = unmergedPaths ||   new Set();
+    this._entries = entries ||   new Map();
   }
   _addEntry(entry) {
     if (entry.flags.stage === 0) {
@@ -9337,9 +9046,6 @@ var GitIndex = class _GitIndex {
       mtimeNanoseconds: stats.mtimeNanoseconds,
       dev: stats.dev,
       ino: stats.ino,
-      // We provide a fallback value for `mode` here because not all fs
-      // implementations assign it, but we use it in GitTree.
-      // '100644' is for a "regular non-executable file"
       mode: stats.mode || 33188,
       uid: stats.uid,
       gid: stats.gid,
@@ -9434,11 +9140,11 @@ function compareStats(entry, stats, filemode = true, trustino = true) {
   return staleness;
 }
 var lock = null;
-var IndexCache = /* @__PURE__ */ Symbol("IndexCache");
+var IndexCache =   Symbol("IndexCache");
 function createCache() {
   return {
-    map: /* @__PURE__ */ new Map(),
-    stats: /* @__PURE__ */ new Map()
+    map:   new Map(),
+    stats:   new Map()
   };
 }
 async function updateCachedIndexFile(fs, filepath, cache) {
@@ -9457,15 +9163,6 @@ async function isIndexStale(fs, filepath, cache) {
   return compareStats(savedStats, currStats);
 }
 var GitIndexManager = class {
-  /**
-   *
-   * @param {object} opts
-   * @param {import('../models/FileSystem.js').FileSystem} opts.fs
-   * @param {string} opts.gitdir
-   * @param {object} opts.cache
-   * @param {bool} opts.allowUnmerged
-   * @param {function(GitIndex): any} closure
-   */
   static async acquire({ fs, gitdir, cache, allowUnmerged = true }, closure) {
     if (!cache[IndexCache]) cache[IndexCache] = createCache();
     const filepath = `${gitdir}/index`;
@@ -9505,7 +9202,7 @@ function dirname(path) {
   return path.slice(0, last);
 }
 function flatFileListToDirectoryStructure(files) {
-  const inodes = /* @__PURE__ */ new Map();
+  const inodes =   new Map();
   const mkdir = function(name) {
     if (!inodes.has(name)) {
       const dir = {
@@ -9528,7 +9225,6 @@ function flatFileListToDirectoryStructure(files) {
         fullpath: name,
         basename: basename(name),
         metadata,
-        // This recursively generates any missing parent folders.
         parent: mkdir(dirname(name)),
         children: []
       };
@@ -9648,9 +9344,9 @@ var GitWalkerIndex = class {
     return entry._oid;
   }
 };
-var GitWalkSymbol = /* @__PURE__ */ Symbol("GitWalkSymbol");
+var GitWalkSymbol =   Symbol("GitWalkSymbol");
 function STAGE() {
-  const o = /* @__PURE__ */ Object.create(null);
+  const o =   Object.create(null);
   Object.defineProperty(o, GitWalkSymbol, {
     value: function({ fs, gitdir, cache }) {
       return new GitWalkerIndex({ fs, gitdir, cache });
@@ -9660,9 +9356,6 @@ function STAGE() {
   return o;
 }
 var NotFoundError = class _NotFoundError extends BaseError {
-  /**
-   * @param {string} what
-   */
   constructor(what) {
     super(`Could not find ${what}.`);
     this.code = this.name = _NotFoundError.code;
@@ -9671,12 +9364,6 @@ var NotFoundError = class _NotFoundError extends BaseError {
 };
 NotFoundError.code = "NotFoundError";
 var ObjectTypeError = class _ObjectTypeError extends BaseError {
-  /**
-   * @param {string} oid
-   * @param {'blob'|'commit'|'tag'|'tree'} actual
-   * @param {'blob'|'commit'|'tag'|'tree'} expected
-   * @param {string} [filepath]
-   */
   constructor(oid, actual, expected, filepath) {
     super(
       `Object ${oid} ${filepath ? `at ${filepath}` : ""}was anticipated to be a ${expected} but it is a ${actual}.`
@@ -9687,9 +9374,6 @@ var ObjectTypeError = class _ObjectTypeError extends BaseError {
 };
 ObjectTypeError.code = "ObjectTypeError";
 var InvalidOidError = class _InvalidOidError extends BaseError {
-  /**
-   * @param {string} value
-   */
   constructor(value) {
     super(`Expected a 40-char hex object id but saw "${value}".`);
     this.code = this.name = _InvalidOidError.code;
@@ -9698,9 +9382,6 @@ var InvalidOidError = class _InvalidOidError extends BaseError {
 };
 InvalidOidError.code = "InvalidOidError";
 var NoRefspecError = class _NoRefspecError extends BaseError {
-  /**
-   * @param {string} remote
-   */
   constructor(remote) {
     super(`Could not find a fetch refspec for remote "${remote}". Make sure the config file has an entry like the following:
 [remote "${remote}"]
@@ -9713,7 +9394,7 @@ var NoRefspecError = class _NoRefspecError extends BaseError {
 NoRefspecError.code = "NoRefspecError";
 var GitPackedRefs = class _GitPackedRefs {
   constructor(text) {
-    this.refs = /* @__PURE__ */ new Map();
+    this.refs =   new Map();
     this.parsedConfig = [];
     if (text) {
       let key = null;
@@ -9848,7 +9529,7 @@ function compareRefNames(a, b) {
   }
   return tmp;
 }
-var memo = /* @__PURE__ */ new Map();
+var memo =   new Map();
 function normalizePath(path) {
   let normalizedPath = memo.get(path);
   if (!normalizedPath) {
@@ -10144,7 +9825,7 @@ var GitRefManager = class _GitRefManager {
       refspecs.unshift(`+HEAD:refs/remotes/${remote}/HEAD`);
     }
     const refspec = GitRefSpecSet.from(refspecs);
-    const actualRefsToWrite = /* @__PURE__ */ new Map();
+    const actualRefsToWrite =   new Map();
     if (pruneTags) {
       const tags2 = await _GitRefManager.listRefs({
         fs,
@@ -10207,7 +9888,6 @@ var GitRefManager = class _GitRefManager {
     }
     return { pruned };
   }
-  // TODO: make this less crude?
   static async writeRef({ fs, gitdir, ref, value }) {
     if (!value.match(/[0-9a-f]{40}/)) {
       throw new InvalidOidError(value);
@@ -10249,14 +9929,6 @@ var GitRefManager = class _GitRefManager {
       );
     }
   }
-  /**
-   * @param {object} args
-   * @param {import('../models/FileSystem.js').FileSystem} args.fs
-   * @param {string} args.gitdir
-   * @param {string} args.ref
-   * @param {number} [args.depth]
-   * @returns {Promise<string>}
-   */
   static async resolve({ fs, gitdir, ref, depth = void 0 }) {
     if (depth !== void 0) {
       depth--;
@@ -10351,7 +10023,6 @@ var GitRefManager = class _GitRefManager {
     const packed = GitPackedRefs.from(text);
     return packed.refs;
   }
-  // List all the refs that match the `filepath` prefix
   static async listRefs({ fs, gitdir, filepath }) {
     const packedMap = _GitRefManager.packedRefs({ fs, gitdir });
     let files = null;
@@ -10494,9 +10165,6 @@ var GitTree = class _GitTree {
       })
     );
   }
-  /**
-   * @returns {TreeEntry[]}
-   */
   entries() {
     return this._entries;
   }
@@ -10893,7 +10561,7 @@ var GitPackIndex = class _GitPackIndex {
       hashes[i] = hash;
     }
     reader.seek(reader.tell() + 4 * size);
-    const offsets = /* @__PURE__ */ new Map();
+    const offsets =   new Map();
     for (let i = 0; i < size; i++) {
       offsets.set(hashes[i], reader.readUInt32BE());
     }
@@ -10919,7 +10587,7 @@ var GitPackIndex = class _GitPackIndex {
     const packfileSha = pack.slice(-20).toString("hex");
     const hashes = [];
     const crcs = {};
-    const offsets = /* @__PURE__ */ new Map();
+    const offsets =   new Map();
     let totalObjectCount = null;
     let lastPercent = null;
     await listpack([pack], async ({ data, type, reference, offset, num: num2 }) => {
@@ -11120,7 +10788,7 @@ var GitPackIndex = class _GitPackIndex {
     return { type, format: "content", object };
   }
 };
-var PackfileCache = /* @__PURE__ */ Symbol("PackfileCache");
+var PackfileCache =   Symbol("PackfileCache");
 async function loadPackIndex({
   fs,
   filename,
@@ -11139,7 +10807,7 @@ function readPackIndex({
   emitter,
   emitterPrefix
 }) {
-  if (!cache[PackfileCache]) cache[PackfileCache] = /* @__PURE__ */ new Map();
+  if (!cache[PackfileCache]) cache[PackfileCache] =   new Map();
   let p = cache[PackfileCache].get(filename);
   if (!p) {
     p = loadPackIndex({
@@ -11239,11 +10907,6 @@ async function _readObject({
   throw new InternalError(`invalid requested format "${format}"`);
 }
 var AlreadyExistsError = class _AlreadyExistsError extends BaseError {
-  /**
-   * @param {'note'|'remote'|'tag'|'branch'} noun
-   * @param {string} where
-   * @param {boolean} canForce
-   */
   constructor(noun, where, canForce = true) {
     super(
       `Failed to create ${noun} at ${where} because it already exists.${canForce ? ` (Hint: use 'force: true' parameter to overwrite existing ${noun}.)` : ""}`
@@ -11254,11 +10917,6 @@ var AlreadyExistsError = class _AlreadyExistsError extends BaseError {
 };
 AlreadyExistsError.code = "AlreadyExistsError";
 var AmbiguousError = class _AmbiguousError extends BaseError {
-  /**
-   * @param {'oids'|'refs'} nouns
-   * @param {string} short
-   * @param {string[]} matches
-   */
   constructor(nouns, short, matches) {
     super(
       `Found multiple ${nouns} matching "${short}" (${matches.join(
@@ -11271,9 +10929,6 @@ var AmbiguousError = class _AmbiguousError extends BaseError {
 };
 AmbiguousError.code = "AmbiguousError";
 var CheckoutConflictError = class _CheckoutConflictError extends BaseError {
-  /**
-   * @param {string[]} filepaths
-   */
   constructor(filepaths) {
     super(
       `Your local changes to the following files would be overwritten by checkout: ${filepaths.join(
@@ -11286,10 +10941,6 @@ var CheckoutConflictError = class _CheckoutConflictError extends BaseError {
 };
 CheckoutConflictError.code = "CheckoutConflictError";
 var CommitNotFetchedError = class _CommitNotFetchedError extends BaseError {
-  /**
-   * @param {string} ref
-   * @param {string} oid
-   */
   constructor(ref, oid) {
     super(
       `Failed to checkout "${ref}" because commit ${oid} is not available locally. Do a git fetch to make the branch available locally.`
@@ -11316,10 +10967,6 @@ var FastForwardError = class _FastForwardError extends BaseError {
 };
 FastForwardError.code = "FastForwardError";
 var GitPushError = class _GitPushError extends BaseError {
-  /**
-   * @param {string} prettyDetails
-   * @param {PushResult} result
-   */
   constructor(prettyDetails, result) {
     super(`One or more branches were not updated: ${prettyDetails}`);
     this.code = this.name = _GitPushError.code;
@@ -11328,11 +10975,6 @@ var GitPushError = class _GitPushError extends BaseError {
 };
 GitPushError.code = "GitPushError";
 var HttpError = class _HttpError extends BaseError {
-  /**
-   * @param {number} statusCode
-   * @param {string} statusMessage
-   * @param {string} response
-   */
   constructor(statusCode, statusMessage, response) {
     super(`HTTP Error: ${statusCode} ${statusMessage}`);
     this.code = this.name = _HttpError.code;
@@ -11341,9 +10983,6 @@ var HttpError = class _HttpError extends BaseError {
 };
 HttpError.code = "HttpError";
 var InvalidFilepathError = class _InvalidFilepathError extends BaseError {
-  /**
-   * @param {'leading-slash'|'trailing-slash'|'directory'} [reason]
-   */
   constructor(reason) {
     let message = "invalid filepath";
     if (reason === "leading-slash" || reason === "trailing-slash") {
@@ -11358,11 +10997,6 @@ var InvalidFilepathError = class _InvalidFilepathError extends BaseError {
 };
 InvalidFilepathError.code = "InvalidFilepathError";
 var InvalidRefNameError = class _InvalidRefNameError extends BaseError {
-  /**
-   * @param {string} ref
-   * @param {string} suggestion
-   * @param {boolean} canForce
-   */
   constructor(ref, suggestion) {
     super(
       `"${ref}" would be an invalid git reference. (Hint: a valid alternative would be "${suggestion}".)`
@@ -11373,9 +11007,6 @@ var InvalidRefNameError = class _InvalidRefNameError extends BaseError {
 };
 InvalidRefNameError.code = "InvalidRefNameError";
 var MaxDepthError = class _MaxDepthError extends BaseError {
-  /**
-   * @param {number} depth
-   */
   constructor(depth) {
     super(`Maximum search depth of ${depth} exceeded.`);
     this.code = this.name = _MaxDepthError.code;
@@ -11392,12 +11023,6 @@ var MergeNotSupportedError = class _MergeNotSupportedError extends BaseError {
 };
 MergeNotSupportedError.code = "MergeNotSupportedError";
 var MergeConflictError = class _MergeConflictError extends BaseError {
-  /**
-   * @param {Array<string>} filepaths
-   * @param {Array<string>} bothModified
-   * @param {Array<string>} deleteByUs
-   * @param {Array<string>} deleteByTheirs
-   */
   constructor(filepaths, bothModified, deleteByUs, deleteByTheirs) {
     super(
       `Automatic merge failed with one or more merge conflicts in the following files: ${filepaths.toString()}. Fix conflicts then commit the result.`
@@ -11408,9 +11033,6 @@ var MergeConflictError = class _MergeConflictError extends BaseError {
 };
 MergeConflictError.code = "MergeConflictError";
 var MissingNameError = class _MissingNameError extends BaseError {
-  /**
-   * @param {'author'|'committer'|'tagger'} role
-   */
   constructor(role) {
     super(
       `No name was provided for ${role} in the argument or in the .git/config file.`
@@ -11421,9 +11043,6 @@ var MissingNameError = class _MissingNameError extends BaseError {
 };
 MissingNameError.code = "MissingNameError";
 var MissingParameterError = class _MissingParameterError extends BaseError {
-  /**
-   * @param {string} parameter
-   */
   constructor(parameter) {
     super(
       `The function requires a "${parameter}" parameter but none was provided.`
@@ -11434,10 +11053,6 @@ var MissingParameterError = class _MissingParameterError extends BaseError {
 };
 MissingParameterError.code = "MissingParameterError";
 var MultipleGitError = class _MultipleGitError extends BaseError {
-  /**
-   * @param {Error[]} errors
-   * @param {string} message
-   */
   constructor(errors) {
     super(
       `There are multiple errors that were thrown by the method. Please refer to the "errors" property to see more`
@@ -11449,10 +11064,6 @@ var MultipleGitError = class _MultipleGitError extends BaseError {
 };
 MultipleGitError.code = "MultipleGitError";
 var ParseError = class _ParseError extends BaseError {
-  /**
-   * @param {string} expected
-   * @param {string} actual
-   */
   constructor(expected, actual) {
     super(`Expected "${expected}" but received "${actual}".`);
     this.code = this.name = _ParseError.code;
@@ -11461,9 +11072,6 @@ var ParseError = class _ParseError extends BaseError {
 };
 ParseError.code = "ParseError";
 var PushRejectedError = class _PushRejectedError extends BaseError {
-  /**
-   * @param {'not-fast-forward'|'tag-exists'} reason
-   */
   constructor(reason) {
     let message = "";
     if (reason === "not-fast-forward") {
@@ -11478,10 +11086,6 @@ var PushRejectedError = class _PushRejectedError extends BaseError {
 };
 PushRejectedError.code = "PushRejectedError";
 var RemoteCapabilityError = class _RemoteCapabilityError extends BaseError {
-  /**
-   * @param {'shallow'|'deepen-since'|'deepen-not'|'deepen-relative'} capability
-   * @param {'depth'|'since'|'exclude'|'relative'} parameter
-   */
   constructor(capability, parameter) {
     super(
       `Remote does not support the "${capability}" so the "${parameter}" parameter cannot be used.`
@@ -11492,10 +11096,6 @@ var RemoteCapabilityError = class _RemoteCapabilityError extends BaseError {
 };
 RemoteCapabilityError.code = "RemoteCapabilityError";
 var SmartHttpError = class _SmartHttpError extends BaseError {
-  /**
-   * @param {string} preview
-   * @param {string} response
-   */
   constructor(preview, response) {
     super(
       `Remote did not reply using the "smart" HTTP protocol. Expected "001e# service=git-upload-pack" but received: ${preview}`
@@ -11506,11 +11106,6 @@ var SmartHttpError = class _SmartHttpError extends BaseError {
 };
 SmartHttpError.code = "SmartHttpError";
 var UnknownTransportError = class _UnknownTransportError extends BaseError {
-  /**
-   * @param {string} url
-   * @param {string} transport
-   * @param {string} [suggestion]
-   */
   constructor(url, transport, suggestion) {
     super(
       `Git remote "${url}" uses an unrecognized transport protocol: "${transport}"`
@@ -11521,9 +11116,6 @@ var UnknownTransportError = class _UnknownTransportError extends BaseError {
 };
 UnknownTransportError.code = "UnknownTransportError";
 var UrlParseError = class _UrlParseError extends BaseError {
-  /**
-   * @param {string} url
-   */
   constructor(url) {
     super(`Cannot parse remote URL: "${url}"`);
     this.code = this.name = _UrlParseError.code;
@@ -11540,9 +11132,6 @@ var UserCanceledError = class _UserCanceledError extends BaseError {
 };
 UserCanceledError.code = "UserCanceledError";
 var IndexResetError = class _IndexResetError extends BaseError {
-  /**
-   * @param {Array<string>} filepaths
-   */
   constructor(filepath) {
     super(
       `Could not merge index: Entry for '${filepath}' is not up to date. Either reset the index entry to HEAD, or stage your unstaged changes.`
@@ -11553,9 +11142,6 @@ var IndexResetError = class _IndexResetError extends BaseError {
 };
 IndexResetError.code = "IndexResetError";
 var NoCommitError = class _NoCommitError extends BaseError {
-  /**
-   * @param {string} ref
-   */
   constructor(ref) {
     super(
       `"${ref}" does not point to any commit. You're maybe working on a repository with no commits yet. `
@@ -11565,7 +11151,7 @@ var NoCommitError = class _NoCommitError extends BaseError {
   }
 };
 NoCommitError.code = "NoCommitError";
-var Errors = /* @__PURE__ */ Object.freeze({
+var Errors =   Object.freeze({
   __proto__: null,
   AlreadyExistsError,
   AmbiguousError,
@@ -11775,11 +11361,9 @@ var GitCommit = class _GitCommit {
   toObject() {
     return import_buffer.Buffer.from(this._commit, "utf8");
   }
-  // Todo: allow setting the headers and message
   headers() {
     return this.parseHeaders();
   }
-  // Todo: allow setting the headers and message
   message() {
     return _GitCommit.justMessage(this._commit);
   }
@@ -11907,7 +11491,7 @@ var GitWalkerRepo = class {
     this.cache = cache;
     this.gitdir = gitdir;
     this.mapPromise = (async () => {
-      const map = /* @__PURE__ */ new Map();
+      const map =   new Map();
       let oid;
       try {
         oid = await GitRefManager.resolve({ fs, gitdir, ref });
@@ -12013,7 +11597,7 @@ var GitWalkerRepo = class {
   }
 };
 function TREE({ ref = "HEAD" } = {}) {
-  const o = /* @__PURE__ */ Object.create(null);
+  const o =   Object.create(null);
   Object.defineProperty(o, GitWalkSymbol, {
     value: function({ fs, gitdir, cache }) {
       return new GitWalkerRepo({ fs, gitdir, ref, cache });
@@ -12151,7 +11735,7 @@ var GitWalkerFs = class {
   }
 };
 function WORKDIR() {
-  const o = /* @__PURE__ */ Object.create(null);
+  const o =   Object.create(null);
   Object.defineProperty(o, GitWalkSymbol, {
     value: function({ fs, dir, gitdir, cache }) {
       return new GitWalkerFs({ fs, dir, gitdir, cache });
@@ -12218,15 +11802,12 @@ async function _walk({
   dir,
   gitdir,
   trees,
-  // @ts-ignore
   map = async (_, entry) => entry,
-  // The default reducer is a flatmap that filters out undefineds.
   reduce = async (parent, children) => {
     const flatten = flat(children);
     if (parent !== void 0) flatten.unshift(parent);
     return flatten;
   },
-  // The default iterate function walks all children concurrently
   iterate = (walk2, children) => Promise.all([...children].map(walk2))
 }) {
   const walkers = trees.map(
@@ -12339,10 +11920,6 @@ var FileSystem = class {
     }
     this._original_unwrapped_fs = fs;
   }
-  /**
-   * Return true if a file exists, false if it doesn't exist.
-   * Rethrows errors that aren't related to file existence.
-   */
   async exists(filepath, options = {}) {
     try {
       await this._stat(filepath);
@@ -12356,14 +11933,6 @@ var FileSystem = class {
       }
     }
   }
-  /**
-   * Return the contents of a file if it exists, otherwise returns null.
-   *
-   * @param {string} filepath
-   * @param {object} [options]
-   *
-   * @returns {Promise<Buffer|string|null>}
-   */
   async read(filepath, options = {}) {
     try {
       let buffer = await this._readFile(filepath, options);
@@ -12383,13 +11952,6 @@ var FileSystem = class {
       return null;
     }
   }
-  /**
-   * Write a file (creating missing directories if need be) without throwing errors.
-   *
-   * @param {string} filepath
-   * @param {Buffer|Uint8Array|string} contents
-   * @param {object|string} [options]
-   */
   async write(filepath, contents, options = {}) {
     try {
       await this._writeFile(filepath, contents, options);
@@ -12399,9 +11961,6 @@ var FileSystem = class {
       await this._writeFile(filepath, contents, options);
     }
   }
-  /**
-   * Make a directory (or series of nested directories) without throwing an error if it already exists.
-   */
   async mkdir(filepath, _selfCall = false) {
     try {
       await this._mkdir(filepath);
@@ -12418,9 +11977,6 @@ var FileSystem = class {
       }
     }
   }
-  /**
-   * Delete a file without throwing an error if it is already deleted.
-   */
   async rm(filepath) {
     try {
       await this._unlink(filepath);
@@ -12428,9 +11984,6 @@ var FileSystem = class {
       if (err.code !== "ENOENT") throw err;
     }
   }
-  /**
-   * Delete a directory without throwing an error if it is already deleted.
-   */
   async rmdir(filepath, opts) {
     try {
       if (opts && opts.recursive) {
@@ -12442,9 +11995,6 @@ var FileSystem = class {
       if (err.code !== "ENOENT") throw err;
     }
   }
-  /**
-   * Read a directory without throwing an error is the directory doesn't exist
-   */
   async readdir(filepath) {
     try {
       const names = await this._readdir(filepath);
@@ -12455,12 +12005,6 @@ var FileSystem = class {
       return [];
     }
   }
-  /**
-   * Return a flast list of all the files nested inside a directory
-   *
-   * Based on an elegant concurrent recursive solution from SO
-   * https://stackoverflow.com/a/45130990/2168416
-   */
   async readdirDeep(dir) {
     const subdirs = await this._readdir(dir);
     const files = await Promise.all(
@@ -12471,10 +12015,6 @@ var FileSystem = class {
     );
     return files.reduce((a, f) => a.concat(f), []);
   }
-  /**
-   * Return the Stats of a file/symlink if it exists, otherwise returns null.
-   * Rethrows errors that aren't related to file existence.
-   */
   async lstat(filename) {
     try {
       const stats = await this._lstat(filename);
@@ -12486,10 +12026,6 @@ var FileSystem = class {
       throw err;
     }
   }
-  /**
-   * Reads the contents of a symlink if it exists, otherwise returns null.
-   * Rethrows errors that aren't related to file existence.
-   */
   async readlink(filename, opts = { encoding: "buffer" }) {
     try {
       const link = await this._readlink(filename, opts);
@@ -12501,9 +12037,6 @@ var FileSystem = class {
       throw err;
     }
   }
-  /**
-   * Write the contents of buffer to a symlink.
-   */
   async writelink(filename, buffer) {
     return this._symlink(buffer.toString("utf8"), filename);
   }
@@ -12816,7 +12349,6 @@ async function normalizeAuthorObject({ fs, gitdir, author, commit: commit2 }) {
   const defaultAuthor = {
     name: await _getConfig({ fs, gitdir, path: "user.name" }),
     email: await _getConfig({ fs, gitdir, path: "user.email" }) || "",
-    // author.email is allowed to be empty string
     timestamp,
     timezoneOffset: new Date(timestamp * 1e3).getTimezoneOffset()
   };
@@ -12842,7 +12374,6 @@ async function normalizeCommitterObject({
   const defaultCommitter = {
     name: await _getConfig({ fs, gitdir, path: "user.name" }),
     email: await _getConfig({ fs, gitdir, path: "user.email" }) || "",
-    // committer.email is allowed to be empty string
     timestamp,
     timezoneOffset: new Date(timestamp * 1e3).getTimezoneOffset()
   };
@@ -13681,16 +13212,13 @@ async function analyze({
       }
       const key = [!!stage, !!commit2, !!workdir].map(Number).join("");
       switch (key) {
-        // Impossible case.
         case "000":
           return;
-        // Ignore workdir files that are not tracked and not part of the new commit.
         case "001":
           if (force && filepaths && filepaths.includes(fullpath)) {
             return ["delete", fullpath];
           }
           return;
-        // New entries
         case "010": {
           switch (await commit2.type()) {
             case "tree": {
@@ -13720,7 +13248,6 @@ async function analyze({
             }
           }
         }
-        // New entries but there is already something in the workdir there.
         case "011": {
           switch (`${await commit2.type()}-${await workdir.type()}`) {
             case "tree-tree": {
@@ -13777,13 +13304,9 @@ async function analyze({
             }
           }
         }
-        // Something in stage but not in the commit OR the workdir.
-        // Note: I verified this behavior against canonical git.
         case "100": {
           return ["delete-index", fullpath];
         }
-        // Deleted entries
-        // TODO: How to handle if stage type and workdir type mismatch?
         case "101": {
           switch (await stage.type()) {
             case "tree": {
@@ -13811,10 +13334,7 @@ async function analyze({
             }
           }
         }
-        /* eslint-disable no-fallthrough */
-        // File missing from workdir
         case "110":
-        // Possibly modified entries
         case "111": {
           switch (`${await stage.type()}-${await commit2.type()}`) {
             case "tree-tree": {
@@ -13892,7 +13412,6 @@ async function analyze({
         }
       }
     },
-    // Modify the default flat mapping
     reduce: async function(parent, children) {
       children = flat(children);
       if (!parent) {
@@ -14081,9 +13600,9 @@ async function parseCapabilitiesV2(read) {
   return { protocolVersion: 2, capabilities2 };
 }
 async function parseRefsAdResponse(stream, { service }) {
-  const capabilities = /* @__PURE__ */ new Set();
-  const refs = /* @__PURE__ */ new Map();
-  const symrefs = /* @__PURE__ */ new Map();
+  const capabilities =   new Set();
+  const refs =   new Map();
+  const symrefs =   new Map();
   const read = GitPktLine.streamReader(stream);
   let lineOne = await read();
   while (lineOne === null) lineOne = await read();
@@ -14158,19 +13677,6 @@ var GitRemoteHTTP = class {
   static async capabilities() {
     return ["discover", "connect"];
   }
-  /**
-   * @param {Object} args
-   * @param {HttpClient} args.http
-   * @param {ProgressCallback} [args.onProgress]
-   * @param {AuthCallback} [args.onAuth]
-   * @param {AuthFailureCallback} [args.onAuthFailure]
-   * @param {AuthSuccessCallback} [args.onAuthSuccess]
-   * @param {string} [args.corsProxy]
-   * @param {string} args.service
-   * @param {string} args.url
-   * @param {Object<string, string>} args.headers
-   * @param {1 | 2} args.protocolVersion - Git Protocol Version
-   */
   static async discover({
     http,
     onProgress,
@@ -14240,17 +13746,6 @@ var GitRemoteHTTP = class {
       }
     }
   }
-  /**
-   * @param {Object} args
-   * @param {HttpClient} args.http
-   * @param {ProgressCallback} [args.onProgress]
-   * @param {string} [args.corsProxy]
-   * @param {string} args.service
-   * @param {string} args.url
-   * @param {Object<string, string>} [args.headers]
-   * @param {any} args.body
-   * @param {any} args.auth
-   */
   static async connect({
     http,
     onProgress,
@@ -14305,7 +13800,7 @@ function parseRemoteUrl({ url }) {
 }
 var GitRemoteManager = class {
   static getRemoteHelperFor({ url }) {
-    const remoteHelpers = /* @__PURE__ */ new Map();
+    const remoteHelpers =   new Map();
     remoteHelpers.set("http", GitRemoteHTTP);
     remoteHelpers.set("https", GitRemoteHTTP);
     const parts = parseRemoteUrl({ url });
@@ -14327,7 +13822,7 @@ var GitShallowManager = class {
   static async read({ fs, gitdir }) {
     if (lock$2 === null) lock$2 = new import_async_lock.default();
     const filepath = join(gitdir, "shallow");
-    const oids = /* @__PURE__ */ new Set();
+    const oids =   new Set();
     await lock$2.acquire(filepath, async function() {
       const text = await fs.read(filepath, { encoding: "utf8" });
       if (text === null) return oids;
@@ -14540,73 +14035,6 @@ var GitSideBand = class {
       progress
     };
   }
-  // static mux ({
-  //   protocol, // 'side-band' or 'side-band-64k'
-  //   packetlines,
-  //   packfile,
-  //   progress,
-  //   error
-  // }) {
-  //   const MAX_PACKET_LENGTH = protocol === 'side-band-64k' ? 999 : 65519
-  //   let output = new PassThrough()
-  //   packetlines.on('data', data => {
-  //     if (data === null) {
-  //       output.write(GitPktLine.flush())
-  //     } else {
-  //       output.write(GitPktLine.encode(data))
-  //     }
-  //   })
-  //   let packfileWasEmpty = true
-  //   let packfileEnded = false
-  //   let progressEnded = false
-  //   let errorEnded = false
-  //   let goodbye = Buffer.concat([
-  //     GitPktLine.encode(Buffer.from('010A', 'hex')),
-  //     GitPktLine.flush()
-  //   ])
-  //   packfile
-  //     .on('data', data => {
-  //       packfileWasEmpty = false
-  //       const buffers = splitBuffer(data, MAX_PACKET_LENGTH)
-  //       for (const buffer of buffers) {
-  //         output.write(
-  //           GitPktLine.encode(Buffer.concat([Buffer.from('01', 'hex'), buffer]))
-  //         )
-  //       }
-  //     })
-  //     .on('end', () => {
-  //       packfileEnded = true
-  //       if (!packfileWasEmpty) output.write(goodbye)
-  //       if (progressEnded && errorEnded) output.end()
-  //     })
-  //   progress
-  //     .on('data', data => {
-  //       const buffers = splitBuffer(data, MAX_PACKET_LENGTH)
-  //       for (const buffer of buffers) {
-  //         output.write(
-  //           GitPktLine.encode(Buffer.concat([Buffer.from('02', 'hex'), buffer]))
-  //         )
-  //       }
-  //     })
-  //     .on('end', () => {
-  //       progressEnded = true
-  //       if (packfileEnded && errorEnded) output.end()
-  //     })
-  //   error
-  //     .on('data', data => {
-  //       const buffers = splitBuffer(data, MAX_PACKET_LENGTH)
-  //       for (const buffer of buffers) {
-  //         output.write(
-  //           GitPktLine.encode(Buffer.concat([Buffer.from('03', 'hex'), buffer]))
-  //         )
-  //       }
-  //     })
-  //     .on('end', () => {
-  //       errorEnded = true
-  //       if (progressEnded && packfileEnded) output.end()
-  //     })
-  //   return output
-  // }
 };
 async function parseUploadPackResponse(stream) {
   const { packetlines, packfile, progress } = GitSideBand.demux(stream);
@@ -14780,11 +14208,6 @@ async function _fetch({
       "multi_ack_detailed",
       "no-done",
       "side-band-64k",
-      // Note: I removed 'thin-pack' option since our code doesn't "fatten" packfiles,
-      // which is necessary for compatibility with git. It was the cause of mysterious
-      // 'fatal: pack has [x] unresolved deltas' errors that plagued us for some time.
-      // isomorphic-git is perfectly happy with thin packfiles in .git/objects/pack but
-      // canonical git it turns out is NOT.
       "ofs-delta",
       `agent=${pkg.agent}`
     ]
@@ -14856,8 +14279,8 @@ async function _fetch({
   }
   await GitShallowManager.write({ fs, gitdir, oids });
   if (singleBranch) {
-    const refs = /* @__PURE__ */ new Map([[fullref, oid]]);
-    const symrefs = /* @__PURE__ */ new Map();
+    const refs =   new Map([[fullref, oid]]);
+    const symrefs =   new Map();
     let bail = 10;
     let key = fullref;
     while (bail--) {
@@ -15378,9 +14801,9 @@ async function _findMergeBase({ fs, cache, gitdir, oids }) {
   const passes = oids.length;
   let heads = oids.map((oid, index3) => ({ index: index3, oid }));
   while (heads.length) {
-    const result = /* @__PURE__ */ new Set();
+    const result =   new Set();
     for (const { oid, index: index3 } of heads) {
-      if (!visits[oid]) visits[oid] = /* @__PURE__ */ new Set();
+      if (!visits[oid]) visits[oid] =   new Set();
       visits[oid].add(index3);
       if (visits[oid].size === passes) {
         result.add(oid);
@@ -15389,7 +14812,7 @@ async function _findMergeBase({ fs, cache, gitdir, oids }) {
     if (result.size > 0) {
       return [...result];
     }
-    const newheads = /* @__PURE__ */ new Map();
+    const newheads =   new Map();
     for (const { oid, index: index3 } of heads) {
       try {
         const { object } = await _readObject({ fs, cache, gitdir, oid });
@@ -15570,10 +14993,6 @@ async function mergeTree({
         }
       }
     },
-    /**
-     * @param {TreeEntry} [parent]
-     * @param {Array<TreeEntry>} children
-     */
     reduce: unmergedFiles.length !== 0 && (!dir || abortOnConflict) ? void 0 : async (parent, children) => {
       const entries = children.filter(Boolean);
       if (!parent) return;
@@ -16331,7 +15750,7 @@ async function _isDescendent({
   }
   if (oid === ancestor) return false;
   const queue = [oid];
-  const visited = /* @__PURE__ */ new Set();
+  const visited =   new Set();
   let searchdepth = 0;
   while (queue.length) {
     if (searchdepth++ === depth) {
@@ -16846,7 +16265,6 @@ async function log({
   ref = "HEAD",
   depth,
   since,
-  // Date
   force,
   follow,
   cache = {}
@@ -17099,8 +16517,8 @@ async function listCommitsAndTags({
   finish
 }) {
   const shallows = await GitShallowManager.read({ fs, gitdir });
-  const startingSet = /* @__PURE__ */ new Set();
-  const finishingSet = /* @__PURE__ */ new Set();
+  const startingSet =   new Set();
+  const finishingSet =   new Set();
   for (const ref of start) {
     startingSet.add(await GitRefManager.resolve({ fs, gitdir, ref }));
   }
@@ -17111,7 +16529,7 @@ async function listCommitsAndTags({
     } catch (err) {
     }
   }
-  const visited = /* @__PURE__ */ new Set();
+  const visited =   new Set();
   async function walk2(oid) {
     visited.add(oid);
     const { type, object } = await _readObject({ fs, cache, gitdir, oid });
@@ -17145,7 +16563,7 @@ async function listObjects({
   gitdir = join(dir, ".git"),
   oids
 }) {
-  const visited = /* @__PURE__ */ new Set();
+  const visited =   new Set();
   async function walk2(oid) {
     if (visited.has(oid)) return;
     visited.add(oid);
@@ -17307,10 +16725,10 @@ async function _push({
     if (!hookCancel) throw new UserCanceledError();
   }
   const thinPack = !httpRemote.capabilities.has("no-thin");
-  let objects = /* @__PURE__ */ new Set();
+  let objects =   new Set();
   if (!_delete) {
     const finish = [...httpRemote.refs.values()];
-    let skipObjects = /* @__PURE__ */ new Set();
+    let skipObjects =   new Set();
     if (oldoid !== "0000000000000000000000000000000000000000") {
       const mergebase = await _findMergeBase({
         fs,
@@ -17945,8 +17363,8 @@ async function resetIndex({
       }
     }
     let stats = {
-      ctime: /* @__PURE__ */ new Date(0),
-      mtime: /* @__PURE__ */ new Date(0),
+      ctime:   new Date(0),
+      mtime:   new Date(0),
       dev: 0,
       ino: 0,
       mode: 0,
@@ -18311,8 +17729,8 @@ async function updateIndex({
         );
       }
       let stats = {
-        ctime: /* @__PURE__ */ new Date(0),
-        mtime: /* @__PURE__ */ new Date(0),
+        ctime:   new Date(0),
+        mtime:   new Date(0),
         dev: 0,
         ino: 0,
         mode,
@@ -18632,7 +18050,6 @@ var index = {
 };
 var isomorphic_git_default = index;
 
-// node_modules/isomorphic-git/http/web/index.js
 init_bufinject();
 function fromValue2(value) {
   let queue = [value];
@@ -18732,22 +18149,3 @@ export {
   isomorphic_git_default as git,
   web_default as http
 };
-/*! Bundled license information:
-
-ieee754/index.js:
-  (*! ieee754. BSD-3-Clause License. Feross Aboukhadijeh <https://feross.org/opensource> *)
-
-buffer/index.js:
-  (*!
-   * The buffer module from node.js, for the browser.
-   *
-   * @author   Feross Aboukhadijeh <https://feross.org>
-   * @license  MIT
-   *)
-
-safe-buffer/index.js:
-  (*! safe-buffer. MIT License. Feross Aboukhadijeh <https://feross.org/opensource> *)
-
-crc-32/crc32.js:
-  (*! crc32.js (C) 2014-present SheetJS -- http://sheetjs.com *)
-*/

@@ -1,6 +1,3 @@
-// GENERATED bundle: feross/buffer 6.0.3 + base64-js 1.5.1 (MIT) +
-// ieee754 1.2.1 (BSD-3-Clause), wrapped as one ESM module for node:buffer.
-// See tools/compat/gen-node-modules.py's sibling vendoring notes.
 const __modules = {};
 function __req(id) {
   const m = __modules[id];
@@ -24,8 +21,6 @@ for (var i = 0, len = code.length; i < len; ++i) {
   revLookup[code.charCodeAt(i)] = i
 }
 
-// Support decoding URL-safe base64 strings, as Node.js does.
-// See: https://en.wikipedia.org/wiki/Base64#URL_applications
 revLookup['-'.charCodeAt(0)] = 62
 revLookup['_'.charCodeAt(0)] = 63
 
@@ -36,8 +31,6 @@ function getLens (b64) {
     throw new Error('Invalid string. Length must be a multiple of 4')
   }
 
-  // Trim off extra bytes after placeholder bytes are found
-  // See: https://github.com/beatgammit/base64-js/issues/42
   var validLen = b64.indexOf('=')
   if (validLen === -1) validLen = len
 
@@ -48,7 +41,6 @@ function getLens (b64) {
   return [validLen, placeHoldersLen]
 }
 
-// base64 is 4/3 + up to two characters of the original data
 function byteLength (b64) {
   var lens = getLens(b64)
   var validLen = lens[0]
@@ -70,7 +62,6 @@ function toByteArray (b64) {
 
   var curByte = 0
 
-  // if there are placeholders, only get up to the last complete 4 chars
   var len = placeHoldersLen > 0
     ? validLen - 4
     : validLen
@@ -129,16 +120,14 @@ function encodeChunk (uint8, start, end) {
 function fromByteArray (uint8) {
   var tmp
   var len = uint8.length
-  var extraBytes = len % 3 // if we have 1 byte left, pad 2 bytes
+  var extraBytes = len % 3
   var parts = []
-  var maxChunkLength = 16383 // must be multiple of 3
+  var maxChunkLength = 16383
 
-  // go through the array every three bytes, we'll deal with trailing stuff later
   for (var i = 0, len2 = len - extraBytes; i < len2; i += maxChunkLength) {
     parts.push(encodeChunk(uint8, i, (i + maxChunkLength) > len2 ? len2 : (i + maxChunkLength)))
   }
 
-  // pad the end with zeros, but make sure to not forget the extra bytes
   if (extraBytes === 1) {
     tmp = uint8[len - 1]
     parts.push(
@@ -162,7 +151,6 @@ function fromByteArray (uint8) {
 __modules['base64-js'].exports = module.exports;
 } };
 __modules['ieee754'] = { factory(module, exports, require) {
-/*! ieee754. BSD-3-Clause License. Feross Aboukhadijeh <https://feross.org/opensource> */
 exports.read = function (buffer, offset, isLE, mLen, nBytes) {
   var e, m
   var eLen = (nBytes * 8) - mLen - 1
@@ -251,21 +239,14 @@ exports.write = function (buffer, value, offset, isLE, mLen, nBytes) {
 __modules['ieee754'].exports = module.exports;
 } };
 __modules['buffer'] = { factory(module, exports, require) {
-/*!
- * The buffer module from node.js, for the browser.
- *
- * @author   Feross Aboukhadijeh <https://feross.org>
- * @license  MIT
- */
-/* eslint-disable no-proto */
 
 'use strict'
 
 const base64 = require('base64-js')
 const ieee754 = require('ieee754')
 const customInspectSymbol =
-  (typeof Symbol === 'function' && typeof Symbol['for'] === 'function') // eslint-disable-line dot-notation
-    ? Symbol['for']('nodejs.util.inspect.custom') // eslint-disable-line dot-notation
+  (typeof Symbol === 'function' && typeof Symbol['for'] === 'function')
+    ? Symbol['for']('nodejs.util.inspect.custom')
     : null
 
 exports.Buffer = Buffer
@@ -285,20 +266,6 @@ function unknownEncodingError (encoding) {
   return nodeError(TypeError, 'ERR_UNKNOWN_ENCODING', 'Unknown encoding: ' + encoding)
 }
 
-/**
- * If `Buffer.TYPED_ARRAY_SUPPORT`:
- *   === true    Use Uint8Array implementation (fastest)
- *   === false   Print warning and recommend using `buffer` v4.x which has an Object
- *               implementation (most compatible, even IE6)
- *
- * Browsers that support typed arrays are IE 10+, Firefox 4+, Chrome 7+, Safari 5.1+,
- * Opera 11.6+, iOS 4.2+.
- *
- * We report that the browser does not support typed arrays if the are not subclassable
- * using __proto__. Firefox 4-29 lacks support for adding new properties to `Uint8Array`
- * (See: https://bugzilla.mozilla.org/show_bug.cgi?id=695438). IE 10 lacks support
- * for __proto__ and has a buggy typed array implementation.
- */
 Buffer.TYPED_ARRAY_SUPPORT = typedArraySupport()
 
 if (!Buffer.TYPED_ARRAY_SUPPORT && typeof console !== 'undefined' &&
@@ -310,7 +277,6 @@ if (!Buffer.TYPED_ARRAY_SUPPORT && typeof console !== 'undefined' &&
 }
 
 function typedArraySupport () {
-  // Can typed array instances can be augmented?
   try {
     const arr = new Uint8Array(1)
     const proto = { foo: function () { return 42 } }
@@ -342,24 +308,13 @@ function createBuffer (length) {
   if (length > K_MAX_LENGTH) {
     throw new RangeError('The value "' + length + '" is invalid for option "size"')
   }
-  // Return an augmented `Uint8Array` instance
   const buf = new Uint8Array(length)
   Object.setPrototypeOf(buf, Buffer.prototype)
   return buf
 }
 
-/**
- * The Buffer constructor returns instances of `Uint8Array` that have their
- * prototype changed to `Buffer.prototype`. Furthermore, `Buffer` is a subclass of
- * `Uint8Array`, so the returned instances will have all the node `Buffer` methods
- * and the `Uint8Array` methods. Square bracket notation works as expected -- it
- * returns a single octet.
- *
- * The `Uint8Array` prototype remains unmodified.
- */
 
 function Buffer (arg, encodingOrOffset, length) {
-  // Common case.
   if (typeof arg === 'number') {
     if (typeof encodingOrOffset === 'string') {
       throw new TypeError(
@@ -371,7 +326,7 @@ function Buffer (arg, encodingOrOffset, length) {
   return from(arg, encodingOrOffset, length)
 }
 
-Buffer.poolSize = 8192 // not used by this implementation
+Buffer.poolSize = 8192
 
 function from (value, encodingOrOffset, length) {
   if (typeof value === 'string') {
@@ -425,20 +380,10 @@ function from (value, encodingOrOffset, length) {
   )
 }
 
-/**
- * Functionally equivalent to Buffer(arg, encoding) but throws a TypeError
- * if value is a number.
- * Buffer.from(str[, encoding])
- * Buffer.from(array)
- * Buffer.from(buffer)
- * Buffer.from(arrayBuffer[, byteOffset[, length]])
- **/
 Buffer.from = function (value, encodingOrOffset, length) {
   return from(value, encodingOrOffset, length)
 }
 
-// Note: Change prototype *after* Buffer.from is defined to workaround Chrome bug:
-// https://github.com/feross/buffer/pull/148
 Object.setPrototypeOf(Buffer.prototype, Uint8Array.prototype)
 Object.setPrototypeOf(Buffer, Uint8Array)
 
@@ -466,9 +411,6 @@ function alloc (size, fill, encoding) {
     return createBuffer(size)
   }
   if (fill !== undefined) {
-    // Only pay attention to encoding if it's a string. This
-    // prevents accidentally sending in a number that would
-    // be interpreted as a start offset.
     return typeof encoding === 'string'
       ? createBuffer(size).fill(fill, encoding)
       : createBuffer(size).fill(fill)
@@ -476,10 +418,6 @@ function alloc (size, fill, encoding) {
   return createBuffer(size)
 }
 
-/**
- * Creates a new filled Buffer instance.
- * alloc(size[, fill[, encoding]])
- **/
 Buffer.alloc = function (size, fill, encoding) {
   return alloc(size, fill, encoding)
 }
@@ -489,15 +427,9 @@ function allocUnsafe (size) {
   return createBuffer(size < 0 ? 0 : checked(size) | 0)
 }
 
-/**
- * Equivalent to Buffer(num), by default creates a non-zero-filled Buffer instance.
- * */
 Buffer.allocUnsafe = function (size) {
   return allocUnsafe(size)
 }
-/**
- * Equivalent to SlowBuffer(num), by default creates a non-zero-filled Buffer instance.
- */
 Buffer.allocUnsafeSlow = function (size) {
   return allocUnsafe(size)
 }
@@ -517,9 +449,6 @@ function fromString (string, encoding) {
   const actual = buf.write(string, encoding)
 
   if (actual !== length) {
-    // Writing a hex string, for example, that contains invalid characters will
-    // cause everything after the first invalid character to be ignored. (e.g.
-    // 'abxxcd' will be treated as 'ab')
     buf = buf.slice(0, actual)
   }
 
@@ -561,7 +490,6 @@ function fromArrayBuffer (array, byteOffset, length) {
     buf = new Uint8Array(array, byteOffset, length)
   }
 
-  // Return an augmented `Uint8Array` instance
   Object.setPrototypeOf(buf, Buffer.prototype)
 
   return buf
@@ -593,8 +521,6 @@ function fromObject (obj) {
 }
 
 function checked (length) {
-  // Note: cannot use `length < K_MAX_LENGTH` here because that fails when
-  // length is NaN (which is otherwise coerced to zero.)
   if (length >= K_MAX_LENGTH) {
     throw new RangeError('Attempt to allocate Buffer larger than maximum ' +
                          'size: 0x' + K_MAX_LENGTH.toString(16) + ' bytes')
@@ -608,7 +534,7 @@ function SlowBuffer (length) {
 
 Buffer.isBuffer = function isBuffer (b) {
   return b != null && b._isBuffer === true &&
-    b !== Buffer.prototype // so Buffer.isBuffer(Buffer.prototype) will be false
+    b !== Buffer.prototype
 }
 
 function formatReceived (value) {
@@ -733,7 +659,6 @@ function byteLength (string, encoding) {
   const mustMatch = (arguments.length > 2 && arguments[2] === true)
   if (!mustMatch && len === 0) return 0
 
-  // Use a for loop to avoid recursion
   let loweredCase = false
   for (;;) {
     switch (encoding) {
@@ -756,7 +681,7 @@ function byteLength (string, encoding) {
         return base64ToBytes(string).length
       default:
         if (loweredCase) {
-          return mustMatch ? -1 : utf8ToBytes(string).length // assume utf8
+          return mustMatch ? -1 : utf8ToBytes(string).length
         }
         encoding = ('' + encoding).toLowerCase()
         loweredCase = true
@@ -768,18 +693,10 @@ Buffer.byteLength = byteLength
 function slowToString (encoding, start, end) {
   let loweredCase = false
 
-  // No need to verify that "this.length <= MAX_UINT32" since it's a read-only
-  // property of a typed array.
 
-  // This behaves neither like String nor Uint8Array in that we set start/end
-  // to their upper/lower bounds if the value passed is out of range.
-  // undefined is handled specially as per ECMA-262 6th Edition,
-  // Section 13.3.3.7 Runtime Semantics: KeyedBindingInitialization.
   if (start === undefined || start < 0) {
     start = 0
   }
-  // Return early if start > this.length. Done here to prevent potential uint32
-  // coercion fail below.
   if (start > this.length) {
     return ''
   }
@@ -792,7 +709,6 @@ function slowToString (encoding, start, end) {
     return ''
   }
 
-  // Force coercion to uint32. This will also coerce falsey/NaN values to 0.
   end >>>= 0
   start >>>= 0
 
@@ -838,12 +754,6 @@ function slowToString (encoding, start, end) {
   }
 }
 
-// This property is used by `Buffer.isBuffer` (and the `is-buffer` npm package)
-// to detect a Buffer instance. It's not possible to use `instanceof Buffer`
-// reliably in a browserify context because there could be multiple different
-// copies of the 'buffer' package in use. This method works even for Buffer
-// instances that were created from another copy of the `buffer` package.
-// See: https://github.com/feross/buffer/issues/154
 Buffer.prototype._isBuffer = true
 
 function swap (b, n, m) {
@@ -989,20 +899,9 @@ Buffer.prototype.compare = function compare (target, start, end, thisStart, this
   return 0
 }
 
-// Finds either the first index of `val` in `buffer` at offset >= `byteOffset`,
-// OR the last index of `val` in `buffer` at offset <= `byteOffset`.
-//
-// Arguments:
-// - buffer - a Buffer to search
-// - val - a string, Buffer, or number
-// - byteOffset - an index into `buffer`; will be clamped to an int32
-// - encoding - an optional encoding, relevant is val is a string
-// - dir - true for indexOf, false for lastIndexOf
 function bidirectionalIndexOf (buffer, val, byteOffset, encoding, dir) {
-  // Empty buffer means no match
   if (buffer.length === 0) return -1
 
-  // Normalize byteOffset
   if (typeof byteOffset === 'string') {
     encoding = byteOffset
     byteOffset = 0
@@ -1011,13 +910,11 @@ function bidirectionalIndexOf (buffer, val, byteOffset, encoding, dir) {
   } else if (byteOffset < -0x80000000) {
     byteOffset = -0x80000000
   }
-  byteOffset = +byteOffset // Coerce to Number.
+  byteOffset = +byteOffset
   if (numberIsNaN(byteOffset)) {
-    // byteOffset: it it's undefined, null, NaN, "foo", etc, search whole buffer
     byteOffset = dir ? 0 : (buffer.length - 1)
   }
 
-  // Normalize byteOffset: negative offsets start from the end of the buffer
   if (byteOffset < 0) byteOffset = buffer.length + byteOffset
   if (byteOffset >= buffer.length) {
     if (dir) return -1
@@ -1027,20 +924,17 @@ function bidirectionalIndexOf (buffer, val, byteOffset, encoding, dir) {
     else return -1
   }
 
-  // Normalize val
   if (typeof val === 'string') {
     val = Buffer.from(val, encoding)
   }
 
-  // Finally, search either indexOf (if dir is true) or lastIndexOf
   if (Buffer.isBuffer(val)) {
-    // Special case: looking for empty string/buffer always fails
     if (val.length === 0) {
       return -1
     }
     return arrayIndexOf(buffer, val, byteOffset, encoding, dir)
   } else if (typeof val === 'number') {
-    val = val & 0xFF // Search for a byte value [0-255]
+    val = val & 0xFF
     if (typeof Uint8Array.prototype.indexOf === 'function') {
       if (dir) {
         return Uint8Array.prototype.indexOf.call(buffer, val, byteOffset)
@@ -1166,17 +1060,14 @@ function ucs2Write (buf, string, offset, length) {
 }
 
 Buffer.prototype.write = function write (string, offset, length, encoding) {
-  // Buffer#write(string)
   if (offset === undefined) {
     encoding = 'utf8'
     length = this.length
     offset = 0
-  // Buffer#write(string, encoding)
   } else if (length === undefined && typeof offset === 'string') {
     encoding = offset
     length = this.length
     offset = 0
-  // Buffer#write(string, offset[, length][, encoding])
   } else if (isFinite(offset)) {
     offset = offset >>> 0
     if (isFinite(length)) {
@@ -1218,7 +1109,6 @@ Buffer.prototype.write = function write (string, offset, length, encoding) {
 
       case 'base64':
       case 'base64url':
-        // Warning: maxLength not taken into account in base64Write
         return base64Write(this, string, offset, length)
 
       case 'ucs2':
@@ -1315,12 +1205,9 @@ function utf8Slice (buf, start, end) {
     }
 
     if (codePoint === null) {
-      // we did not generate a valid codePoint so insert a
-      // replacement char (U+FFFD) and advance only 1 byte
       codePoint = 0xFFFD
       bytesPerSequence = 1
     } else if (codePoint > 0xFFFF) {
-      // encode to utf16 (surrogate pair dance)
       codePoint -= 0x10000
       res.push(codePoint >>> 10 & 0x3FF | 0xD800)
       codePoint = 0xDC00 | codePoint & 0x3FF
@@ -1333,18 +1220,14 @@ function utf8Slice (buf, start, end) {
   return decodeCodePointsArray(res)
 }
 
-// Based on http://stackoverflow.com/a/22747272/680742, the browser with
-// the lowest limit is Chrome, with 0x10000 args.
-// We go 1 magnitude less, for safety
 const MAX_ARGUMENTS_LENGTH = 0x1000
 
 function decodeCodePointsArray (codePoints) {
   const len = codePoints.length
   if (len <= MAX_ARGUMENTS_LENGTH) {
-    return String.fromCharCode.apply(String, codePoints) // avoid extra slice()
+    return String.fromCharCode.apply(String, codePoints)
   }
 
-  // Decode in chunks to avoid "call stack size exceeded".
   let res = ''
   let i = 0
   while (i < len) {
@@ -1392,7 +1275,6 @@ function hexSlice (buf, start, end) {
 function utf16leSlice (buf, start, end) {
   const bytes = buf.slice(start, end)
   let res = ''
-  // If bytes.length is odd, the last 8 bits must be ignored (same as node.js)
   for (let i = 0; i < bytes.length - 1; i += 2) {
     res += String.fromCharCode(bytes[i] + (bytes[i + 1] * 256))
   }
@@ -1471,9 +1353,6 @@ Buffer.prototype.slice = function slice (start, end) {
   return this.subarray(start, end)
 }
 
-/*
- * Need to make sure that buffer isn't trying to write out of bounds.
- */
 function checkOffset (offset, ext, length) {
   if ((offset % 1) !== 0 || offset < 0) throw new RangeError('offset is not uint')
   if (offset + ext > length) throw new RangeError('Trying to access beyond buffer length')
@@ -1688,7 +1567,7 @@ Buffer.prototype.readBigInt64LE = defineBigIntMethod(function readBigInt64LE (of
   const val = this[offset + 4] +
     this[offset + 5] * 2 ** 8 +
     this[offset + 6] * 2 ** 16 +
-    (last << 24) // Overflow
+    (last << 24)
 
   return (BigInt(val) << BigInt(32)) +
     BigInt(first +
@@ -1706,7 +1585,7 @@ Buffer.prototype.readBigInt64BE = defineBigIntMethod(function readBigInt64BE (of
     boundsError(offset, this.length - 8)
   }
 
-  const val = (first << 24) + // Overflow
+  const val = (first << 24) +
     this[++offset] * 2 ** 16 +
     this[++offset] * 2 ** 8 +
     this[++offset]
@@ -2038,7 +1917,6 @@ Buffer.prototype.writeDoubleBE = function writeDoubleBE (value, offset, noAssert
   return writeDouble(this, value, offset, false, noAssert)
 }
 
-// copy(targetBuffer, targetStart=0, sourceStart=0, sourceEnd=buffer.length)
 Buffer.prototype.copy = function copy (target, targetStart, start, end) {
   if (!isInstance(target, Uint8Array)) throw new TypeError('argument should be a Buffer')
   if (!start) start = 0
@@ -2047,18 +1925,15 @@ Buffer.prototype.copy = function copy (target, targetStart, start, end) {
   if (!targetStart) targetStart = 0
   if (end > 0 && end < start) end = start
 
-  // Copy 0 bytes; we're done
   if (end === start) return 0
   if (target.length === 0 || this.length === 0) return 0
 
-  // Fatal error conditions
   if (targetStart < 0) {
     throw new RangeError('targetStart out of bounds')
   }
   if (start < 0 || start >= this.length) throw new RangeError('Index out of range')
   if (end < 0) throw new RangeError('sourceEnd out of bounds')
 
-  // Are we oob?
   if (end > this.length) end = this.length
   if (target.length - targetStart < end - start) {
     end = target.length - targetStart + start
@@ -2067,7 +1942,6 @@ Buffer.prototype.copy = function copy (target, targetStart, start, end) {
   const len = end - start
 
   if (this === target && typeof Uint8Array.prototype.copyWithin === 'function') {
-    // Use built-in when available, missing from IE11
     this.copyWithin(targetStart, start, end)
   } else {
     Uint8Array.prototype.set.call(
@@ -2080,12 +1954,7 @@ Buffer.prototype.copy = function copy (target, targetStart, start, end) {
   return len
 }
 
-// Usage:
-//    buffer.fill(number[, offset[, end]])
-//    buffer.fill(buffer[, offset[, end]])
-//    buffer.fill(string[, offset[, end]][, encoding])
 Buffer.prototype.fill = function fill (val, start, end, encoding) {
-  // Handle string cases:
   if (typeof val === 'string') {
     if (typeof start === 'string') {
       encoding = start
@@ -2105,7 +1974,6 @@ Buffer.prototype.fill = function fill (val, start, end, encoding) {
       const code = val.charCodeAt(0)
       if ((encoding === 'utf8' && code < 128) ||
           encoding === 'latin1') {
-        // Fast path: If `val` fits into a single byte, use that numeric value.
         val = code
       }
     }
@@ -2115,7 +1983,6 @@ Buffer.prototype.fill = function fill (val, start, end, encoding) {
     val = Number(val)
   }
 
-  // Invalid ranges are not set to a default, so can range check early.
   if (start < 0 || this.length < start || this.length < end) {
     throw new RangeError('Out of range index')
   }
@@ -2151,10 +2018,7 @@ Buffer.prototype.fill = function fill (val, start, end, encoding) {
   return this
 }
 
-// CUSTOM ERRORS
-// =============
 
-// Simplified versions from Node, changed for Buffer-only usage
 const errors = {}
 function E (sym, getMessage, Base) {
   errors[sym] = class NodeError extends Base {
@@ -2167,12 +2031,8 @@ function E (sym, getMessage, Base) {
         configurable: true
       })
 
-      // Add the error code to the name to include it in the stack trace.
       this.name = `${this.name} [${sym}]`
-      // Access the stack to generate the error message including the error code
-      // from the name.
-      this.stack // eslint-disable-line no-unused-expressions
-      // Reset the name to the actual name.
+      this.stack
       delete this.name
     }
 
@@ -2234,8 +2094,6 @@ function addNumericalSeparator (val) {
   return `${val.slice(0, i)}${res}`
 }
 
-// CHECK FUNCTIONS
-// ===============
 
 function checkBounds (buf, offset, byteLength) {
   validateNumber(offset, 'offset')
@@ -2284,19 +2142,13 @@ function boundsError (value, length, type) {
                                     value)
 }
 
-// HELPER FUNCTIONS
-// ================
 
 const INVALID_BASE64_RE = /[^+/0-9A-Za-z-_]/g
 
 function base64clean (str) {
-  // Node takes equal signs as end of the Base64 encoding
   str = str.split('=')[0]
-  // Node strips out invalid characters like \n and \t from the string, base64-js does not
   str = str.trim().replace(INVALID_BASE64_RE, '')
-  // Node converts strings with length < 2 to ''
   if (str.length < 2) return ''
-  // Node allows for non-padded base64 strings (missing trailing ===), base64-js does not
   while (str.length % 4 !== 0) {
     str = str + '='
   }
@@ -2313,44 +2165,34 @@ function utf8ToBytes (string, units) {
   for (let i = 0; i < length; ++i) {
     codePoint = string.charCodeAt(i)
 
-    // is surrogate component
     if (codePoint > 0xD7FF && codePoint < 0xE000) {
-      // last char was a lead
       if (!leadSurrogate) {
-        // no lead yet
         if (codePoint > 0xDBFF) {
-          // unexpected trail
           if ((units -= 3) > -1) bytes.push(0xEF, 0xBF, 0xBD)
           continue
         } else if (i + 1 === length) {
-          // unpaired lead
           if ((units -= 3) > -1) bytes.push(0xEF, 0xBF, 0xBD)
           continue
         }
 
-        // valid lead
         leadSurrogate = codePoint
 
         continue
       }
 
-      // 2 leads in a row
       if (codePoint < 0xDC00) {
         if ((units -= 3) > -1) bytes.push(0xEF, 0xBF, 0xBD)
         leadSurrogate = codePoint
         continue
       }
 
-      // valid surrogate pair
       codePoint = (leadSurrogate - 0xD800 << 10 | codePoint - 0xDC00) + 0x10000
     } else if (leadSurrogate) {
-      // valid bmp char, but last char was a lead
       if ((units -= 3) > -1) bytes.push(0xEF, 0xBF, 0xBD)
     }
 
     leadSurrogate = null
 
-    // encode utf8
     if (codePoint < 0x80) {
       if ((units -= 1) < 0) break
       bytes.push(codePoint)
@@ -2386,7 +2228,6 @@ function utf8ToBytes (string, units) {
 function asciiToBytes (str) {
   const byteArray = []
   for (let i = 0; i < str.length; ++i) {
-    // Node's code seems to be doing this and not & 0x7F..
     byteArray.push(str.charCodeAt(i) & 0xFF)
   }
   return byteArray
@@ -2421,21 +2262,15 @@ function blitBuffer (src, dst, offset, length) {
   return i
 }
 
-// ArrayBuffer or Uint8Array objects from other contexts (i.e. iframes) do not pass
-// the `instanceof` check but they should be treated as of that type.
-// See: https://github.com/feross/buffer/issues/166
 function isInstance (obj, type) {
   return obj instanceof type ||
     (obj != null && obj.constructor != null && obj.constructor.name != null &&
       obj.constructor.name === type.name)
 }
 function numberIsNaN (obj) {
-  // For IE11 support
-  return obj !== obj // eslint-disable-line no-self-compare
+  return obj !== obj
 }
 
-// Create lookup table for `toString('hex')`
-// See: https://github.com/feross/buffer/issues/219
 const hexSliceLookupTable = (function () {
   const alphabet = '0123456789abcdef'
   const table = new Array(256)
@@ -2448,7 +2283,6 @@ const hexSliceLookupTable = (function () {
   return table
 })()
 
-// Return not function with Error if BigInt not supported
 function defineBigIntMethod (fn) {
   return typeof BigInt === 'undefined' ? BufferBigIntNotDefined : fn
 }

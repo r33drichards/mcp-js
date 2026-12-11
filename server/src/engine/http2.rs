@@ -1,22 +1,3 @@
-//! Structured HTTP/2 session/stream ops for the `node:http2` shim.
-//!
-//! This is the transport that lets stock gRPC clients (`@grpc/grpc-js`) run
-//! inside the sandbox without raw sockets. Streams are opened with an
-//! explicit header map, so the two properties of the fetch/WebSocket
-//! capability model survive:
-//!
-//! 1. **Per-stream policy** — every request is OPA-evaluated under the
-//!    `http2` chain with `{operation: "request", authority, method, path,
-//!    headers}` (sessions are additionally gated at connect time with
-//!    `{operation: "connect", url, url_parsed}`).
-//! 2. **Server-side header injection** — `--fetch-header` rules are applied
-//!    per stream (gRPC metadata is just HTTP/2 headers), so credentials such
-//!    as `x-modal-token-*` never exist inside the isolate.
-//!
-//! Backed by the `h2` crate (hyper's HTTP/2 layer). TLS uses the same rustls
-//! stack as fetch/WebSocket with ALPN `h2`; plaintext `http://` authorities
-//! use h2c prior knowledge, which is the normal insecure-gRPC arrangement.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -35,19 +16,14 @@ use super::fetch::{
 use super::hooks::{HookChain, PreOutcome};
 use super::opa::PolicyChain;
 
-// ── Configuration ────────────────────────────────────────────────────────
 
-/// Configuration for the HTTP/2 capability. Stored in deno_core's `OpState`;
-/// its presence is what turns the ops (and the `node:http2` shim) on.
 #[derive(Clone)]
 pub struct Http2Config {
     pub hooks: Arc<HookChain>,
-    /// Per-stream header injection rules (shared vocabulary with fetch).
     pub header_rules: Vec<HeaderRule>,
 }
 
 impl Http2Config {
-    /// Create from a full [`HookChain`] (used with `--policies-json`).
     pub fn new_with_hooks(hooks: Arc<HookChain>) -> Self {
         Self {
             hooks,
@@ -55,7 +31,6 @@ impl Http2Config {
         }
     }
 
-    /// Create from a bare [`PolicyChain`], wrapped as the sole pre hook.
     pub fn new_with_chain(chain: Arc<PolicyChain>) -> Self {
         Self::new_with_hooks(Arc::new(HookChain::from_policy("http2", chain)))
     }
@@ -68,20 +43,17 @@ impl Http2Config {
 
 impl std::fmt::Debug for Http2Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Header rules can carry static credentials; keep them out of logs.
         f.debug_struct("Http2Config")
             .field("header_rules", &format!("<{} rule(s)>", self.header_rules.len()))
             .finish_non_exhaustive()
     }
 }
 
-// ── Session / stream registries ──────────────────────────────────────────
 
 #[derive(Clone)]
 struct H2Session {
     send_request: h2::client::SendRequest<Bytes>,
     ping_pong: Arc<tokio::sync::Mutex<Option<h2::PingPong>>>,
-    /// Cancels the connection driver task, tearing the session down.
     cancel: CancellationToken,
     scheme: String,
     authority: String,
@@ -94,19 +66,10 @@ struct H2StreamHandle {
     response: Arc<tokio::sync::Mutex<Option<h2::client::ResponseFuture>>>,
     send: Arc<tokio::sync::Mutex<h2::SendStream<Bytes>>>,
     recv: Arc<tokio::sync::Mutex<Option<h2::RecvStream>>>,
-    /// Session cancel token: a torn-down session must wake pending reads.
     cancel: CancellationToken,
-    /// Per-stream cancel token, fired by cancel/drop. A pending read holds
-    /// its own Arc clones, so removing the map entry alone would not wake
-    /// it — the op would stay pending and the execution's event loop could
-    /// never drain (a cancelled gRPC call would hang the whole run).
     stream_cancel: CancellationToken,
 }
 
-/// Map-owned session entry. The `DropGuard` cancels the connection driver
-/// when the entry is removed (explicit close) or when OpState is dropped at
-/// the end of the execution — without it the spawned driver task would
-/// outlive the isolate and leak the TCP/TLS connection.
 struct H2SessionEntry {
     session: H2Session,
     _guard: tokio_util::sync::DropGuard,
@@ -140,7 +103,6 @@ fn get_stream(state: &Rc<RefCell<OpState>>, rid: u32) -> Result<H2StreamHandle, 
         .ok_or_else(|| JsErrorBox::generic(format!("http2: unknown stream id {rid}")))
 }
 
-// ── OPA policy input ─────────────────────────────────────────────────────
 
 #[derive(Serialize)]
 struct H2ConnectPolicyInput {
@@ -168,7 +130,6 @@ struct H2RequestPolicyInput {
     headers: HashMap<String, String>,
 }
 
-// ── op_h2_connect ────────────────────────────────────────────────────────
 
 const CONNECT_TIMEOUT_SECS: u64 = 30;
 
@@ -190,9 +151,6 @@ async fn connect_pinned_addresses(
     }))
 }
 
-/// Async op: policy-gated HTTP/2 session connect. `url` is an
-/// `http://host[:port]` or `https://host[:port]` authority. Returns JSON
-/// `{"rid": <u32>}`.
 #[op2]
 #[string]
 async fn op_h2_connect(
@@ -201,8 +159,6 @@ async fn op_h2_connect(
 ) -> Result<String, JsErrorBox> {
     let (hooks, _) = config_from_state(&state)?;
 
-    // Same spawn pattern as op_fetch: keep the nested async state machine
-    // off deno_core's op driver (RefCell re-entrancy, see fetch.rs).
     let session = tokio::spawn(async move { do_h2_connect(url, hooks).await })
         .await
         .map_err(|e| JsErrorBox::generic(format!("http2 task join error: {e}")))?
@@ -266,7 +222,6 @@ async fn do_h2_connect(
     };
     let input_value = serde_json::to_value(&policy_input)
         .map_err(|e| format!("http2: failed to serialize policy input: {e}"))?;
-    // Gate-only: http2 does not apply input mutation.
     if hooks.has_stack() {
         hooks.run_stack_gate(input_value, |_| Ok(())).await?;
     } else if let PreOutcome::Deny(deny) = hooks.run_pre(input_value).await? {
@@ -291,9 +246,6 @@ async fn do_h2_connect(
 
     let cancel = CancellationToken::new();
 
-    // The h2 handshake is generic over the IO type, so each arm completes it
-    // and spawns its own connection driver; only the uniform SendRequest and
-    // PingPong handles leave the arm.
     let (send_request, ping_pong) = if scheme == "https" {
         use tokio_rustls::rustls;
 
@@ -349,12 +301,7 @@ async fn do_h2_connect(
     })
 }
 
-// ── op_h2_request ────────────────────────────────────────────────────────
 
-/// Async op: open a stream on a session. `headers_json` maps header names to
-/// values; `:method` and `:path` pseudo-headers are required, `:authority`
-/// and `:scheme` default to the session's. Header-injection rules and the
-/// per-stream policy run here. Returns JSON `{"rid": <u32>}`.
 #[op2]
 #[string]
 async fn op_h2_request(
@@ -426,7 +373,6 @@ async fn do_h2_request(
         .path_and_query(path.as_str())
         .build()
         .map_err(|e| format!("http2: invalid stream URI: {e}"))?;
-    // Only inject when the stream addresses the same origin as the connection.
     if scheme.eq_ignore_ascii_case(&session.scheme)
         && authority_matches_origin(&authority, &session.scheme, &session.host, Some(session.port))
     {
@@ -490,9 +436,7 @@ async fn do_h2_request(
         .map_err(|e| format!("http2: request failed: {}", describe_h2_error(&e)))
 }
 
-// ── Stream data ops ──────────────────────────────────────────────────────
 
-/// Async op: send one DATA chunk (base64), respecting h2 flow control.
 #[op2]
 async fn op_h2_send_data(
     state: Rc<RefCell<OpState>>,
@@ -511,7 +455,6 @@ async fn op_h2_send_data(
     .map_err(JsErrorBox::generic)
 }
 
-/// Send `data`, chunked to the flow-control capacity the peer grants.
 async fn send_all(
     send: &mut h2::SendStream<Bytes>,
     mut data: Bytes,
@@ -536,10 +479,6 @@ async fn send_all(
     Ok(())
 }
 
-/// Async op: await the response HEADERS frame. Returns JSON
-/// `{"kind":"response","status":<u16>,"headers":{..},"endStream":bool}`, or
-/// — when the stream dies before headers arrive — `{"kind":"reset","code":..}`
-/// / `{"kind":"error","message":..}` so RST_STREAM keeps its error code.
 #[op2]
 #[string]
 async fn op_h2_response(
@@ -579,9 +518,6 @@ async fn op_h2_response(
     Ok(event.to_string())
 }
 
-/// Async op: read the next body event. Shapes:
-/// `{"kind":"data","data":<b64>}`, `{"kind":"trailers","trailers":{..}}`,
-/// `{"kind":"end"}`, `{"kind":"reset","code":<u32>}`, `{"kind":"error","message":..}`.
 #[op2]
 #[string]
 async fn op_h2_read(
@@ -634,7 +570,6 @@ async fn op_h2_read(
     Ok(event.to_string())
 }
 
-/// Fast op: reset the stream (RST_STREAM) and drop its handles.
 #[op2(fast)]
 fn op_h2_cancel_stream(state: &mut OpState, #[smi] stream_rid: u32, #[smi] code: u32) {
     if let Some(h2) = state.try_borrow_mut::<H2State>() {
@@ -642,13 +577,11 @@ fn op_h2_cancel_stream(state: &mut OpState, #[smi] stream_rid: u32, #[smi] code:
             if let Ok(mut send) = stream.send.try_lock() {
                 send.send_reset(h2::Reason::from(code));
             }
-            // Wake any pending response/read so the event loop can drain.
             stream.stream_cancel.cancel();
         }
     }
 }
 
-/// Fast op: drop a stream's handles without a reset (after a clean end).
 #[op2(fast)]
 fn op_h2_drop_stream(state: &mut OpState, #[smi] stream_rid: u32) {
     if let Some(h2) = state.try_borrow_mut::<H2State>() {
@@ -658,9 +591,7 @@ fn op_h2_drop_stream(state: &mut OpState, #[smi] stream_rid: u32) {
     }
 }
 
-// ── Session lifecycle ops ────────────────────────────────────────────────
 
-/// Async op: HTTP/2 PING round trip (used by gRPC keepalive).
 #[op2]
 async fn op_h2_ping(
     state: Rc<RefCell<OpState>>,
@@ -683,8 +614,6 @@ async fn op_h2_ping(
     .map_err(JsErrorBox::generic)
 }
 
-/// Fast op: tear down a session — cancels the connection driver (dropping
-/// the TCP/TLS connection) and wakes every pending stream op.
 #[op2(fast)]
 fn op_h2_close_session(state: &mut OpState, #[smi] session_rid: u32) {
     if let Some(h2) = state.try_borrow_mut::<H2State>() {
@@ -694,14 +623,11 @@ fn op_h2_close_session(state: &mut OpState, #[smi] session_rid: u32) {
     }
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────
 
 fn header_map_to_json(headers: &http::HeaderMap) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
     for (name, value) in headers {
         let value = String::from_utf8_lossy(value.as_bytes()).to_string();
-        // Repeated headers join with ", " (gRPC metadata semantics are
-        // handled in the shim; binary metadata is base64 on the wire already).
         match map.get_mut(name.as_str()) {
             Some(serde_json::Value::String(existing)) => {
                 existing.push_str(", ");
@@ -730,7 +656,6 @@ fn describe_h2_error(error: &h2::Error) -> String {
     }
 }
 
-// ── Extension registration / JS injection ───────────────────────────────
 
 deno_core::extension!(
     http2_ext,
@@ -747,15 +672,10 @@ deno_core::extension!(
     ],
 );
 
-/// Create the http2 extension for use in `RuntimeOptions::extensions`.
 pub fn create_extension() -> deno_core::Extension {
     http2_ext::init()
 }
 
-/// Expose the op table to the `node:http2` shim. The shim is an ES module
-/// served by the module loader, which cannot reach `Deno.core` after
-/// hardening freezes it — so the ops are captured onto a hidden global here,
-/// before hardening, mirroring how the other wrappers bind at inject time.
 const HTTP2_BINDING_JS: &str = r#"
 (function () {
     var ops = Deno.core.ops;

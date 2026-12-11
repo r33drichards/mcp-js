@@ -1,26 +1,11 @@
-//! WHATWG URL ops backing the `URL` global.
-//!
-//! The heavy lifting is done by the `url` crate (rust-url, the same
-//! spec-compliant parser Deno and Servo use). Its `quirks` module
-//! implements the URL-standard setter semantics (e.g. what `url.protocol =
-//! ...` may change), so the JS wrapper in `web_compat/url.js` stays thin:
-//! one op parses, one op re-parses after a setter, both returning the
-//! spec-shaped component strings.
-
 use deno_core::{JsRuntime, op2};
 use deno_error::JsErrorBox;
 use url::Url;
 use url::quirks;
 
-/// Component getters, joined with '\n' (percent-encoding guarantees no
-/// component contains a newline): href, protocol, username, password,
-/// host, hostname, port, pathname, search, hash, origin.
 fn origin_of(url: &Url) -> String {
-    // The URL spec derives a blob: URL's origin from the URL parsed out of
-    // its path; rust-url returns an opaque origin instead.
     if url.scheme() == "blob" {
         if let Ok(inner) = Url::parse(url.path()) {
-            // Only http/https inner URLs yield a tuple origin.
             if matches!(inner.scheme(), "http" | "https") {
                 return inner.origin().ascii_serialization();
             }
@@ -53,8 +38,6 @@ fn op_url_parse(
     #[string] input: String,
     #[string] base: Option<String>,
 ) -> Result<String, JsErrorBox> {
-    // catch_unwind: a panic in the (forked) parser would otherwise abort
-    // the process — ops cannot unwind across the V8 boundary.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         url_parse_impl(input, base)
     }))
@@ -76,7 +59,6 @@ fn url_parse_impl(input: String, base: Option<String>) -> Result<String, JsError
     Ok(components(&url))
 }
 
-/// Setter IDs, mirrored in web_compat/url.js.
 const SET_PROTOCOL: u8 = 0;
 const SET_USERNAME: u8 = 1;
 const SET_PASSWORD: u8 = 2;
@@ -103,7 +85,6 @@ fn op_url_reparse(
 fn url_reparse_impl(href: String, setter: u8, value: String) -> Result<String, JsErrorBox> {
     let mut url = Url::parse(&href)
         .map_err(|e| JsErrorBox::type_error(format!("Invalid URL: {}", e)))?;
-    // Per the URL standard, setters that cannot apply are silent no-ops.
     match setter {
         SET_PROTOCOL => { let _ = quirks::set_protocol(&mut url, &value); }
         SET_USERNAME => { let _ = quirks::set_username(&mut url, &value); }

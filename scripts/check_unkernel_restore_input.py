@@ -44,7 +44,6 @@ function inputOpen(vm) {
 }
 function testFrame(vm) {
   const frame = vm.frame();
-  // Glimmer's test pattern has a red swatch at (2, 2).
   const offset = (2 * 640 + 2) * 4;
   return frame?.width === 640 && frame.height === 480 &&
     frame.data[offset] === 255 && frame.data[offset + 1] === 0 && frame.data[offset + 2] === 0;
@@ -78,7 +77,6 @@ if (snapshot.ttys.length !== 1) throw new Error("Expected one saved Glimmer PTY"
 const saved = snapshot.ttys[0];
 const vm = await unkernel.createKernel({ ...options, restore: snapshot });
 try {
-  // Do not start another guest program. Listen only to new output from the saved process.
   const gui = await vm.attach(saved, { replay: false });
   if (gui.pid !== saved.pid || gui.sessionId !== saved.id) throw new Error("Glimmer identity changed");
   const output = readOutput(gui);

@@ -1,5 +1,3 @@
-// META: title=FormData: delete
-
     test(function() {
         var fd = create_formdata(['key', 'value1'], ['key', 'value2']);
         fd.delete('key');

@@ -36,7 +36,6 @@ async fn contract(store: Arc<dyn MetadataStore>) {
         store.get("heads", b"main").await.unwrap(),
         Some(b"one".to_vec())
     );
-    // Reject malformed atomic batches before changing the primary.
     assert!(
         store
             .compare_and_swap(
@@ -78,7 +77,6 @@ async fn contract(store: Arc<dyn MetadataStore>) {
             .len(),
         1
     );
-    // Binary keys, prefix isolation, bounded reverse reads, and page traversal.
     let payload = vec![42; 30_000];
     for n in 0u16..40 {
         let mut key = b"p\0".to_vec();
@@ -93,7 +91,7 @@ async fn contract(store: Arc<dyn MetadataStore>) {
         .await
         .unwrap();
     let rows = store.scan("pages", b"p\0", false, None).await.unwrap();
-    assert_eq!(rows.len(), 40); // >1 MiB: must follow LastEvaluatedKey.
+    assert_eq!(rows.len(), 40);
     assert!(rows.windows(2).all(|w| w[0].0 < w[1].0));
     let tail = store.scan("pages", b"p\0", true, Some(2)).await.unwrap();
     assert_eq!(tail[0], rows[39]);
@@ -130,7 +128,6 @@ async fn sled_contract() {
     let dir = tempfile::tempdir().unwrap();
     let store = SledStore(sled::open(dir.path()).unwrap());
     contract(Arc::new(store)).await;
-    // Durable reopen, not just a second handle to memory.
     let reopened = SledStore(sled::open(dir.path()).unwrap());
     assert!(reopened.get("heads", b"main").await.unwrap().is_some());
 }
@@ -225,7 +222,6 @@ async fn sqlite_binary_prefix_boundaries_and_storage_error_rollback() {
             reversed
         );
     }
-    // Force a real SQLite error after the primary write, verifying rollback.
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute_batch(
@@ -249,7 +245,6 @@ async fn sqlite_binary_prefix_boundaries_and_storage_error_rollback() {
 
 #[cfg(feature = "dynamodb")]
 async fn dynamodb_contract(endpoint: String) {
-    // Explicit fake credentials and endpoint: these tests never use AWS IAM.
     assert!(endpoint.starts_with("http://127.0.0.1:") || endpoint.starts_with("http://localhost:"));
     let config = aws_sdk_dynamodb::config::Builder::new()
         .behavior_version_latest()
@@ -358,7 +353,6 @@ async fn dynamodb_contract(endpoint: String) {
             .unwrap()
             .with_blobs(blobs.clone());
         let tree = runtime.tree("runtime-size-limit");
-        // Above the old threshold but below DynamoDB's native item limit.
         tree.insert(b"metadata", vec![7; 200_000]).unwrap();
         let error = tree.insert(b"large", vec![0; 500_000]).unwrap_err();
         assert!(error.contains("size limit exceeded"), "{error}");
@@ -387,7 +381,6 @@ async fn dynamodb_contract(endpoint: String) {
     let other = DynamoDbStore::new(client.clone(), &table, "test-other").unwrap();
     assert_eq!(other.get("heads", b"main").await.unwrap(), None);
     assert!(other.tree_names().await.unwrap().is_empty());
-    // Service errors are not absence or CAS conflicts.
     let missing = DynamoDbStore::new(client.clone(), "does-not-exist", "test").unwrap();
     assert!(missing.get("heads", b"main").await.is_err());
     assert!(
@@ -435,7 +428,6 @@ async fn localstack_testcontainer_contract() {
         .unwrap();
     let port = container.get_host_port_ipv4(4566.tcp()).await.unwrap();
     dynamodb_contract(format!("http://127.0.0.1:{port}")).await;
-    // Container lifecycle is owned by Testcontainers, including panic cleanup.
 }
 
 fn runtime_contract(store: Arc<dyn MetadataStore>) {
@@ -461,7 +453,6 @@ fn runtime_contract(store: Arc<dyn MetadataStore>) {
             .sum::<usize>(),
         1
     );
-    // A second value and a tombstone must not appear as a phantom scan row.
     tree.insert(b"b", b"second").unwrap();
     tree.remove(b"b").unwrap();
     assert!(tree.get(b"b").unwrap().is_none());
@@ -560,7 +551,6 @@ async fn runtime_sqlite_metadata_reopen_and_cas_without_blob_storage() {
     tree.insert(b"large", &first).unwrap();
     drop(tree);
 
-    // A fresh connection must read the payload from SQLite, with no blob client.
     let reopened = RuntimeStore::new(Arc::new(SqliteStore::open(&path, "runtime").unwrap()))
         .unwrap()
         .tree("execution_records");
@@ -623,7 +613,6 @@ async fn runtime_payloads_always_use_blobs_and_metadata_never_spills() {
         .with_blobs(blobs.clone());
     for name in ["artifacts", "ex:stdout", "ex:stderr"] {
         let tree = store.tree(name);
-        // Even empty and tiny payloads must live in blob storage.
         for payload in [vec![], b"tiny".to_vec(), vec![42; 500_000]] {
             tree.insert(b"key", &payload).unwrap();
             let raw = db

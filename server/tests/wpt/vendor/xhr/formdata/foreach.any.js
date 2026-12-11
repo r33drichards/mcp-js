@@ -1,5 +1,3 @@
-// META: title=FormData: foreach
-
     var fd = new FormData();
     fd.append('n1', 'v1');
     fd.append('n2', 'v2');

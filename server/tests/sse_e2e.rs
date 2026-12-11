@@ -1,10 +1,3 @@
-//! End-to-end test for the legacy HTTP+SSE transport (`--sse-port`), which is
-//! served by the vendored rmcp 0.1.5 SSE server. Verifies that a run_js call
-//! placed via `POST /message` produces its result on the `GET /sse` stream.
-//!
-//! The SSE transport does NOT support MCP tasks (that is the Streamable HTTP
-//! transport, covered by tasks_e2e.rs).
-
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -27,7 +20,6 @@ impl SseServer {
             .spawn()?;
         let base_url = format!("http://127.0.0.1:{}", port);
 
-        // Readiness: the REST sidecar shares the port.
         let client = Client::new();
         for _ in 0..150 {
             if client
@@ -68,13 +60,10 @@ fn find_available_port() -> u16 {
         .port()
 }
 
-/// Drive the SSE transport end to end and assert the run_js output appears on
-/// the SSE stream.
 #[tokio::test]
 async fn sse_run_js_returns_output_on_stream() {
     let mut server = SseServer::start().await.expect("server start");
 
-    // 1. Open the SSE stream and read the `endpoint` event giving the POST URL.
     let stream_client = Client::builder()
         .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(0)
@@ -101,7 +90,6 @@ async fn sse_run_js_returns_output_on_stream() {
     assert!(!post_path.is_empty(), "should receive an endpoint event with sessionId");
     let post_url = format!("{}{}", server.base_url, post_path);
 
-    // 2. Post initialize + initialized + a run_js tool call.
     let poster = Client::new();
     let send = |msg: Value| {
         let poster = poster.clone();
@@ -132,7 +120,6 @@ async fn sse_run_js_returns_output_on_stream() {
     })).await;
     assert!(status.is_success(), "tools/call POST status: {status}");
 
-    // 3. Read the SSE stream until the run_js result (containing 42) arrives.
     let mut found = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline {

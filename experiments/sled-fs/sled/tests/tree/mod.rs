@@ -120,7 +120,6 @@ impl Arbitrary for Key {
     }
 
     fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-        // we only want to shrink on length, not byte values
         Box::new(
             self.0
                 .len()
@@ -196,7 +195,6 @@ fn u16_to_bytes(u: u16) -> Vec<u8> {
     u.to_be_bytes().to_vec()
 }
 
-// just adds up values as if they were u16's
 fn test_merge_operator(
     _k: &[u8],
     old: Option<&[u8]>,

@@ -1,10 +1,3 @@
-//! Milestone 1+2 of issue #316: a declarative scenario, one runner, an
-//! event log, replay, and a known-answer fixture exercising a real JS
-//! write/publish, an interrupted second publish whose outcome is unknown,
-//! recovery, and reconciliation of the unknown operation by observation.
-//!
-//! The scenario is data: the same JSON round-trips through the runner, so a
-//! failing input can be replayed without fuzzing.
 use engine_cluster_tests::scenario::{Assertion, Fault, Op, Program, Scenario, Step};
 
 const KNOWN_ANSWER: &str = r#"{
@@ -52,7 +45,6 @@ fn scenario_round_trips_through_json() {
 #[test]
 fn scenario_rejects_unknown_fields_and_bad_topologies() {
     assert!(Scenario::from_json(r#"{"seed": 1, "bogus": true}"#).is_err());
-    // Bounded topology: exactly three voters and one client are supported.
     let mut scenario = parse_known_answer();
     scenario.topology.voters = vec!["n0".to_string(), "n1".to_string()];
     assert!(
@@ -64,13 +56,8 @@ fn scenario_rejects_unknown_fields_and_bad_topologies() {
 #[test]
 fn known_answer_scenario_replays_and_passes() {
     let scenario = parse_known_answer();
-    // The runner persists the scenario, event log, resolved hosts, and results
-    // as artifacts, so a failure here replays without fuzzing.
     let result = scenario.run_and_dump("known-answer-001");
     result.expect_status("all assertions passed");
-    // Every acknowledged commit stayed in the legal history: the final head is
-    // either the last acked commit or the head of an unresolved (unknown)
-    // final operation, never an unobserved value.
     let history = result.legal_history();
     assert!(!history.acked.is_empty(), "fixture must ack at least one commit");
     let heads = result.final_heads();
@@ -84,7 +71,6 @@ fn known_answer_scenario_replays_and_passes() {
         converged.windows(2).all(|w| w[0] == w[1]),
         "replicas must converge after recovery: {heads:?}"
     );
-    // The last acked iteration's content matches the independent model.
     let model = result.model_snapshot();
     assert!(
         model.iter().any(|(path, bytes)| path == "/data/iteration"
@@ -95,11 +81,6 @@ fn known_answer_scenario_replays_and_passes() {
 
 #[test]
 fn interrupted_publish_is_unknown_not_failed() {
-    // Milestone 2's interrupted second publish: full partition (every host
-    // alone, no quorum anywhere) after the first publish so the second push
-    // can reach no quorum and cannot be served by a re-elected leader. The
-    // runner must classify it as unknown, not failed, and reconcile it only
-    // by observation.
     let mut scenario = parse_known_answer();
     scenario.workload.count = 2;
     scenario.workload.every_ms = 1000;
@@ -113,9 +94,6 @@ fn interrupted_publish_is_unknown_not_failed() {
     let result = scenario.run_and_dump("known-answer-002");
     let outcome = result.last_outcome();
     match outcome {
-        // A partitioned/re-elected serving node answers definitively
-        // (conflict); a truly lost response is unknown. Either way the
-        // interrupted publish must not report success.
         Some(("unknown", _)) | Some(("conflict", _)) => {}
         other => panic!("interrupted publish must not report success, got {other:?}"),
     }
@@ -132,7 +110,6 @@ fn interrupted_publish_is_unknown_not_failed() {
 fn replay_command_reruns_a_persisted_scenario() {
     let scenario = parse_known_answer();
     let json = scenario.to_json();
-    // Replay: the persisted artifact re-enters the runner directly, no fuzzing.
     let replayed = Scenario::from_json(&json).expect("replay parse");
     let result = replayed.run_and_dump("known-answer-replay");
     result.expect_status("all assertions passed");
@@ -153,7 +130,6 @@ fn program_renders_to_real_js_with_iteration_variable() {
         js.contains("fs.writeFile"),
         "rendered JS must go through the real fs surface: {js}"
     );
-    // Dynamic selectors resolve at a defined boundary and are recorded.
     assert_eq!(Op::RunJs { node: "leader".into(), program }.resolve_node("n1"), "n1");
 }
 

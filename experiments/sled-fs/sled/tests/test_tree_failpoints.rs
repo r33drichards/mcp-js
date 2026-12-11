@@ -98,17 +98,14 @@ impl Arbitrary for Op {
                 if bitset.count_ones() > 1 {
                     Box::new(
                         vec![
-                            // clear last failure bit
                             FailPoint(
                                 name,
                                 bitset ^ (1 << (63 - bitset.leading_zeros())),
                             ),
-                            // clear first failure bit
                             FailPoint(
                                 name,
                                 bitset ^ (1 << bitset.trailing_zeros()),
                             ),
-                            // rewind all failure bits by one call
                             FailPoint(name, bitset >> 1),
                         ]
                         .into_iter(),
@@ -163,12 +160,10 @@ struct ReferenceEntry {
 }
 
 fn prop_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
-    // forces quickcheck to run one thread at a time
     static M: Lazy<Mutex<()>, fn() -> Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
     let _lock = M.lock().expect("our test lock should not be poisoned");
 
-    // clear all failpoints that may be left over from the last run
     tear_down_failpoints();
 
     let res = std::panic::catch_unwind(|| {
@@ -210,14 +205,6 @@ fn run_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
     let mut crash_counter = 0;
     let mut batch_counter: u32 = 1;
 
-    // For each Set operation, one entry is inserted to the tree with a two-byte
-    // key, and a variable-length value. The key is set to the encoded value
-    // of the `set_counter`, which increments by one with each Set
-    // operation. The value starts with the same two bytes as the
-    // key does, but some values are extended to be many segments long.
-    //
-    // Del operations delete one entry from the tree. Only keys from 0 to 255
-    // are eligible for deletion.
 
     macro_rules! restart {
         () => {
@@ -242,8 +229,6 @@ fn run_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
                 if ref_entry.versions.len() == 1 {
                     continue;
                 }
-                // find the last version from a stable batch, if there is one,
-                // throw away all preceeding versions
                 let committed_find_result = ref_entry.versions.iter().enumerate().rev().find(|(_, ReferenceVersion{ batch, value: _ })| match batch {
                     Some(batch) => *batch <= stable_batch,
                     None => false,
@@ -252,8 +237,6 @@ fn run_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
                     let tail_versions = ref_entry.versions.split_off(committed_index);
                     let _ = std::mem::replace(&mut ref_entry.versions, tail_versions);
                 }
-                // find the first version from a batch that wasn't committed,
-                // throw away it and all subsequent versions
                 let discarded_find_result = ref_entry.versions.iter().enumerate().find(|(_, ReferenceVersion{ batch, value: _})| match batch {
                     Some(batch) => *batch > stable_batch,
                     None => false,
@@ -276,15 +259,10 @@ fn run_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
                     Err(other) => panic!("failed to iterate over items in tree after restart: {:?}", other),
                 };
 
-                // make sure the tree value is in there
                 while let Some((ref_key, ref_expected)) = ref_iter.next() {
                     if ref_expected.versions.iter().all(|version| version.value.is_none()) {
-                        // this key should not be present in the tree, skip it and move on to the
-                        // next entry in the reference
                         continue;
                     } else if ref_expected.versions.iter().all(|version| version.value.is_some()) {
-                        // this key must be present in the tree, check if the keys from both
-                        // iterators match
                         if actual != ref_key {
                             panic!(
                                 "expected to iterate over key {:?} but got {:?} instead due to it being missing in \n\ntree: {:?}\n\nref: {:?}\n",
@@ -297,21 +275,9 @@ fn run_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
                         }
                         break;
                     } else {
-                        // according to the reference, this key could either be present or absent,
-                        // depending on whether recent writes were successful. check whether the
-                        // keys from the two iterators match, if they do, the key happens to be
-                        // present, which is okay, if they don't, and the tree iterator is further
-                        // ahead than the reference iterator, the key happens to be absent, so we
-                        // skip the entry in the reference. if the reference iterator ever gets
-                        // further than the tree iterator, that means the tree has a key that it
-                        // should not.
                         if actual == ref_key {
-                            // tree and reference agree, we can move on to the next tree item
                             break;
                         } else if ref_key > actual {
-                            // we have a bug, the reference iterator should always be <= tree
-                            // (this means that the key t was in the tree, but it wasn't in
-                            // the reference, so the reference iterator has advanced on past t)
                             println!(
                                 "tree verification failed: expected {:?} got {:?}",
                                 ref_key,
@@ -319,21 +285,14 @@ fn run_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
                             );
                             return false;
                         } else {
-                            // we are iterating through the reference until we have an item that
-                            // must be present or an uncertain item that matches the tree's real
-                            // item anyway
                             continue;
                         }
                     }
                 }
             }
 
-            // finish the rest of the reference iterator, and confirm the tree isn't missing
-            // any keys it needs to have at the end
             while let Some((ref_key, ref_expected)) = ref_iter.next() {
                 if ref_expected.versions.iter().all(|version| version.value.is_some()) {
-                    // this key had to be present, but we got to the end of the tree without
-                    // seeing it
                     println!("tree verification failed: expected {:?} got end", ref_key);
                     println!("expected: {:?}", ref_expected);
                     println!("tree: {:?}", tree);
@@ -369,10 +328,6 @@ fn run_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
     for op in ops.into_iter() {
         match op {
             Set => {
-                // update the reference to show that this key could be present.
-                // the next Flush operation will update the
-                // reference again, and require this key to be present
-                // (unless there's a crash before then).
                 let reference_entry = reference
                     .entry(set_counter)
                     .or_insert_with(|| ReferenceEntry {
@@ -396,11 +351,6 @@ fn run_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
                 set_counter += 1;
             }
             Del(k) => {
-                // if this key was already set, update the reference to show
-                // that this key could either be present or
-                // absent. the next Flush operation will update the reference
-                // again, and require this key to be absent (unless there's a
-                // crash before then).
                 reference.entry(u16::from(k)).and_modify(|v| {
                     v.versions
                         .push(ReferenceVersion { value: None, batch: None });
@@ -470,11 +420,6 @@ fn run_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
             Flush => {
                 fp_crash!(tree.flush());
 
-                // once a flush has been successfully completed, recent Set/Del
-                // operations should be durable. go through the
-                // reference, and if a Set/Del operation was done since
-                // the last crash, keep the value for that key corresponding to
-                // the most recent operation, and toss the rest.
                 for (_key, reference_entry) in reference.iter_mut() {
                     if reference_entry.versions.len() > 1
                         && reference_entry.crash_epoch == crash_counter
@@ -504,7 +449,6 @@ fn run_tree_crashes_nicely(ops: Vec<Op>, flusher: bool) -> bool {
 #[test]
 #[cfg_attr(any(target_os = "fuchsia", miri), ignore)]
 fn quickcheck_tree_with_failpoints() {
-    // use fewer tests for travis OSX builds that stall out all the time
     let mut n_tests = 50;
     if let Ok(Ok(value)) = std::env::var("QUICKCHECK_TESTS").map(|s| s.parse())
     {
@@ -522,7 +466,6 @@ fn quickcheck_tree_with_failpoints() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_01() {
-    // postmortem 1: model did not account for proper reasons to fail to start
     assert!(prop_tree_crashes_nicely(
         vec![FailPoint("snap write", 0xFFFFFFFFFFFFFFFF), Restart],
         false,
@@ -532,7 +475,6 @@ fn failpoints_bug_01() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_02() {
-    // postmortem 1: the system was assuming the happy path across failpoints
     assert!(prop_tree_crashes_nicely(
         vec![
             FailPoint("buffer write post", 0xFFFFFFFFFFFFFFFF),
@@ -547,11 +489,6 @@ fn failpoints_bug_02() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_03() {
-    // postmortem 1: this was a regression that happened because we
-    // chose to eat errors about advancing snapshots, which trigger
-    // log flushes. We should not trigger flushes from snapshots,
-    // but first we need to make sure we are better about detecting
-    // tears, by not also using 0 as a failed flush signifier.
     assert!(prop_tree_crashes_nicely(
         vec![Set, Set, Set, Set, Set, Set, Set, Set, Restart,],
         false,
@@ -561,8 +498,6 @@ fn failpoints_bug_03() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_04() {
-    // postmortem 1: the test model was not properly accounting for
-    // writes that may-or-may-not be present due to an error.
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -578,7 +513,6 @@ fn failpoints_bug_04() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_05() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -602,7 +536,6 @@ fn failpoints_bug_05() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_06() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -624,10 +557,6 @@ fn failpoints_bug_06() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_07() {
-    // postmortem 1: We were crashing because a Segment was
-    // in the SegmentAccountant's to_clean Vec, but it had
-    // no present pages. This can legitimately happen when
-    // a Segment only contains failed log flushes.
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -660,9 +589,6 @@ fn failpoints_bug_07() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_08() {
-    // postmortem 1: we were assuming that deletes would fail if buffer writes
-    // are disabled, but that's not true, because deletes might not cause any
-    // writes if the value was not present.
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -693,8 +619,6 @@ fn failpoints_bug_08() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_09() {
-    // postmortem 1: recovery was not properly accounting for
-    // ordering issues around allocation and freeing of pages.
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -748,8 +672,6 @@ fn failpoints_bug_09() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_10() {
-    // expected to iterate over 50 but got 49 instead
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![
             Del(175),
@@ -960,8 +882,6 @@ fn failpoints_bug_10() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_11() {
-    // dupe lsn detected
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -1001,8 +921,6 @@ fn failpoints_bug_11() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_12() {
-    // postmortem 1: we were not sorting the recovery state, which
-    // led to divergent state across recoveries. TODO wut
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -1026,7 +944,6 @@ fn failpoints_bug_12() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_13() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -1070,7 +987,6 @@ fn failpoints_bug_13() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_14() {
-    // postmortem 1: improper bounds on splits caused a loop to happen
     assert!(prop_tree_crashes_nicely(
         vec![
             FailPoint("blob blob write", 0xFFFFFFFFFFFFFFFF),
@@ -1102,7 +1018,6 @@ fn failpoints_bug_14() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_15() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![FailPoint("buffer write", 0xFFFFFFFFFFFFFFFF), Id, Restart, Id],
         false,
@@ -1112,7 +1027,6 @@ fn failpoints_bug_15() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_16() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![FailPoint("zero garbage segment", 0xFFFFFFFFFFFFFFFF), Id, Id],
         false,
@@ -1122,9 +1036,6 @@ fn failpoints_bug_16() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_17() {
-    // postmortem 1: during recovery we were not properly
-    // filtering replaced pages in segments by the source
-    // segment still
     assert!(prop_tree_crashes_nicely(
         vec![
             Del(0),
@@ -1159,7 +1070,6 @@ fn failpoints_bug_17() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_18() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![Id, Id, Set, Id, Id, Id, Set, Del(0), Restart, Del(0), Id, Set],
         false,
@@ -1169,7 +1079,6 @@ fn failpoints_bug_18() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_19() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -1213,9 +1122,6 @@ fn failpoints_bug_19() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_20() {
-    // postmortem 1: failed to filter out segments with
-    // uninitialized segment ID's when creating a segment
-    // iterator.
     assert!(prop_tree_crashes_nicely(
         vec![Restart, Set, Set, Del(0), Id, Id, Set, Del(0), Id, Set],
         false,
@@ -1225,7 +1131,6 @@ fn failpoints_bug_20() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_21() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![
             Id,
@@ -1300,7 +1205,6 @@ fn failpoints_bug_21() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_22() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![Id, FailPoint("buffer write", 0xFFFFFFFFFFFFFFFF), Set, Id],
         false,
@@ -1310,7 +1214,6 @@ fn failpoints_bug_22() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_23() {
-    // postmortem 1: failed to handle allocation failures
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -1326,8 +1229,6 @@ fn failpoints_bug_23() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_24() {
-    // postmortem 1: was incorrectly setting global
-    // errors, and they were being used-after-free
     assert!(prop_tree_crashes_nicely(
         vec![FailPoint("buffer write", 0xFFFFFFFFFFFFFFFF), Id,],
         false,
@@ -1337,9 +1238,6 @@ fn failpoints_bug_24() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_25() {
-    // postmortem 1: after removing segment trailers, we
-    // no longer have the invariant that a write
-    // must be more than one byte
     assert!(prop_tree_crashes_nicely(
         vec![
             Del(103),
@@ -1400,8 +1298,6 @@ fn failpoints_bug_25() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_26() {
-    // postmortem 1: after removing segment trailers, we
-    // no longer handled maxed segment recovery properly
     assert!(prop_tree_crashes_nicely(
         vec![
             Id,
@@ -1473,9 +1369,6 @@ fn failpoints_bug_26() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_27() {
-    // postmortem 1: a segment is recovered as empty at recovery,
-    // which prevented its lsn from being known, and when the SA
-    // was recovered it erroneously calculated its lsn as being -1
     assert!(prop_tree_crashes_nicely(
         vec![
             Id,
@@ -1514,7 +1407,6 @@ fn failpoints_bug_27() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_28() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![
             Del(61),
@@ -1551,9 +1443,6 @@ fn failpoints_bug_28() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_29() {
-    // postmortem 1: the test model was turning uncertain entries
-    // into certain entries even when there was an intervening crash
-    // between the Set and the Flush
     assert!(prop_tree_crashes_nicely(
         vec![
             FailPoint("buffer write", 0xFFFFFFFFFFFFFFFF),
@@ -1580,7 +1469,6 @@ fn failpoints_bug_29() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_30() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![
             Set,
@@ -1596,10 +1484,6 @@ fn failpoints_bug_30() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_31() {
-    // postmortem 1: apply_batch_inner drops a RecoveryGuard, which in turn
-    // drops a Reservation, and Reservation's drop implementation flushes
-    // itself and unwraps the Result returned, which has the FailPoint error
-    // in it
     for _ in 0..10 {
         assert!(prop_tree_crashes_nicely(
             vec![
@@ -1615,7 +1499,6 @@ fn failpoints_bug_31() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_32() {
-    // postmortem 1:
     for _ in 0..10 {
         assert!(prop_tree_crashes_nicely(
             vec![Batched(vec![BatchOp::Set, BatchOp::Set]), Restart],
@@ -1627,7 +1510,6 @@ fn failpoints_bug_32() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_33() {
-    // postmortem 1:
     assert!(prop_tree_crashes_nicely(
         vec![
             Batched(vec![
@@ -1697,8 +1579,6 @@ fn failpoints_bug_33() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_34() {
-    // postmortem 1: the implementation of make_durable was not properly
-    // exiting the function when local durability was detected
     use BatchOp::*;
     assert!(prop_tree_crashes_nicely(
         vec![Batched(vec![
@@ -1735,7 +1615,6 @@ fn failpoints_bug_34() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn failpoints_bug_35() {
-    // postmortem 1:
     use BatchOp::*;
     for _ in 0..50 {
         assert!(prop_tree_crashes_nicely(

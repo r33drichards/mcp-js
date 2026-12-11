@@ -1,11 +1,3 @@
-// META: script=/common/subset-tests-by-key.js
-// META: variant=?include=file
-// META: variant=?include=javascript
-// META: variant=?include=mailto
-// META: variant=?exclude=(file|javascript|mailto)
-
-// Keep this file in sync with url-setters-a-area.window.js.
-
 promise_test(() => fetch("resources/setters_tests.json").then(res => res.json()).then(runURLSettersTests), "Loading data…");
 
 function runURLSettersTests(allTestCases) {

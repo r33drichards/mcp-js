@@ -1,5 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/rs-utils.js
 'use strict';
 
 test(() => {
@@ -20,7 +18,7 @@ test(() => {
 test(() => {
 
   const rs = new ReadableStream();
-  new ReadableStreamDefaultReader(rs); // Constructing directly the first time should be fine.
+  new ReadableStreamDefaultReader(rs);
   assert_throws_js(TypeError, () => new ReadableStreamDefaultReader(rs),
                    'constructing directly the second time should fail');
 
@@ -30,7 +28,7 @@ test(() => {
 test(() => {
 
   const rs = new ReadableStream();
-  new ReadableStreamDefaultReader(rs); // Constructing directly should be fine.
+  new ReadableStreamDefaultReader(rs);
   assert_throws_js(TypeError, () => rs.getReader(), 'getReader() should fail');
 
 }, 'Getting a ReadableStreamDefaultReader via getReader should fail if the stream is already locked (via direct ' +
@@ -39,7 +37,7 @@ test(() => {
 test(() => {
 
   const rs = new ReadableStream();
-  rs.getReader(); // getReader() should be fine.
+  rs.getReader();
   assert_throws_js(TypeError, () => new ReadableStreamDefaultReader(rs), 'constructing directly should fail');
 
 }, 'Constructing a ReadableStreamDefaultReader directly should fail if the stream is already locked (via getReader)');
@@ -47,7 +45,7 @@ test(() => {
 test(() => {
 
   const rs = new ReadableStream();
-  rs.getReader(); // getReader() should be fine.
+  rs.getReader();
   assert_throws_js(TypeError, () => rs.getReader(), 'getReader() should fail');
 
 }, 'Getting a ReadableStreamDefaultReader via getReader should fail if the stream is already locked (via getReader)');
@@ -60,7 +58,7 @@ test(() => {
     }
   });
 
-  new ReadableStreamDefaultReader(rs); // Constructing directly should not throw.
+  new ReadableStreamDefaultReader(rs);
 
 }, 'Constructing a ReadableStreamDefaultReader directly should be OK if the stream is closed');
 
@@ -73,7 +71,7 @@ test(() => {
     }
   });
 
-  new ReadableStreamDefaultReader(rs); // Constructing directly should not throw.
+  new ReadableStreamDefaultReader(rs);
 
 }, 'Constructing a ReadableStreamDefaultReader directly should be OK if the stream is errored');
 
@@ -243,7 +241,6 @@ promise_test(() => {
 
   const reader2 = rs.getReader();
 
-  // Should be a no-op
   reader1.releaseLock();
 
   return reader2.read().then(result => {
@@ -385,7 +382,6 @@ promise_test(t => {
 
   controller.error(theError);
 
-  // Let's call getReader twice for extra test coverage of this code path.
   rs.getReader().releaseLock();
 
   return promise_rejects_exactly(t, theError, rs.getReader().closed);
@@ -508,7 +504,6 @@ promise_test(() => {
 
   const reader = rs.getReader();
   return reader.read().then(() => {
-    // The test passes if releaseLock() does not throw.
     reader.releaseLock();
   });
 }, 'controller.close() should clear the list of pending read requests');

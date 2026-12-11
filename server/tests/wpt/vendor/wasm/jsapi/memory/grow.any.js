@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/memory/assertions.js
-
 test(() => {
   const argument = { "initial": 0 };
   const memory = new WebAssembly.Memory(argument);
@@ -176,8 +173,6 @@ test(() => {
   assert_ArrayBuffer(oldMemory, { "size": 1, "shared": true }, "Old buffer after growing");
   assert_ArrayBuffer(newMemory, { "size": 2, "shared": true }, "New buffer after growing");
 
-  // The old and new buffers must have the same value for the
-  // [[ArrayBufferData]] internal slot.
   const oldArray = new Uint8Array(oldMemory);
   const newArray = new Uint8Array(newMemory);
   assert_equals(oldArray[0], 0, "old first element");

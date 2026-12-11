@@ -1,5 +1,3 @@
-
-
 nodes = [node1, node2, node3]
 management = "/api/http-functions/v1/definitions"
 
@@ -48,7 +46,6 @@ with subtest("quorum loss blocks reads, writes, and invocation instead of servin
         node.succeed("systemctl stop mcp-js.service")
     assert_status(http(leader, "POST", "/functions/v1/durable"), 503)
     assert_status(http(leader, "GET", management + "/durable"), 503)
-    # A timed-out proposal may commit after recovery. Do not replay it or assume rollback.
     assert_status(http(leader, "PUT", management + "/ambiguous", source,
                        headers={"If-None-Match": "*"}), 503)
     for node in stopped:

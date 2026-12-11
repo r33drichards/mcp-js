@@ -1,24 +1,3 @@
-// Copyright Joyent, Inc. and other Node contributors.
-//
-// Permission is hereby granted, free of charge, to any person obtaining a
-// copy of this software and associated documentation files (the
-// "Software"), to deal in the Software without restriction, including
-// without limitation the rights to use, copy, modify, merge, publish,
-// distribute, sublicense, and/or sell copies of the Software, and to permit
-// persons to whom the Software is furnished to do so, subject to the
-// following conditions:
-//
-// The above copyright notice and this permission notice shall be included
-// in all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
-// NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
-// DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
-// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
-// USE OR OTHER DEALINGS IN THE SOFTWARE.
-
 'use strict';
 const common = require('../common');
 const assert = require('assert');
@@ -52,13 +31,9 @@ function expect(expected) {
   assert.deepStrictEqual(ee.listeners('foo'), [noop]);
   assert.deepStrictEqual(ee.listeners('bar'), []);
   assert.deepStrictEqual(ee.listeners('baz'), []);
-  // After calling removeAllListeners(),
-  // the old listeners array should stay unchanged.
   assert.deepStrictEqual(fooListeners, [noop]);
   assert.deepStrictEqual(barListeners, [noop]);
   assert.deepStrictEqual(bazListeners, [noop, noop]);
-  // After calling removeAllListeners(),
-  // new listeners arrays is different from the old.
   assert.notStrictEqual(ee.listeners('bar'), barListeners);
   assert.notStrictEqual(ee.listeners('baz'), bazListeners);
 }
@@ -67,7 +42,6 @@ function expect(expected) {
   const ee = new events.EventEmitter();
   ee.on('foo', common.mustNotCall());
   ee.on('bar', common.mustNotCall());
-  // Expect LIFO order
   ee.on('removeListener', expect(['foo', 'bar', 'removeListener']));
   ee.on('removeListener', expect(['foo', 'bar']));
   ee.removeAllListeners();
@@ -78,9 +52,6 @@ function expect(expected) {
 {
   const ee = new events.EventEmitter();
   ee.on('removeListener', common.mustNotCall());
-  // Check for regression where removeAllListeners() throws when
-  // there exists a 'removeListener' listener, but there exists
-  // no listeners for the provided event type.
   ee.removeAllListeners.bind(ee, 'foo');
 }
 

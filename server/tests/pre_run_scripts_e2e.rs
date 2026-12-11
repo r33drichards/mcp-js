@@ -1,16 +1,9 @@
-/// End-to-end tests for --init-script / --pre-run-script on the spawned
-/// server binary:
-///
-///   - inline and @file values reach executions via the REST sidecar
-///   - TypeScript in a script file is stripped at startup
-///   - an invalid (unparsable) script fails startup with a flag-prefixed error
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::process::Stdio;
 use tokio::process::Command;
 use tokio::time::{Duration, sleep};
 
-// ── Server helper ────────────────────────────────────────────────────────
 
 struct HttpServer {
     child: Option<tokio::process::Child>,
@@ -73,7 +66,6 @@ fn find_available_port() -> u16 {
         .port()
 }
 
-/// Submit code for execution and return the execution_id.
 async fn submit_code(client: &Client, base_url: &str, code: &str) -> String {
     let resp = client
         .post(format!("{}/api/exec", base_url))
@@ -89,7 +81,6 @@ async fn submit_code(client: &Client, base_url: &str, code: &str) -> String {
         .to_string()
 }
 
-/// Poll until an execution reaches a terminal state.
 async fn poll_until_done(client: &Client, base_url: &str, id: &str) -> Value {
     let url = format!("{}/api/executions/{}", base_url, id);
     for _ in 0..100 {
@@ -104,10 +95,7 @@ async fn poll_until_done(client: &Client, base_url: &str, id: &str) -> Value {
     panic!("Execution {} did not finish within 5s", id);
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────
 
-/// A TypeScript init script from a file and an inline pre-run script both
-/// reach executions; the TS types are stripped at startup.
 #[tokio::test]
 async fn scripts_reach_executions_via_flags() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("mcp-pre-run-e2e-{}", std::process::id()));
@@ -143,8 +131,6 @@ async fn scripts_reach_executions_via_flags() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// An unparsable script fails startup with an error naming the flag, instead
-/// of failing every execution later.
 #[tokio::test]
 async fn invalid_script_fails_startup() -> Result<(), Box<dyn std::error::Error>> {
     let port = find_available_port();

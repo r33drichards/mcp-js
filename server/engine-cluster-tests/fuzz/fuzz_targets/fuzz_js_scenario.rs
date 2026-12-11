@@ -1,11 +1,3 @@
-//! Milestone 3 of issue #316: a coverage harness that maps arbitrary bytes to
-//! a bounded structured scenario and executes it with the SAME declarative
-//! runner as the fixture tests. Every scenario is serializable, so a failing
-//! input reproduces as a scenario.json artifact without the fuzzer.
-//!
-//! Bounded by construction: fixed three-voter topology, at most two workload
-//! iterations, at most two faults, and bounded fault windows, so one exec
-//! stays near the CI runner's budget.
 #![no_main]
 use engine_cluster_tests::scenario::{Assertion, Fault, Op, Program, Recovery, Scenario, Step, Topology, Workload};
 use libfuzzer_sys::fuzz_target;
@@ -13,7 +5,6 @@ use libfuzzer_sys::fuzz_target;
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
-        // xorshift64*
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
@@ -29,7 +20,6 @@ fuzz_target!(|data: &[u8]| {
     let mut r = Rng(u64::from_le_bytes(data[0..8].try_into().unwrap()) | 1);
     let seed = r.next();
 
-    // 1-2 JS write iterations on the resolved leader.
     let count = 1 + r.below(2) as usize;
     let every_ms = 150 + r.below(3) * 50;
     let mut steps = Vec::new();
@@ -55,8 +45,6 @@ fuzz_target!(|data: &[u8]| {
         });
     }
 
-    // The modeled runner cannot reopen a fresh JS engine after a crash.
-    // Exercise only network faults and start after the initial election.
     let mut faults: Vec<Fault> = Vec::new();
     let fault_count = r.below(3);
     let mut at = 700 + r.below(400);
@@ -105,7 +93,6 @@ fuzz_target!(|data: &[u8]| {
         ],
     };
 
-    // Serialize -> parse: the same path a saved artifact replays through.
     let json = scenario.to_json();
     let parsed = Scenario::from_json(&json).expect("generated scenario parses");
     parsed.assert_fuzz_case(&format!("fuzz-scenario-{}-{seed}", std::process::id()));

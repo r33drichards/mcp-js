@@ -1,17 +1,12 @@
-// META: global=window,worker
 'use strict';
 
-// Tests which patch the global environment are kept separate to avoid
-// interfering with other tests.
 
 test(t => {
-  // eslint-disable-next-line no-extend-native, accessor-pairs
   Object.defineProperty(Object.prototype, 'highWaterMark', {
     set() { throw new Error('highWaterMark setter called'); },
     configurable: true
   });
 
-  // eslint-disable-next-line no-extend-native, accessor-pairs
   Object.defineProperty(Object.prototype, 'size', {
     set() { throw new Error('size setter called'); },
     configurable: true
@@ -31,7 +26,6 @@ test(t => {
   const getReader = ReadableStream.prototype.getReader;
   const getWriter = WritableStream.prototype.getWriter;
 
-  // Replace ReadableStream and WritableStream with broken versions.
   ReadableStream = function () {
     throw new Error('Called the global ReadableStream constructor');
   };
@@ -45,7 +39,6 @@ test(t => {
 
   const ts = new TransformStream();
 
-  // Just to be sure, ensure the readable and writable pass brand checks.
   assert_not_equals(getReader.call(ts.readable), undefined,
                     'getReader should work when called on ts.readable');
   assert_not_equals(getWriter.call(ts.writable), undefined,

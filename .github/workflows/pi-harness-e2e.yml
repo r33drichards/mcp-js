@@ -1,11 +1,6 @@
 name: pi Harness E2E
 
-# Cross-repository proof: the pi agent harness's McpJsExecutionEnv and its file
-# and run_js tools driven against the real native engine through the generated
-# Node bindings. Mirrors node-uniffi-e2e.yml's build, then adds a pi checkout.
 
-# Intentionally opt-in: Node, Python and pi E2E each rebuild the costly native
-# shared library. Dispatch manually instead of duplicating that work on every PR.
 on:
   workflow_dispatch:
     inputs:
@@ -22,8 +17,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The pi integration (r33drichards/pi#2) is merged; test against main and
-  # override per run with the workflow_dispatch input.
   PI_REF_DEFAULT: main
 
 jobs:

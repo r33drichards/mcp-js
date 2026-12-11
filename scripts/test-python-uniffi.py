@@ -1,7 +1,3 @@
-# /// script
-# requires-python = ">=3.10"
-# dependencies = []
-# ///
 """Build/generate/import the native bindings with `uv run` (no HTTP server)."""
 
 from __future__ import annotations
@@ -52,7 +48,6 @@ def main() -> int:
             env.pop("RUSTY_V8_ARCHIVE", None)
             env["V8_FROM_SOURCE"] = "1"
             env["GN_ARGS"] = "v8_monolithic=true v8_monolithic_for_shared_library=true"
-            # Keep the shared-library V8 build separate from ordinary server builds.
             target = ROOT / "target" / "python-uniffi"
             env["CARGO_TARGET_DIR"] = str(target)
             if env.get("CARGO_BUILD_TARGET"):

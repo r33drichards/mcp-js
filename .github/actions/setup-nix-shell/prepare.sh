@@ -6,8 +6,6 @@ sources="$RUNNER_TEMP/mcp-js-flake-sources"
 required="$RUNNER_TEMP/mcp-js-nix-paths"
 live="$RUNNER_TEMP/mcp-js-nix-live-paths"
 
-# Keeping only the environment lets GC discard flake sources, forcing later
-# evaluations to fetch them again. Root the input graph as well as the shell.
 nix flake archive --json > "$sources.json"
 python3 - "$sources.json" > "$sources" <<'PY'
 import json
@@ -39,8 +37,6 @@ nix develop --profile "$profile" --command bash -c '
     printf "%s\n" "$rustc_path" "$RUSTY_V8_ARCHIVE"
 ' > "$required"
 
-# This queries reachability without collecting anything. The root must remain
-# alive until the cache action's post-job GC and save have completed.
 nix-store --gc --print-live > "$live"
 cat "$sources" >> "$required"
 while IFS= read -r store_path; do

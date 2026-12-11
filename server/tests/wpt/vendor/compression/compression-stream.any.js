@@ -1,9 +1,3 @@
-// META: global=window,worker
-// META: script=third_party/pako/pako_inflate.min.js
-// META: script=resources/decompress.js
-// META: script=resources/formats.js
-// META: timeout=long
-
 'use strict';
 
 const SMALL_FILE = "/media/foo.vtt";
@@ -52,7 +46,6 @@ for (const format of formats) {
       const bufferView = await dataPromise;
       const compressedData = await compressArrayBuffer(bufferView, format);
       const decompressedData = await decompressDataOrPako(compressedData, format);
-      // check that we got the same result as our original string
       assert_array_equals(decompressedData, bufferView, 'value should match');
     }, `${format} ${label} should be reinflated back to its origin`);
   }

@@ -1,5 +1,3 @@
-///! Inline of https://github.com/bltavares/atomic-shim
-
 #[cfg(not(any(
     target_arch = "mips",
     target_arch = "powerpc",

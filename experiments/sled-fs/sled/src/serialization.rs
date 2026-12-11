@@ -14,23 +14,13 @@ use crate::{
     Data, DiskPtr, Error, IVec, Link, Meta, Node, Result,
 };
 
-/// Items that may be serialized and deserialized
 pub trait Serialize: Sized {
-    /// Returns the buffer size required to hold
-    /// the serialized bytes for this item.
     fn serialized_size(&self) -> u64;
 
-    /// Serializees the item without allocating.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the buffer is not large enough.
     fn serialize_into(&self, buf: &mut &mut [u8]);
 
-    /// Attempts to deserialize this type from some bytes.
     fn deserialize(buf: &mut &[u8]) -> Result<Self>;
 
-    /// Returns owned serialized bytes.
     fn serialize(&self) -> Vec<u8> {
         let sz = self.serialized_size();
         let mut buf = vec![0; usize::try_from(sz).unwrap()];
@@ -39,11 +29,6 @@ pub trait Serialize: Sized {
     }
 }
 
-// Moves a reference to mutable bytes forward,
-// sidestepping Rust's limitations in reasoning
-// about lifetimes.
-//
-// ☑ Checked with Miri by Tyler on 2019-12-12
 #[allow(unsafe_code)]
 fn scoot(buf: &mut &mut [u8], amount: usize) {
     assert!(buf.len() >= amount);
@@ -972,9 +957,6 @@ mod qc {
     impl Arbitrary for PageState {
         fn arbitrary<G: Gen>(g: &mut G) -> PageState {
             if g.gen() {
-                // don't generate 255 because we add 1 to this
-                // number in PageState::serialize_into to account
-                // for the base fragment
                 let n = g.gen_range(0, 255);
 
                 let base = (g.gen(), DiskPtr::arbitrary(g), g.gen());
@@ -1110,7 +1092,6 @@ mod qc {
 
     #[test]
     fn debug_node() {
-        // color_backtrace::install();
 
         let node = Node {
             next: None,

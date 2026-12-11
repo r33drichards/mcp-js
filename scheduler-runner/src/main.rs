@@ -87,7 +87,6 @@ async fn main() -> Result<(), String> {
         None
     };
     let executor = Arc::new(RemoteExecutor::new(config.remote.clone())?);
-    // All replicas must use the same grant reference/expiry, limits and initial definitions.
     let contract = serde_json::to_string(&Contract {
         limits: &config.limits,
         schedules: &config.schedules,
@@ -155,9 +154,6 @@ async fn main() -> Result<(), String> {
         mcp_js_scheduler_core::Outcome,
     )> = JoinSet::new();
     let mut cancellation_pending = std::collections::HashSet::new();
-    // Tokio's stdin reader occupies a blocking-pool thread until EOF, which
-    // prevents runtime shutdown while an operator pipe stays open. A detached
-    // OS reader can wait for input without holding the Tokio runtime alive.
     let (input_tx, mut input) = tokio::sync::mpsc::channel(64);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -193,7 +189,6 @@ async fn main() -> Result<(), String> {
                 let _=reply.send(result);
             }
             Some((command, reply)) = management_rx.recv(), if !stopping => {
-                // Complete the committed transition even if the remote caller disconnects.
                 let result = management::execute(command, &node, &mut owner).await;
                 let _ = reply.send(result);
             }
@@ -231,8 +226,6 @@ async fn main() -> Result<(), String> {
                     }
                 }
                 let active = owner.as_mut().unwrap();
-                // Cleanup remains available after grant expiry. Every owner
-                // retries durable cancellation intent; ambiguous results retain capacity.
                 for dispatch in active.cancellations() {
                     if cancellation_pending.insert(dispatch.occurrence_id) {
                         let executor = executor.clone();

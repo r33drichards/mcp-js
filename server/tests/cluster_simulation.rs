@@ -1,24 +1,13 @@
-//! Sled-based cluster simulation test.
-//!
-//! Spawns 5 `ClusterNode` instances on localhost (each with its own temporary
-//! sled database), forms a Raft cluster, writes data, crashes the leader +
-//! one random follower, and asserts that:
-//!   1. A new leader is elected.
-//!   2. No committed data is lost.
-//!   3. Crashed nodes can rejoin without deadlock.
-
 use server::cluster::{ClusterConfig, ClusterNode, Role};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
 
-/// Pick 5 consecutive ports starting at `base`.
 fn cluster_ports(base: u16) -> [u16; 5] {
     [base, base + 1, base + 2, base + 3, base + 4]
 }
 
-/// Build a `ClusterConfig` for node `idx` (0-based) given the port list.
 fn make_config(idx: usize, ports: &[u16; 5]) -> ClusterConfig {
     let node_id = format!("node{}", idx + 1);
     let peers: Vec<String> = ports
@@ -48,7 +37,6 @@ fn make_config(idx: usize, ports: &[u16; 5]) -> ClusterConfig {
     }
 }
 
-/// Create a temporary sled database for a node.
 fn temp_sled(label: &str) -> sled::Db {
     let dir = std::env::temp_dir().join(format!(
         "mcp-cluster-sim-{}-{}-{}",
@@ -59,8 +47,6 @@ fn temp_sled(label: &str) -> sled::Db {
     sled::Config::new().path(dir).temporary(true).open().unwrap()
 }
 
-/// Helper: wait until exactly one node among `nodes` reports `Role::Leader`.
-/// Returns the index of the leader.
 async fn wait_for_leader(nodes: &[Arc<ClusterNode>], timeout: Duration) -> Option<usize> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -77,7 +63,6 @@ async fn wait_for_leader(nodes: &[Arc<ClusterNode>], timeout: Duration) -> Optio
     }
 }
 
-/// Helper: wait until a key is readable on the given node.
 async fn wait_for_key(
     node: &Arc<ClusterNode>,
     key: &str,
@@ -98,16 +83,11 @@ async fn wait_for_key(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Main simulation test
-// ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_5_node_cluster_crash_and_recovery() {
-    // Use a high port range unlikely to collide with other tests
     let ports = cluster_ports(19100);
 
-    // ── Phase 1: Start 5 nodes ─────────────────────────────────────────
     println!("=== Phase 1: Starting 5-node cluster ===");
 
     let mut nodes: Vec<Arc<ClusterNode>> = Vec::new();
@@ -120,7 +100,6 @@ async fn test_5_node_cluster_crash_and_recovery() {
         nodes.push(node);
     }
 
-    // ── Phase 2: Wait for leader election ──────────────────────────────
     println!("=== Phase 2: Waiting for leader election ===");
 
     let leader_idx = wait_for_leader(&nodes, Duration::from_secs(15))
@@ -133,7 +112,6 @@ async fn test_5_node_cluster_crash_and_recovery() {
         leader_status.node_id, leader_status.term
     );
 
-    // ── Phase 3: Write data through the leader ─────────────────────────
     println!("=== Phase 3: Writing data ===");
 
     nodes[leader_idx]
@@ -153,7 +131,6 @@ async fn test_5_node_cluster_crash_and_recovery() {
 
     println!("3 key-value pairs written through leader");
 
-    // ── Phase 4: Verify replication to all nodes ───────────────────────
     println!("=== Phase 4: Verifying replication ===");
 
     for (i, node) in nodes.iter().enumerate() {
@@ -175,10 +152,8 @@ async fn test_5_node_cluster_crash_and_recovery() {
     }
     println!("All 5 nodes have consistent data");
 
-    // ── Phase 5: Crash leader + one random follower ────────────────────
     println!("=== Phase 5: Crashing leader + one follower ===");
 
-    // Pick a follower that isn't the leader
     let follower_idx = (leader_idx + 2) % 5;
 
     println!(
@@ -190,10 +165,8 @@ async fn test_5_node_cluster_crash_and_recovery() {
     nodes[leader_idx].shutdown();
     nodes[follower_idx].shutdown();
 
-    // Allow time for shutdown to take effect
     sleep(Duration::from_millis(500)).await;
 
-    // Collect surviving node indices
     let surviving_indices: Vec<usize> = (0..5)
         .filter(|i| *i != leader_idx && *i != follower_idx)
         .collect();
@@ -202,7 +175,6 @@ async fn test_5_node_cluster_crash_and_recovery() {
 
     assert_eq!(surviving.len(), 3, "Should have 3 surviving nodes");
 
-    // ── Phase 6: Wait for new leader among survivors ───────────────────
     println!("=== Phase 6: Waiting for new leader election ===");
 
     let new_leader_local_idx = wait_for_leader(&surviving, Duration::from_secs(15))
@@ -216,7 +188,6 @@ async fn test_5_node_cluster_crash_and_recovery() {
         new_status.node_id, new_status.term
     );
 
-    // ── Phase 7: Assert no data lost ───────────────────────────────────
     println!("=== Phase 7: Verifying no data lost ===");
 
     for (local_i, global_i) in surviving_indices.iter().enumerate() {
@@ -239,7 +210,6 @@ async fn test_5_node_cluster_crash_and_recovery() {
     }
     println!("All committed data intact on surviving nodes");
 
-    // ── Phase 8: Write new data on degraded cluster ────────────────────
     println!("=== Phase 8: Writing to degraded cluster ===");
 
     new_leader
@@ -255,13 +225,8 @@ async fn test_5_node_cluster_crash_and_recovery() {
     }
     println!("Degraded cluster (3/5 nodes) still accepts writes");
 
-    // ── Phase 9: Restart crashed nodes ─────────────────────────────────
     println!("=== Phase 9: Restarting crashed nodes ===");
 
-    // Create fresh nodes with the same config but new sled databases.
-    // In a real deployment the nodes would reload from their persistent
-    // sled stores, but for the simulation we test that new nodes can join
-    // and the cluster does not deadlock.
     let restart_node = |idx: usize| {
         let config = make_config(idx, &ports);
         let db = temp_sled(&format!("node{}-restart", idx + 1));
@@ -275,15 +240,12 @@ async fn test_5_node_cluster_crash_and_recovery() {
     restarted_leader.start().await;
     restarted_follower.start().await;
 
-    // Replace the crashed node references
     let mut all_nodes_v2 = nodes.clone();
     all_nodes_v2[leader_idx] = restarted_leader;
     all_nodes_v2[follower_idx] = restarted_follower;
 
-    // ── Phase 10: Verify cluster converges without deadlock ────────────
     println!("=== Phase 10: Verifying full cluster convergence ===");
 
-    // Wait for a stable leader among all 5 nodes
     let final_leader_idx = wait_for_leader(&all_nodes_v2, Duration::from_secs(15))
         .await
         .expect("Cluster failed to converge after restart (possible deadlock)");
@@ -294,7 +256,6 @@ async fn test_5_node_cluster_crash_and_recovery() {
         final_status.node_id, final_status.term
     );
 
-    // Verify exactly one leader
     let mut leader_count = 0;
     for node in &all_nodes_v2 {
         let st = node.status().await;
@@ -304,8 +265,6 @@ async fn test_5_node_cluster_crash_and_recovery() {
     }
     assert_eq!(leader_count, 1, "Expected exactly 1 leader, found {}", leader_count);
 
-    // The original data should still be readable from the surviving nodes
-    // (restarted nodes start with fresh state in this simulation)
     for &i in &surviving_indices {
         let val = all_nodes_v2[i].get("key1").await.expect("get failed");
         assert_eq!(val.as_deref(), Some("value1"), "node{}: key1 lost after restart phase", i + 1);
@@ -313,20 +272,16 @@ async fn test_5_node_cluster_crash_and_recovery() {
 
     println!("=== All assertions passed! ===");
 
-    // Cleanup
     for node in &all_nodes_v2 {
         node.shutdown();
     }
     sleep(Duration::from_millis(200)).await;
 }
 
-/// Smaller test: verify that a 5-node cluster survives all nodes crashing
-/// and restarting simultaneously without deadlocking.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_full_cluster_crash_and_restart() {
     let ports = cluster_ports(19200);
 
-    // Start 5 nodes
     let mut nodes: Vec<Arc<ClusterNode>> = Vec::new();
     for i in 0..5 {
         let config = make_config(i, &ports);
@@ -337,7 +292,6 @@ async fn test_full_cluster_crash_and_restart() {
         nodes.push(node);
     }
 
-    // Wait for leader and write data
     let leader_idx = wait_for_leader(&nodes, Duration::from_secs(15))
         .await
         .expect("No leader elected");
@@ -347,19 +301,16 @@ async fn test_full_cluster_crash_and_restart() {
         .await
         .expect("Failed to put data");
 
-    // Verify replication
     for node in &nodes {
         assert!(wait_for_key(node, "survive", "total-crash", Duration::from_secs(5)).await);
     }
 
-    // Crash ALL nodes simultaneously
     println!("Crashing all 5 nodes simultaneously");
     for node in &nodes {
         node.shutdown();
     }
     sleep(Duration::from_millis(500)).await;
 
-    // Restart all nodes with fresh state
     println!("Restarting all 5 nodes");
     let mut new_nodes: Vec<Arc<ClusterNode>> = Vec::new();
     for i in 0..5 {
@@ -371,7 +322,6 @@ async fn test_full_cluster_crash_and_restart() {
         new_nodes.push(node);
     }
 
-    // Verify the cluster elects a new leader (no deadlock)
     let new_leader_idx = wait_for_leader(&new_nodes, Duration::from_secs(15))
         .await
         .expect("Cluster deadlocked after full restart — no leader elected");
@@ -382,7 +332,6 @@ async fn test_full_cluster_crash_and_restart() {
         st.node_id, st.term
     );
 
-    // Verify the cluster is functional (can accept writes)
     new_nodes[new_leader_idx]
         .put("after-total-crash".to_string(), "recovered".to_string())
         .await
@@ -403,7 +352,6 @@ async fn test_full_cluster_crash_and_restart() {
     sleep(Duration::from_millis(200)).await;
 }
 
-/// Test that leader election happens within a reasonable time bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_election_timing() {
     let ports = cluster_ports(19300);

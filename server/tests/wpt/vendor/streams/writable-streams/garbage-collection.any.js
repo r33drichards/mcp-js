@@ -1,5 +1,3 @@
-// META: global=window,worker
-// META: script=/common/gc.js
 'use strict';
 
 promise_test(async () => {

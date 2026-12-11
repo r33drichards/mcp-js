@@ -1,7 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/wasm-module-builder.js
-// META: script=/wasm/jsapi/assertions.js
-
 const type_if_fi = makeSig([kWasmF64, kWasmI32], [kWasmI32, kWasmF64]);
 
 promise_test(async () => {

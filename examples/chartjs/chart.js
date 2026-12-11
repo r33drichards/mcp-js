@@ -1,25 +1,6 @@
-// Chart.js in an mcp-v8 isolate.
-//
-// This is the Chart.js "Using from Node.js" example
-// (https://www.chartjs.org/docs/latest/getting-started/using-from-node-js.html)
-// adapted to run inside the V8 isolate. The upstream example uses skia-canvas,
-// a native Node addon — that cannot load here (there is no Node ABI), so the
-// canvas is provided in pure JavaScript instead: svgcanvas implements the
-// Canvas2D API on top of a small DOM shim and emits SVG.
-//
-//   OUTPUT = "svg"  → prints the SVG (no capabilities needed beyond imports)
-//   OUTPUT = "png"  → rasterizes with resvg-wasm and writes PNG_PATH
-//                     (needs a fetch policy for unpkg.com and an fs policy)
-//
-// See README.md for the server flags each mode needs.
-
 const OUTPUT = "svg";
 const PNG_PATH = "/tmp/chart-out/output.png";
 
-// ── minimal DOM shim ────────────────────────────────────────────────────────
-// svgcanvas builds an SVG tree through document.createElementNS and serializes
-// it with XMLSerializer, and it tracks the current transform with DOMMatrix.
-// None of that exists in the isolate, so here are just-enough implementations.
 
 const esc = (s) =>
   String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -61,8 +42,6 @@ class TextNode {
   toXML() { return esc(this.text); }
 }
 
-// Chart.js lays out axes and labels from ctx.measureText(), and there is no font
-// engine here — approximate per-glyph advances for a typical sans-serif face.
 const NARROW = "iljt.,:;'|!I ";
 const WIDE = "mwMW@";
 function measure(text, fontSize) {
@@ -76,7 +55,6 @@ function measure(text, fontSize) {
   return w * fontSize;
 }
 
-// Parses the CSS font shorthand, e.g. "italic bold 12px Helvetica, sans-serif".
 function parseFont(font) {
   const m = /^\s*(?:(italic|oblique|normal)\s+)?(?:(bold|bolder|lighter|normal|\d{3})\s+)?([\d.]+)px\s+(.*)$/
     .exec(font || "");
@@ -85,7 +63,6 @@ function parseFont(font) {
     : { fontStyle: "normal", fontWeight: "normal", fontSize: "10px", fontFamily: "sans-serif" };
 }
 
-// The context svgcanvas delegates measureText() to.
 const measurer = {
   font: "10px sans-serif",
   measureText(text) {
@@ -106,8 +83,6 @@ globalThis.document = {
   createTextNode: (t) => new TextNode(t),
   createElement(name) {
     if (name === "canvas") return { getContext: () => measurer };
-    // svgcanvas sets a `font:` shorthand on a <span> and reads back the
-    // resolved longhands, so parse them here.
     const el = new El(name);
     el.style = {};
     el.setAttribute = (k, v) => {
@@ -155,7 +130,6 @@ globalThis.DOMPoint = class DOMPoint {
   }
 };
 
-// ── the Chart.js example itself ─────────────────────────────────────────────
 
 const { Chart, CategoryScale, LinearScale, LineController, LineElement, PointElement } =
   await import("npm:chart.js@4.5.1");
@@ -164,7 +138,6 @@ const { Context } = await import("npm:svgcanvas@2.6.0");
 Chart.register([CategoryScale, LineController, LineElement, LinearScale, PointElement]);
 
 const ctx = new Context({ width: 400, height: 300 });
-// Chart.js only needs getContext() plus the pixel dimensions off the canvas.
 const canvas = { width: 400, height: 300, style: {}, getContext: () => ctx };
 ctx.canvas = canvas;
 
@@ -174,7 +147,6 @@ const chart = new Chart(canvas, {
     labels: ["Red", "Blue", "Yellow", "Green", "Purple", "Orange"],
     datasets: [{ label: "# of Votes", data: [12, 19, 3, 5, 2, 3], borderColor: "red" }],
   },
-  // No DOM to resize against, and no rAF loop worth waiting for.
   options: { responsive: false, animation: false, devicePixelRatio: 1 },
 });
 
@@ -184,8 +156,6 @@ chart.destroy();
 if (OUTPUT === "svg") {
   console.log(svg);
 } else {
-  // resvg compiled to WebAssembly rasterizes the SVG. It ships with no system
-  // fonts, so a TTF is fetched and handed to it explicitly.
   const { initWasm, Resvg } = await import("npm:@resvg/resvg-wasm@2.6.2");
   await initWasm(
     await (await fetch("https://unpkg.com/@resvg/resvg-wasm@2.6.2/index_bg.wasm")).arrayBuffer(),

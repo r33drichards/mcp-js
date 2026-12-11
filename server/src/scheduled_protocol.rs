@@ -1,4 +1,3 @@
-//! Versioned scheduled execution. Shared verbatim with the no-V8 runner tests.
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,7 +36,6 @@ pub fn digest<T: Serialize>(value: &T) -> String {
 }
 impl Dispatch {
     pub fn key(&self) -> String {
-        // Epoch deliberately excluded: takeover cannot create a new deduplication identity.
         serde_json::to_string(&(
             &self.namespace,
             self.schedule_id,

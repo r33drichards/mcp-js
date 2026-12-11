@@ -1,17 +1,3 @@
-//! MCP client manager for programmatic tool calling from JavaScript.
-//!
-//! Connects to external MCP servers at startup (via stdio, SSE, or HTTP
-//! transports) and exposes their tools to JS code through a `globalThis.mcp`
-//! object. Follows the same deno_core op pattern as `fetch.rs`.
-//!
-//! JS API:
-//! ```js
-//! mcp.servers                              // string[] — connected server names
-//! mcp.listTools("server")                  // [{server, name, description, inputSchema}, ...]
-//! mcp.listTools()                          // all tools from all servers
-//! await mcp.callTool("server", "tool", {}) // {content: [...], isError: false} — throws McpToolError on error
-//! ```
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -29,17 +15,10 @@ use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
 use rmcp::service::Peer;
 
-// ── Configuration ────────────────────────────────────────────────────────
 
-/// Authentication configuration for HTTP-based MCP server connections.
-///
-/// Only available via `--mcp-config` JSON file (too complex for CLI flags).
-/// HTTP and SSE connections fail closed until OAuth runtime support is added;
-/// stdio connections continue to use their existing process transport.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpServerAuth {
-    /// Interactive browser OAuth 2.1 authorization-code flow configuration.
     OauthBrowser {
         #[serde(default)]
         scope: Option<Vec<String>>,
@@ -82,7 +61,6 @@ impl std::fmt::Debug for McpServerAuth {
     }
 }
 
-/// Transport configuration for a single MCP server.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "transport", rename_all = "lowercase")]
 pub enum McpServerTransport {
@@ -101,7 +79,6 @@ pub enum McpServerTransport {
     },
 }
 
-/// Configuration for a single named MCP server.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct McpServerConfig {
     pub name: String,
@@ -112,7 +89,6 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
-    /// Reject auth-bearing network transports until their OAuth runtime exists.
     pub fn validate_for_connection(&self) -> Result<(), String> {
         if self.auth.is_none() {
             return Ok(());
@@ -153,9 +129,7 @@ impl McpServerConfig {
     }
 }
 
-// ── Tool metadata for JS ─────────────────────────────────────────────────
 
-/// Serializable tool info returned to JavaScript.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolInfo {
@@ -176,23 +150,13 @@ impl ToolInfo {
     }
 }
 
-// ── Connected server ─────────────────────────────────────────────────────
 
-/// The result of a single `connect_one` handshake: a live peer, its tool list,
-/// and the task that holds the underlying RunningService alive.
 struct ConnectedMcpServer {
     peer: Peer<RoleClient>,
     tools: Vec<Tool>,
-    /// Holds the RunningService alive. Aborting this drops the connection.
     _keep_alive: tokio::task::AbortHandle,
 }
 
-/// A single-use MCP connection used for disposable execution workers.
-///
-/// Unlike [`McpClientManager`], this client never probes, reconnects, or
-/// retries a failed call. A worker disappearing while it executes guest code
-/// is a terminal result for that execution; replaying the same request in a
-/// fresh process would turn a fatal guest payload into a restart loop.
 pub(crate) struct EphemeralMcpClient {
     peer: Peer<RoleClient>,
     keep_alive: tokio::task::AbortHandle,
@@ -232,41 +196,26 @@ impl EphemeralMcpClient {
 
 impl Drop for EphemeralMcpClient {
     fn drop(&mut self) {
-        // Dropping the peer closes its stdio pipes; aborting the owner task
-        // makes that happen promptly on timeout or cancellation as well.
         self.keep_alive.abort();
     }
 }
 
-/// The live connection for one downstream server. Swapped wholesale by
-/// `reconnect` when the server goes unhealthy (e.g. the downstream restarted),
-/// so an established connection can self-heal without restarting MCPJS.
 struct LiveConn {
     peer: Peer<RoleClient>,
-    /// Holds the RunningService alive; aborted when the connection is replaced.
     keep_alive: tokio::task::AbortHandle,
 }
 
-/// A named downstream server: the config needed to reconnect, plus the current
-/// live connection behind a lock so a background liveness task (or a failed
-/// `call_tool`) can replace it in place.
 struct ServerConn {
     config: McpServerConfig,
     live: RwLock<LiveConn>,
 }
 
-/// How often the background liveness task probes each downstream connection.
 const LIVENESS_INTERVAL: Duration = Duration::from_secs(20);
 
-/// A cheap round-trip that fails if the transport is disconnected. Used both as
-/// the periodic liveness probe and to tell a dead connection apart from a
-/// genuine tool error inside `call_tool`.
 async fn is_healthy(peer: &Peer<RoleClient>) -> bool {
     peer.list_all_tools().await.is_ok()
 }
 
-/// Re-run the handshake for a server and swap in the fresh peer, aborting the
-/// stale RunningService. Tools are intentionally left as first-connect values.
 async fn reconnect(server: &ServerConn) -> Result<(), String> {
     let fresh = connect_one(&server.config).await?;
     let mut live = server.live.write().await;
@@ -276,8 +225,6 @@ async fn reconnect(server: &ServerConn) -> Result<(), String> {
     Ok(())
 }
 
-/// Spawn a detached task that periodically health-checks one server and
-/// reconnects it when the probe fails.
 fn spawn_liveness(server: Arc<ServerConn>, shutdown: CancellationToken) {
     tokio::spawn(async move {
         loop {
@@ -308,13 +255,7 @@ fn spawn_liveness(server: Arc<ServerConn>, shutdown: CancellationToken) {
     });
 }
 
-// ── McpClientManager ─────────────────────────────────────────────────────
 
-/// Configuration for the auto-generated MCP tool stubs that MCPJS exposes
-/// to its own clients on behalf of upstream servers. The default prefix
-/// `runjs__` makes it obvious to a calling agent that these tools execute
-/// indirectly through the JavaScript runtime (`run_js` + `mcp.callTool(...)`),
-/// rather than through MCPJS's normal tool dispatcher.
 #[derive(Debug, Clone)]
 pub struct StubConfig {
     pub prefix: String,
@@ -332,29 +273,16 @@ impl Default for StubConfig {
     }
 }
 
-/// Manages connections to multiple MCP servers. Thread-safe and cloneable
-/// for sharing across V8 executions (stored in deno_core OpState).
-///
-/// `tools_by_server` is the source of truth for tool listings (and the basis
-/// for the auto-generated MCP tool stubs that MCPJS exposes to its own
-/// clients). It is populated alongside `servers` during `connect()`, and can
-/// be populated independently for tests via `from_tools_for_test()`.
 #[derive(Clone)]
 pub struct McpClientManager {
     tools_by_server: Arc<HashMap<String, Vec<Tool>>>,
     servers: Arc<HashMap<String, Arc<ServerConn>>>,
     stub_config: StubConfig,
-    /// The runtime that owns the server connections (captured at `connect()`,
-    /// i.e. the multi-thread server runtime). `call_tool` bridges onto it: the
-    /// peers' transport I/O lives here, so awaiting a call from the isolate's
-    /// per-execution current-thread runtime would otherwise stall. Mirrors
-    /// `S3HeapStorage`'s `runtime` handle. `None` for test-only constructors.
     runtime: Option<tokio::runtime::Handle>,
     shutdown: CancellationToken,
 }
 
 impl McpClientManager {
-    /// Connect to all configured MCP servers. Fails fast if any connection fails.
     pub async fn connect(configs: Vec<McpServerConfig>) -> Result<Self, String> {
         let mut servers = HashMap::new();
         let mut tools_by_server: HashMap<String, Vec<Tool>> = HashMap::new();
@@ -385,9 +313,6 @@ impl McpClientManager {
                     keep_alive: connected._keep_alive,
                 }),
             });
-            // Self-heal: probe this connection periodically and reconnect if the
-            // downstream server restarts (the long-lived handshake otherwise
-            // stays dead until MCPJS is restarted).
             spawn_liveness(server.clone(), shutdown.clone());
             servers.insert(name, server);
         }
@@ -401,8 +326,6 @@ impl McpClientManager {
         })
     }
 
-    /// Override the stub-tool exposure config. Builder-style; intended to be
-    /// chained right after `connect()`.
     pub fn with_stub_config(mut self, config: StubConfig) -> Self {
         self.stub_config = config;
         self
@@ -412,10 +335,6 @@ impl McpClientManager {
         &self.stub_config
     }
 
-    /// Test-only constructor: build a catalog-only manager (no live peers).
-    /// `call_tool` will fail because no peers exist, but `list_tools`,
-    /// `stub_tools`, and `stub_call_response` work as if the servers were
-    /// connected. Reserved for unit tests.
     #[cfg(test)]
     pub fn from_tools_for_test(tools_by_server: HashMap<String, Vec<Tool>>) -> Self {
         Self {
@@ -427,7 +346,6 @@ impl McpClientManager {
         }
     }
 
-    /// Stop liveness probes and close every live upstream connection.
     pub async fn shutdown(&self) -> u64 {
         if self.shutdown.is_cancelled() {
             return 0;
@@ -439,12 +357,10 @@ impl McpClientManager {
         self.servers.len() as u64
     }
 
-    /// List connected server names.
     pub fn server_names(&self) -> Vec<String> {
         self.tools_by_server.keys().cloned().collect()
     }
 
-    /// List tools, optionally filtered by server name.
     pub fn list_tools(&self, server_name: Option<&str>) -> Result<Vec<ToolInfo>, String> {
         match server_name {
             Some(name) => {
@@ -469,11 +385,6 @@ impl McpClientManager {
         }
     }
 
-    /// Generate stub `Tool` definitions for every upstream tool. These are
-    /// intended to be served by MCPJS's own MCP server so that an external
-    /// agent can discover the tool via MCP tool-list/search but invoke it
-    /// through the JavaScript runtime (`run_js` → `mcp.callTool(...)`).
-    /// Returns an empty vec when stub exposure is disabled in the config.
     pub fn stub_tools(&self) -> Vec<Tool> {
         if !self.stub_config.enabled {
             return Vec::new();
@@ -487,11 +398,6 @@ impl McpClientManager {
         out
     }
 
-    /// If `name` is a stub for a known upstream tool, build the instructional
-    /// `CallToolResult` (telling the caller to invoke the tool via `run_js`).
-    /// Returns `None` if stubs are disabled or if `name` does not match any
-    /// known stub — callers should fall through to their normal tool
-    /// dispatcher in that case.
     pub fn stub_call_response(
         &self,
         name: &str,
@@ -510,7 +416,6 @@ impl McpClientManager {
         )]))
     }
 
-    /// Call a tool on a specific server.
     pub async fn call_tool(
         &self,
         server_name: &str,
@@ -534,28 +439,14 @@ impl McpClientManager {
         let server_name = server_name.to_string();
         let tool_name = tool_name.to_string();
 
-        // The downstream peer's transport I/O lives on the runtime that owns the
-        // connection (captured at `connect()`). run_js ops run on a per-execution
-        // current-thread runtime, from which awaiting the peer would stall, so run
-        // the whole call on the connection's runtime and await the JoinHandle
-        // (safe to poll from any runtime) — mirrors S3HeapStorage::*_blocking.
         let call = async move {
             let mut req = CallToolRequestParams::new(tool_name.clone());
             req.arguments = arguments;
 
             let peer = { server.live.read().await.peer.clone() };
-            // The request is consumed by this one physical attempt. The
-            // recovery branch cannot replay it without explicitly constructing
-            // a new request, keeping transparent retries out of the normal path.
             let result = match peer.call_tool(req).await {
                 Ok(r) => r,
                 Err(e) => {
-                    // A call can fail because the tool errored OR because the
-                    // downstream connection died (e.g. the server restarted).
-                    // Probe to tell them apart: if the connection is still
-                    // healthy the error is genuine. A dead connection leaves the
-                    // tool outcome ambiguous, so reconnect for future calls but
-                    // never replay this request: it may already have taken effect.
                     if is_healthy(&peer).await {
                         return Err(format!(
                             "mcp.callTool({}.{}): {}",
@@ -578,7 +469,6 @@ impl McpClientManager {
                 }
             };
 
-            // Serialize content to JSON for JS consumption.
             let content_json: Vec<serde_json::Value> = result
                 .content
                 .iter()
@@ -604,28 +494,13 @@ impl McpClientManager {
     }
 }
 
-// ── Tool stubs ──────────────────────────────────────────────────────────
-//
-// Stub names follow `<prefix><server>__<tool>`. The default prefix is
-// `runjs__`, signalling that the tool is dispatched through the JS runtime
-// rather than through MCPJS's normal tool dispatcher. The stub Tool's
-// input schema is identical to the upstream tool's schema, so the agent
-// can plan a `run_js` call with correct arguments.
 
 const STUB_SEPARATOR: &str = "__";
 
-/// Build the stub tool name for `server.tool` under the given `prefix`.
 pub fn stub_tool_name(prefix: &str, server: &str, tool: &str) -> String {
     format!("{}{}{}{}", prefix, server, STUB_SEPARATOR, tool)
 }
 
-/// Inverse of `stub_tool_name`. Returns `(server, tool)` or `None` if `name`
-/// does not start with `prefix` or does not contain a `__` separator after
-/// the prefix. Splits on the **first** `__` after the prefix so server
-/// names without `__` round-trip exactly; tool names containing `__` are
-/// preserved. An empty `prefix` is treated as "no stub recognition" and
-/// always returns `None` — pass a non-empty prefix or disable stubs via
-/// `StubConfig::enabled = false`.
 pub fn parse_stub_tool_name(prefix: &str, name: &str) -> Option<(String, String)> {
     if prefix.is_empty() {
         return None;
@@ -640,8 +515,6 @@ pub fn parse_stub_tool_name(prefix: &str, name: &str) -> Option<(String, String)
     Some((server.to_string(), tool.to_string()))
 }
 
-/// Build a stub `Tool` mirroring an upstream tool's schema. The description
-/// is rewritten to make it clear the tool is invoked via `run_js`.
 pub fn make_stub_tool(prefix: &str, server: &str, tool: &Tool) -> Tool {
     let stub_name = stub_tool_name(prefix, server, &tool.name);
     let original_desc = tool.description.as_deref().unwrap_or("");
@@ -657,22 +530,9 @@ pub fn make_stub_tool(prefix: &str, server: &str, tool: &Tool) -> Tool {
     } else {
         format!("{}\n\n{}", header, original_desc)
     };
-    // Drop annotations from stubs: upstream servers (e.g. GitHub MCP,
-    // Linear) may return `null` for optional boolean hint fields
-    // (readOnlyHint, destructiveHint, etc.). The rmcp ToolAnnotations
-    // struct serializes Option::None as JSON `null` (its fields lack
-    // skip_serializing_if), which violates the MCP spec and causes
-    // Claude Code SDK's Zod validator to reject the entire tools/list
-    // response.
-    //
-    // Since stubs are discovery mechanisms (they return instructions, not
-    // results), upstream annotations about behavior are misleading anyway.
-    // Setting annotations to None omits the field entirely from the JSON.
     Tool::new(stub_name, new_desc, tool.input_schema.clone())
 }
 
-/// Render the instructional text returned when an external client calls a
-/// stub tool. The caller is expected to re-invoke the tool from JavaScript.
 pub fn stub_call_instructions(
     server: &str,
     tool: &str,
@@ -693,7 +553,6 @@ pub fn stub_call_instructions(
     )
 }
 
-// ── Connection logic ─────────────────────────────────────────────────────
 
 const STDIO_AUTH_IGNORED_WARNING: &str = "Ignoring MCP auth configuration for stdio transport";
 
@@ -743,9 +602,6 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
             })
         }
         McpServerTransport::Sse { url } => {
-            // The standalone SSE client transport was removed in rmcp 1.x; the
-            // Streamable HTTP client transport is its replacement and speaks to
-            // the same `/mcp`-style endpoints modern MCP servers expose.
             let transport = rmcp::transport::StreamableHttpClientTransport::from_uri(url.clone());
 
             let service: rmcp::service::RunningService<RoleClient, ()> =
@@ -883,23 +739,14 @@ fn is_oauth_unauthorized(error: &rmcp::service::ClientInitializeError) -> bool {
     transport.error.to_string() == "Auth required"
 }
 
-// ── OpState config ───────────────────────────────────────────────────────
 
-/// Configuration stored in deno_core's OpState for the MCP ops.
 #[derive(Clone)]
 pub struct McpConfig {
     provider: McpToolProvider,
-    /// Required hook chain for `mcp.callTool()` calls: pre hooks may deny or
-    /// mutate the call (server/tool/arguments), the policy gates the
-    /// effective call, post hooks may deny or mutate the tool result.
     hooks: std::sync::Arc<super::hooks::HookChain>,
 }
 
 impl McpConfig {
-    /// Build guest-visible MCP configuration. Upstream connectivity is not
-    /// authorization, so it requires an operator-supplied hook chain. Host
-    /// tools are already restricted to the request-scoped server/tool allowlist
-    /// supplied by the embedding host and retain that explicit opt-in behavior.
     pub fn for_provider(
         provider: McpToolProvider,
         hooks: Option<std::sync::Arc<super::hooks::HookChain>>,
@@ -940,9 +787,7 @@ impl McpToolProvider {
     }
 }
 
-// ── Deno ops ─────────────────────────────────────────────────────────────
 
-/// OPA policy input for MCP tool calls.
 #[derive(Serialize)]
 struct McpToolPolicyInput {
     operation: &'static str,
@@ -951,8 +796,6 @@ struct McpToolPolicyInput {
     arguments: serde_json::Value,
 }
 
-/// The call fields a pre hook may have mutated, extracted back out of the
-/// effective hook-chain input.
 #[derive(serde::Deserialize)]
 struct EffectiveMcpCall {
     server: String,
@@ -961,8 +804,6 @@ struct EffectiveMcpCall {
     arguments: serde_json::Value,
 }
 
-/// Async op: call an MCP tool. Spawned on a separate tokio task to avoid
-/// RefCell re-entrancy issues (same pattern as op_fetch).
 #[op2]
 #[string]
 async fn op_mcp_call_tool(
@@ -988,16 +829,11 @@ async fn op_mcp_call_tool(
         })?)
     };
 
-    // Spawn on separate tokio task (same pattern as fetch) to avoid
-    // RefCell re-entrancy panic in deno_core's FuturesUnorderedDriver.
     tokio::spawn(async move {
         let mut server_name = server_name;
         let mut tool_name = tool_name;
         let mut arguments = arguments;
 
-        // Layered-stack mode: the tool call is the innermost layer; layers
-        // may rewrite the call, short-circuit with a synthetic result,
-        // retry, or transform the result.
         if hooks.has_stack() {
             let policy_input = McpToolPolicyInput {
                 operation: "mcp_call_tool",
@@ -1046,8 +882,6 @@ async fn op_mcp_call_tool(
             return Ok(output.to_string());
         }
 
-        // Every injected MCP provider has a hook chain; run it before dispatch
-        // and let a hook rewrite the effective call when configured to do so.
         let policy_input = McpToolPolicyInput {
             operation: "mcp_call_tool",
             server: server_name.clone(),
@@ -1104,8 +938,6 @@ async fn op_mcp_call_tool(
             .await
             .map_err(|e| JsErrorBox::generic(e))?;
 
-        // Post hooks see {"input": <effective call>, "output": <tool result>}
-        // and may mutate or deny the result.
         if hooks.has_post() {
             return match hooks.run_post(&effective, result).await.map_err(|e| {
                 JsErrorBox::generic(format!("mcp.callTool: post hook error: {}", e))
@@ -1124,7 +956,6 @@ async fn op_mcp_call_tool(
     .map_err(|e| JsErrorBox::generic(format!("mcp task join error: {}", e)))?
 }
 
-/// Sync op: list available tools from cached data (no network call).
 #[op2]
 #[string]
 fn op_mcp_list_tools(
@@ -1152,7 +983,6 @@ fn op_mcp_list_tools(
         .map_err(|e| JsErrorBox::generic(format!("mcp.listTools: serialization error: {}", e)))
 }
 
-/// Sync op: list connected server names.
 #[op2]
 #[string]
 fn op_mcp_list_servers(state: &mut OpState) -> Result<String, JsErrorBox> {
@@ -1167,22 +997,17 @@ fn op_mcp_list_servers(state: &mut OpState) -> Result<String, JsErrorBox> {
         .map_err(|e| JsErrorBox::generic(format!("mcp.servers: serialization error: {}", e)))
 }
 
-// ── Extension registration ──────────────────────────────────────────────
 
 deno_core::extension!(
     mcp_client_ext,
     ops = [op_mcp_call_tool, op_mcp_list_tools, op_mcp_list_servers],
 );
 
-/// Create the MCP client extension for use in `RuntimeOptions::extensions`.
 pub fn create_extension() -> deno_core::Extension {
     mcp_client_ext::init()
 }
 
-// ── Inject mcp JS wrapper into the global scope ─────────────────────────
 
-/// Inject the `globalThis.mcp` JS wrapper. Must be called after the
-/// runtime is created (with the mcp_client extension) but before user code runs.
 pub fn inject_mcp(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
         .execute_script("<mcp-setup>", MCP_JS_WRAPPER.to_string())
@@ -1190,13 +1015,8 @@ pub fn inject_mcp(runtime: &mut JsRuntime) -> Result<(), String> {
     Ok(())
 }
 
-/// JavaScript wrapper that provides the `globalThis.mcp` API.
 const MCP_JS_WRAPPER: &str = r#"
 (function() {
-    /**
-     * Error thrown when an MCP tool returns an error result.
-     * The original result (with content and isError) is available on the `result` property.
-     */
     class McpToolError extends Error {
         constructor(serverName, toolName, result) {
             var text = (result.content && result.content.length > 0 && result.content[0].text)
@@ -1212,15 +1032,6 @@ const MCP_JS_WRAPPER: &str = r#"
     globalThis.McpToolError = McpToolError;
 
     globalThis.mcp = {
-        /**
-         * Call a tool on a connected MCP server.
-         * Throws McpToolError if the tool returns an error result (isError: true).
-         * @param {string} serverName - Name of the MCP server
-         * @param {string} toolName - Name of the tool to call
-         * @param {object} [args] - Arguments to pass to the tool
-         * @returns {Promise<{content: Array, isError: boolean}>}
-         * @throws {McpToolError} When the tool returns isError: true
-         */
         callTool: async function(serverName, toolName, args) {
             if (typeof serverName !== 'string') throw new TypeError('mcp.callTool: serverName must be a string');
             if (typeof toolName !== 'string') throw new TypeError('mcp.callTool: toolName must be a string');
@@ -1233,21 +1044,11 @@ const MCP_JS_WRAPPER: &str = r#"
             return result;
         },
 
-        /**
-         * List available tools, optionally filtered by server name.
-         * Each tool has: server, name, description, inputSchema.
-         * @param {string} [serverName] - If provided, list only tools for this server
-         * @returns {Array<{server: string, name: string, description: string|null, inputSchema: object}>}
-         */
         listTools: function(serverName) {
             var raw = Deno.core.ops.op_mcp_list_tools(serverName || '');
             return JSON.parse(raw);
         },
 
-        /**
-         * Get the list of connected MCP server names.
-         * @returns {string[]}
-         */
         get servers() {
             var raw = Deno.core.ops.op_mcp_list_servers();
             return JSON.parse(raw);
@@ -1256,7 +1057,6 @@ const MCP_JS_WRAPPER: &str = r#"
 })();
 "#;
 
-// ── Tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1316,8 +1116,6 @@ mod tests {
 
     #[test]
     fn default_stub_prefix_is_runjs() {
-        // The default prefix advertises that the tool runs via the JS
-        // runtime rather than dispatching through MCPJS directly.
         assert_eq!(StubConfig::default().prefix, "runjs__");
         assert_eq!(DEFAULT_STUB_PREFIX, "runjs__");
         assert!(StubConfig::default().enabled);
@@ -1341,13 +1139,11 @@ mod tests {
             parse_stub_tool_name("rj_", &n),
             Some(("srv".to_string(), "do_thing".to_string()))
         );
-        // Default prefix should not match a name minted with a custom prefix.
         assert_eq!(parse_stub_tool_name("runjs__", &n), None);
     }
 
     #[test]
     fn parse_stub_preserves_underscores_in_tool_name() {
-        // Tool names with `__` should round-trip via the rest of the string.
         let n = stub_tool_name("runjs__", "srv", "do__a_thing");
         assert_eq!(n, "runjs__srv__do__a_thing");
         assert_eq!(
@@ -1358,17 +1154,12 @@ mod tests {
 
     #[test]
     fn parse_stub_rejects_non_stub_names() {
-        // Built-in MCPJS tools should not be misclassified as stubs.
         assert_eq!(parse_stub_tool_name("runjs__", "run_js"), None);
         assert_eq!(parse_stub_tool_name("runjs__", "get_execution"), None);
-        // Missing separator after server name.
         assert_eq!(parse_stub_tool_name("runjs__", "runjs__github"), None);
-        // Empty server or tool segment.
         assert_eq!(parse_stub_tool_name("runjs__", "runjs____tool"), None);
         assert_eq!(parse_stub_tool_name("runjs__", "runjs__server__"), None);
-        // Wrong prefix.
         assert_eq!(parse_stub_tool_name("runjs__", "mcp__server__tool"), None);
-        // Empty prefix is treated as "no stub recognition".
         assert_eq!(parse_stub_tool_name("", "server__tool"), None);
     }
 
@@ -1377,9 +1168,7 @@ mod tests {
         let upstream = tool("create_issue", "Create a GitHub issue.");
         let stub = make_stub_tool("runjs__", "github", &upstream);
         assert_eq!(stub.name, "runjs__github__create_issue");
-        // Schema is the *same Arc* — stubs share the upstream schema.
         assert!(StdArc::ptr_eq(&stub.input_schema, &upstream.input_schema));
-        // Description hints at run_js usage and includes original docs.
         let desc = stub.description.expect("description");
         assert!(
             desc.contains("run_js"),
@@ -1400,7 +1189,6 @@ mod tests {
         let stub = make_stub_tool("runjs__", "infra", &upstream);
         let desc = stub.description.unwrap();
         assert!(desc.contains("run_js"));
-        // No trailing duplicated newlines from empty original docs.
         assert!(!desc.contains("\n\n\n"));
     }
 
@@ -1420,7 +1208,6 @@ mod tests {
     fn stub_call_instructions_handles_no_args() {
         let text = stub_call_instructions("srv", "ping", None);
         assert!(text.contains("mcp.callTool"));
-        // Should render an empty object placeholder, not "null".
         assert!(text.contains("{}") || text.contains("{\n}"));
     }
 
@@ -1466,10 +1253,8 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["rj_github__create_issue".to_string()]);
 
-        // And the dispatcher recognises the custom-prefixed name.
         let resp = mgr.stub_call_response("rj_github__create_issue", None);
         assert!(resp.is_some());
-        // The default-prefix name is no longer recognised.
         assert!(
             mgr.stub_call_response("runjs__github__create_issue", None)
                 .is_none()
@@ -1485,10 +1270,7 @@ mod tests {
             enabled: false,
         });
 
-        // No stub tools advertised at all.
         assert!(mgr.stub_tools().is_empty());
-        // And calls to stub-shaped names fall through (return None, so the
-        // caller can dispatch as a normal tool / report not-found).
         assert!(
             mgr.stub_call_response("runjs__github__create_issue", None)
                 .is_none()
@@ -1506,7 +1288,6 @@ mod tests {
         let resp = mgr
             .stub_call_response("runjs__github__create_issue", Some(&args))
             .expect("stub should match");
-        // Expect a single text content block with usage instructions.
         assert_eq!(resp.is_error, Some(false));
         assert_eq!(resp.content.len(), 1);
         let json = serde_json::to_value(&resp.content[0]).unwrap();
@@ -1525,16 +1306,12 @@ mod tests {
         by_server.insert("github".to_string(), vec![tool("create_issue", "doc")]);
         let mgr = McpClientManager::from_tools_for_test(by_server);
 
-        // Built-in tool names: not stubs.
         assert!(mgr.stub_call_response("run_js", None).is_none());
-        // Stub-shaped name but unknown server.
         assert!(mgr.stub_call_response("runjs__other__tool", None).is_none());
-        // Stub-shaped name with known server but unknown tool.
         assert!(
             mgr.stub_call_response("runjs__github__delete_issue", None)
                 .is_none()
         );
-        // Default-prefix dispatcher should reject the old `mcp__` prefix.
         assert!(
             mgr.stub_call_response("mcp__github__create_issue", None)
                 .is_none()
@@ -1573,8 +1350,6 @@ mod tests {
     fn make_stub_drops_annotations_with_nulls() {
         use rmcp::model::ToolAnnotations;
 
-        // Simulate GitHub MCP server: hints with None values that would
-        // serialize as JSON null and break Claude Code SDK's Zod validator.
         let mut annotations = ToolAnnotations::default();
         annotations.title = Some("Create a GitHub issue".into());
         let mut upstream = Tool::new(
@@ -1585,8 +1360,6 @@ mod tests {
         upstream.annotations = Some(annotations);
         let stub = make_stub_tool("runjs__", "github", &upstream);
 
-        // Stubs should never carry upstream annotations — they are discovery
-        // mechanisms, not executable tools, so behavioral hints are misleading.
         let json = serde_json::to_value(&stub).unwrap();
         assert!(
             json.get("annotations").is_none(),
@@ -1598,7 +1371,6 @@ mod tests {
     fn make_stub_drops_annotations_even_when_valid() {
         use rmcp::model::ToolAnnotations;
 
-        // Even fully valid annotations are dropped — stubs don't execute.
         let mut annotations = ToolAnnotations::default();
         annotations.title = Some("Get file".into());
         annotations.read_only_hint = Some(true);

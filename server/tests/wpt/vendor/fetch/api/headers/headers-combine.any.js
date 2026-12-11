@@ -1,6 +1,3 @@
-// META: title=Headers have combined (and sorted) values
-// META: global=window,worker
-
 "use strict";
 
 var headerSeqCombine = [["single", "singleValue"],

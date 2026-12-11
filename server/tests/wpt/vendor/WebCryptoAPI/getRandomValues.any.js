@@ -1,4 +1,3 @@
-// Step 1.
 test(function() {
     assert_throws_dom("TypeMismatchError", function() {
         self.crypto.getRandomValues(new Float16Array(6))
@@ -71,7 +70,6 @@ for (const array of arrays) {
 
     test(function() {
         class Buffer extends ctor {}
-        // Must not throw for the test to pass
         self.crypto.getRandomValues(new Buffer(256));
     }, "Subclass of " + array);
 }

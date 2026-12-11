@@ -1,4 +1,3 @@
-// MkDocs runs Highlight.js after the document finishes loading.
 if (window.hljs) {
   window.hljs.registerLanguage("rego", (hljs) => ({
     name: "Rego",

@@ -4,8 +4,6 @@ use apalis_cron::{CronScheduler, Tick};
 use std::str::FromStr;
 use tokio::{sync::mpsc, task::JoinHandle};
 
-/// Apalis drives a single observation pulse, not a queue of executable occurrences.
-/// Capacity one coalesces delayed pulses; the durable core decides missed-run policy.
 pub struct PulseSource {
     rx: mpsc::Receiver<()>,
     worker: JoinHandle<()>,
@@ -23,7 +21,6 @@ impl PulseSource {
                     let _ = tx.try_send(());
                 }
             });
-        // No retry layer or persistent job backend: replay belongs to the core contract.
         let worker = tokio::spawn(async move {
             let _ = worker.run().await;
         });

@@ -11,13 +11,6 @@ fn default_max_concurrent() -> usize {
         .unwrap_or(4)
 }
 
-/// Backend selection for an independent state axis (heap or filesystem).
-///
-/// `none` disables that axis entirely; `dir` uses a node-local directory; `s3`
-/// uses the shared `--s3-bucket` (optionally fronted by `--cache-dir`). Heap and
-/// filesystem persistence are independent: any combination of the two is valid
-/// (neither / heap-only / fs-only / both), with filesystem storage additionally
-/// requiring a validated nonempty filesystem policy at startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum StoreKind {
     None,
@@ -36,21 +29,9 @@ impl std::fmt::Display for StoreKind {
     }
 }
 
-/// Command line arguments. Heap snapshots and the content-addressed filesystem
-/// are two independent, opt-in axes of per-session state (see `StoreKind`).
-///
-/// Every flag is also bindable from an `MCP_V8_*` environment variable
-/// (precedence: explicit CLI flag > env var > default).
 #[derive(Clone, Parser, StructuredArgs, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct Cli {
-    /// Load configuration from a single TOML or JSON file (format chosen by
-    /// extension). Every other flag is available as a key, named after the flag
-    /// (dashes and underscores are interchangeable), and the structured
-    /// sections `wasm`, `mcp_servers`, `fetch_headers`, and `policies` inline
-    /// what is otherwise a separate JSON file. Precedence: explicit CLI flag >
-    /// MCP_V8_* env var > config file > built-in default. Unknown keys are
-    /// rejected at startup. See the "Configuration file" reference page.
     #[arg(
         long,
         env = "MCP_V8_CONFIG",
@@ -59,23 +40,9 @@ pub struct Cli {
     )]
     pub config: Option<String>,
 
-    /// Print the OpenAPI JSON specification to stdout and exit.
-    /// Use this to regenerate openapi.json: `./server --print-openapi > openapi.json`
     #[arg(long, help_heading = "Core")]
     pub print_openapi: bool,
 
-    /// HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC
-    /// certs URL). Plain HTTP is rejected unless the endpoint is a literal
-    /// loopback IP and --allow-insecure-loopback-jwks is explicitly enabled.
-    /// When set, the HTTP transports ENFORCE auth: every request to /mcp and the
-    /// HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or
-    /// `agent-session` header) verified against this JWKS, else it is rejected
-    /// with 401. Leaving it unset keeps the server open (no auth). The openapi
-    /// spec route is exempt; valid CORS preflights receive a non-routing
-    /// response before authentication.
-    /// Requires --jwks-issuer, --jwks-audience, --jwks-subject, and
-    /// --jwks-algorithm so tokens are bound to one principal at this service
-    /// rather than merely signed by a shared IdP.
     #[arg(
         long,
         env = "JWKS_URL",
@@ -84,9 +51,6 @@ pub struct Cli {
     )]
     pub jwks_url: Option<String>,
 
-    /// Permit a plain-HTTP JWKS URL for local development only. The URL must
-    /// use a literal loopback IP address (127.0.0.0/8 or ::1); remote HTTP and
-    /// hostnames such as localhost remain rejected. Requires --jwks-url.
     #[arg(
         long,
         env = "MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS",
@@ -96,7 +60,6 @@ pub struct Cli {
     )]
     pub allow_insecure_loopback_jwks: bool,
 
-    /// Exact `iss` claim required on every JWT accepted through --jwks-url.
     #[arg(
         long,
         env = "JWKS_ISSUER",
@@ -105,7 +68,6 @@ pub struct Cli {
     )]
     pub jwks_issuer: Option<String>,
 
-    /// Audience value that every JWT accepted through --jwks-url must contain.
     #[arg(
         long,
         env = "JWKS_AUDIENCE",
@@ -114,9 +76,6 @@ pub struct Cli {
     )]
     pub jwks_audience: Option<String>,
 
-    /// Exact `sub` claim required on every JWT accepted through --jwks-url.
-    /// This makes authenticated mode single-principal: all protected sessions,
-    /// executions, artifacts, and stored state belong to this configured owner.
     #[arg(
         long,
         env = "JWKS_SUBJECT",
@@ -125,8 +84,6 @@ pub struct Cli {
     )]
     pub jwks_subject: Option<String>,
 
-    /// Only JWT signature algorithm accepted through --jwks-url. The token's
-    /// `alg` header must match this operator-selected value.
     #[arg(
         long,
         env = "JWKS_ALGORITHM",
@@ -135,19 +92,9 @@ pub struct Cli {
     )]
     pub jwks_algorithm: Option<crate::session::JwtAlgorithm>,
 
-    /// Fixed session id for this process, used when no X-MCP-Session-Id header
-    /// is available (i.e. the stdio transport). Keys per-session heap+fs state
-    /// so a process spawned for a given logical session (e.g. one per thread)
-    /// resumes that session's stateful heap+fs. Over HTTP the header still wins.
     #[arg(long = "session-id", env = "MCP_V8_SESSION_ID", help_heading = "Core")]
     pub session_id: Option<String>,
 
-    /// Fork the new session (given by --session-id) from a previous session's
-    /// latest heap+fs snapshot. The new session starts with the source
-    /// session's state but is independent: subsequent snapshots are written
-    /// under the new session id, leaving the source untouched (copy-on-write).
-    /// Requires --session-id and heap and/or fs persistence. No-op if the
-    /// target session already has history.
     #[arg(
         long = "session-fork-from",
         env = "MCP_V8_SESSION_FORK_FROM",
@@ -155,11 +102,6 @@ pub struct Cli {
     )]
     pub session_fork_from: Option<String>,
 
-    /// HTTP port using Streamable HTTP transport (MCP 2025-03-26+,
-    /// load-balanceable). Falls back to the `PORT` environment variable when
-    /// neither this nor `--sse-port` is set anywhere, so platforms that inject
-    /// `PORT` (Railway, Render, Heroku, Fly, Cloud Run) serve Streamable HTTP
-    /// unmodified.
     #[arg(
         long,
         env = "MCP_V8_HTTP_PORT",
@@ -168,8 +110,6 @@ pub struct Cli {
     )]
     pub http_port: Option<u16>,
 
-    /// SSE port using the legacy HTTP+SSE transport (served by a vendored rmcp
-    /// 0.1.5; no MCP tasks support — use --http-port for tasks).
     #[arg(
         long,
         env = "MCP_V8_SSE_PORT",
@@ -178,9 +118,6 @@ pub struct Cli {
     )]
     pub sse_port: Option<u16>,
 
-    /// Host/address the HTTP and SSE transports bind to. Defaults to all IPv4
-    /// interfaces (0.0.0.0). Set to "::" for a dual-stack IPv6 listener, which is
-    /// required to be reachable over IPv6-resolving private networks (e.g. Railway).
     #[arg(
         long,
         env = "MCP_V8_BIND_HOST",
@@ -189,14 +126,6 @@ pub struct Cli {
     )]
     pub bind_host: String,
 
-    /// `Host` header allowlist for the HTTP and SSE transports, which rejects
-    /// unlisted hosts with 403 to blunt DNS-rebinding attacks. Entries are
-    /// hostnames or `host:port` authorities (a bare hostname matches any port);
-    /// `*` allows any host. Defaults to loopback-only (`localhost`, `127.0.0.1`,
-    /// `::1`) whatever `--bind-host` is, because a wildcard bind still answers
-    /// on loopback and so is reachable by a browser on the same machine. Set
-    /// this to the hostnames clients use when serving over a network; the Docker
-    /// image ships `MCP_V8_ALLOWED_HOSTS=*`.
     #[arg(
         long,
         env = "MCP_V8_ALLOWED_HOSTS",
@@ -206,12 +135,6 @@ pub struct Cli {
     )]
     pub allowed_hosts: Vec<String>,
 
-    /// `Origin` header allowlist for the HTTP and SSE transports, for browser
-    /// clients. Entries must include a scheme (`https://app.example.com`);
-    /// `null` matches a sandboxed browser's `Origin: null`. Empty (the default)
-    /// skips Origin validation entirely; when non-empty, a request carrying an
-    /// unlisted Origin is rejected with 403, while one sending no Origin at all
-    /// still passes.
     #[arg(
         long,
         env = "MCP_V8_ALLOWED_ORIGINS",
@@ -221,7 +144,6 @@ pub struct Cli {
     )]
     pub allowed_origins: Vec<String>,
 
-    /// Maximum V8 heap memory per isolate in megabytes (default: 8)
     #[arg(
         long,
         env = "MCP_V8_HEAP_MEMORY_MAX",
@@ -231,7 +153,6 @@ pub struct Cli {
     )]
     pub heap_memory_max: u64,
 
-    /// Maximum execution timeout in seconds (default: 30, max: 300)
     #[arg(
         long,
         env = "MCP_V8_EXECUTION_TIMEOUT",
@@ -241,13 +162,9 @@ pub struct Cli {
     )]
     pub execution_timeout: u64,
 
-    /// Maximum concurrent V8 executions (default: CPU core count)
     #[arg(long, env = "MCP_V8_MAX_CONCURRENT_EXECUTIONS", default_value_t = default_max_concurrent(), help_heading = "Core")]
     pub max_concurrent_executions: usize,
 
-    /// Path to the sled database for the session log (per-session heap+fs
-    /// history) and the execution registry. Also the default parent for the
-    /// heap-tag store, fs blob store, and fs label db. Default: /tmp/mcp-v8-sessions.
     #[arg(
         long,
         env = "MCP_V8_SESSION_DB_PATH",
@@ -256,36 +173,19 @@ pub struct Cli {
     )]
     pub session_db_path: String,
 
-    /// Shared DynamoDB metadata table (String keys pk/sk). Overrides default sled.
-    /// Covers session history, heap tags, filesystem labels and runtime bookkeeping.
-    /// Artifact and console payloads use S3 or local files; other metadata obeys native item limits.
-    /// Incompatible with cluster mode.
     #[arg(long, env = "MCP_V8_DYNAMODB_TABLE", conflicts_with = "cluster_port", help_heading = "Core")]
     pub dynamodb_table: Option<String>,
 
-    /// SQLite metadata file for session history, heap tags, filesystem labels and runtime bookkeeping.
-    /// Parent directory must exist. Does not replace the Raft log.
     #[arg(long, env = "MCP_V8_SQLITE_PATH", conflicts_with_all = ["dynamodb_table", "cluster_port"], help_heading = "Core")]
     pub sqlite_path: Option<String>,
 
-    /// Isolation namespace within the DynamoDB metadata table.
     #[arg(long, env = "MCP_V8_DYNAMODB_NAMESPACE", default_value = "mcp-v8", help_heading = "Core")]
     pub dynamodb_namespace: String,
 
 
-    // ── Heap persistence (independent axis) ──────────────────────────────────
-    /// V8 heap-snapshot backend. `none` (default) = no heap persistence; JS
-    /// globals do NOT survive between runs. `dir` = node-local directory
-    /// (`--heap-dir`). `s3` = shared `--s3-bucket` (optionally `--cache-dir`).
-    ///
-    /// Heap snapshots require a V8 SnapshotCreator isolate, which disables
-    /// WebAssembly — so heap persistence is mutually exclusive with
-    /// `--wasm-module`/`--wasm-config` (rejected at startup).
     #[arg(long, env = "MCP_V8_HEAP_STORE", value_enum, default_value_t = StoreKind::None, help_heading = "Heap")]
     pub heap_store: StoreKind,
 
-    /// Directory for the heap-snapshot store when `--heap-store dir`.
-    /// Defaults to /tmp/mcp-v8-heaps.
     #[arg(
         long,
         env = "MCP_V8_HEAP_DIR",
@@ -294,24 +194,9 @@ pub struct Cli {
     )]
     pub heap_dir: Option<String>,
 
-    // ── Filesystem persistence (independent axis) ────────────────────────────
-    /// Content-addressed `/work` filesystem backend. `none` (default) = no fs
-    /// persistence. `dir` = node-local blob store (`--fs-dir`). `s3` = shared
-    /// `--s3-bucket`. When enabled, the `fs` parameter of run_js can mount a
-    /// snapshot (by label or CA id) and the `fs_*` tools / `/api/fs/...`
-    /// endpoints become functional. Requires a non-empty `filesystem` policy;
-    /// executions without a snapshot handle get a fresh empty isolated overlay,
-    /// so snapshot storage never falls through to host files. Works with any
-    /// isolate (compatible with `--wasm-module`).
-    ///
-    /// In cluster mode labels replicate cluster-wide, but blobs/manifests are
-    /// only shared when stored on shared storage — so `--fs-store s3` is required
-    /// when running fs persistence in a cluster.
     #[arg(long, env = "MCP_V8_FS_STORE", value_enum, default_value_t = StoreKind::None, help_heading = "Filesystem")]
     pub fs_store: StoreKind,
 
-    /// Directory for the fs snapshot blob store (chunks + manifests) when
-    /// `--fs-store dir`. Defaults to `<session-db-path>/fs-blobs`.
     #[arg(
         long = "fs-dir",
         env = "MCP_V8_FS_DIR",
@@ -320,8 +205,6 @@ pub struct Cli {
     )]
     pub fs_dir: Option<String>,
 
-    /// Path for the fs label/reflog database (sled). Defaults to
-    /// `<session-db-path>/fs-labels`.
     #[arg(
         long = "fs-labels-db",
         env = "MCP_V8_FS_LABELS_DB",
@@ -330,14 +213,6 @@ pub struct Cli {
     )]
     pub fs_labels_db: Option<String>,
 
-    /// Overlay read behaviour when a per-session fs snapshot is mounted.
-    /// Off (default): overlay-only — the mounted snapshot is the entire fs view,
-    /// so a read that misses it is ENOENT (strict isolation). On: overlayfs-style
-    /// — fall through to the real filesystem as a read-only lower layer (still
-    /// gated by the filesystem policy), so bundled read-only paths like
-    /// `/opt/languages` resolve while `/work` stays the per-session overlay.
-    /// Requires a non-empty `filesystem` policy containing policies, pre hooks,
-    /// or a real stack hook, whether or not snapshot storage is enabled.
     #[arg(
         long = "fs-passthrough",
         env = "MCP_V8_FS_PASSTHROUGH",
@@ -346,9 +221,6 @@ pub struct Cli {
     )]
     pub fs_passthrough: bool,
 
-    // ── Sandbox hardening (all opt-in; OFF by default → unhardened) ───────────
-    /// Freeze `Deno.core.ops` so user code cannot replace/intercept any op
-    /// (e.g. a persistent trojan op surviving in stateful/snapshot mode).
     #[arg(
         long = "harden-freeze-ops",
         env = "MCP_V8_HARDEN_FREEZE_OPS",
@@ -357,8 +229,6 @@ pub struct Cli {
     )]
     pub harden_freeze_ops: bool,
 
-    /// Neutralize `op_get_proxy_details` (otherwise it bypasses `Proxy` handlers
-    /// and can read a proxied target).
     #[arg(
         long = "harden-neutralize-proxy-details",
         env = "MCP_V8_HARDEN_NEUTRALIZE_PROXY_DETAILS",
@@ -367,7 +237,6 @@ pub struct Cli {
     )]
     pub harden_neutralize_proxy_details: bool,
 
-    /// Neutralize `op_memory_usage` + `op_is_terminal` (host info leaks).
     #[arg(
         long = "harden-neutralize-introspection",
         env = "MCP_V8_HARDEN_NEUTRALIZE_INTROSPECTION",
@@ -376,8 +245,6 @@ pub struct Cli {
     )]
     pub harden_neutralize_introspection: bool,
 
-    /// Remove `globalThis.__bootstrap` (event-loop hooks, primordials such as a
-    /// pristine `Function` constructor, and internal registries).
     #[arg(
         long = "harden-remove-bootstrap",
         env = "MCP_V8_HARDEN_REMOVE_BOOTSTRAP",
@@ -386,10 +253,6 @@ pub struct Cli {
     )]
     pub harden_remove_bootstrap: bool,
 
-    /// Remove `globalThis.SharedArrayBuffer` + `globalThis.Atomics` — the
-    /// high-resolution Spectre-timer prerequisite. NOTE: these are also the
-    /// shared-memory primitives emscripten wasm-threads require, so leave this
-    /// OFF to run pthreads-based WASM modules.
     #[arg(
         long = "harden-remove-shared-memory",
         env = "MCP_V8_HARDEN_REMOVE_SHARED_MEMORY",
@@ -398,25 +261,6 @@ pub struct Cli {
     )]
     pub harden_remove_shared_memory: bool,
 
-    // ── OS sandbox (nono: Landlock on Linux, Seatbelt on macOS) ──────────────
-    /// Confine the whole server process with an OS-enforced sandbox (nono:
-    /// Landlock on Linux 5.13+, Seatbelt on macOS) described by a nono
-    /// capability manifest — a JSON file path or inline JSON; in a --config
-    /// file the structured `sandbox` section is the ergonomic form (and the
-    /// NixOS module exposes it as a plain attrset). nono capabilities compose
-    /// additively,
-    /// so the enforced set is the manifest (verbatim, in nono's schema and
-    /// semantics) unioned with a server baseline derived from this
-    /// configuration: storage directories read-write, config/policy/WASM
-    /// inputs and system paths read-only, and bind grants for configured
-    /// listener ports. The manifest owns the network egress posture — the
-    /// baseline never opens outbound access. Applied before the async runtime
-    /// and V8 spawn any threads; irreversible once applied. This is defense
-    /// in depth *underneath* the OPA policy layer. Fails closed: startup
-    /// aborts if the platform cannot enforce the composed set, and manifest
-    /// features that need nono's CLI supervisor (network proxy mode,
-    /// credentials, rollback, fs deny rules) are rejected rather than
-    /// silently ignored.
     #[arg(
         long = "sandbox-manifest",
         env = "MCP_V8_SANDBOX_MANIFEST",
@@ -425,14 +269,9 @@ pub struct Cli {
     )]
     pub sandbox_manifest: Option<String>,
 
-    // ── Shared S3 backend ─────────────────────────────────────────────────
-    /// S3 bucket for artifact and console payloads (otherwise stored on disk), and snapshot axes selecting `s3`.
-    /// Required for `--heap-store s3` or `--fs-store s3`.
     #[arg(long, env = "MCP_V8_S3_BUCKET", help_heading = "Storage (S3)")]
     pub s3_bucket: Option<String>,
 
-    /// Local filesystem cache directory for S3 write-through caching (only used
-    /// with `--s3-bucket`).
     #[arg(
         long,
         env = "MCP_V8_CACHE_DIR",
@@ -441,12 +280,6 @@ pub struct Cli {
     )]
     pub cache_dir: Option<String>,
 
-    /// Override the MCP server `instructions` (the "system prompt" the server
-    /// reports to clients during `initialize`). The value is used verbatim as
-    /// inline text, unless it begins with `@`, in which case the remainder is
-    /// treated as a path to a file whose contents are used (`@-` is not special;
-    /// use `@@` for a literal leading `@`).
-    /// Examples: --instructions "Run JS for me"  --instructions @./prompt.txt
     #[arg(
         long,
         env = "MCP_V8_INSTRUCTIONS",
@@ -455,11 +288,6 @@ pub struct Cli {
     )]
     pub instructions: Option<String>,
 
-    /// Externally reachable base URL of this server, e.g.
-    /// `https://mcp.example.com`. Used to build the absolute upload URLs
-    /// returned by the `get_artifact_upload_url` tool; without it the tool
-    /// returns only a path for the client to resolve against the server's
-    /// address.
     #[arg(
         long = "public-url",
         env = "MCP_V8_PUBLIC_URL",
@@ -468,11 +296,6 @@ pub struct Cli {
     )]
     pub public_url: Option<String>,
 
-    /// Override the description advertised for the `run_js` tool in `tools/list`.
-    /// The value is used verbatim as inline text, unless it begins with `@`, in
-    /// which case the remainder is treated as a path to a file whose contents are
-    /// used (use `@@` for a literal leading `@`).
-    /// Examples: --run-js-description "Execute JS"  --run-js-description @./run_js.md
     #[arg(
         long = "run-js-description",
         env = "MCP_V8_RUN_JS_DESCRIPTION",
@@ -481,19 +304,6 @@ pub struct Cli {
     )]
     pub run_js_description: Option<String>,
 
-    /// JavaScript/TypeScript that initializes the JS environment. Runs before
-    /// an execution whenever the isolate lacks the init marker
-    /// (`globalThis.__mcpV8InitDone`): on fresh isolates, and on restored
-    /// heaps that never ran it (including heaps created before this flag was
-    /// set). On success the marker is set and, in stateful mode, baked into
-    /// the resulting heap, so each heap lineage runs the script once. In
-    /// stateless mode every isolate is fresh, so the script runs before every
-    /// execution. Runs as an ES module (imports and top-level `await` are
-    /// allowed; expose values to subsequent code via `globalThis.x = ...`).
-    /// The value is used verbatim as inline code, unless it begins with `@`,
-    /// in which case the remainder is treated as a path to a file whose
-    /// contents are used (use `@@` for a literal leading `@`).
-    /// Examples: --init-script "globalThis.helper = () => 42"  --init-script @./init.js
     #[arg(
         long = "init-script",
         env = "MCP_V8_INIT_SCRIPT",
@@ -502,11 +312,6 @@ pub struct Cli {
     )]
     pub init_script: Option<String>,
 
-    /// JavaScript/TypeScript that runs before every execution, right before
-    /// the submitted code — including on snapshot-restored isolates. Runs
-    /// after the init script when both are configured. Same value syntax and
-    /// ES-module semantics as --init-script.
-    /// Examples: --pre-run-script "console.log('run')"  --pre-run-script @./pre.js
     #[arg(
         long = "pre-run-script",
         env = "MCP_V8_PRE_RUN_SCRIPT",
@@ -515,8 +320,6 @@ pub struct Cli {
     )]
     pub pre_run_script: Option<String>,
 
-    /// Port for the Raft cluster HTTP server. Enables cluster mode when set
-    /// and requires a shared cluster credential.
     #[arg(
         long,
         env = "MCP_V8_CLUSTER_PORT",
@@ -525,8 +328,6 @@ pub struct Cli {
     )]
     pub cluster_port: Option<u16>,
 
-    /// Shared bearer credential for Raft, membership, and replicated data
-    /// requests. Every node in a cluster must use the same non-empty value.
     #[arg(
         long,
         env = "MCP_V8_CLUSTER_TOKEN",
@@ -536,8 +337,6 @@ pub struct Cli {
     )]
     pub cluster_token: Option<String>,
 
-    /// IP address for the cluster listener. Defaults to IPv4 loopback; set an
-    /// explicit private interface address when peers run on other hosts.
     #[arg(
         long,
         env = "MCP_V8_CLUSTER_BIND_HOST",
@@ -547,13 +346,6 @@ pub struct Cli {
     )]
     pub cluster_bind_host: std::net::IpAddr,
 
-    /// Run as a metadata-only cluster node: serve Raft replication of session
-    /// metadata (session log, heap tags, fs labels) and nothing else. No V8
-    /// engine is created, no MCP transport or REST sidecar is started, and no
-    /// policies are needed — the node's only surface is the Raft HTTP server
-    /// on --cluster-port, where it acts purely as a leader or replica for the
-    /// replicated metadata store. Requires --cluster-port and conflicts with
-    /// the MCP transports and all JS-execution configuration.
     #[arg(
         long = "metadata-only",
         env = "MCP_V8_METADATA_ONLY",
@@ -583,7 +375,6 @@ pub struct Cli {
     )]
     pub metadata_only: bool,
 
-    /// Unique node identifier within the cluster
     #[arg(
         long,
         env = "MCP_V8_NODE_ID",
@@ -592,8 +383,6 @@ pub struct Cli {
     )]
     pub node_id: String,
 
-    // Help is generated from `peers_grammar()` via `build_command` (the
-    // structured-arg registry), so it cannot drift from the parser.
     #[arg(
         long,
         env = "MCP_V8_PEERS",
@@ -603,23 +392,15 @@ pub struct Cli {
     #[structured(grammar = crate::cli::peers_grammar)]
     pub peers: Vec<String>,
 
-    /// Join an existing cluster by contacting this seed address (host:port).
-    /// The node will register itself with the cluster leader via /raft/join.
     #[arg(long, env = "MCP_V8_JOIN", help_heading = "Cluster")]
     pub join: Option<String>,
 
-    /// Join as a non-voting learner: the node replicates the log but is
-    /// excluded from election and commit quorums and never starts elections.
-    /// Use for ephemeral nodes whose churn must not affect availability.
     #[arg(long, env = "MCP_V8_JOIN_AS_LEARNER", help_heading = "Cluster")]
     pub join_as_learner: bool,
 
-    /// Advertise address for this node (host:port). Used for peer discovery
-    /// and write forwarding. Defaults to <node-id>:<cluster-port>.
     #[arg(long, env = "MCP_V8_ADVERTISE_ADDR", help_heading = "Cluster")]
     pub advertise_addr: Option<String>,
 
-    /// Heartbeat interval in milliseconds
     #[arg(
         long,
         env = "MCP_V8_HEARTBEAT_INTERVAL",
@@ -628,7 +409,6 @@ pub struct Cli {
     )]
     pub heartbeat_interval: u64,
 
-    /// Minimum election timeout in milliseconds
     #[arg(
         long,
         env = "MCP_V8_ELECTION_TIMEOUT_MIN",
@@ -637,7 +417,6 @@ pub struct Cli {
     )]
     pub election_timeout_min: u64,
 
-    /// Maximum election timeout in milliseconds
     #[arg(
         long,
         env = "MCP_V8_ELECTION_TIMEOUT_MAX",
@@ -646,8 +425,6 @@ pub struct Cli {
     )]
     pub election_timeout_max: u64,
 
-    // Help is generated from `wasm_module_grammar()` via `build_command` (the
-    // structured-arg registry), so it cannot drift from the parser.
     #[arg(
         long = "wasm-module",
         value_name = "NAME=PATH[:LIMIT]",
@@ -656,13 +433,6 @@ pub struct Cli {
     #[structured(grammar = crate::cli::wasm_module_grammar)]
     pub wasm_modules: Vec<String>,
 
-    /// JSON config mapping global names to .wasm file paths or objects
-    /// (a path to a JSON file, or inline JSON — also settable as the `wasm`
-    /// section of a --config file).
-    /// String value: {"name": "/path/to/module.wasm"}
-    /// Object value: {"name": {"path": "/path/to/module.wasm", "max_memory_bytes": 16777216, "description": "what the module does"}}
-    /// The optional "description" sets the MCP stub tool's description.
-    /// NOTE: incompatible with heap persistence (`--heap-store` other than none).
     #[arg(
         long = "wasm-config",
         env = "MCP_V8_WASM_CONFIG",
@@ -671,10 +441,6 @@ pub struct Cli {
     )]
     pub wasm_config: Option<String>,
 
-    /// Default max native memory for WASM modules without a per-module limit.
-    /// Supports suffixes: k/K (KiB), m/M (MiB), g/G (GiB), or raw bytes.
-    /// This is separate from --heap-memory-max (JS heap); WASM linear memory
-    /// is allocated as native memory outside the V8 heap.
     #[arg(
         long = "wasm-default-max-memory",
         env = "MCP_V8_WASM_DEFAULT_MAX_MEMORY",
@@ -683,13 +449,6 @@ pub struct Cli {
     )]
     pub wasm_default_max_memory: String,
 
-    /// Expose pre-loaded WASM modules on the MCPJS server itself as
-    /// `<prefix>wasm__<name>` stubs. When `true` (the default whenever at
-    /// least one WASM module is loaded), an external client of MCPJS can
-    /// discover the module via tools/list and tool search; calling a stub
-    /// returns instructional text telling the caller to use the module from
-    /// JavaScript via run_js (the module is available as the `__wasm_<name>`
-    /// global). Pass `--wasm-stubs false` to disable.
     #[arg(
         long = "wasm-stubs",
         env = "MCP_V8_WASM_STUBS",
@@ -699,10 +458,6 @@ pub struct Cli {
     )]
     pub wasm_stubs: bool,
 
-    /// Prefix applied to WASM stub tool names. Defaults to `runjs__` so it is
-    /// obvious to a calling agent that these modules execute through the JS
-    /// runtime rather than dispatching directly. Has no effect when
-    /// --wasm-stubs is false.
     #[arg(
         long = "wasm-stub-prefix",
         env = "MCP_V8_WASM_STUB_PREFIX",
@@ -711,8 +466,6 @@ pub struct Cli {
     )]
     pub wasm_stub_prefix: String,
 
-    // Help is generated from `wasm_stub_description_grammar()` via `build_command`
-    // (the structured-arg registry), so it cannot drift from the parser.
     #[arg(
         long = "wasm-stub-description",
         value_name = "NAME=TEXT",
@@ -721,22 +474,10 @@ pub struct Cli {
     #[structured(grammar = crate::cli::wasm_stub_description_grammar)]
     pub wasm_stub_descriptions: Vec<String>,
 
-    // Help is generated from `fetch_header_grammar()` via `build_command` (the
-    // structured-arg registry), with the key list coming straight from
-    // `FetchHeaderKey`, so it cannot drift from the parser.
     #[arg(long = "fetch-header", value_name = "RULE", help_heading = "Fetch")]
     #[structured(grammar = crate::cli::fetch_header_grammar)]
     pub fetch_headers: Vec<String>,
 
-    /// JSON array of header injection rules (a path to a JSON file, or inline
-    /// JSON — also settable as the `fetch_headers` section of a --config file).
-    /// Each rule sets "host", optional "scheme" (default "https"), optional
-    /// "port" (default for the scheme), optional "methods", and exactly one of
-    /// "headers" or "auth". A "headers" rule may also set "override" (bool,
-    /// default true): true overwrites a same-named header the sandbox already
-    /// set, false only fills it when absent.
-    /// Static: [{"scheme": "https", "host": "api.github.com", "port": 443, "methods": ["GET","POST"], "headers": {"Authorization": "Bearer ..."}, "override": true}]
-    /// OAuth: [{"scheme": "https", "host": "api.example.com", "port": 443, "auth": {"type": "oauth_client_credentials", "header": "Authorization", "token_url": "https://issuer.example.com/token", "client_id": "abc", "client_secret": "xyz", "scope": "read:all", "refresh_buffer_secs": 30}}]
     #[arg(
         long = "fetch-header-config",
         env = "MCP_V8_FETCH_HEADER_CONFIG",
@@ -745,9 +486,6 @@ pub struct Cli {
     )]
     pub fetch_header_config: Option<String>,
 
-    /// Allow external module imports (npm:, jsr:, and URL imports).
-    /// When disabled (the default), code using import declarations for external
-    /// packages will be rejected. Enable with --allow-external-modules.
     #[arg(
         long = "allow-external-modules",
         env = "MCP_V8_ALLOW_EXTERNAL_MODULES",
@@ -756,13 +494,6 @@ pub struct Cli {
     )]
     pub allow_external_modules: bool,
 
-    /// Allow the `run_js` tool to read its code from a file on the server's own
-    /// filesystem (the `file` parameter). OFF by default. When set, ANY path the
-    /// server process can read is allowed — this is the easy "allow all" switch.
-    /// For finer control, leave this off and configure a `run_js_file` policy in
-    /// --policies-json instead (a Rego/OPA chain decides which paths are allowed);
-    /// the policy input is `{ "operation": "read", "path": "<canonical path>" }`.
-    /// This flag takes precedence over a configured run_js_file policy.
     #[arg(
         long = "allow-run-js-file",
         env = "MCP_V8_ALLOW_RUN_JS_FILE",
@@ -771,21 +502,6 @@ pub struct Cli {
     )]
     pub allow_run_js_file: bool,
 
-    /// JSON policy and hook configuration (inline JSON or path to a JSON
-    /// file). Enables per-operation gating (fetch, modules, filesystem, …)
-    /// via local Rego files and/or remote OPA servers, plus composable
-    /// pre/post hooks that can deny or mutate operation inputs and outputs.
-    /// Policies run as the final pre hook, so they always evaluate the
-    /// effective (post-mutation) input.
-    ///
-    /// Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}'
-    ///
-    /// Schema per operation: { "mode": "all"|"any", "policies": [{"url": "...", "policy_path": "...", "rule": "..."}], "pre": [{"url": "...", ...}], "post": [{"url": "...", ...}] }.
-    /// Hook sources: file://*.cedar (Cedar authorization gate), file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST).
-    /// A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; an undefined result abstains.
-    /// Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools.
-    /// Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed).
-    /// The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
     #[arg(
         long = "policies-json",
         env = "MCP_V8_POLICIES_JSON",
@@ -794,8 +510,6 @@ pub struct Cli {
     )]
     pub policies_json: Option<String>,
 
-    // Help is generated from `mcp_server_grammar()` via `build_command` (the
-    // structured-arg registry), so it cannot drift from the parser.
     #[arg(
         long = "mcp-server",
         value_name = "NAME=TRANSPORT:...",
@@ -804,26 +518,6 @@ pub struct Cli {
     #[structured(grammar = crate::cli::mcp_server_grammar)]
     pub mcp_servers: Vec<String>,
 
-    /// JSON config for MCP server modules (a path to a JSON file, or inline
-    /// JSON — also settable as the `mcp_servers` section of a --config file).
-    /// Format: [{"name": "srv", "transport": "stdio", "command": "cmd", "args": ["a"]},
-    ///          {"name": "srv2", "transport": "sse", "url": "http://..."},
-    ///          {"name": "srv3", "transport": "http", "url": "https://...",
-    ///           "auth": {"type": "oauth_browser", "scope": ["read"],
-    ///                    "client_id": "...", "client_secret": "...",
-    ///                    "authorization_server": "https://issuer.example.com",
-    ///                    "redirect_port": 48123, "token_cache": "/path/to/cache.json"}}]
-    /// `oauth_browser` is supported for HTTP only through `--mcp-config` and
-    /// structured JSON/TOML `mcp_servers` configuration; compact `--mcp-server`
-    /// syntax does not support it.
-    /// A static client_secret requires authorization_server; discovery must
-    /// return that issuer and a same-origin token endpoint.
-    /// Protected-resource and discovered OAuth endpoints require HTTPS unless
-    /// loopback. It prints an authorization URL only when no cached credential
-    /// can provide a token; cached refresh tokens renew access on connection or
-    /// reconnect without opening a browser. The callback binds to localhost on
-    /// redirect_port (or an available port). See the README for headless
-    /// authorization and cache-file security.
     #[arg(
         long = "mcp-config",
         env = "MCP_V8_MCP_CONFIG",
@@ -832,13 +526,6 @@ pub struct Cli {
     )]
     pub mcp_config: Option<String>,
 
-    /// Expose upstream MCP server tools on the MCPJS server itself as
-    /// `<prefix><server>__<tool>` stubs. When `true` (the default whenever
-    /// at least one --mcp-server is configured), an external client of
-    /// MCPJS can discover those tools via tools/list and tool search;
-    /// calling a stub returns instructional text telling the caller to
-    /// invoke the tool from JavaScript via run_js + mcp.callTool(...).
-    /// Pass `--mcp-stubs false` to disable.
     #[arg(
         long = "mcp-stubs",
         env = "MCP_V8_MCP_STUBS",
@@ -848,10 +535,6 @@ pub struct Cli {
     )]
     pub mcp_stubs: bool,
 
-    /// Prefix applied to stub tool names. Defaults to `runjs__` so it is
-    /// obvious to a calling agent that these tools execute through the JS
-    /// runtime rather than dispatching directly. Has no effect when
-    /// --mcp-stubs is false.
     #[arg(
         long = "mcp-stub-prefix",
         env = "MCP_V8_MCP_STUB_PREFIX",
@@ -862,29 +545,15 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// True when heap persistence is configured (`--heap-store` != none).
     pub fn heap_enabled(&self) -> bool {
         self.heap_store != StoreKind::None
     }
 
-    /// True when filesystem persistence is configured (`--fs-store` != none).
     pub fn fs_enabled(&self) -> bool {
         self.fs_store != StoreKind::None
     }
 }
 
-/// Declares the `--fetch-header` key vocabulary — and each key's help blurb — in
-/// exactly one place.
-///
-/// Adding, renaming, or removing a key is a single edit to the
-/// `fetch_header_keys!` invocation below. Everything downstream is generated
-/// from it: the enum, the variant<->string mapping (`as_str`), the accepted-key
-/// list (`ALL`), the "expected keys" error text (`expected`), and — via
-/// [`fetch_header_long_help`] — the flag's `--help` text. So nothing can drift
-/// (O(1) maintenance), and the help can never omit a key: there is no separate
-/// list to keep in sync and therefore no runtime test to forget. The parser's
-/// dispatch `match` (in main.rs) is exhaustive, so a newly added key is a
-/// *compile error* until it is handled there too.
 macro_rules! fetch_header_keys {
     ( $( $variant:ident = $name:literal : $desc:literal ),+ $(,)? ) => {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -893,7 +562,6 @@ macro_rules! fetch_header_keys {
         }
 
         impl FetchHeaderKey {
-            /// Every accepted key, generated from the declaration.
             pub const ALL: &'static [FetchHeaderKey] = &[ $( FetchHeaderKey::$variant ),+ ];
 
             pub fn as_str(self) -> &'static str {
@@ -902,7 +570,6 @@ macro_rules! fetch_header_keys {
                 }
             }
 
-            /// One-line help blurb for the key, rendered into `--help`.
             fn description(self) -> &'static str {
                 match self {
                     $( FetchHeaderKey::$variant => $desc, )+
@@ -916,7 +583,6 @@ macro_rules! fetch_header_keys {
                     .find(|candidate| candidate.as_str() == key)
             }
 
-            /// Comma-separated list of accepted keys, for the "unknown key" error.
             pub fn expected() -> String {
                 FetchHeaderKey::ALL
                     .iter()
@@ -943,18 +609,10 @@ fetch_header_keys! {
     RefreshBufferSecs = "refresh_buffer_secs": "seconds before expiry to refresh the token, default 30 (OAuth form, optional)",
 }
 
-/// A documented grammar for a structured CLI flag value, rendered uniformly into
-/// `--help`. Declaring the grammar once (and registering it in
-/// [`structured_args`]) means a flag's mini-language is *generated*, never
-/// hand-written prose that can drift from the parser.
 pub struct Grammar {
-    /// One-line summary; also the short (`-h`) help.
     summary: &'static str,
-    /// Heading for the labelled parts (e.g. "Accepted keys", "Transports").
     parts_label: &'static str,
-    /// `(label, description)` rows — the keys, transports, or format forms.
     parts: Vec<(&'static str, &'static str)>,
-    /// Illustrative example values.
     examples: &'static [&'static str],
 }
 
@@ -986,8 +644,6 @@ fn fetch_header_grammar() -> Grammar {
                   static value form or the OAuth client-credentials form (mutually \
                   exclusive). Can be specified multiple times.",
         parts_label: "Accepted keys",
-        // Generated from the parser's own key table, so the documented keys are
-        // exactly the keys the parser accepts.
         parts: FetchHeaderKey::ALL
             .iter()
             .map(|key| (key.as_str(), key.description()))
@@ -1070,16 +726,7 @@ fn peers_grammar() -> Grammar {
     }
 }
 
-// `Cli::structured_args()` and `Cli::structured_arg_ids()` are generated by
-// `#[derive(StructuredArgs)]` on `Cli` (below) from the `#[structured(grammar
-// = ...)]` field attributes — so there is no hand-maintained registry list to
-// keep in sync with the fields.
 
-/// Canonical `clap::Command` for the binary: the derived command with every
-/// structured flag's short and long help generated from its [`Grammar`]. The
-/// server binary ([`parse`]) and `generate-cli-markdown` both build through here,
-/// so the live `--help` and the generated CLI reference stay identical and
-/// table-driven — there is no per-flag code in this function.
 pub fn build_command() -> clap::Command {
     let mut command = Cli::command();
     for (arg_id, grammar) in Cli::structured_args() {
@@ -1090,10 +737,6 @@ pub fn build_command() -> clap::Command {
     command
 }
 
-/// Parse CLI arguments through [`build_command`]. Mirrors `Cli::parse`, but
-/// with the generated `--fetch-header` help wired in and any `--config` /
-/// `MCP_V8_CONFIG` file folded in as per-arg defaults (so the precedence is
-/// CLI flag > env var > config file > built-in default).
 pub fn parse() -> Cli {
     let command = crate::config::apply_config_file(build_command());
     let mut matches = command.get_matches();
@@ -1106,30 +749,6 @@ pub fn parse() -> Cli {
     cli
 }
 
-/// Resolve the effective `Host` allowlist for the HTTP and SSE transports.
-///
-/// rmcp defaults this to loopback-only as DNS-rebinding protection. The attack
-/// is not a page fetching `http://localhost:<port>` directly — that request
-/// carries `Host: localhost`, which the allowlist permits. It is a page served
-/// from `evil.example`, whose DNS the attacker re-points at a loopback address
-/// after the page loads: the browser still treats it as same-origin, so it
-/// sends the request to 127.0.0.1 carrying `Host: evil.example`, and the
-/// allowlist rejects it because that name is not loopback. Against a server
-/// exposing `run_js`, letting that through is arbitrary code execution.
-///
-/// The exposure therefore tracks whether a browser on the machine can reach the
-/// port, not which address was bound — `0.0.0.0`, the default, answers on
-/// 127.0.0.1 exactly as an explicit loopback bind does. So the bind address is
-/// deliberately not consulted here and the default stays loopback-only for
-/// every bind.
-///
-/// Serving clients over a network is an explicit choice instead:
-/// `--allowed-hosts` names the hostnames to accept, and `*` turns the check
-/// off. The Docker image sets `MCP_V8_ALLOWED_HOSTS=*`, since publishing a
-/// container that listens on a port is already that choice.
-///
-/// An empty return means "allow any host" — that is rmcp's own encoding for a
-/// disabled check, not an accidental empty list.
 pub fn resolve_allowed_hosts(configured: &[String]) -> Vec<String> {
     const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
@@ -1146,17 +765,6 @@ pub fn resolve_allowed_hosts(configured: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Trim each allowlist entry and drop the empty ones.
-///
-/// A list holding nothing but empty entries — `--allowed-hosts ,` or an
-/// `MCP_V8_ALLOWED_HOSTS=` that survived shell expansion — is otherwise a
-/// silent deny-all: it is non-empty, so validation stays on, but no entry
-/// parses, so every request is rejected, including from loopback. Collapsing it
-/// to an empty list makes the caller fall back to its default instead, which is
-/// what someone who passed no real hostnames meant.
-///
-/// Entries are also trimmed so a spaced list (`--allowed-hosts a.example, \
-/// b.example`) does not depend on the downstream parser normalizing for us.
 pub fn normalize_allowlist(entries: &[String]) -> Vec<String> {
     entries
         .iter()
@@ -1179,9 +787,6 @@ mod allowed_hosts_tests {
 
     #[test]
     fn the_default_is_loopback_only_regardless_of_bind_address() {
-        // A 0.0.0.0 bind still answers on 127.0.0.1, so a browser on the same
-        // machine can reach it and DNS rebinding applies exactly as it does to
-        // an explicit loopback bind. The bind address must not weaken this.
         assert_eq!(resolve(&[]), LOOPBACK);
     }
 
@@ -1214,8 +819,6 @@ mod allowed_hosts_tests {
 
     #[test]
     fn an_all_empty_list_falls_back_instead_of_denying_everything() {
-        // `--allowed-hosts ,` reaches rmcp as a non-empty list that parses to
-        // no entries, which rejects every request including from loopback.
         for configured in [vec![""], vec!["", ""], vec!["   "]] {
             assert_eq!(
                 resolve(&configured),
@@ -1238,22 +841,6 @@ mod allowed_hosts_tests {
     }
 }
 
-/// Fold the PaaS-conventional `PORT` environment variable into `--http-port`.
-///
-/// Hosted platforms (Railway, Render, Heroku, Fly, Cloud Run, …) tell a service
-/// which port to listen on through a generic `PORT` variable rather than a
-/// project-specific one, and route their health checks to it. Honouring it lets
-/// the published image deploy on those platforms unmodified.
-///
-/// It is strictly a fallback, sitting below every other way to choose a port:
-/// an explicit `--http-port`/`--sse-port` — whether from the command line, from
-/// `MCP_V8_HTTP_PORT`/`MCP_V8_SSE_PORT`, or from a `--config` file (which clap
-/// resolves as a per-arg default before this runs) — always wins. Because
-/// `PORT` selects a *transport* and not just a number, `--metadata-only` nodes,
-/// which reject both HTTP transports, ignore it rather than failing at startup.
-///
-/// An empty or all-whitespace value counts as unset, so `-e PORT=` opts back
-/// out and returns the process to the stdio transport.
 fn apply_port_env(cli: &mut Cli, port: Option<&str>) -> Result<(), String> {
     if cli.http_port.is_some() || cli.sse_port.is_some() || cli.metadata_only {
         return Ok(());

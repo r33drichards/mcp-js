@@ -1,13 +1,5 @@
-// META: script=/common/subset-tests-by-key.js
-// META: timeout=long
-// META: variant=?include=file
-// META: variant=?include=javascript
-// META: variant=?include=mailto
-// META: variant=?exclude=(file|javascript|mailto)
-
 function runURLTests(urlTests) {
   for (const expected of urlTests) {
-    // Skip comments
     if (typeof expected === "string")
       continue;
 

@@ -1,5 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-
 test(() => {
   const argument = { "element": "anyfunc", "initial": 0 };
   const table = new WebAssembly.Table(argument);

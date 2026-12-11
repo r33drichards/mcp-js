@@ -1,10 +1,3 @@
-// node:dgram — UDP over the loopback-only TCP/UDP capability (see
-// net_tcp.rs). Without the capability, createSocket throws the standard
-// capability-model error. With it, sockets bind and exchange datagrams on
-// 127.0.0.1 only — the Rust side pins every bind and send target to the
-// loopback interface. Multicast and broadcast configuration is accepted
-// (validated, then a no-op) since loopback traffic never leaves the host.
-
 import { EventEmitter } from 'node:events';
 import { Buffer } from 'node:buffer';
 import { isIPv4, isIPv6 } from 'node:net';
@@ -12,8 +5,6 @@ import dns from 'node:dns';
 
 const ops = globalThis.__mcpV8NetOps;
 
-// Shares the open-refed-handle count with node:net (see net.js) so the
-// corpus harness's end-of-test check waits for dgram sockets too.
 function netHandleRegistry() {
     if (!globalThis.__mcpV8NetHandleCount) {
         try {
@@ -79,7 +70,6 @@ function validatePort(port) {
     return value;
 }
 
-// The sync corpus APIs take only literal IPs — no resolution happens.
 function validateSyncAddress(address) {
     if (address === undefined) return;
     if (typeof address !== 'string') {
@@ -120,9 +110,6 @@ const CONNECT_STATE_CONNECTED = 2;
 
 const LOOPBACK_OK = new Set(['localhost', '127.0.0.1', '::1', '0.0.0.0', '::', '::0', '*', '']);
 
-// Node-shaped error for an address the loopback-only transport can never
-// reach: a foreign IP is EADDRNOTAVAIL (bind) and an unresolvable
-// hostname ENOTFOUND, matching what Node reports for the same inputs.
 function addressUnavailable(syscall, host) {
     const value = String(host);
     if (LOOPBACK_OK.has(value)) return null;
@@ -202,9 +189,6 @@ class SocketImpl extends EventEmitter {
         }
     }
 
-    // Resolve a bind/send target through the socket's lookup function, or
-    // the live dns.lookup so tests that monkeypatch it observe the call.
-    // Literal IPs and localhost shortcut only when no custom lookup is set.
     _resolveAddress(host, callback) {
         const family = this.type === 'udp6' ? 6 : 4;
         if (this._lookup) {
@@ -235,8 +219,6 @@ class SocketImpl extends EventEmitter {
         return this._bound && !this._closed && this._rid !== null;
     }
 
-    // Node's health check: only a closed socket is "not running" — an
-    // unbound one is implicitly bound by the operations that need it.
     _requireRunning() {
         if (this._closed) {
             throw nodeError(Error, 'ERR_SOCKET_DGRAM_NOT_RUNNING', 'Not running');
@@ -264,26 +246,18 @@ class SocketImpl extends EventEmitter {
         }
         if (typeof cb === 'function') this.once('listening', cb);
         const failBind = (err) => {
-            // Node removes the pending listening listener on a failed bind
-            // so a retry does not stack callbacks.
             if (typeof cb === 'function') this.removeListener('listening', cb);
             Promise.resolve().then(() => this.emit('error', err));
             return this;
         };
         const wantV6 = this.type === 'udp6';
         const requested = options.address;
-        // Node resolves the bind address through the lookup function even
-        // for a default bind, so custom lookups observe the call.
         this._binding = true;
         this._resolveAddress(requested || (wantV6 ? '::' : '0.0.0.0'), (error, resolved) => {
             this._binding = false;
-            // A close during bind still lets already-queued sends flush —
-            // Node guarantees a send issued before close goes out.
             const queued = this._boundQueue && this._boundQueue.length > 0;
             if (this._closed && !queued) return;
             if (error) return failBind(error);
-            // Node-shaped failure for an address the loopback sandbox can
-            // never bind: a foreign IP is EADDRNOTAVAIL.
             const shaped = addressUnavailable('bind', resolved);
             if (shaped) return failBind(shaped);
             let info;
@@ -298,8 +272,6 @@ class SocketImpl extends EventEmitter {
             }
             this._rid = info.rid;
             this._bound = true;
-            // The transport pins to loopback; report the wildcard the caller
-            // asked for (Node's observable behavior for a default bind).
             const wildcard = requested === undefined || requested === ''
                 || requested === '0.0.0.0' || requested === '::';
             this._address = {
@@ -327,9 +299,6 @@ class SocketImpl extends EventEmitter {
         while (this._rid === rid && !this._closed) {
             let result;
             try {
-                // close() awaits this promise so the OS socket is provably
-                // released before 'close' fires — a test rebinding the same
-                // port from its close handler must not hit EADDRINUSE.
                 this._recvPromise = ops.udpRecv(rid);
                 if (this._unrefed && ops.unrefOpPromise) {
                     ops.unrefOpPromise(this._recvPromise);
@@ -360,9 +329,6 @@ class SocketImpl extends EventEmitter {
         }
     }
 
-    // Corpus-fork extension: synchronous bind returning the resolved
-    // address; the 'listening' event is deferred a tick and suppressed if
-    // the socket closes first.
     bindSync(options) {
         if (this._bound || this._binding || this._closed) {
             throw nodeError(Error, 'ERR_SOCKET_ALREADY_BOUND',
@@ -408,8 +374,6 @@ class SocketImpl extends EventEmitter {
         return { ...this._address };
     }
 
-    // Corpus-fork extension: synchronous connect (binding first if needed);
-    // the 'connect' event is deferred a tick and suppressed on close.
     connectSync(port, address) {
         const validPort = validatePort(port);
         validateSyncAddress(address);
@@ -482,23 +446,15 @@ class SocketImpl extends EventEmitter {
     }
 
     send(msg, ...rest) {
-        // Signatures: (msg, port[, address][, cb]),
-        // (msg, offset, length, port[, address][, cb]), (msg[, cb]) when
-        // connected.
         let offset;
         let length;
         let port;
         let address;
         let cb;
-        // Two leading numbers are offset/length only in the explicit
-        // 5-argument form (third number = port) or on a connected socket;
-        // otherwise the pattern is (port, address, cb) with a bad address.
         if (typeof rest[0] === 'number' && typeof rest[1] === 'number'
             && (typeof rest[2] === 'number'
                 || this._connectState !== CONNECT_STATE_DISCONNECTED)) {
             [offset, length] = rest;
-            // (msg, offset, length, cb) is the connected form — a trailing
-            // function is the callback, not a port.
             if (rest.length > 2 && typeof rest[2] !== 'function') port = rest[2];
             if (typeof rest[3] === 'string') address = rest[3];
             if (typeof rest[rest.length - 1] === 'function') cb = rest[rest.length - 1];
@@ -506,18 +462,16 @@ class SocketImpl extends EventEmitter {
             if (typeof rest[0] === 'number') port = rest[0];
             if (rest.length > 1 && rest[1] !== undefined
                 && typeof rest[1] !== 'function') {
-                address = rest[1]; // non-strings rejected below
+                address = rest[1];
             }
             if (typeof rest[rest.length - 1] === 'function') cb = rest[rest.length - 1];
             if (rest.length > 0 && typeof rest[0] !== 'number'
                 && typeof rest[0] !== 'function' && typeof rest[0] !== 'string'
                 && rest[0] !== undefined) {
-                port = rest[0]; // let validatePort reject it below
+                port = rest[0];
             }
         }
 
-        // Node validates the buffer (type and bounds) before objecting to a
-        // port on a connected socket.
         let buf;
         if (Array.isArray(msg)) {
             try {
@@ -568,9 +522,6 @@ class SocketImpl extends EventEmitter {
         const finish = (error) => {
             this._pendingSendBytes -= sent;
             this._pendingSendCount -= 1;
-            // A callback for a send issued before close() that lands after
-            // it is dropped, like Node's canceled uv send requests; errors
-            // for such sends are not propagated either.
             if (issuedBeforeClose && this._closed) {
                 if (this._pendingSendCount === 0 && this._closeWhenDrained) {
                     const complete = this._closeWhenDrained;
@@ -580,7 +531,6 @@ class SocketImpl extends EventEmitter {
                 return;
             }
             if (error) {
-                // Known transport codes get Node's exact error shape.
                 if (error.code && /^E[A-Z]+$/.test(error.code)
                     && error.code !== 'ENOTFOUND') {
                     error.message = `send ${error.code} ${sendTarget}:${port}`;
@@ -629,7 +579,6 @@ class SocketImpl extends EventEmitter {
         });
     }
 
-    // Legacy strict-signature variant of send().
     sendto(buffer, offset, length, port, address, callback) {
         if (typeof offset !== 'number') {
             throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE',
@@ -678,17 +627,14 @@ class SocketImpl extends EventEmitter {
         }
         this._closed = true;
         if (typeof cb === 'function') this.once('close', cb);
-        // Sends queued behind an in-flight bind flush when the bind resolves;
-        // without one they resolve now ("Not running").
         if (!this._binding) this._drainBoundQueue();
-        // Node drains queued sends before tearing the socket down.
         const complete = async () => {
             syncHandle(this, false);
             const rid = this._rid;
             this._rid = null;
             if (rid !== null && ops) ops.udpClose(rid);
             if (this._recvPromise) {
-                try { await this._recvPromise; } catch { /* released */ }
+                try { await this._recvPromise; } catch {   }
             }
             this.emit('close');
         };
@@ -736,8 +682,6 @@ class SocketImpl extends EventEmitter {
         if (!this._healthy()) throw new Error('setMulticastInterface EBADF');
         const invalid = this.type === 'udp6'
             ? !isIPv6(interfaceAddress)
-            // The interface address must be unicast — the multicast range
-            // (224/4) is rejected by the OS with EINVAL.
             : (!isIPv4(interfaceAddress)
                 || Number(interfaceAddress.split('.')[0]) >= 224);
         if (invalid) {
@@ -831,9 +775,6 @@ class SocketImpl extends EventEmitter {
         return this._sendBufferSize;
     }
 
-    // Real ref/unref semantics: an unrefed socket's pending recv op no
-    // longer holds the event loop open, so the run can drain like a Node
-    // process exiting with unrefed handles.
     ref() {
         this._unrefed = false;
         syncHandle(this, this._handleOpen);

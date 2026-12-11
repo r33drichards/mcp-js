@@ -1,4 +1,3 @@
-// META: global=window,worker
 'use strict';
 
 const error1 = new Error('error1');

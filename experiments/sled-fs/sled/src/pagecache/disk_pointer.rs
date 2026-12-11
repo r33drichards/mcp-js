@@ -1,12 +1,9 @@
 use super::{BlobPointer, LogOffset};
 use crate::*;
 
-/// A pointer to a location on disk or an off-log blob.
 #[derive(Debug, Clone, PartialOrd, Ord, Copy, Eq, PartialEq)]
 pub enum DiskPtr {
-    /// Points to a value stored in the single-file log.
     Inline(LogOffset),
-    /// Points to a value stored off-log in the blob directory.
     Blob(LogOffset, BlobPointer),
 }
 

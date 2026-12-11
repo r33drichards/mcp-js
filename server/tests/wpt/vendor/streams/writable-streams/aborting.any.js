@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
 const error1 = new Error('error1');
@@ -278,10 +275,7 @@ promise_test(() => {
 }, 'Aborting a WritableStream after it is closed is a no-op');
 
 promise_test(t => {
-  // Testing that per https://github.com/whatwg/streams/issues/620#issuecomment-263483953 the fallback to close was
-  // removed.
 
-  // Cannot use recordingWritableStream since it always has an abort
   let closeCalled = false;
   const ws = new WritableStream({
     close() {
@@ -590,7 +584,6 @@ promise_test(t => {
     events.push('closed');
   });
 
-  // Wait for ws to start
   return flushAsyncEvents().then(() => {
     writePromise = writer.write('a');
     writePromise.catch(() => {
@@ -669,7 +662,6 @@ promise_test(t => {
     events.push('closed');
   });
 
-  // Wait for ws to start
   return flushAsyncEvents().then(() => {
     writePromise = writer.write('a');
     writePromise.then(() => {
@@ -691,7 +683,6 @@ promise_test(t => {
   }).then(() => {
     assert_array_equals(events, [], 'writePromise, abortPromise and writer.closed must not be fulfilled/rejected yet');
 
-    // This error is too late to change anything. abort() has already changed the stream state to 'erroring'.
     controller.error(error2);
 
     const writePromise3 = writer.write('a');
@@ -768,7 +759,6 @@ promise_test(t => {
     events.push('closed');
   });
 
-  // Wait for ws to start
   return flushAsyncEvents().then(() => {
     closePromise = writer.close();
     closePromise.then(() => {
@@ -859,7 +849,6 @@ promise_test(t => {
     events.push('closed');
   });
 
-  // Wait for ws to start
   return flushAsyncEvents().then(() => {
     writePromise = writer.write('a');
     writePromise.then(() => {
@@ -957,7 +946,6 @@ promise_test(t => {
     events.push('closed');
   });
 
-  // Wait for ws to start
   return flushAsyncEvents().then(() => {
     closePromise = writer.close();
     closePromise.then(() => {
@@ -1032,7 +1020,6 @@ promise_test(t => {
   });
 }, 'releaseLock() while aborting should reject the original closed promise');
 
-// TODO(ricea): Consider removing this test if it is no longer useful.
 promise_test(t => {
   let resolveWrite;
   let resolveAbort;
@@ -1503,7 +1490,7 @@ promise_test(async t => {
   const ws = new WritableStream({
     start(c) { ctrl = c; },
   });
-  await flushAsyncEvents(); // ensure stream is started
+  await flushAsyncEvents();
 
   const writer = ws.getWriter();
   ctrl.signal.addEventListener('abort', () => {
@@ -1550,7 +1537,7 @@ promise_test(async t => {
   const ws = new WritableStream({
     start(c) { ctrl = c; },
   });
-  await flushAsyncEvents(); // ensure stream is started
+  await flushAsyncEvents();
 
   const writer = ws.getWriter();
   ctrl.signal.addEventListener('abort', () => {

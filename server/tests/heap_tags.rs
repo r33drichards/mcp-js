@@ -36,7 +36,6 @@ async fn test_delete_all_tags() {
     tags.insert("env".to_string(), "production".to_string());
     store.set_tags("abc123", tags).await.unwrap();
 
-    // Delete all tags
     store.delete_tags("abc123", None).await.unwrap();
 
     let result = store.get_tags("abc123").await.unwrap();
@@ -53,7 +52,6 @@ async fn test_delete_specific_keys() {
     tags.insert("team".to_string(), "backend".to_string());
     store.set_tags("abc123", tags).await.unwrap();
 
-    // Delete only "env" and "team"
     store
         .delete_tags(
             "abc123",
@@ -86,7 +84,6 @@ async fn test_query_by_tags() {
     tags3.insert("version".to_string(), "2.0".to_string());
     store.set_tags("heap_c", tags3).await.unwrap();
 
-    // Query for env=production
     let mut filter = HashMap::new();
     filter.insert("env".to_string(), "production".to_string());
     let results = store.query_by_tags(filter).await.unwrap();
@@ -95,7 +92,6 @@ async fn test_query_by_tags() {
     assert!(heaps.contains(&"heap_a"));
     assert!(heaps.contains(&"heap_c"));
 
-    // Query for env=production AND version=1.0
     let mut filter2 = HashMap::new();
     filter2.insert("env".to_string(), "production".to_string());
     filter2.insert("version".to_string(), "1.0".to_string());
@@ -127,14 +123,13 @@ async fn test_overwrite_tags() {
     tags1.insert("version".to_string(), "1.0".to_string());
     store.set_tags("abc123", tags1).await.unwrap();
 
-    // Overwrite with new tags
     let mut tags2 = HashMap::new();
     tags2.insert("env".to_string(), "staging".to_string());
     store.set_tags("abc123", tags2.clone()).await.unwrap();
 
     let result = store.get_tags("abc123").await.unwrap();
     assert_eq!(result, tags2);
-    assert!(!result.contains_key("version")); // old key should be gone
+    assert!(!result.contains_key("version"));
 }
 
 #[tokio::test]
@@ -145,13 +140,11 @@ async fn test_query_excludes_empty_tags() {
     tags.insert("env".to_string(), "production".to_string());
     store.set_tags("heap_a", tags).await.unwrap();
 
-    // Set then delete tags on heap_b (tombstone)
     let mut tags2 = HashMap::new();
     tags2.insert("env".to_string(), "production".to_string());
     store.set_tags("heap_b", tags2).await.unwrap();
     store.delete_tags("heap_b", None).await.unwrap();
 
-    // Query should only return heap_a
     let mut filter = HashMap::new();
     filter.insert("env".to_string(), "production".to_string());
     let results = store.query_by_tags(filter).await.unwrap();
@@ -159,17 +152,12 @@ async fn test_query_excludes_empty_tags() {
     assert_eq!(results[0].heap, "heap_a");
 }
 
-/// Two writers concurrently merge different keys into the same heap.
-/// After both complete, the result must contain ALL keys from both writers.
 #[tokio::test]
 async fn test_concurrent_merge_different_keys() {
     let store = Arc::new(temp_tag_store());
     let heap = "concurrent_heap";
 
-    // Spawn many pairs of concurrent writers to increase the chance of
-    // exposing a race condition if the implementation is non-atomic.
     for _ in 0..50 {
-        // Reset the heap to a clean state each iteration
         store.set_tags(heap, HashMap::new()).await.unwrap();
 
         let store_a = Arc::clone(&store);
@@ -205,8 +193,6 @@ async fn test_concurrent_merge_different_keys() {
     }
 }
 
-/// Many writers concurrently merge distinct keys into the same heap.
-/// Verifies no keys are lost under higher contention.
 #[tokio::test]
 async fn test_concurrent_merge_many_writers() {
     let store = Arc::new(temp_tag_store());
@@ -249,10 +235,6 @@ async fn test_concurrent_merge_many_writers() {
     }
 }
 
-/// Two writers concurrently merge the SAME key with different values.
-/// Both keys from each writer should survive; for the contested key,
-/// one of the two values must win (last-writer-wins), but neither
-/// writer's OTHER keys should be lost.
 #[tokio::test]
 async fn test_concurrent_merge_same_key_no_collateral_loss() {
     let store = Arc::new(temp_tag_store());
@@ -264,7 +246,6 @@ async fn test_concurrent_merge_same_key_no_collateral_loss() {
         let store_a = Arc::clone(&store);
         let store_b = Arc::clone(&store);
 
-        // Writer A: sets "shared" to "from_a" AND "only_a" to "a_val"
         let handle_a = tokio::spawn(async move {
             let mut tags = HashMap::new();
             tags.insert("shared".to_string(), "from_a".to_string());
@@ -272,7 +253,6 @@ async fn test_concurrent_merge_same_key_no_collateral_loss() {
             store_a.merge_tags("same_key_heap", tags).await.unwrap();
         });
 
-        // Writer B: sets "shared" to "from_b" AND "only_b" to "b_val"
         let handle_b = tokio::spawn(async move {
             let mut tags = HashMap::new();
             tags.insert("shared".to_string(), "from_b".to_string());
@@ -285,7 +265,6 @@ async fn test_concurrent_merge_same_key_no_collateral_loss() {
 
         let result = store.get_tags(heap).await.unwrap();
 
-        // The contested "shared" key must have one of the two values
         let shared_val = result.get("shared").expect("'shared' key must exist");
         assert!(
             shared_val == "from_a" || shared_val == "from_b",
@@ -293,7 +272,6 @@ async fn test_concurrent_merge_same_key_no_collateral_loss() {
             shared_val
         );
 
-        // Non-contested keys must BOTH survive — no collateral data loss
         assert_eq!(
             result.get("only_a").map(|s| s.as_str()),
             Some("a_val"),

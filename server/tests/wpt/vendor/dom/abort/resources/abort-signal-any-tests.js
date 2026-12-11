@@ -1,4 +1,3 @@
-// Tests for AbortSignal.any() and subclasses that don't use a controller.
 function abortSignalAnySignalOnlyTests(signalInterface) {
   const desc = `${signalInterface.name}.any()`
 
@@ -8,7 +7,6 @@ function abortSignalAnySignalOnlyTests(signalInterface) {
   }, `${desc} works with an empty array of signals`);
 }
 
-// Tests for AbortSignal.any() and subclasses that use a controller.
 function abortSignalAnyTests(signalInterface, controllerInterface) {
   const suffix = `(using ${controllerInterface.name})`;
   const desc = `${signalInterface.name}.any()`;
@@ -164,10 +162,7 @@ function abortSignalAnyTests(signalInterface, controllerInterface) {
   test(t => {
     const controller = new controllerInterface();
     const signals = [];
-    // The first event should be dispatched on the originating signal.
     signals.push(controller.signal);
-    // All dependents are linked to `controller.signal` (never to another
-    // composite signal), so this is the order events should fire.
     signals.push(signalInterface.any([controller.signal]));
     signals.push(signalInterface.any([controller.signal]));
     signals.push(signalInterface.any([signals[0]]));

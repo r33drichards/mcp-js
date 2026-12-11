@@ -14,8 +14,6 @@ binary="$CARGO_TARGET_DIR/release/server"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
-# Use the same 24 slices, two passes, and latency profile as the PR workflow.
-# Bound concurrent slices on this host so Moto and the local blob stores fit.
 run_slice() (
   slice=$1
   port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')

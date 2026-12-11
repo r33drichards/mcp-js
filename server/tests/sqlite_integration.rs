@@ -1,4 +1,3 @@
-//! Real server startup, HTTP/MCP operations and process restart with SQLite.
 #[path = "support/s3.rs"]
 mod s3;
 use mcp_metadata_store::{MetadataStore, SqliteStore};
@@ -12,7 +11,6 @@ use tokio::{
 
 fn command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
-    // Keep developer/CI configuration and credentials out of the child.
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("MCP_V8_") {
             command.env_remove(key);
@@ -241,8 +239,6 @@ impl Server {
 
     #[cfg(unix)]
     async fn stop_for_restart(mut self) {
-        // Let sled close and flush its buffered metadata. This regression is
-        // about module identities across restart, not unflushed crash recovery.
         let pid = self.child.id().expect("live child") as libc::pid_t;
         assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
         let status = timeout(Duration::from_secs(10), self.child.wait())
@@ -253,7 +249,6 @@ impl Server {
     }
 
     async fn stop(mut self) {
-        // Kill/reap rather than sharing an Engine/store handle across "restart".
         self.child.kill().await.unwrap();
         self.child.wait().await.unwrap();
     }
@@ -382,7 +377,6 @@ async fn sqlite_runtime_records_console_artifacts_and_upload_grants_survive_rest
             .unwrap();
         assert_eq!(saved.as_ref(), vec![7; 500_000]);
 
-        // Independent server processes/SQLite connections must share one winner.
         let peer = Server::start_with_s3(dir.path(), selection, Some(&s3)).await;
         let upload_url = format!("{}{grant_path}", server.url);
         let peer_url = format!("{}{grant_path}", peer.url);
@@ -459,7 +453,6 @@ async fn sqlite_preserves_sessions_tags_and_label_reflogs_across_server_restart(
     assert_eq!(log["log"].as_array().unwrap().len(), 1);
     server.stop().await;
 
-    // Positive evidence for all three namespaces rules out accidental sled use.
     for namespace in ["sessions", "tags", "labels"] {
         let store = SqliteStore::open(dir.path().join("metadata.sqlite"), namespace).unwrap();
         assert!(
@@ -478,8 +471,6 @@ async fn sqlite_preserves_sessions_tags_and_label_reflogs_across_server_restart(
         server.get("/api/fs/labels/main").await["ca_id"],
         first["fs"]
     );
-    // Native session reads/writes resolve the persisted session head through
-    // bootstrap's SQLite log, then load blobs from the configured filesystem.
     let content = server
         .client
         .get(format!(
@@ -514,7 +505,6 @@ async fn sqlite_preserves_sessions_tags_and_label_reflogs_across_server_restart(
     );
     let second = json!({"fs":snapshots[1]["output_fs"]});
     assert_ne!(second["fs"], first["fs"]);
-    // A stale CAS must append no reflog record and leave the head unchanged.
     server
         .post(
             "/api/fs/push",
@@ -625,8 +615,6 @@ async fn sqlite_open_failure_aborts_server_without_sled_fallback() {
     );
 }
 
-// The process-local entry-module counter used to reset to main_0.js on each
-// restart, colliding with an entry already present in the saved module map.
 #[cfg(unix)]
 async fn heap_restore_roundtrip(selection: &str) {
     let dir = tempfile::tempdir().unwrap();
@@ -639,8 +627,6 @@ async fn heap_restore_roundtrip(selection: &str) {
     server.stop_for_restart().await;
 
     let server = Server::start(dir.path(), selection).await;
-    // Explicit handle after process restart, then implicit session restore in
-    // the same process. Every call takes another snapshot of the restored heap.
     for (expected, explicit) in [(41, true), (42, false)] {
         let mut body = json!({"session":"roundtrip", "code": format!(
             "if (counter !== {expected}) throw new Error('counter lost: ' + counter); \
@@ -731,7 +717,6 @@ async fn runtime_s3_failure_never_replaces_reference_or_falls_back_to_files() {
         assert_eq!(response.text().await.unwrap(), "tiny");
         s3.objects.fail_put.store(false, Ordering::SeqCst);
         server.stop().await;
-        // Same S3 objects, independent server and local database handles.
         let server = Server::start_with_s3(dir.path(), selection, Some(&s3)).await;
         let response = server
             .client
@@ -813,14 +798,12 @@ async fn runtime_filesystem_payloads_survive_restart_and_never_live_in_the_datab
         let mut recovered = server.get(&output_path).await;
         let mut output = output;
         if selection == "sled" {
-            // Default sled execution status is process-local; compare the durable console page.
             recovered.as_object_mut().unwrap().remove("status");
             output.as_object_mut().unwrap().remove("status");
         }
         assert_eq!(recovered, output);
         server.stop().await;
     }
-    // A non-writable payload location is an error, never a database fallback.
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("local")).unwrap();
     std::fs::write(dir.path().join("local/runtime-blobs"), b"not a directory").unwrap();

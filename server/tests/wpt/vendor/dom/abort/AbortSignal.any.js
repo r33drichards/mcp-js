@@ -1,5 +1,3 @@
-// META: global=window,dedicatedworker
-
 test(t => {
   const signal = AbortSignal.abort();
   assert_true(signal instanceof AbortSignal, "returned object is an AbortSignal");

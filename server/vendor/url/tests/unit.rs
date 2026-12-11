@@ -1,12 +1,3 @@
-// Copyright 2013-2014 The rust-url developers.
-//
-// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
-// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
-// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
-// option. This file may not be copied, modified, or distributed
-// except according to those terms.
-
-//! Unit tests
 #![no_std]
 
 #[cfg(feature = "std")]
@@ -24,12 +15,10 @@ use core::cell::{Cell, RefCell};
 use std::dbg;
 use url::{form_urlencoded, Host, Origin, Url};
 
-/// `std` version of `net`
 #[cfg(feature = "std")]
 pub(crate) mod net {
     pub use std::net::*;
 }
-/// `no_std` nightly version of `net`
 #[cfg(not(feature = "std"))]
 pub(crate) mod net {
     pub use core::net::*;
@@ -41,7 +30,6 @@ use crate::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(any(unix, windows, target_os = "redox", target_os = "wasi"))]
 use std::path::{Path, PathBuf};
 
-// https://rustwasm.github.io/wasm-bindgen/wasm-bindgen-test/usage.html
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use wasm_bindgen_test::{wasm_bindgen_test as test, wasm_bindgen_test_configure};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -204,17 +192,14 @@ fn new_path_windows_fun() {
     assert_from_file_path!(r"C:\foo\bar", "/C:/foo/bar");
     assert_from_file_path!("C:\\foo\\ba\0r", "/C:/foo/ba%00r");
 
-    // Invalid UTF-8
     assert!(Url::parse("file:///C:/foo/ba%80r")
         .unwrap()
         .to_file_path()
         .is_err());
 
-    // test windows canonicalized path
     let path = PathBuf::from(r"\\?\C:\foo\bar");
     assert!(Url::from_file_path(path).is_ok());
 
-    // Percent-encoded drive letter
     let url = Url::parse("file:///C%3A/foo/bar").unwrap();
     assert_eq!(url.to_file_path(), Ok(PathBuf::from(r"C:\foo\bar")));
 }
@@ -311,27 +296,22 @@ fn test_equality() {
         rv
     }
 
-    // Doesn't care if default port is given.
     let a: Url = url("https://example.com/");
     let b: Url = url("https://example.com:443/");
     check_eq(&a, &b);
 
-    // Different ports
     let a: Url = url("http://example.com/");
     let b: Url = url("http://example.com:8080/");
     assert!(a != b, "{:?} != {:?}", a, b);
 
-    // Different scheme
     let a: Url = url("http://example.com/");
     let b: Url = url("https://example.com/");
     assert_ne!(a, b);
 
-    // Different host
     let a: Url = url("http://foo.com/");
     let b: Url = url("http://bar.com/");
     assert_ne!(a, b);
 
-    // Missing path, automatically substituted. Semantically the same.
     let a: Url = url("http://foo.com");
     let b: Url = url("http://foo.com/");
     check_eq(&a, &b);
@@ -378,11 +358,7 @@ fn host() {
 
 #[test]
 fn host_serialization() {
-    // libstd’s `Display for Ipv6Addr` serializes 0:0:0:0:0:0:_:_ and 0:0:0:0:0:ffff:_:_
-    // using IPv4-like syntax, as suggested in https://tools.ietf.org/html/rfc5952#section-4
-    // but https://url.spec.whatwg.org/#concept-ipv6-serializer specifies not to.
 
-    // Not [::0.0.0.2] / [::ffff:0.0.0.2]
     assert_eq!(
         Url::parse("http://[0::2]").unwrap().host_str(),
         Some("[::2]")
@@ -471,7 +447,6 @@ fn form_urlencoded_encoding_override() {
 }
 
 #[test]
-/// https://github.com/servo/rust-url/issues/61
 fn issue_61() {
     let mut url = Url::parse("http://mozilla.org").unwrap();
     url.set_scheme("https").unwrap();
@@ -484,7 +459,6 @@ fn issue_61() {
 #[cfg(feature = "std")]
 #[cfg(any(unix, target_os = "redox", target_os = "wasi"))]
 #[cfg(not(windows))]
-/// https://github.com/servo/rust-url/issues/197
 fn issue_197() {
     let mut url = Url::from_file_path("/").expect("Failed to parse path");
     url.check_invariants().unwrap();
@@ -503,7 +477,6 @@ fn issue_241() {
 }
 
 #[test]
-/// https://github.com/servo/rust-url/issues/222
 fn append_trailing_slash() {
     let mut url: Url = "http://localhost:6767/foo/bar?a=b".parse().unwrap();
     url.check_invariants().unwrap();
@@ -513,7 +486,6 @@ fn append_trailing_slash() {
 }
 
 #[test]
-/// https://github.com/servo/rust-url/issues/227
 fn extend_query_pairs_then_mutate() {
     let mut url: Url = "http://localhost:6767/foo/bar".parse().unwrap();
     url.query_pairs_mut()
@@ -532,7 +504,6 @@ fn extend_query_pairs_then_mutate() {
 }
 
 #[test]
-/// https://github.com/servo/rust-url/issues/222
 fn append_empty_segment_then_mutate() {
     let mut url: Url = "http://localhost:6767/foo/bar?a=b".parse().unwrap();
     url.check_invariants().unwrap();
@@ -542,7 +513,6 @@ fn append_empty_segment_then_mutate() {
 }
 
 #[test]
-/// https://github.com/servo/rust-url/issues/243
 fn test_set_host() {
     let mut url = Url::parse("https://example.net/hello").unwrap();
     url.set_host(Some("foo.com")).unwrap();
@@ -563,7 +533,6 @@ fn test_set_host() {
 }
 
 #[test]
-// https://github.com/servo/rust-url/issues/166
 fn test_leading_dots() {
     assert_eq!(
         Host::parse(".org").unwrap(),
@@ -574,7 +543,6 @@ fn test_leading_dots() {
 
 #[test]
 #[cfg(feature = "std")]
-/// https://github.com/servo/rust-url/issues/302
 fn test_origin_hash() {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -866,11 +834,9 @@ fn test_windows_unc_path() {
     let path = url.to_file_path().unwrap();
     assert_eq!(path.to_str(), Some(r"\\192.168.0.1\share\path\file.txt"));
 
-    // Another way to write these:
     let url = Url::from_file_path(Path::new(r"\\?\UNC\host\share\path\file.txt")).unwrap();
     assert_eq!(url.as_str(), "file://host/share/path/file.txt");
 
-    // Paths starting with "\\.\" (Local Device Paths) are intentionally not supported.
     let url = Url::from_file_path(Path::new(r"\\.\some\path\file.txt"));
     assert!(url.is_err());
 }
@@ -959,7 +925,6 @@ fn test_options_reuse() {
     assert_eq!(*violations.borrow(), vec!(ExpectedDoubleSlash, Backslash));
 }
 
-/// https://github.com/servo/rust-url/issues/505
 #[test]
 #[cfg(all(feature = "std", windows))]
 fn test_url_from_file_path() {
@@ -972,7 +937,6 @@ fn test_url_from_file_path() {
     assert_eq!("C:\\", path.to_str().unwrap());
 }
 
-/// https://github.com/servo/rust-url/issues/505
 #[cfg(feature = "std")]
 #[cfg(any(unix, target_os = "redox", target_os = "wasi"))]
 #[cfg(not(windows))]
@@ -1047,8 +1011,6 @@ fn no_panic() {
 
 #[test]
 fn test_null_host_with_leading_empty_path_segment() {
-    // since Note in item 3 of URL serializing in the URL Standard
-    // https://url.spec.whatwg.org/#url-serializing
     let url = Url::parse("m:/.//\\").unwrap();
     let encoded = url.as_str();
     let reparsed = Url::parse(encoded).unwrap();
@@ -1316,7 +1278,6 @@ fn test_authority() {
 }
 
 #[test]
-/// https://github.com/servo/rust-url/issues/838
 fn test_file_with_drive() {
     let s1 = "fIlE:p:?../";
     let url = url::Url::parse(s1).unwrap();
@@ -1339,8 +1300,6 @@ fn test_file_with_drive() {
 }
 
 #[test]
-/// Similar to test_file_with_drive, but with a path
-/// that could be confused for a drive.
 fn test_file_with_drive_and_path() {
     let s1 = "fIlE:p:/x|?../";
     let url = url::Url::parse(s1).unwrap();

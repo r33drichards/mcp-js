@@ -1,11 +1,3 @@
-//! The mutable pointer plane: human-readable labels mapping a name to a current
-//! manifest CA id, plus a per-label append-only reflog enabling rollback.
-//!
-//! This is the only coordinated write in the system — blobs and manifests are
-//! immutable and idempotent. Standalone CAS uses a backend transaction for
-//! both the head and reflog; in cluster mode (`with_cluster`) pointer moves
-//! route through the Raft leader. Sled is the default, DynamoDB is opt-in.
-
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -15,14 +7,8 @@ use mcp_metadata_store::{MetadataStore, SledStore, Write};
 
 pub type CaId = [u8; 32];
 
-/// Upper bound on a reflog message, in bytes. The reflog is append-only and
-/// `log()` loads every entry into memory, so an unbounded message would let a
-/// single push bloat the log and slow every later scan. 4 KiB is generous for a
-/// commit-style note while keeping per-entry cost bounded.
 pub const MAX_MESSAGE_LEN: usize = 4096;
 
-/// Reject a reflog message that exceeds [`MAX_MESSAGE_LEN`]. Returns the message
-/// unchanged when acceptable so callers can use it inline.
 fn check_message(message: Option<String>) -> Result<Option<String>, String> {
     if let Some(m) = &message {
         if m.len() > MAX_MESSAGE_LEN {
@@ -38,7 +24,6 @@ fn check_message(message: Option<String>) -> Result<Option<String>, String> {
 const HEAD_TREE: &str = "fs_label_heads";
 const LOG_TREE: &str = "fs_label_log";
 
-// Replicated-KV key prefixes used in cluster mode (mirrors heap_tags style).
 const CL_HEAD_PREFIX: &str = "fl:head:";
 const CL_LOG_PREFIX: &str = "fl:log:";
 
@@ -72,14 +57,10 @@ pub enum RefOp {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RefLogEntry {
-    /// Unix timestamp (millis) when the move happened.
     pub at: i64,
     pub from: Option<CaId>,
     pub to: CaId,
     pub op: RefOp,
-    /// Optional human note recorded with the move, like a commit message.
-    /// `#[serde(default)]` keeps reflog entries written before this field
-    /// existed deserializable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -87,8 +68,6 @@ pub struct RefLogEntry {
 #[derive(Clone)]
 pub struct LabelStore {
     db: Arc<dyn MetadataStore>,
-    /// When set, label pointer moves are coordinated through the Raft leader so
-    /// CAS is linearizable cluster-wide; otherwise they are single-node.
     cluster_node: Option<ClusterStorage>,
 }
 
@@ -108,8 +87,6 @@ impl LabelStore {
         }
     }
 
-    /// Ephemeral in-memory store. Available in normal builds so integration-test
-    /// crates can construct one.
     pub fn in_memory() -> Self {
         let db = sled::Config::new()
             .temporary(true)
@@ -118,7 +95,6 @@ impl LabelStore {
         Self::from_db(db)
     }
 
-    /// Construct a label store with an explicitly selected persistence backend.
     pub fn from_store(db: Arc<dyn MetadataStore>) -> Self {
         Self { db, cluster_node: None }
     }
@@ -136,9 +112,6 @@ impl LabelStore {
         format!("{CL_HEAD_PREFIX}{label}")
     }
 
-    /// Cluster reflog keys sort by time within a label's prefix; a uuid suffix
-    /// keeps entries written in the same millisecond (possibly on different
-    /// nodes) distinct.
     fn cl_log_key(label: &str, at: i64) -> String {
         format!(
             "{CL_LOG_PREFIX}{label}\u{0}{:020}-{}",
@@ -151,10 +124,6 @@ impl LabelStore {
         format!("{CL_LOG_PREFIX}{label}\u{0}")
     }
 
-    /// The replicated (key, value) pair for a reflog entry. Passed as an `extra`
-    /// companion write so the reflog append commits atomically with the head
-    /// move it records, never as a separate write (see the
-    /// `specs/FsLabelAtomicWrite` TLA+ model).
     fn cl_log_kv(label: &str, entry: &RefLogEntry) -> Result<(String, String), String> {
         let key = Self::cl_log_key(label, entry.at);
         let val = serde_json::to_string(entry).map_err(|e| e.to_string())?;
@@ -179,8 +148,6 @@ impl LabelStore {
         chrono::Utc::now().timestamp_millis()
     }
 
-    /// Create a new label pointing at `head`. Fails if it already exists.
-    /// `message` is an optional human note recorded on the reflog entry.
     pub async fn create(
         &self,
         label: &str,
@@ -189,9 +156,6 @@ impl LabelStore {
     ) -> Result<(), String> {
         let message = check_message(message)?;
         if let Some(cluster) = &self.cluster_node {
-            // CAS from "absent" (expected None) creates exclusively cluster-wide.
-            // The reflog entry rides along as an atomic companion write so the
-            // head and reflog can never diverge across a leader change.
             let entry =
                 RefLogEntry { at: Self::now(), from: None, to: head, op: RefOp::Create, message };
             let applied = cluster
@@ -223,9 +187,6 @@ impl LabelStore {
         self.read_head(label).await
     }
 
-    /// Atomic compare-and-set. Advances `label` to `new` only if its current
-    /// head equals `expect`; records a `Push` reflog entry (carrying the
-    /// optional `message`) on success.
     pub async fn cas(
         &self,
         label: &str,
@@ -235,8 +196,6 @@ impl LabelStore {
     ) -> Result<bool, String> {
         let message = check_message(message)?;
         if let Some(cluster) = &self.cluster_node {
-            // The reflog append is an atomic companion of the head CAS: it is
-            // committed in the same replicated entry iff the compare matches.
             let entry =
                 RefLogEntry { at: Self::now(), from: expect, to: new, op: RefOp::Push, message };
             let applied = cluster
@@ -252,9 +211,6 @@ impl LabelStore {
         self.move_head(label, expect, new, RefOp::Push, message).await
     }
 
-    /// Unconditionally move `label` to `target` (the `reset` verb). Records a
-    /// `Reset` reflog entry (carrying the optional `message`), retaining the
-    /// rolled-past id for roll-forward/GC.
     pub async fn force(
         &self,
         label: &str,
@@ -264,9 +220,6 @@ impl LabelStore {
         let message = check_message(message)?;
         if let Some(cluster) = &self.cluster_node {
             let current = self.resolve(label).await?;
-            // Unconditional move: a blind put forwarded to the leader, with the
-            // reflog entry as an atomic companion write so the move is always
-            // recorded.
             let entry = RefLogEntry {
                 at: Self::now(),
                 from: current,
@@ -283,8 +236,6 @@ impl LabelStore {
                 .await?;
             return Ok(());
         }
-        // Retry a definite CAS conflict so the reflog's `from` is truthful
-        // even with several independent Lambda writers.
         for _ in 0..64 {
             let current = self.read_head(label).await?;
             if self.move_head(label, current, target, RefOp::Reset, message.clone()).await? { return Ok(()); }
@@ -295,7 +246,6 @@ impl LabelStore {
     pub async fn log(&self, label: &str) -> Result<Vec<RefLogEntry>, String> {
         if let Some(cluster) = &self.cluster_node {
             let mut out = Vec::new();
-            // scan_prefix returns entries sorted by key, i.e. by timestamp.
             for (_k, v) in cluster.scan_prefix(&Self::cl_log_prefix(label))? {
                 out.push(serde_json::from_str(&v).map_err(|e| e.to_string())?);
             }
@@ -305,10 +255,6 @@ impl LabelStore {
             .map(|(_,v)| serde_json::from_slice(&v).map_err(|e| e.to_string())).collect()
     }
 
-    /// Return the most recent `limit` reflog entries for `label`, oldest-first
-    /// within that window. This bounds the read so a very long history doesn't
-    /// force loading every entry — the single-node path walks the prefix
-    /// newest-first and stops after `limit`. `limit == 0` yields an empty vec.
     pub async fn log_recent(
         &self,
         label: &str,
@@ -318,8 +264,6 @@ impl LabelStore {
             return Ok(Vec::new());
         }
         if let Some(cluster) = &self.cluster_node {
-            // The replicated KV materializes the whole prefix scan; keep the
-            // tail so the result still honours `limit`.
             let all = cluster.scan_prefix(&Self::cl_log_prefix(label))?;
             let start = all.len().saturating_sub(limit);
             let mut out = Vec::with_capacity(all.len() - start);
@@ -354,9 +298,6 @@ fn to_caid(bytes: &[u8]) -> Result<CaId, String> {
         .map_err(|_| format!("invalid CA id length: {}", bytes.len()))
 }
 
-/// Log keys are `{label}\0{id:020}` so a `scan_prefix` over `{label}\0` yields
-/// exactly that label's entries in insertion order. A NUL separator keeps a
-/// label name from being a prefix of another (e.g. "main" vs "main2").
 fn log_prefix(label: &str) -> Vec<u8> {
     let mut p = label.as_bytes().to_vec();
     p.push(0);

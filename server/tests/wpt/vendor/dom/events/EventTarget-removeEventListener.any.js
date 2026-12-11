@@ -1,6 +1,3 @@
-// META: title=EventTarget.removeEventListener
-
-// Step 1.
 test(function() {
   assert_equals(globalThis.removeEventListener("x", null, false), undefined);
   assert_equals(globalThis.removeEventListener("x", null, true), undefined);

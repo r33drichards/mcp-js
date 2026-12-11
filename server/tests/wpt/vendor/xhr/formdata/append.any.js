@@ -1,5 +1,3 @@
-// META: title=FormData.append
-
     test(function() {
         assert_equals(create_formdata(['key', 'value1']).get('key'), "value1");
     }, 'testFormDataAppend1');
@@ -19,7 +17,7 @@
         assert_equals(create_formdata(['key', null], ['key', 'value1']).get('key'), "null");
     }, 'testFormDataAppendNull2');
     test(function() {
-        var before = new Date(new Date().getTime() - 2000).getTime(); // two seconds ago, in case there's clock drift
+        var before = new Date(new Date().getTime() - 2000).getTime();
         var fd = create_formdata(['key', new Blob(), 'blank.txt']).get('key');
         assert_equals(fd.name, "blank.txt");
         assert_equals(fd.type, "");

@@ -1,8 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/wasm-module-builder.js
-// META: script=/wasm/jsapi/assertions.js
-// META: script=/wasm/jsapi/table/assertions.js
-
 test(() => {
   assert_function_name(WebAssembly.Table, "Table", "WebAssembly.Table");
 }, "name");

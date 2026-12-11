@@ -93,16 +93,7 @@ use crate::engine::fs_merge::Prefer;
 use crate::mcp::{ToolCatalog, built_in_tool_catalog};
 
 pub const DEFAULT_EXECUTION_TIMEOUT_SECS: u64 = 30;
-/// Default maximum native memory (bytes) a WASM module may declare when no
-/// per-module limit is set. 16 MiB.
 pub const DEFAULT_WASM_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Minimum heap memory in MB. deno_core runs bootstrap JavaScript during
-/// JsRuntime creation (before our near-heap-limit callback is installed),
-/// and the web-compat layer (streams polyfill, fetch classes, URL,
-/// encoding, node: modules) adds to that baseline. The heap must be large
-/// enough for this bootstrap to complete — smaller values cause
-/// `FatalProcessOutOfMemory` → `abort()` or spurious OOM errors before
-/// user code runs.
 pub const MIN_HEAP_MEMORY_MB: usize = 16;
 const MAX_EXECUTION_TIMEOUT_SECS: u64 = 300;
 const BYTES_PER_MEGABYTE: usize = 1024 * 1024;
@@ -135,7 +126,6 @@ fn normalize_execution_limits(
     Ok((max_bytes, timeout))
 }
 
-// ── V8 initialization ───────────────────────────────────────────────────
 
 fn validate_node_import_attributes(scope: &mut v8::PinScope, attributes: &HashMap<String, String>) {
     let Some((attribute, value)) = attributes.iter().find(|(key, _)| key.as_str() != "type") else {
@@ -158,56 +148,16 @@ fn validate_node_import_attributes(scope: &mut v8::PinScope, attributes: &HashMa
 }
 
 pub fn initialize_v8() {
-    // Snapshot creators and live isolates share V8's read-only heap. Keep
-    // it sealed when producing a custom snapshot alongside live executions.
     v8::V8::set_flags_from_string("--js-defer-import-eval --no-extensible-ro-snapshot");
 
-    // deno_core initializes V8 automatically on first JsRuntime creation.
-    // Kept as the common process-init hook for callers (main.rs, tests, fuzz).
-    //
-    // Note: V8 145 (bundled with deno_core 0.381) does not support
-    // --no-harmony-sharedarraybuffer or --regexp-backtrace-limit flags.
-    // SharedArrayBuffer is removed via JS in the hardening step instead.
-    // ReDoS is mitigated by the per-execution timeout.
 
-    // Install the process-level rustls CryptoProvider. The dependency graph
-    // compiles rustls with both backends (aws-lc-rs via tokio-rustls's
-    // defaults, ring via reqwest's rustls-tls), and with both present every
-    // rustls config built without an explicit provider — node:http2 TLS
-    // connects, wss:// WebSockets — panics with "Could not automatically
-    // determine the process-level CryptoProvider". Ring matches what reqwest
-    // already uses, so the process speaks with one TLS backend. The `ring`
-    // module is reachable through tokio-rustls's re-export because reqwest's
-    // rustls-tls feature enables it crate-wide; if reqwest ever drops ring,
-    // this line fails to compile rather than silently changing behavior.
-    // Err means a provider is already installed — exactly the state we want.
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
 }
 
-// ── Snapshot envelope ───────────────────────────────────────────────────
 
-/// Snapshot envelope: magic header + SHA-256 checksum + minimum size.
-///
-/// V8's Snapshot::Initialize calls abort() on invalid snapshot data, which
-/// cannot be caught by Rust's panic machinery. To prevent this, we wrap
-/// snapshots in an envelope that is validated before the data reaches V8.
-///
-/// The envelope is stored atomically with the snapshot data (rather than as
-/// a separate storage key) so that the checksum and payload cannot go out of
-/// sync — e.g., if the snapshot updates but a separately-stored checksum
-/// doesn't, or vice versa.
-///
-/// Format: [MCPV8SNAP\0 (10 bytes)] [SHA-256 checksum (32 bytes)] [V8 snapshot payload]
-///
-/// Defense in depth against invalid data reaching V8:
-///   1. Magic header — rejects obviously wrong data
-///   2. SHA-256 checksum — rejects corrupted data
-///   3. Minimum payload size — V8 snapshots are always 100KB+, so reject
-///      anything smaller. This also prevents libfuzzer from synthesizing
-///      valid envelopes.
 const SNAPSHOT_MAGIC: &[u8] = b"MCPV8SNAP\x00";
-const SNAPSHOT_HEADER_LEN: usize = 10 + 32; // magic (10) + SHA-256 checksum (32)
-const MIN_SNAPSHOT_PAYLOAD: usize = 100 * 1024; // 100KB — smallest valid V8 snapshot
+const SNAPSHOT_HEADER_LEN: usize = 10 + 32;
+const MIN_SNAPSHOT_PAYLOAD: usize = 100 * 1024;
 
 fn sha256_hash(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -286,29 +236,18 @@ fn snapshot_read_limit(heap_memory_max_bytes: usize) -> Result<usize, String> {
         .ok_or_else(|| "heap snapshot read limit is too large for this platform".to_string())
 }
 
-// ── Bounded ArrayBuffer allocator ────────────────────────────────────────
-//
-// Typed arrays (Uint8Array, etc.) allocate backing stores through V8's
-// ArrayBuffer::Allocator, which lives outside the managed JS heap. The
-// default allocator uses malloc/calloc and has no size limit — when the
-// system runs out of memory V8 calls FatalProcessOutOfMemory → abort().
-//
-// This custom allocator tracks total allocated bytes and returns null when
-// the limit is exceeded. V8 treats a null return as an allocation failure
-// and throws a JS-level RangeError instead of aborting the process.
 
 struct BoundedAllocatorState {
     allocated: AtomicUsize,
     limit: usize,
 }
 
-const ARRAY_BUF_ALIGN: usize = 16; // match platform malloc alignment
+const ARRAY_BUF_ALIGN: usize = 16;
 
 unsafe extern "C" fn bounded_allocate(state: &BoundedAllocatorState, len: usize) -> *mut c_void {
     if len == 0 {
         return std::ptr::null_mut();
     }
-    // Atomically reserve space; undo if over limit.
     let prev = state.allocated.fetch_add(len, Ordering::SeqCst);
     if prev.saturating_add(len) > state.limit {
         state.allocated.fetch_sub(len, Ordering::SeqCst);
@@ -380,20 +319,6 @@ fn create_bounded_allocator(limit: usize) -> v8::UniqueRef<v8::Allocator> {
     unsafe { v8::new_rust_allocator(Box::into_raw(state), &BOUNDED_VTABLE) }
 }
 
-// ── V8 fatal OOM handler ─────────────────────────────────────────────────
-//
-// When V8 encounters an allocation that exceeds its internal limits (e.g.
-// `new Array(1e9)` exceeds FixedArray::kMaxLength), it calls
-// `FatalProcessOutOfMemory` which invokes this handler. This is NOT a
-// recoverable condition — V8 may hold internal locks and have global state
-// in an inconsistent state. Approaches like setjmp/longjmp or panic
-// corrupt V8's global state and cause SIGSEGV in subsequent V8 operations.
-//
-// We log a descriptive message and abort. In production, the process
-// manager should restart the server. The MIN_HEAP_MEMORY_MB floor and
-// near_heap_limit_callback handle the vast majority of OOM scenarios
-// gracefully — this handler only fires for pathological allocations that
-// exceed V8's internal structural limits.
 
 unsafe extern "C" fn oom_error_handler(
     location: *const std::ffi::c_char,
@@ -414,7 +339,6 @@ unsafe extern "C" fn oom_error_handler(
     std::process::abort();
 }
 
-// ── V8 heap / timeout helpers ───────────────────────────────────────────
 
 fn create_params_with_heap_limit(heap_memory_max_bytes: usize) -> v8::CreateParams {
     let min_bytes = MIN_HEAP_MEMORY_MB * 1024 * 1024;
@@ -429,8 +353,6 @@ struct HeapLimitCallbackData {
     oom_flag: Arc<AtomicBool>,
 }
 
-/// RAII guard that frees the HeapLimitCallbackData on drop, ensuring no
-/// leak even when catch_unwind catches a panic from deno_core/V8.
 struct HeapLimitGuard {
     ptr: *mut HeapLimitCallbackData,
 }
@@ -464,8 +386,6 @@ fn install_heap_limit_callback(
     isolate: &mut v8::Isolate,
     oom_flag: Arc<AtomicBool>,
 ) -> *mut HeapLimitCallbackData {
-    // Install the OOM error handler to convert fatal V8 OOM (which
-    // normally calls abort()) into a Rust panic that catch_unwind catches.
     isolate.set_oom_error_handler(oom_error_handler);
 
     let data = Box::new(HeapLimitCallbackData {
@@ -492,16 +412,7 @@ fn classify_termination_error(
     }
 }
 
-// ── TypeScript type stripping ────────────────────────────────────────────
-//
-// Uses SWC to strip TypeScript type annotations from the input code,
-// producing plain JavaScript that V8 can execute. This is type *removal*
-// only — no type checking is performed. Plain JavaScript passes through
-// unchanged.
 
-/// Parse a 64-char lowercase/uppercase hex string into a 32-byte CA id.
-/// Returns `None` for anything that is not exactly a 32-byte hex blob (e.g. a
-/// human-readable label name).
 pub fn parse_ca_hex(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -522,74 +433,54 @@ fn refop_str(op: fs_labels::RefOp) -> &'static str {
     }
 }
 
-/// A label and its current head CA id (hex), for API/CLI responses.
 #[derive(Debug, Clone, serde::Serialize, uniffi::Record)]
 pub struct FsLabelView {
     pub name: String,
     pub ca_id: String,
 }
 
-/// One reflog entry, hex-rendered, for API/CLI responses.
 #[derive(Debug, Clone, serde::Serialize, uniffi::Record)]
 pub struct FsRefLogView {
     pub at: i64,
     pub from: Option<String>,
     pub to: String,
     pub op: String,
-    /// Optional human note recorded with the move (omitted when absent).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
-/// Outcome of an [`Engine::fs_push`].
 #[derive(Debug, Clone, serde::Serialize, uniffi::Enum)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum FsPushOutcome {
-    /// The label now points at `ca_id`.
     Advanced { label: String, ca_id: String },
-    /// The label moved since the caller pulled — re-pull and retry (or force).
     Rejected {
         label: String,
         current: Option<String>,
     },
 }
 
-/// Result of an [`Engine::fs_merge`].
 #[derive(Debug, Clone, serde::Serialize, uniffi::Enum)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum FsMergeResult {
-    /// A clean merge; the new snapshot has this CA id.
     Merged { ca_id: String },
-    /// Unresolved conflicts; no snapshot was produced.
     Conflict { conflicts: Vec<FsMergeConflictView> },
 }
 
-/// One conflicting path. Each side is a content id (hex of the entry) when the
-/// file is present on that side, or `null` when it is absent (delete). For text
-/// files the response also carries diff3 conflict markers and unified diffs so
-/// the caller can review and resolve at line level.
 #[derive(Debug, Clone, serde::Serialize, uniffi::Record)]
 pub struct FsMergeConflictView {
     pub path: String,
     pub base: Option<String>,
     pub ours: Option<String>,
     pub theirs: Option<String>,
-    /// Detected content type: `text`, `binary`, `sqlite`, or `modify/delete`.
     pub kind: String,
-    /// diff3-marked text to edit and write back (text conflicts only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markers: Option<String>,
-    /// Unified diff base -> ours (text conflicts only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff_ours: Option<String>,
-    /// Unified diff base -> theirs (text conflicts only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff_theirs: Option<String>,
 }
 
-/// Request identity available to fs-snapshot policies. MCP transports provide
-/// both fields; native callers may omit them while still being subject to the
-/// object-level policy checks.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FsSnapshotPolicyContext<'a> {
     session_id: Option<&'a str>,
@@ -688,14 +579,11 @@ impl<'a> FsSnapshotPolicyInput<'a> {
     }
 }
 
-/// A stable content id for a manifest entry: blake3 of its canonical encoding.
-/// Lets a caller tell whether two sides' versions of a path differ.
 fn entry_content_id(e: &fs_store::Entry) -> String {
     let bytes = bincode::serialize(e).unwrap_or_default();
     ca_to_hex(blake3::hash(&bytes).as_bytes())
 }
 
-/// Render a 32-byte CA id as lowercase hex.
 pub fn ca_to_hex(id: &[u8; 32]) -> String {
     let mut s = String::with_capacity(64);
     for b in id {
@@ -712,10 +600,6 @@ pub fn strip_typescript_types(code: &str) -> Result<String, String> {
     let comments = SingleThreadedComments::default();
 
     let lexer = Lexer::new(
-        // JSX/TSX is intentionally disabled: the pipeline only strips TypeScript
-        // types and does not transform JSX, so accepting JSX would emit code that
-        // V8 rejects at runtime. Disabling tsx also re-enables `<T>value` type
-        // assertions, which are ambiguous with JSX when tsx is on.
         Syntax::Typescript(TsSyntax {
             tsx: false,
             ..Default::default()
@@ -731,7 +615,6 @@ pub fn strip_typescript_types(code: &str) -> Result<String, String> {
         .parse_program()
         .map_err(|e| format!("TypeScript parse error: {:?}", e))?;
 
-    // Report non-fatal parse errors but don't fail on them
     for e in parser.take_errors() {
         eprintln!("TypeScript parse warning: {:?}", e);
     }
@@ -741,16 +624,12 @@ pub fn strip_typescript_types(code: &str) -> Result<String, String> {
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
 
-        // Conduct identifier scope analysis
         resolver(unresolved_mark, top_level_mark, true).process(&mut program);
 
-        // Remove typescript types
         strip(unresolved_mark, top_level_mark).process(&mut program);
 
-        // Fix up any identifiers with the same name, but different contexts
         hygiene().process(&mut program);
 
-        // Ensure that we have enough parenthesis
         fixer(Some(&comments)).process(&mut program);
 
         let mut buf = vec![];
@@ -771,16 +650,10 @@ pub fn strip_typescript_types(code: &str) -> Result<String, String> {
     })
 }
 
-/// Size of a single WASM memory page in bytes (64 KiB per the spec).
 const WASM_PAGE_BYTES: u64 = 65_536;
 
-/// Estimated bytes per WASM table element (funcref/externref pointer + V8 overhead).
 const WASM_TABLE_ELEMENT_BYTES: u64 = 8;
 
-/// Validate that a WASM module's resource declarations fit within the
-/// allocated heap budget. Checks both direct declarations (memory/table
-/// sections) and imported memories/tables, since both cause V8 to allocate
-/// native memory outside the JS heap during compilation.
 fn validate_wasm_resources(
     name: &str,
     bytes: &[u8],
@@ -850,15 +723,13 @@ fn validate_wasm_resources(
                     }
                 }
             }
-            Err(_) => break, // Structural errors caught by Validator
+            Err(_) => break,
             _ => {}
         }
     }
     Ok(())
 }
 
-/// Check if a WASM module has any imports (used to decide whether
-/// auto-instantiation without an imports object is possible).
 fn wasm_has_imports(bytes: &[u8]) -> bool {
     use wasmparser::{Parser, Payload};
     for payload in Parser::new(0).parse_all(bytes) {
@@ -869,17 +740,6 @@ fn wasm_has_imports(bytes: &[u8]) -> bool {
     false
 }
 
-/// Compile and inject WASM modules using V8's native API.
-///
-/// For every module, the compiled `WebAssembly.Module` is exposed as a global
-/// named `__wasm_<name>`. This allows JavaScript code to instantiate modules
-/// that require an imports object (e.g. WASI modules like SQLite).
-///
-/// Modules with **no imports** are also auto-instantiated and their exports
-/// bound as a global named `<name>` (backwards-compatible behaviour).
-///
-/// Uses `v8::WasmModuleObject::compile` to compile raw `.wasm` bytes directly
-/// (no JS string serialization).
 pub fn inject_wasm_modules(
     runtime: &mut JsRuntime,
     modules: &[WasmModule],
@@ -892,7 +752,6 @@ pub fn inject_wasm_modules(
     deno_core::scope!(scope, runtime);
     let global = scope.get_current_context().global(scope);
 
-    // Look up WebAssembly.Instance constructor once.
     let wa_key =
         v8::String::new(scope, "WebAssembly").ok_or("Failed to create 'WebAssembly' string")?;
     let wa_obj = global
@@ -915,44 +774,30 @@ pub fn inject_wasm_modules(
         v8::String::new(scope, "exports").ok_or("Failed to create 'exports' string")?;
 
     for m in modules {
-        // Pre-validate WASM bytes with wasmparser before handing them to V8.
-        // V8's WASM compiler allocates native (non-heap) memory that isn't bounded
-        // by our JS heap limits, so malformed modules can OOM the process.
-        // wasmparser is a lightweight, safe validator that rejects invalid modules
-        // before V8 gets a chance to allocate unbounded memory.
         Validator::new()
             .validate_all(&m.bytes)
             .map_err(|e| format!("Invalid WASM module '{}': {}", m.name, e))?;
 
-        // Reject modules declaring resources that exceed the per-module budget.
         let limit = m.max_memory_bytes.unwrap_or(wasm_default_max_bytes);
         validate_wasm_resources(&m.name, &m.bytes, limit)?;
 
-        // Compile WASM bytes directly via V8's native API — no JS string generation.
         let module_obj = v8::WasmModuleObject::compile(scope, &m.bytes)
             .ok_or_else(|| format!("Failed to compile WASM module '{}'", m.name))?;
 
         let has_imports = wasm_has_imports(&m.bytes);
         let module_val: v8::Local<v8::Value> = module_obj.into();
 
-        // Always expose the compiled WebAssembly.Module as __wasm_<name>.
-        // This lets JS code instantiate modules that need an imports object:
-        //   var instance = new WebAssembly.Instance(__wasm_sqlite, { ... });
         let module_global_name = format!("__wasm_{}", m.name);
         let module_key = v8::String::new(scope, &module_global_name)
             .ok_or_else(|| format!("Failed to create module global name for '{}'", m.name))?;
         global.set(scope, module_key.into(), module_val);
 
         if has_imports {
-            // Module requires imports — skip auto-instantiation.
-            // The compiled WebAssembly.Module is available as __wasm_<name>
-            // for manual instantiation in JavaScript.
             eprintln!(
                 "WASM module '{}' has imports — available as '{}' for manual instantiation in JS",
                 m.name, module_global_name
             );
         } else {
-            // No imports needed — auto-instantiate and expose exports as <name>.
             let instance = instance_ctor
                 .new_instance(scope, &[module_val])
                 .ok_or_else(|| format!("Failed to instantiate WASM module '{}'", m.name))?;
@@ -971,12 +816,6 @@ pub fn inject_wasm_modules(
     Ok(())
 }
 
-// ── Stateless / stateful execution via deno_core ─────────────────────────
-//
-// deno_core's JsRuntime wraps V8 Isolate + Context + event loop.
-// An IsolateHandle is published for external cancellation (used by
-// `run_js` for async timeout via `tokio::select!`).
-// Tests and fuzz targets pass a no-op handle.
 
 #[derive(Clone, Copy, Debug)]
 pub enum CompileMode {
@@ -1062,21 +901,6 @@ fn compile_source(
     }
 }
 
-/// Execute code as an ES module. All code is always executed as a module,
-/// which supports `import` declarations, `export`, and top-level `await`.
-// Build the dedicated current-thread runtime each isolate runs on.
-//
-// V8/deno_core is single-threaded and deno_core's async op driver dispatches ops
-// through `deno_unsync`, which requires a `RuntimeFlavor::CurrentThread` runtime
-// (on a multi-thread runtime it panics in debug and deadlocks fs ops in
-// release). We are called from `spawn_blocking` (a blocking task), so building
-// and driving a fresh current-thread runtime here is allowed — no dedicated OS
-// thread needed.
-//
-// Ops that need the server's multi-thread runtime don't run their I/O here: the
-// S3 client (heap + fs blobs) captures that runtime's Handle at construction and
-// bridges via `handle.spawn(...).await`, and cross-worker fs blobs are pre-staged
-// into the local cache by `build_fs_mount` before the isolate runs.
 fn isolate_runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1099,16 +923,11 @@ async fn evaluate_module(
         ModuleSpecifier::parse(specifier)
             .map_err(|e| format!("invalid main module specifier: {}", e))?
     } else {
-        // Snapshots retain the module map across process restarts and hosts.
-        // A process-local counter can reuse a saved entry's URL, corrupting
-        // deno_core's name/handle mapping when the next snapshot is taken.
         let id = uuid::Uuid::new_v4();
         ModuleSpecifier::parse(&format!("file:///{name}_{id}.js"))
             .map_err(|e| format!("internal specifier error: {}", e))?
     };
 
-    // Restored sessions may already contain a main module. Only native
-    // harnesses with an explicit entry URL designate a new main module.
     let mod_id = if main_module_specifier.is_some() {
         runtime
             .load_main_es_module_from_code(&main_url, code.to_string())
@@ -1147,12 +966,6 @@ fn execute_module(
             .map_err(|error| format!("{}", error))?;
     }
 
-    // CRITICAL: run the load, module evaluation, AND event loop inside ONE
-    // `block_on`. `mod_evaluate` runs the module's top-level synchronous code
-    // immediately (up to the first await), which submits async ops — so it must
-    // execute under this current-thread runtime's context too, not between
-    // `block_on` calls (where the ambient multi-thread runtime is current and
-    // deno_unsync's op spawn would panic/deadlock).
     rt.block_on(async move {
         if let Some(script) = operator_scripts.init_script
             && !init_marker_present(runtime)?
@@ -1173,8 +986,6 @@ fn execute_module(
             compile_source(runtime, specifier, source, mode)?;
         }
 
-        // A reserved module export carries structured results independently of logs.
-        // Ordinary modules without this export retain their empty result.
         let namespace = runtime
             .get_module_namespace(mod_id)
             .map_err(|e| e.to_string())?;
@@ -1196,14 +1007,8 @@ fn execute_module(
     })
 }
 
-/// Global set after the init script (`--init-script`) runs successfully.
-/// Persisted through heap snapshots, so each stateful heap lineage runs the
-/// script once. Presence-only: it does not track the script's content, and
-/// user code can `delete` it to force a re-init on the next execution.
 pub const INIT_MARKER_GLOBAL: &str = "__mcpV8InitDone";
 
-/// True when a previous successful init-script run set the marker (persisted
-/// via the heap snapshot for stateful lineages).
 fn init_marker_present(runtime: &mut JsRuntime) -> Result<bool, String> {
     deno_core::scope!(scope, runtime);
     let global = scope.get_current_context().global(scope);
@@ -1212,10 +1017,6 @@ fn init_marker_present(runtime: &mut JsRuntime) -> Result<bool, String> {
     Ok(global.get(scope, key.into()).is_some_and(|v| v.is_true()))
 }
 
-/// Set from Rust only after the init module evaluated to completion, so the
-/// script cannot skip or fake its own success. DONT_ENUM keeps the marker out
-/// of `Object.keys(globalThis)`; it stays configurable so an operator can
-/// force a re-init with `delete globalThis.__mcpV8InitDone`.
 fn set_init_marker(runtime: &mut JsRuntime) -> Result<(), String> {
     deno_core::scope!(scope, runtime);
     let global = scope.get_current_context().global(scope);
@@ -1233,10 +1034,6 @@ fn set_init_marker(runtime: &mut JsRuntime) -> Result<(), String> {
     Ok(())
 }
 
-/// Configuration bundle for `execute_stateless` / `execute_stateful`.
-///
-/// Only `heap_memory_max_bytes` is required; everything else defaults to
-/// sensible values (`None`, `&[]`, fresh `Arc<Mutex<None>>`).
 pub struct ExecutionConfig<'a> {
     pub heap_memory_max_bytes: usize,
     pub isolate_handle: Arc<Mutex<Option<v8::IsolateHandle>>>,
@@ -1245,12 +1042,8 @@ pub struct ExecutionConfig<'a> {
     pub fetch_config: Option<&'a fetch::FetchConfig>,
     pub websocket_config: Option<&'a websocket::WebSocketConfig>,
     pub http2_config: Option<&'a http2::Http2Config>,
-    /// Loopback-only TCP for `node:net` servers/clients (Node-compat
-    /// harnesses). Off unless explicitly set.
     pub net_tcp_config: Option<net_tcp::NetTcpConfig>,
     pub fs_config: Option<&'a fs::FsConfig>,
-    /// Optional overlay mount. When present, the fs ops operate on this virtual
-    /// filesystem instead of the host. Independent of the heap snapshot handle.
     pub fs_mount: Option<fs::FsMountHandle>,
     pub mcp_headers: Option<serde_json::Value>,
     pub subprocess_config: Option<&'a subprocess::SubprocessConfig>,
@@ -1261,20 +1054,11 @@ pub struct ExecutionConfig<'a> {
     pub module_loader_config: Option<&'a module_loader::ModuleLoaderConfig>,
     pub bootstrap_script: Option<&'a str>,
     pub main_module_specifier: Option<&'a str>,
-    /// An additional module to compile after `code` evaluates, without evaluating it.
     pub compile_module: Option<(&'a str, &'a str, CompileMode)>,
     pub mcp_config: Option<&'a mcp_client::McpConfig>,
-    /// Per-mitigation sandbox hardening. Default is all-off (unhardened).
     pub hardening: console::HardeningConfig,
-    /// When present, the `artifact(key, mime, bytes)` global is available and
-    /// writes into this store, recording emitted keys for the execution.
     pub artifact_state: Option<ArtifactState>,
-    /// Operator init script: runs before the user code whenever the isolate
-    /// lacks the `__mcpV8InitDone` marker (fresh isolates and restored heaps
-    /// that never ran it). TypeScript already stripped.
     pub init_script: Option<&'a str>,
-    /// Operator pre-run script: runs before the user code on every execution,
-    /// after the init script when both fire. TypeScript already stripped.
     pub pre_run_script: Option<&'a str>,
 }
 
@@ -1309,7 +1093,6 @@ impl<'a> ExecutionConfig<'a> {
         }
     }
 
-    /// Set the per-mitigation sandbox hardening configuration.
     pub fn hardening(mut self, hardening: console::HardeningConfig) -> Self {
         self.hardening = hardening;
         self
@@ -1384,7 +1167,6 @@ impl<'a> ExecutionConfig<'a> {
         self
     }
 
-    /// Compile a module after evaluating `code`, without evaluating the module itself.
     pub fn compile_module(
         mut self,
         specifier: &'a str,
@@ -1449,9 +1231,6 @@ impl<'a> ExecutionConfig<'a> {
     }
 }
 
-/// Stateless execution — creates a fresh JsRuntime (no snapshot).
-/// Publishes an IsolateHandle for external cancellation.
-/// Returns (result, oom_flag).
 pub fn execute_stateless(
     code: &str,
     config: ExecutionConfig<'_>,
@@ -1527,7 +1306,6 @@ pub fn execute_stateless(
         extensions.push(compression::create_extension());
         extensions.push(urlpattern_support::create_extension());
 
-        // Always create a module loader — all code runs as ES modules.
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
             Some(config) => Rc::new(module_loader::NetworkModuleLoader::with_config_and_budget(
                 config.clone(),
@@ -1550,11 +1328,8 @@ pub fn execute_stateless(
             .borrow_mut()
             .put(compression::DecompressionBudget::new(heap_memory_max_bytes));
 
-        // Current-thread runtime that drives this isolate's async ops (see
-        // `execute_module` / `isolate_runtime`).
         let rt = isolate_runtime()?;
 
-        // Put console log state in OpState.
         if let Some(writer) = host_console_writer {
             runtime.op_state().borrow_mut().put(ConsoleLogState::new_with_host(writer));
         } else if let Some(tree) = console_tree {
@@ -1572,116 +1347,92 @@ pub fn execute_stateless(
             .borrow_mut()
             .put(native_io_budget.clone());
 
-        // Put fetch config in OpState if OPA is configured.
         if let Some(fc) = fetch_config {
             runtime.op_state().borrow_mut().put(fc.clone());
         }
 
-        // Put websocket config in OpState if websocket policies are configured.
         if let Some(wsc) = websocket_config {
             runtime.op_state().borrow_mut().put(wsc.clone());
         }
 
-        // Put http2 config in OpState if http2 policies are configured.
         if let Some(h2c) = http2_config {
             runtime.op_state().borrow_mut().put(h2c.clone());
         }
 
-        // Put net config in OpState if loopback TCP is enabled.
         if let Some(ntc) = net_tcp_config.clone() {
             runtime.op_state().borrow_mut().put(ntc);
         }
 
-        // Put fs config in OpState if filesystem policies are configured.
         if let Some(fsc) = fs_config {
             let fsc = fsc.clone().with_mcp_headers(mcp_headers.clone());
             runtime.op_state().borrow_mut().put(fsc);
 
-            // Attach the session's overlay mount, if any, so fs ops operate on
-            // the virtual filesystem (behind the same policy gate).
             if let Some(mount) = fs_mount.clone() {
                 runtime.op_state().borrow_mut().put(mount);
             }
         }
 
-        // Put subprocess config in OpState if subprocess policies are configured.
         if let Some(sc) = subprocess_config {
             runtime.op_state().borrow_mut().put(sc.clone());
         }
 
-        // Put MCP config in OpState if MCP servers are configured.
         if let Some(mc) = mcp_config {
             runtime.op_state().borrow_mut().put(mc.clone());
         }
 
-        // Put artifact state in OpState if an artifact store is attached.
         if let Some(ast) = &artifact_state {
             runtime.op_state().borrow_mut().put(ast.clone());
         }
 
-        // Publish handle immediately so caller can terminate us.
         *isolate_handle.lock().unwrap() = Some(runtime.v8_isolate().thread_safe_handle());
 
         let cb_data_ptr = install_heap_limit_callback(runtime.v8_isolate(), oom_flag.clone());
         let _heap_guard = HeapLimitGuard { ptr: cb_data_ptr };
 
-        // Inject WASM modules as globals via V8 native API.
         let eval_result =
             match inject_wasm_modules(&mut runtime, wasm_modules, wasm_default_max_bytes) {
                 Err(e) => Err(e),
                 Ok(()) => {
-                    // Inject console JS wrapper.
                     if let Err(e) = console::inject_console(&mut runtime) {
                         return Err(e);
                     }
-                    // Neutralize dangerous built-in ops (op_panic, print).
                     if let Err(e) = console::neutralize_dangerous_ops(&mut runtime) {
                         return Err(e);
                     }
-                    // Inject atob/btoa (always available).
                     if let Err(e) = console::inject_base64(&mut runtime) {
                         return Err(e);
                     }
-                    // Inject Blob/File/FormData (always available).
                     if let Err(e) = console::inject_web_apis(&mut runtime) {
                         return Err(e);
                     }
-                    // Inject fetch() JS wrapper if OPA is configured.
                     if fetch_config.is_some() {
                         if let Err(e) = fetch::inject_fetch(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Inject subprocess JS wrapper if subprocess policies are configured.
                     if subprocess_config.is_some() {
                         if let Err(e) = subprocess::inject_subprocess(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Inject fs JS wrapper if filesystem policies are configured.
                     if fs_config.is_some() {
                         if let Err(e) = fs::inject_fs(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Inject mcp JS wrapper if MCP servers are configured.
                     if mcp_config.is_some() {
                         if let Err(e) = mcp_client::inject_mcp(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Inject artifact() JS wrapper if an artifact store is attached.
                     if artifact_state.is_some() {
                         if let Err(e) = artifacts::inject_artifact(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Inject setTimeout/clearTimeout (always available).
                     if let Err(e) = timers::inject_timers(&mut runtime) {
                         return Err(e);
                     }
-                    // Inject the web-platform compat layer (events, abort,
-                    // structuredClone, performance, ...). Needs timers.
                     if let Err(e) = web_compat::inject_web_compat(&mut runtime) {
                         return Err(e);
                     }
@@ -1697,30 +1448,21 @@ pub fn execute_stateless(
                     if let Err(e) = web_compat::inject_web_compat_extras(&mut runtime) {
                         return Err(e);
                     }
-                    // Inject the WebSocket class if websocket policies are
-                    // configured. Needs the web-compat layer (EventTarget,
-                    // MessageEvent, DOMException, Blob).
                     if websocket_config.is_some() {
                         if let Err(e) = websocket::inject_websocket(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Bind the http2 ops for the node:http2 shim if http2
-                    // policies are configured.
                     if http2_config.is_some() {
                         if let Err(e) = http2::inject_http2(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Bind the loopback TCP ops for the node:net shim if
-                    // enabled.
                     if net_tcp_config.is_some() {
                         if let Err(e) = net_tcp::inject_net_tcp(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Harden sandbox: freeze ops, neutralize introspection, remove __bootstrap.
-                    // Must run after all inject_* calls and before user code.
                     if let Err(e) = console::harden_runtime(&mut runtime, hardening) {
                         return Err(e);
                     }
@@ -1736,7 +1478,6 @@ pub fn execute_stateless(
                 }
             };
 
-        // Flush any remaining console output before runtime is dropped.
         console::flush_console(&mut runtime)?;
 
         *isolate_handle.lock().unwrap() = None;
@@ -1762,9 +1503,6 @@ pub fn execute_stateless(
     }
 }
 
-/// Stateful execution — creates a JsRuntimeForSnapshot, executes code,
-/// then takes a snapshot. Publishes an IsolateHandle for external cancellation.
-/// Takes raw (already unwrapped) snapshot data. Returns (result, oom_flag).
 pub fn execute_stateful(
     code: &str,
     raw_snapshot: Option<Vec<u8>>,
@@ -1805,8 +1543,6 @@ pub fn execute_stateful(
     let _ = compile_module;
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // Box::leak to get &'static [u8] required by RuntimeOptions::startup_snapshot.
-        // We reclaim the memory after the runtime is consumed by snapshot().
         let leaked_snapshot: Option<(*mut [u8], &'static [u8])> =
             raw_snapshot.filter(|d| !d.is_empty()).map(|data| {
                 eprintln!("creating isolate from snapshot...");
@@ -1820,13 +1556,10 @@ pub fn execute_stateful(
         }
 
         if let Some((ptr, snapshot)) = leaked_snapshot {
-            // V8 aborts on a version mismatch. IsValid checks the embedded
-            // version without deserializing, but requires enough header bytes.
             let compatible = snapshot.len() >= MIN_SNAPSHOT_PAYLOAD
                 && snapshot.len() <= i32::MAX as usize
                 && v8::StartupData::from(snapshot).is_valid();
             if !compatible {
-                // The compatibility check has finished and no isolate owns it.
                 unsafe { drop(Box::from_raw(ptr)) };
                 return Err(
                     "Heap snapshot is incompatible with this V8 runtime; start with a new heap"
@@ -1874,7 +1607,6 @@ pub fn execute_stateful(
         extensions.push(compression::create_extension());
         extensions.push(urlpattern_support::create_extension());
 
-        // Always create a module loader — all code runs as ES modules.
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
             Some(config) => Rc::new(module_loader::NetworkModuleLoader::with_config_and_budget(
                 config.clone(),
@@ -1898,11 +1630,8 @@ pub fn execute_stateful(
             .borrow_mut()
             .put(compression::DecompressionBudget::new(heap_memory_max_bytes));
 
-        // Current-thread runtime that drives this isolate's async ops (see
-        // `execute_module` / `isolate_runtime`).
         let rt = isolate_runtime()?;
 
-        // Put console log state in OpState.
         if let Some(writer) = host_console_writer {
             runtime.op_state().borrow_mut().put(ConsoleLogState::new_with_host(writer));
         } else if let Some(tree) = console_tree {
@@ -1920,63 +1649,48 @@ pub fn execute_stateful(
             .borrow_mut()
             .put(native_io_budget.clone());
 
-        // Put fetch config in OpState if OPA is configured.
         if let Some(fc) = fetch_config {
             runtime.op_state().borrow_mut().put(fc.clone());
         }
 
-        // Put websocket config in OpState if websocket policies are configured.
         if let Some(wsc) = websocket_config {
             runtime.op_state().borrow_mut().put(wsc.clone());
         }
 
-        // Put http2 config in OpState if http2 policies are configured.
         if let Some(h2c) = http2_config {
             runtime.op_state().borrow_mut().put(h2c.clone());
         }
 
-        // Put net config in OpState if loopback TCP is enabled.
         if let Some(ntc) = net_tcp_config.clone() {
             runtime.op_state().borrow_mut().put(ntc);
         }
 
-        // Put fs config in OpState if filesystem policies are configured.
         if let Some(fsc) = fs_config {
             let fsc = fsc.clone().with_mcp_headers(mcp_headers.clone());
             runtime.op_state().borrow_mut().put(fsc);
 
-            // Attach the session's overlay mount, if any, so fs ops operate on
-            // the virtual filesystem (behind the same policy gate).
             if let Some(mount) = fs_mount.clone() {
                 runtime.op_state().borrow_mut().put(mount);
             }
         }
 
-        // Put subprocess config in OpState if subprocess policies are configured.
         if let Some(sc) = subprocess_config {
             runtime.op_state().borrow_mut().put(sc.clone());
         }
 
-        // Put MCP config in OpState if MCP servers are configured.
         if let Some(mc) = mcp_config {
             runtime.op_state().borrow_mut().put(mc.clone());
         }
 
-        // Put artifact state in OpState if an artifact store is attached.
         if let Some(ast) = &artifact_state {
             runtime.op_state().borrow_mut().put(ast.clone());
         }
 
-        // Publish handle immediately so caller can terminate us.
         *isolate_handle.lock().unwrap() = Some(runtime.v8_isolate().thread_safe_handle());
 
         let cb_data_ptr = install_heap_limit_callback(runtime.v8_isolate(), oom_flag.clone());
         let _heap_guard = HeapLimitGuard { ptr: cb_data_ptr };
 
-        // When restoring from a snapshot, the JS-level setup (console wrappers,
-        // sandbox hardening, WASM globals) is already baked in. Re-running these
-        // scripts would fail because the sandbox is locked down (Deno.core is
-        // non-configurable, Deno.core.ops is frozen). Only inject on fresh runtimes.
         let has_snapshot = leaked_snapshot.is_some();
 
         let output_result = if has_snapshot {
@@ -1990,64 +1704,49 @@ pub fn execute_stateful(
                 None,
             )
         } else {
-            // Inject WASM modules as globals via V8 native API.
-            // Do NOT early-return here — snapshot() must be called below.
             match inject_wasm_modules(&mut runtime, wasm_modules, wasm_default_max_bytes) {
                 Err(e) => Err(e),
                 Ok(()) => {
-                    // Inject console JS wrapper.
                     if let Err(e) = console::inject_console_snapshot(&mut runtime) {
                         return Err(e);
                     }
-                    // Neutralize dangerous built-in ops (op_panic, print).
                     if let Err(e) = console::neutralize_dangerous_ops(&mut runtime) {
                         return Err(e);
                     }
-                    // Inject atob/btoa (always available).
                     if let Err(e) = console::inject_base64_snapshot(&mut runtime) {
                         return Err(e);
                     }
-                    // Inject Blob/File/FormData (always available).
                     if let Err(e) = console::inject_web_apis_snapshot(&mut runtime) {
                         return Err(e);
                     }
-                    // Inject fetch() JS wrapper if OPA is configured.
                     if fetch_config.is_some() {
                         if let Err(e) = fetch::inject_fetch(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Inject subprocess JS wrapper if subprocess policies are configured.
                     if subprocess_config.is_some() {
                         if let Err(e) = subprocess::inject_subprocess(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Inject fs JS wrapper if filesystem policies are configured.
                     if fs_config.is_some() {
                         if let Err(e) = fs::inject_fs(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Inject mcp JS wrapper if MCP servers are configured.
                     if mcp_config.is_some() {
                         if let Err(e) = mcp_client::inject_mcp(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Inject artifact() JS wrapper if an artifact store is
-                    // attached. Baked into the snapshot for restored runs.
                     if artifact_state.is_some() {
                         if let Err(e) = artifacts::inject_artifact_snapshot(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Inject setTimeout/clearTimeout (always available).
                     if let Err(e) = timers::inject_timers(&mut runtime) {
                         return Err(e);
                     }
-                    // Inject the web-platform compat layer (events, abort,
-                    // structuredClone, performance, ...). Needs timers.
                     if let Err(e) = web_compat::inject_web_compat_snapshot(&mut runtime) {
                         return Err(e);
                     }
@@ -2063,23 +1762,16 @@ pub fn execute_stateful(
                     if let Err(e) = web_compat::inject_web_compat_extras_snapshot(&mut runtime) {
                         return Err(e);
                     }
-                    // Inject the WebSocket class if websocket policies are
-                    // configured. Needs the web-compat layer (EventTarget,
-                    // MessageEvent, DOMException, Blob).
                     if websocket_config.is_some() {
                         if let Err(e) = websocket::inject_websocket_snapshot(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Bind the http2 ops for the node:http2 shim if http2
-                    // policies are configured.
                     if http2_config.is_some() {
                         if let Err(e) = http2::inject_http2_snapshot(&mut runtime) {
                             return Err(e);
                         }
                     }
-                    // Harden sandbox: freeze ops, neutralize introspection, remove __bootstrap.
-                    // Must run after all inject_* calls and before user code.
                     if let Err(e) = console::harden_runtime(&mut runtime, hardening) {
                         return Err(e);
                     }
@@ -2096,15 +1788,12 @@ pub fn execute_stateful(
             }
         };
 
-        // Flush any remaining console output before snapshot.
         console::flush_console_snapshot(&mut runtime)?;
 
         *isolate_handle.lock().unwrap() = None;
 
-        // Consume runtime to create snapshot (replaces snapshot_creator.create_blob).
         let snapshot_data = runtime.snapshot();
 
-        // Reclaim leaked snapshot input memory (safe: runtime is consumed).
         if let Some((ptr, _)) = leaked_snapshot {
             unsafe {
                 let _ = Box::from_raw(ptr);
@@ -2138,7 +1827,6 @@ pub fn execute_stateful(
     }
 }
 
-// ── Engine ──────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub struct JsResult {
@@ -2146,23 +1834,14 @@ pub struct JsResult {
     pub heap: Option<String>,
 }
 
-/// A pre-loaded WASM module: human-readable name + raw `.wasm` bytes.
 #[derive(Clone, Debug)]
 pub struct WasmModule {
     pub name: String,
     pub bytes: Vec<u8>,
-    /// Max native memory (bytes) this module may declare (linear memory + tables).
-    /// Defaults to wasm_default_max_bytes when None.
     pub max_memory_bytes: Option<usize>,
-    /// Optional operator-supplied description used for the module's MCP stub
-    /// tool. When set, it is shown to downstream agents alongside the
-    /// auto-generated usage hint. Defaults to None (auto-generated text only).
     pub description: Option<String>,
 }
 
-// The async driver and each blocking V8 task share this lifetime. Unwinding
-// the driver cannot certify a detached blocking task stopped: its Arc keeps
-// this guard alive until the isolate has actually been dropped.
 struct ExecutionActivity {
     registry: Arc<ExecutionRegistry>,
     id: ExecutionId,
@@ -2184,99 +1863,47 @@ pub struct Engine {
     heap_memory_max_bytes: usize,
     execution_timeout_secs: u64,
     v8_semaphore: Arc<Semaphore>,
-    /// V8's SnapshotCreator is not safe to run concurrently — multiple
-    /// snapshot_creator instances on parallel threads cause SIGSEGV.
-    /// This mutex serializes stateful V8 execution while stateless
-    /// requests proceed in full parallelism.
     snapshot_mutex: Arc<tokio::sync::Mutex<()>>,
-    /// Serializes native (UniFFI) file operations on a session's fs snapshot,
-    /// so two concurrent native writes cannot both fold from the same base and
-    /// lose one another's changes.
     native_fs_session_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Default max native memory (bytes) for WASM modules without a per-module limit.
     wasm_default_max_bytes: usize,
-    /// WASM modules to inject as globals before every execution.
     wasm_modules: Arc<Vec<WasmModule>>,
-    /// Controls whether loaded WASM modules are advertised as stub tools on
-    /// the MCP surface, and under what name prefix.
     wasm_stub_config: wasm_stub::WasmStubConfig,
-    /// OPA-gated fetch configuration. When Some, `fetch()` is injected into the JS runtime.
     fetch_config: Option<Arc<fetch::FetchConfig>>,
     websocket_config: Option<Arc<websocket::WebSocketConfig>>,
     net_tcp_config: Option<net_tcp::NetTcpConfig>,
     http2_config: Option<Arc<http2::Http2Config>>,
-    /// Policy-gated filesystem configuration. When Some, `fs` is injected into the JS runtime.
     fs_config: Option<Arc<fs::FsConfig>>,
-    /// Execution registry for async execution tracking and console output.
     execution_registry: Option<Arc<ExecutionRegistry>>,
     execution_process: execution_worker::ExecutionProcess,
     artifact_store_override: Option<ArtifactStore>,
     default_artifact_store: Arc<std::sync::OnceLock<Result<ArtifactStore, String>>>,
     host_console_bridge: Option<Arc<HostConsoleBridge>>,
-    /// Module loader configuration controlling external module access and OPA auditing.
     module_loader_config: Arc<module_loader::ModuleLoaderConfig>,
-    /// MCP client manager for programmatic tool calling from JS.
     mcp_client_manager: Option<Arc<mcp_client::McpClientManager>>,
-    /// Hook chain for MCP tool calls (`mcp.callTool()`): pre hooks + policy,
-    /// post hooks over the tool result.
     mcp_tools_hooks: Option<Arc<hooks::HookChain>>,
-    /// Policy-gated subprocess configuration. When Some, subprocess execution is injected into the JS runtime.
     subprocess_config: Option<Arc<subprocess::SubprocessConfig>>,
-    /// Optional override for the MCP server `instructions` field (the "system
-    /// prompt" returned during `initialize`). When `None`, the built-in default
-    /// is used.
     instructions_override: Option<Arc<str>>,
-    /// Optional override for the `run_js` tool description advertised in
-    /// `tools/list`. When `None`, the compiled-in description is used.
     run_js_description_override: Option<Arc<str>>,
-    /// Externally reachable base URL of this server (`--public-url`), used to
-    /// build absolute artifact upload URLs.
     public_url: Option<Arc<str>>,
-    /// Controls whether `run_js` may read its code from a file on the server's
-    /// own filesystem (the `file` parameter). `None` disables it entirely (the
-    /// default); `Some` either allows all paths or gates them behind a policy.
     run_js_file_policy: Option<run_js_file::RunJsFilePolicy>,
-    /// Content-addressed object store for fs snapshots. Shares the heap blob
-    /// backend. When set, `run_js` may mount a snapshot via the `fs` parameter.
     fs_store: Option<Arc<fs_store::FsStore>>,
-    /// Mutable label → manifest pointer store with reflog.
     label_store: Option<Arc<fs_labels::LabelStore>>,
-    /// Hook chain gating fs snapshot reads, discovery, merges, and pointer
-    /// moves. Gate-only: pre hooks may deny an operation but not mutate it.
     fs_snapshot_hooks: Option<Arc<hooks::HookChain>>,
-    /// Per-mitigation sandbox hardening. Default is all-off (unhardened); each
-    /// mitigation is opt-in via the `--harden-*` CLI flags.
     hardening: console::HardeningConfig,
-    /// Owned Tokio executor for FFI hosts (None when a Rust host provides one).
     tokio_runtime: Option<Arc<ffi::OwnedRuntime>>,
-    /// Cluster membership handle, shut down with the engine.
     cluster_node: Option<Arc<ClusterNode>>,
-    /// Running / ShuttingDown / Shutdown, shared across clones.
     lifecycle: Arc<AtomicU8>,
     shutdown_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Keeps an ephemeral data directory alive for the engine's lifetime.
     _ephemeral_data_dir: Option<Arc<tempfile::TempDir>>,
-    /// Operator init script (`--init-script`): runs before an execution
-    /// whenever the isolate lacks the `__mcpV8InitDone` marker. TypeScript is
-    /// stripped at startup.
     init_script: Option<Arc<str>>,
-    /// Operator pre-run script (`--pre-run-script`): runs before every
-    /// execution, after the init script when both fire. TypeScript is
-    /// stripped at startup.
     pre_run_script: Option<Arc<str>>,
 }
 
-/// Builder for `Engine::run_js()`. Only `code` is required; everything else
-/// defaults to `None`.
 pub struct RunJsRequest<'a> {
     engine: &'a Engine,
     code: String,
-    /// Optional path to a file on the server's filesystem whose contents are
-    /// executed instead of `code`. Policy-gated (see `run_js_file_policy`).
     file: Option<String>,
     heap: Option<String>,
-    /// Optional fs snapshot handle (label name or 64-hex CA id). Independent of
-    /// `heap` — the two are never coupled.
     fs: Option<String>,
     session: Option<String>,
     heap_memory_max_mb: Option<usize>,
@@ -2287,14 +1914,11 @@ pub struct RunJsRequest<'a> {
 }
 
 impl<'a> RunJsRequest<'a> {
-    /// Read the code from a file on the server's filesystem instead of an
-    /// inline `code` string. Subject to the engine's `run_js_file` policy.
     pub fn file(mut self, file: impl Into<String>) -> Self {
         self.file = Some(file.into());
         self
     }
 
-    /// Set the file path from an `Option`, leaving it unset when `None`.
     pub fn maybe_file(mut self, file: Option<String>) -> Self {
         self.file = file;
         self
@@ -2305,13 +1929,11 @@ impl<'a> RunJsRequest<'a> {
         self
     }
 
-    /// Mount an fs snapshot (label name or 64-hex CA id) for this execution.
     pub fn fs(mut self, fs: impl Into<String>) -> Self {
         self.fs = Some(fs.into());
         self
     }
 
-    /// Set the fs handle from an `Option`, leaving it unset when `None`.
     pub fn maybe_fs(mut self, fs: Option<String>) -> Self {
         self.fs = fs;
         self
@@ -2376,12 +1998,10 @@ impl<'a> RunJsRequest<'a> {
 }
 
 impl Engine {
-    /// Deployment ceilings for HTTP-function per-invocation limits.
     pub fn http_functions_limits(&self) -> (u64, u64) {
         ((self.heap_memory_max_bytes / (1024 * 1024)) as u64, self.execution_timeout_secs)
     }
 
-    /// Shared consensus backend for dynamically registered HTTP functions.
     pub fn http_functions_cluster(&self) -> Option<Arc<ClusterNode>> {
         self.cluster_node.clone()
     }
@@ -2390,33 +2010,23 @@ impl Engine {
         self.heap_storage.is_some()
     }
 
-    /// Heap persistence (V8 heap snapshots) is configured. Alias of
-    /// `is_stateful`, kept for readability now that heap and fs are independent.
     pub fn heap_enabled(&self) -> bool {
         self.heap_storage.is_some()
     }
 
-    /// Filesystem persistence (content-addressed `/work` snapshots) is configured.
     pub fn fs_enabled(&self) -> bool {
         self.fs_store.is_some()
     }
 
-    /// True when the engine carries any per-session state (heap and/or fs), and
-    /// therefore needs the session-capable MCP surface and a session log.
     pub fn session_capable(&self) -> bool {
         self.heap_enabled() || self.fs_enabled()
     }
 
-    /// Attach a session log to an existing engine. Required for per-session
-    /// state resolution on either axis (heap or fs); the stateful constructor
-    /// passes one inline, but a stateless (heap-off) engine with fs persistence
-    /// needs one too.
     pub fn with_session_log(mut self, log: SessionLog) -> Self {
         self.session_log = Some(log);
         self
     }
 
-    /// Attach a heap-tag store to an existing engine (heap persistence only).
     pub fn with_heap_tag_store(mut self, store: HeapTagStore) -> Self {
         self.heap_tag_store = Some(store);
         self
@@ -2539,42 +2149,30 @@ impl Engine {
         }
     }
 
-    /// Set the default max native memory for WASM modules without a per-module limit.
     pub fn with_wasm_default_max_bytes(mut self, bytes: usize) -> Self {
         self.wasm_default_max_bytes = bytes;
         self
     }
 
-    /// Set the per-mitigation sandbox hardening configuration. Defaults to
-    /// all-off; mitigations are opt-in via the `--harden-*` CLI flags.
     pub fn with_hardening(mut self, hardening: console::HardeningConfig) -> Self {
         self.hardening = hardening;
         self
     }
 
-    /// Set WASM modules to inject as globals before every execution.
     pub fn with_wasm_modules(mut self, modules: Vec<WasmModule>) -> Self {
         self.wasm_modules = Arc::new(modules);
         self
     }
 
-    /// Configure how loaded WASM modules are advertised as stub tools on the
-    /// MCP surface.
     pub fn with_wasm_stub_config(mut self, config: wasm_stub::WasmStubConfig) -> Self {
         self.wasm_stub_config = config;
         self
     }
 
-    /// Generate stub `Tool` definitions for every loaded WASM module. Used by
-    /// the MCP server side to expose modules for discovery. Returns an empty
-    /// vec when WASM stubbing is disabled or no modules are loaded.
     pub fn wasm_stub_tools(&self) -> Vec<rmcp::model::Tool> {
         wasm_stub::stub_tools(&self.wasm_modules, &self.wasm_stub_config)
     }
 
-    /// If `name` is a stub for a loaded WASM module, build the instructional
-    /// `CallToolResult` telling the caller to use the module via `run_js`.
-    /// Returns `None` if stubs are disabled or `name` matches no module.
     pub fn wasm_stub_call_response(
         &self,
         name: &str,
@@ -2583,48 +2181,37 @@ impl Engine {
         wasm_stub::stub_call_response(&self.wasm_modules, &self.wasm_stub_config, name, arguments)
     }
 
-    /// Enable OPA-gated fetch() in the JS runtime.
     pub fn with_fetch_config(mut self, config: fetch::FetchConfig) -> Self {
         self.fetch_config = Some(Arc::new(config));
         self
     }
 
-    /// Enable the policy-gated WebSocket client in the JS runtime.
     pub fn with_websocket_config(mut self, config: websocket::WebSocketConfig) -> Self {
         self.websocket_config = Some(Arc::new(config));
         self
     }
 
-    /// Enable loopback-only TCP for `node:net` servers/clients. Intended for
-    /// Node-compatibility harnesses; every bind and connect is pinned to the
-    /// loopback interface.
     pub fn with_net_tcp_config(mut self, config: net_tcp::NetTcpConfig) -> Self {
         self.net_tcp_config = Some(config);
         self
     }
 
-    /// Enable the policy-gated HTTP/2 ops (node:http2 shim) in the JS runtime.
     pub fn with_http2_config(mut self, config: http2::Http2Config) -> Self {
         self.http2_config = Some(Arc::new(config));
         self
     }
 
-    /// Enable policy-gated filesystem access in the JS runtime.
     pub fn with_fs_config(mut self, config: fs::FsConfig) -> Self {
         self.fs_config = Some(Arc::new(config));
         self
     }
 
-    /// Set the execution registry for async execution tracking.
     pub fn with_execution_registry(mut self, registry: Arc<ExecutionRegistry>) -> Self {
         self.execution_registry = Some(registry);
         self.default_artifact_store = Arc::new(std::sync::OnceLock::new());
         self
     }
 
-    /// Route guest V8 execution through a fresh child process. The server
-    /// enables this at startup; the child deliberately leaves it disabled so
-    /// exactly one process boundary is crossed per execution.
     pub fn with_execution_worker(
         mut self,
         worker: execution_worker::ExecutionWorkerConfig,
@@ -2642,9 +2229,6 @@ impl Engine {
         matches!(self.execution_process, execution_worker::ExecutionProcess::Worker)
     }
 
-    /// Seed one host-resolved label into a disposable worker's private label
-    /// database. This preserves label-based policy inputs without sharing the
-    /// host's mutable metadata store with the child.
     #[doc(hidden)]
     pub async fn seed_execution_worker_fs_label(
         &self,
@@ -2660,110 +2244,81 @@ impl Engine {
             .await
     }
 
-    /// Route console pages through the owning simulated host, not V8 workers.
     pub fn with_host_console_bridge(mut self, bridge: Arc<HostConsoleBridge>) -> Self {
         self.host_console_bridge = Some(bridge);
         self
     }
 
-    /// Configure module loader settings (external module access and OPA auditing).
     pub fn with_module_loader_config(mut self, config: module_loader::ModuleLoaderConfig) -> Self {
         self.module_loader_config = Arc::new(config);
         self
     }
 
-    /// Enable MCP client tool calling from the JS runtime.
     pub fn with_mcp_client_manager(mut self, manager: mcp_client::McpClientManager) -> Self {
         self.mcp_client_manager = Some(Arc::new(manager));
         self
     }
 
-    /// Get the MCP client manager (if any). Used by the MCP server side to
-    /// expose upstream tools as stubs.
     pub fn mcp_client_manager(&self) -> Option<Arc<mcp_client::McpClientManager>> {
         self.mcp_client_manager.clone()
     }
 
-    /// Set the hook chain (pre hooks + policy + post hooks) for MCP tool
-    /// calls (`mcp.callTool()`).
     pub fn with_mcp_tools_hooks(mut self, hooks: Arc<hooks::HookChain>) -> Self {
         self.mcp_tools_hooks = Some(hooks);
         self
     }
 
-    /// Set an OPA policy chain for MCP tool calls, wrapped as the sole pre hook.
     pub fn with_mcp_tools_policy_chain(self, chain: Arc<opa::PolicyChain>) -> Self {
         self.with_mcp_tools_hooks(Arc::new(hooks::HookChain::from_policy("mcp_tools", chain)))
     }
 
-    /// Submit code for async execution. Returns an execution ID immediately.
-    /// Enable policy-gated subprocess execution in the JS runtime.
     pub fn with_subprocess_config(mut self, config: subprocess::SubprocessConfig) -> Self {
         self.subprocess_config = Some(Arc::new(config));
         self
     }
 
-    /// Override the MCP server `instructions` (the "system prompt" returned
-    /// during `initialize`).
     pub fn with_instructions_override(mut self, text: String) -> Self {
         self.instructions_override = Some(Arc::from(text));
         self
     }
 
-    /// Get the MCP server `instructions` override, if one was configured.
     pub fn instructions_override(&self) -> Option<Arc<str>> {
         self.instructions_override.clone()
     }
 
-    /// Set the externally reachable base URL of this server.
     pub fn with_public_url(mut self, url: String) -> Self {
         self.public_url = Some(Arc::from(url.trim_end_matches('/')));
         self
     }
 
-    /// The configured public base URL (no trailing slash), if any.
     pub fn public_url(&self) -> Option<Arc<str>> {
         self.public_url.clone()
     }
 
-    /// Override the `run_js` tool description advertised in `tools/list`.
     pub fn with_run_js_description_override(mut self, text: String) -> Self {
         self.run_js_description_override = Some(Arc::from(text));
         self
     }
 
-    /// Set the init script (`--init-script`): runs before an execution
-    /// whenever the isolate lacks the `__mcpV8InitDone` marker. Expects
-    /// JavaScript (TypeScript already stripped).
     pub fn with_init_script(mut self, js: String) -> Self {
         self.init_script = Some(Arc::from(js));
         self
     }
 
-    /// Set the pre-run script (`--pre-run-script`): runs before every
-    /// execution, right before the submitted code. Expects JavaScript
-    /// (TypeScript already stripped).
     pub fn with_pre_run_script(mut self, js: String) -> Self {
         self.pre_run_script = Some(Arc::from(js));
         self
     }
 
-    /// Get the `run_js` tool description override, if one was configured.
     pub fn run_js_description_override(&self) -> Option<Arc<str>> {
         self.run_js_description_override.clone()
     }
 
-    /// Enable `run_js` file-path reads, either allowing all paths or gating
-    /// them behind a policy. When this is never called, the `file` parameter
-    /// is rejected.
     pub fn with_run_js_file_policy(mut self, policy: run_js_file::RunJsFilePolicy) -> Self {
         self.run_js_file_policy = Some(policy);
         self
     }
 
-    /// Configure the content-addressed fs snapshot store (the object store) and
-    /// the label/reflog pointer store. Both are required for the `fs` mount
-    /// parameter and the `fs_*` tools to function.
     pub fn with_fs_snapshots(
         mut self,
         store: Arc<fs_store::FsStore>,
@@ -2774,15 +2329,11 @@ impl Engine {
         self
     }
 
-    /// Gate fs snapshot reads, discovery, merges, and pointer moves behind a
-    /// hook chain (pre hooks + policy; gate-only).
     pub fn with_fs_snapshot_hooks(mut self, hooks: Arc<hooks::HookChain>) -> Self {
         self.fs_snapshot_hooks = Some(hooks);
         self
     }
 
-    /// Gate fs snapshot operations behind a bare policy chain, wrapped as the
-    /// sole pre hook.
     pub fn with_fs_snapshot_policy(self, chain: Arc<opa::PolicyChain>) -> Self {
         self.with_fs_snapshot_hooks(Arc::new(hooks::HookChain::from_policy(
             "fs_snapshot",
@@ -2790,9 +2341,6 @@ impl Engine {
         )))
     }
 
-    /// Evaluate the fs-snapshot hook chain for an operation, if one is set.
-    /// A false decision is distinct from an evaluator failure so discovery
-    /// operations can omit denied records without exposing their identifiers.
     async fn fs_snapshot_policy_allows(
         &self,
         input: &FsSnapshotPolicyInput<'_>,
@@ -2830,21 +2378,14 @@ impl Engine {
         }
     }
 
-    /// The fs object store, if configured.
     pub fn fs_store(&self) -> Option<&Arc<fs_store::FsStore>> {
         self.fs_store.as_ref()
     }
 
-    /// The fs label/reflog store, if configured.
     pub fn label_store(&self) -> Option<&Arc<fs_labels::LabelStore>> {
         self.label_store.as_ref()
     }
 
-    /// Resolve a `run_js` `fs` handle to an attached overlay mount. The handle
-    /// is a label name (mounted at its current head) or a 64-hex CA id (mounted
-    /// detached/pinned). When snapshot storage is configured, a missing or
-    /// empty handle receives a fresh empty overlay; `None` is reserved for
-    /// ordinary host-filesystem mode without a snapshot store.
     async fn build_fs_mount(
         &self,
         fs: &Option<String>,
@@ -2860,8 +2401,6 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| "fs snapshots are not configured on this server".to_string())?;
 
-        // A 64-char hex string is treated as a detached CA id; anything else is
-        // a label resolved to its current head.
         let mount = if let Some(id) = parse_ca_hex(handle) {
             self.check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
                 "pull",
@@ -2894,8 +2433,6 @@ impl Engine {
                         .await
                         .map_err(|e| format!("fs mount: pull label {handle}: {e}"))?
                 }
-                // Unknown label → start from an empty overlay so the first push
-                // can create it.
                 None => {
                     self.check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
                         "pull",
@@ -2909,11 +2446,6 @@ impl Engine {
             }
         };
 
-        // Pre-stage the mounted tree's blobs into the node-local cache now, on
-        // this (main) runtime. The isolate runs on its own current-thread
-        // runtime and its fs ops cannot await the blob backend's remote I/O, so
-        // a lazy in-op fetch from S3 would deadlock; warming here makes those
-        // reads pure local-cache hits.
         mount
             .warm()
             .await
@@ -2922,8 +2454,6 @@ impl Engine {
         Ok(Some(fs::FsMountHandle::new(mount)))
     }
 
-    /// Resolve a `run_js` `file` parameter to source code, applying the
-    /// configured policy. Errors if file-path execution is disabled or denied.
     async fn resolve_run_js_file(
         &self,
         path: &str,
@@ -2938,7 +2468,6 @@ impl Engine {
         }
     }
 
-    /// Create a builder for submitting JavaScript code for execution.
     pub fn run_js(&self, code: impl Into<String>) -> RunJsRequest<'_> {
         RunJsRequest {
             engine: self,
@@ -2955,7 +2484,6 @@ impl Engine {
         }
     }
 
-    /// Internal: actually submit the run_js request.
     #[allow(clippy::too_many_arguments)]
     async fn run_js_inner(
         &self,
@@ -2971,7 +2499,6 @@ impl Engine {
         host_tools: Option<Arc<host_tools::HostToolRun>>,
     ) -> Result<ExecutionId, String> {
         if let Some(key) = heap.as_deref().filter(|key| !key.is_empty()) {
-            // Validate caller input before resolving source files or touching storage.
             parse_heap_snapshot_key(key)?;
         }
         let (heap_memory_max_bytes, execution_timeout_secs) = normalize_execution_limits(
@@ -2985,8 +2512,6 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| "Execution registry not configured".to_string())?;
 
-        // Resolve a file-path source (policy-gated) when provided; otherwise
-        // use the inline code. Supplying both is an error to avoid ambiguity.
         let code = match file {
             Some(path) => {
                 if !code.trim().is_empty() {
@@ -2998,14 +2523,8 @@ impl Engine {
             None => code,
         };
 
-        // Strip TypeScript types before V8 execution (no-op for plain JS)
         let code = strip_typescript_types(&code)?;
 
-        // Resolve which heap snapshot to restore. An explicit `heap` always
-        // wins. Otherwise, when a `session` is given, fall back to that
-        // session's most-recent output heap so `session` acts as a stable,
-        // unchanging label for accumulated state (callers can persist just the
-        // session name and never have to track the content-addressed heap key).
         let heap = match &heap {
             Some(h) if !h.is_empty() => heap,
             _ => match (session.as_ref(), self.session_log.as_ref()) {
@@ -3025,15 +2544,6 @@ impl Engine {
             },
         };
 
-        // Resolve which fs snapshot to mount, mirroring the heap logic above so
-        // the content-addressed filesystem persists per `session` exactly like
-        // the heap. An explicit `fs` (label or CA id) always wins. Otherwise,
-        // when fs snapshots are configured and a `session` is given, mount that
-        // session's most-recent output fs; on the first run there is none yet,
-        // so fall back to the session name as the handle — `build_fs_mount`
-        // treats an unknown label as an empty overlay, which is exactly the
-        // desired starting state. The post-run output fs is recorded in the
-        // session log, so the next run picks it up with no label management.
         let fs = match &fs {
             Some(f) if !f.is_empty() => fs,
             _ if self.fs_store.is_some() => match (session.as_ref(), self.session_log.as_ref()) {
@@ -3054,17 +2564,11 @@ impl Engine {
             _ => None,
         };
 
-        // For stateful mode, unwrap snapshot before spawning background task.
         let raw_snapshot = if matches!(self.execution_process, execution_worker::ExecutionProcess::Supervisor(_)) {
-            // The disposable worker opens the same content-addressed backend
-            // and restores this execution's explicit heap handle itself.
             None
         } else if let Some(storage) = &self.heap_storage {
             match &heap {
                 Some(h) if !h.is_empty() => {
-                    // Reject non-canonical external identifiers before any
-                    // backend operation. In particular, absolute and parent
-                    // paths never reach a filesystem-backed store.
                     parse_heap_snapshot_key(h)?;
                     let max_bytes = snapshot_read_limit(heap_memory_max_bytes)?;
                     let data = storage
@@ -3122,9 +2626,6 @@ impl Engine {
         self.execution_registry.as_ref().is_some_and(|registry| registry.is_stopped(id))
     }
 
-    // ── fs snapshot label operations ─────────────────────────────────────
-    // Thin orchestration over the LabelStore; the MCP tools, HTTP API, and CLI
-    // all route through these so behavior stays identical across surfaces.
 
     fn labels_or_err(&self) -> Result<&Arc<fs_labels::LabelStore>, String> {
         self.label_store
@@ -3138,15 +2639,6 @@ impl Engine {
             .ok_or_else(|| "fs snapshots are not configured on this server".to_string())
     }
 
-    /// Flush a session's overlay mount into a new pure manifest and return its
-    /// CA id (hex). This is the durable fs artifact recorded on completion; it
-    /// does NOT advance any label (pushing a label is the explicit `fs_push`
-    /// verb).
-    ///
-    /// `Ok(None)` means no mount was attached; `Ok(Some(ca))` is a flushed
-    /// snapshot. A flush failure on an attached mount is returned as `Err` so
-    /// the caller can fail the execution rather than silently reporting it
-    /// complete with the filesystem changes lost.
     async fn push_mount(&self, fm: &Option<fs::FsMountHandle>) -> Result<Option<String>, String> {
         let Some(fm) = fm.as_ref() else {
             return Ok(None);
@@ -3157,7 +2649,6 @@ impl Engine {
         }
     }
 
-    /// Background execution task — runs V8 on the blocking pool with timeout.
     #[allow(clippy::too_many_arguments)]
     async fn execute_in_background(
         &self,
@@ -3185,7 +2676,6 @@ impl Engine {
         let timeout = execution_timeout_secs;
         let timeout_dur = Duration::from_secs(timeout);
 
-        // Bound concurrent V8 executions to avoid OS thread exhaustion.
         let permit = match self.v8_semaphore.acquire().await {
             Ok(p) => p,
             Err(_) => {
@@ -3208,11 +2698,6 @@ impl Engine {
             let fs_policy_context =
                 FsSnapshotPolicyContext::new(session.as_deref(), mcp_headers.as_ref());
 
-            // Labels are mutable host metadata and worker metadata is
-            // intentionally private. Carry an existing label's immutable CA id
-            // so the child can seed its private label store while retaining the
-            // original label in policy inputs. An unknown label keeps its
-            // existing empty-overlay semantics.
             let (worker_fs, worker_fs_label) = match fs.as_deref() {
                 Some(handle) if parse_ca_hex(handle).is_some() => {
                     if let Err(error) = self
@@ -3293,9 +2778,6 @@ impl Engine {
                 None => (None, None),
             };
             let artifact_store = self.artifact_store();
-            // Preserve stateful execution ordering even though workers have
-            // independent V8 globals; callers have historically observed one
-            // snapshot-creator execution at a time.
             let _snapshot_guard = if self.heap_storage.is_some() {
                 Some(self.snapshot_mutex.lock().await)
             } else {
@@ -3324,7 +2806,6 @@ impl Engine {
                 Err(_) => registry.timed_out(&id),
                 Ok(Err(error)) => registry.fail(&id, error),
                 Ok(Ok(execution_worker::WorkerRun::Cancelled)) => {
-                    // The registry already carries the caller's cancellation.
                 }
                 Ok(Ok(execution_worker::WorkerRun::Finished(outcome))) => {
                     registry.set_fs(&id, outcome.fs.clone());
@@ -3374,7 +2855,6 @@ impl Engine {
             return;
         }
 
-        // Resolve and attach the fs overlay mount (independent of the heap).
         let fs_mount = match self
             .build_fs_mount(
                 &fs,
@@ -3392,11 +2872,6 @@ impl Engine {
 
         let isolate_handle: Arc<Mutex<Option<v8::IsolateHandle>>> = Arc::new(Mutex::new(None));
 
-        // Attach the shared keyed artifact store so `artifact(key, mime, bytes)`
-        // is available to the script; whatever it emits is filed on the
-        // execution record after the run (regardless of final status).
-        // The blocking worker must not touch the host's artifact tree. Host-owned
-        // execution leaves the artifact API uninstalled until it has an owner bridge.
         let artifact_state = if host_console_writer.is_some() {
             None
         } else {
@@ -3411,7 +2886,6 @@ impl Engine {
 
         match &self.heap_storage {
             None => {
-                // Stateless mode
                 let ih = isolate_handle.clone();
                 let wasm = self.wasm_modules.clone();
                 let wasm_default = self.wasm_default_max_bytes;
@@ -3445,8 +2919,6 @@ impl Engine {
                 let ast = artifact_state.clone();
                 let init = self.init_script.clone();
                 let pre_run = self.pre_run_script.clone();
-                // Cloned for the post-run session-log entry, since `code` is
-                // moved into the spawn_blocking closure below.
                 let code_for_log = code.clone();
                 let blocking_activity = activity.clone();
                 let timeout_host_tools = host_tools.clone();
@@ -3477,12 +2949,10 @@ impl Engine {
                     )
                 });
 
-                // Publish isolate handle for cancellation once it's available.
                 let ih_clone = isolate_handle.clone();
                 let reg_clone = registry.clone();
                 let id_clone = id.clone();
                 tokio::spawn(async move {
-                    // Bounded even if the async driver unwinds before publishing.
                     for _ in 0..timeout.saturating_add(1).min(300) * 200 {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                         if reg_clone.is_stopped(&id_clone) { break; }
@@ -3503,8 +2973,6 @@ impl Engine {
                         }
                     }
                     _ = tokio::time::sleep(timeout_dur) => {
-                        // An isolate can be idle while awaiting the host. Wake
-                        // its pending op before waiting for the blocking task.
                         if let Some(tools) = timeout_host_tools {
                             tools.stop_calls();
                         }
@@ -3516,26 +2984,15 @@ impl Engine {
                     }
                 };
 
-                // File whatever artifacts the script emitted before marking a
-                // terminal status, so a client that stops polling on the first
-                // terminal status cannot miss them.
                 if let Some(ast) = &artifact_state {
                     registry.set_artifacts(&id, ast.emitted.lock().unwrap().clone());
                 }
 
                 match result {
                     Ok(js_result) => {
-                        // Flush and publish the fs snapshot id *before* marking
-                        // the run complete, so a client that stops polling on the
-                        // first terminal status cannot miss it. A flush failure
-                        // fails the run rather than reporting lost fs changes.
                         match self.push_mount(&fs_mount).await {
                             Ok(output_fs) => {
                                 registry.set_fs(&id, output_fs.clone());
-                                // Record the resulting fs snapshot per session so a
-                                // later run in the same session resumes it. This is
-                                // what gives fs-only (heap-off) engines per-session
-                                // filesystem persistence; no heap fields are set.
                                 if let (Some(session_name), Some(log)) =
                                     (&session, &self.session_log)
                                 {
@@ -3560,7 +3017,6 @@ impl Engine {
                 }
             }
             Some(storage) => {
-                // Stateful mode
                 let code_for_log = code.clone();
                 let ih = isolate_handle.clone();
                 let wasm = self.wasm_modules.clone();
@@ -3620,7 +3076,6 @@ impl Engine {
                     )
                 });
 
-                // Publish isolate handle for cancellation.
                 let ih_clone = isolate_handle.clone();
                 let reg_clone = registry.clone();
                 let id_clone = id.clone();
@@ -3652,9 +3107,6 @@ impl Engine {
                     }
                 };
 
-                // File whatever artifacts the script emitted before marking a
-                // terminal status, so a client that stops polling on the first
-                // terminal status cannot miss them.
                 if let Some(ast) = &artifact_state {
                     registry.set_artifacts(&id, ast.emitted.lock().unwrap().clone());
                 }
@@ -3669,10 +3121,6 @@ impl Engine {
                             return;
                         }
 
-                        // Record the resulting fs snapshot CA id independently of
-                        // the heap. Does not advance any label. A flush failure
-                        // on an attached mount fails the run rather than reporting
-                        // it complete with the filesystem changes lost.
                         let output_fs = match self.push_mount(&fs_mount).await {
                             Ok(v) => v,
                             Err(e) => {
@@ -3712,7 +3160,6 @@ impl Engine {
         drop(permit);
     }
 
-    /// Stop background work owned by the engine (executions + MCP clients).
     async fn shutdown_background_tasks(&self) -> (u64, u64) {
         let cancelled_executions = self
             .execution_registry
@@ -3742,16 +3189,12 @@ impl Engine {
             .clone()
     }
 
-    /// Fetch an artifact stored via the `artifact(key, mime, bytes)` global.
     pub fn get_artifact(&self, key: &str) -> Result<Artifact, String> {
         self.artifact_store()?
             .get(key)?
             .ok_or_else(|| format!("artifact '{}' not found", key))
     }
 
-    /// Store (or overwrite) an artifact from outside a script — the upload
-    /// path behind `get_artifact_upload_url` and `PUT /api/artifacts/{key}`.
-    /// JS reads it back with `artifact.get(key)`.
     pub fn put_artifact(
         &self,
         key: &str,
@@ -3769,8 +3212,6 @@ impl Engine {
         Ok(UploadGrants::new(registry.artifact_uploads_tree()?))
     }
 
-    /// Issue a one-time upload grant for `key`; the returned token is
-    /// claimed with [`Engine::reserve_artifact_upload`].
     pub fn issue_artifact_upload(
         &self,
         key: &str,
@@ -3780,16 +3221,10 @@ impl Engine {
         self.upload_grants()?.issue(key, mime_type, ttl_secs)
     }
 
-    /// Claim `token` for one in-flight upload. `None` when it is unknown,
-    /// expired, already used, or another upload currently holds it — checked
-    /// before an upload body is read, so an unauthenticated caller can't
-    /// make the server buffer bytes it will discard. Dropping the
-    /// reservation without completing it leaves the URL usable.
     pub fn reserve_artifact_upload(&self, token: &str) -> Option<UploadReservation> {
         self.upload_grants().ok()?.reserve(token)
     }
 
-    /// List metadata for all stored artifacts.
     pub fn list_artifacts(&self) -> Result<Vec<ArtifactMeta>, String> {
         self.artifact_store()?.list()
     }

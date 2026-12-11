@@ -1,11 +1,5 @@
 name: Build and Push Docker Image
 
-# The Dockerfile installs a prebuilt server binary from GitHub Releases, so the
-# image for a version tag can only be built once "Release Rust Server" has
-# uploaded that tag's assets. Tag pushes therefore do not build here directly;
-# the release workflow's completion does (workflow_run below), checking out the
-# tag and passing it to the Dockerfile. Pushes to main rebuild `latest` from
-# the newest release so Dockerfile changes ship without waiting for a tag.
 on:
   push:
     branches:
@@ -25,9 +19,6 @@ on:
 jobs:
   docker:
     runs-on: ubuntu-latest
-    # A release-workflow run counts only when it succeeded for a version tag;
-    # workflow_dispatch runs of the release workflow (from a branch) publish no
-    # assets and are ignored.
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
@@ -38,8 +29,6 @@ jobs:
       publish_mcp: ${{ steps.rel.outputs.publish_mcp }}
       source_sha: ${{ steps.rel.outputs.source_sha }}
     steps:
-      # Resolve policy from this workflow's checkout, before switching to an
-      # older release tag that may not contain the policy helper.
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -71,20 +60,12 @@ jobs:
             case "$tag" in v*) ;; *) tag="v$tag" ;; esac
             is_release=true
           else
-            # Pin the concrete tag rather than passing "latest" so the
-            # Dockerfile's download layer is keyed by version and the GHA
-            # layer cache cannot serve a stale binary after a new release.
             release=$(release_api /latest)
             if ! tag=$(node scripts/release-policy.mjs docker-assets stable <<< "$release"); then
-              # An npm-only release can become GitHub Latest before server
-              # binaries exist. PR checks never publish, so they may validate
-              # the Dockerfile using the next complete stable release. Main
-              # and manual refreshes must not move published tags backwards.
               if [ "$EVENT_NAME" != pull_request ]; then
                 echo "::error::Once both Linux server binaries are available, run Build and Push Docker Image from main with the intended release tag in the version input."
                 exit 1
               fi
-              # An empty page makes the policy helper fail the search.
               for ((page = 1; ; page++)); do
                 releases=$(release_api "?per_page=100&page=$page")
                 tag=$(node scripts/release-policy.mjs docker-pr-page <<< "$releases")
@@ -106,8 +87,6 @@ jobs:
               echo "::error::release tag no longer matches the completed binary workflow SHA"
               exit 1
             fi
-            # A requested version is exact: never substitute other bytes
-            # under its image tag, even if the release is incomplete.
             encoded_tag=$(jq -rn --arg tag "$tag" '$tag|@uri')
             release=$(release_api "/tags/$encoded_tag")
             packaged_tag=$(node scripts/release-policy.mjs docker-assets explicit <<< "$release")
@@ -126,7 +105,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          # Pin the verified commit, not a tag that could move after validation.
           ref: ${{ steps.rel.outputs.source_sha }}
 
       - name: Set up QEMU
@@ -163,7 +141,6 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          # The release ships both Linux binaries, so the image is multi-arch.
           platforms: linux/amd64,linux/arm64
           build-args: |
             MCP_V8_VERSION=${{ steps.rel.outputs.tag }}
@@ -175,7 +152,6 @@ jobs:
 
   publish-mcp:
     needs: docker
-    # An RC may publish a versioned image, never a stable registry listing.
     if: needs.docker.outputs.publish_mcp == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -199,7 +175,7 @@ jobs:
           mv server.tmp server.json
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532
 
       - name: Install mcp-publisher
         shell: bash

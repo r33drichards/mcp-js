@@ -1,5 +1,3 @@
-// META: title=EventTarget's addEventListener + removeEventListener
-
 "use strict";
 
 function listener(evt) {

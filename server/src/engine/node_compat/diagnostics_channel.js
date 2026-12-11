@@ -1,14 +1,3 @@
-// node:diagnostics_channel — purpose-written subset following Node's
-// lib/diagnostics_channel.js semantics.
-//
-// Deliberate divergences from Node:
-// - Subscriber exceptions rethrow on a fresh macrotask instead of running
-//   the uncaughtException machinery (the sandbox has no process-level
-//   exception capture); publish() still notifies every subscriber first.
-// - Channel registry entries are dropped only when a channel becomes
-//   unreferenced AND garbage collection actually reclaims it, same as Node;
-//   the WeakReference emulation below pins actively-used channels.
-
 function nodeError(Ctor, code, message) {
     const err = new Ctor(message);
     err.code = code;
@@ -33,8 +22,6 @@ function receivedSuffix(value) {
     return `. Received type ${typeof value} (${String(value)})`;
 }
 
-// Mirrors Node's internal WeakReference: weak by default, pinned strongly
-// while incRef holders (subscriptions, bound stores) keep it alive.
 class WeakReference {
     #weak;
     #strong = null;

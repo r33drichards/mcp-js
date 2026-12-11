@@ -1,8 +1,3 @@
-// node:https — import-compatible stub, same posture as node:http: HTTPS
-// in the sandbox is fetch() (or node:http2 for gRPC), and this module
-// exists so libraries whose optional code paths import node:https (proxy
-// tunnels, keep-alive agent setup) can load. Every operation throws.
-
 import { Agent as HttpAgent, ClientRequest, IncomingMessage } from 'node:http';
 
 export class Agent extends HttpAgent {}

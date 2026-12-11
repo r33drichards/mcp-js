@@ -2,8 +2,6 @@
 const common = require('../common');
 const timers = require('timers');
 
-// Delete global APIs to make sure they're not relied on by the internal timers
-// code
 delete globalThis.setTimeout;
 delete globalThis.clearTimeout;
 delete globalThis.setInterval;

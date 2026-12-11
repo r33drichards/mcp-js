@@ -1,17 +1,3 @@
-// node:async_hooks — purpose-written subset. AsyncLocalStorage context
-// propagation rides V8 promise hooks (Deno.core.setPromiseHooks), which the
-// engine exposes on every isolate; timer/microtask entry points are wrapped
-// on first use so scheduled callbacks re-enter the scheduling context, the
-// same observable behavior as Node's AsyncContextFrame propagation.
-//
-// Deliberate divergences from Node:
-// - createHook() emits init/before/after/promiseResolve for promises and
-//   for AsyncResource scopes only; host-level resources (timers, streams,
-//   sockets) do not emit lifecycle events and destroy() only fires via
-//   AsyncResource.emitDestroy().
-// - executionAsyncResource() returns the active promise or AsyncResource,
-//   with a stable placeholder object for the root context.
-
 function nodeError(Ctor, code, message) {
     const err = new Ctor(message);
     err.code = code;
@@ -25,8 +11,6 @@ function newAsyncId() {
 }
 
 const rootResource = {};
-// The active logical async context. `contextMap` carries AsyncLocalStorage
-// bindings; ids mirror Node's executionAsyncId/triggerAsyncId pair.
 let currentContext = {
     asyncId: 1,
     triggerAsyncId: 0,
@@ -250,8 +234,6 @@ export class AsyncResource {
                 'The "fn" argument must be of type function');
         }
         const resource = this;
-        // An omitted thisArg forwards the call-site `this` (Node's contract:
-        // an explicit undefined pins `this` to undefined instead).
         const bound = thisArgHolder.length > 0
             ? function (...args) {
                 return resource.runInAsyncScope(fn, thisArgHolder[0], ...args);

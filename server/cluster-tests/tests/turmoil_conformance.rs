@@ -1,5 +1,3 @@
-//! Figure 2 follower rules through production HTTP handlers and seeded TCP.
-//! Persistent reopen uses real sled/OS storage, not simulated power loss.
 #[allow(dead_code)]
 #[path = "support/peer_sim.rs"]
 mod peer_sim;
@@ -17,7 +15,6 @@ where
     F: FnOnce(Incarnation, watch::Sender<()>) -> Fut,
     Fut: Future<Output = turmoil::Result> + 'static,
 {
-    // Storage identity is deliberately independent of the simulation seed.
     let path = std::env::temp_dir().join(format!(
         "raft-conformance-{}-{}",
         std::process::id(),
@@ -76,8 +73,6 @@ where
     });
     sim.client("client", test(shared.clone(), restart.clone()));
     let result = sim.run();
-    // Keep the sender outside the client: hosts can still be polled between
-    // client completion and the simulator observing that completion.
     drop(sim);
     drop(restart);
     shared.borrow_mut().take();
@@ -191,7 +186,6 @@ fn vote_is_durable_across_reopen_and_resets_only_in_a_higher_term() {
 
 #[test]
 fn vote_log_freshness_compares_last_term_before_length() {
-    // Local log ends at (index=3, term=2). Every row has a fresh store/vote.
     let cases = [
         (0, 0, false),
         (9, 1, false),
@@ -240,7 +234,6 @@ fn duplicate_delayed_and_conflicting_appends_preserve_committed_prefix() {
                 append(1, 0, 0, initial, 1).await.success,
                 "duplicate delivery"
             );
-            // A new leader replaces only the uncommitted suffix.
             assert!(
                 append(2, 1, 1, vec![entry(2, 2, "replacement")], 2)
                     .await

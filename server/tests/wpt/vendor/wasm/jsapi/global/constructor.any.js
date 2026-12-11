@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/assertions.js
-
 function assert_Global(actual, expected) {
   assert_equals(Object.getPrototypeOf(actual), WebAssembly.Global.prototype,
                 "prototype");

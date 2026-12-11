@@ -1,9 +1,3 @@
-//
-// helpers.js
-//
-// Helper functions used by several WebCryptoAPI tests
-//
-
 var registeredAlgorithmNames = [
     "RSASSA-PKCS1-v1_5",
     "RSA-PSS",
@@ -56,10 +50,6 @@ var allKeyUsages = [
 ];
 
 
-// Treats an array as a set, and generates an array of all non-empty
-// subsets (which are themselves arrays).
-//
-// The order of members of the "subsets" is not guaranteed.
 function allNonemptySubsetsOf(arr) {
     var results = [];
     var firstElement;
@@ -82,8 +72,6 @@ function allNonemptySubsetsOf(arr) {
 }
 
 
-// Create a string representation of keyGeneration parameters for
-// test names and labels.
 function objectToString(obj) {
     var keyValuePairs = [];
 
@@ -130,8 +118,6 @@ function mismatchedCryptoKeyAlgorithmMembers(keyAlgorithm, algorithm, registered
     return mismatches;
 }
 
-// Is key a CryptoKey object with correct algorithm, extractable, and usages?
-// Is it a secret, private, or public kind of key?
 function assert_goodCryptoKey(key, algorithm, extractable, usages, kind) {
     if (typeof algorithm === "string") {
         algorithm = { name: algorithm };
@@ -188,9 +174,6 @@ function assert_goodCryptoKey(key, algorithm, extractable, usages, kind) {
         assert_false('namedCurve' in key.algorithm, "Does not have a namedCurve property");
     }
 
-    // usages is expected to be provided for a key pair, but we are checking
-    // only a single key. The publicKey and privateKey portions of a key pair
-    // recognize only some of the usages appropriate for a key pair.
     if (key.type === "public") {
         ["encrypt", "verify", "wrapKey", "encapsulateBits", "encapsulateKey"].forEach(function(usage) {
             if (usages.includes(usage)) {
@@ -210,8 +193,6 @@ function assert_goodCryptoKey(key, algorithm, extractable, usages, kind) {
     assert_equals((typeof key.usages), "object", key.type + " key.usages is an object");
     assert_not_equals(key.usages, null, key.type + " key.usages isn't null");
 
-    // The usages parameter could have repeats, but the usages
-    // property of the result should not.
     const expectedUsages = unique(correctUsages).sort();
     const actualUsages = [...key.usages].sort();
     assert_array_equals(actualUsages, expectedUsages, "usages property is correct");
@@ -219,19 +200,14 @@ function assert_goodCryptoKey(key, algorithm, extractable, usages, kind) {
 }
 
 
-// The algorithm parameter is an object with a name and other
-// properties. Given the name, generate all valid parameters.
 function allAlgorithmSpecifiersFor(algorithmName) {
     var results = [];
 
-    // RSA key generation is slow. Test a minimal set of parameters
     var hashes = ["SHA-1", "SHA-256"];
 
-    // EC key generation is a lot faster. Check all curves in the spec
     var curves = ["P-256", "P-384", "P-521"];
 
     if (algorithmName.toUpperCase().substring(0, 3) === "AES") {
-        // Specifier properties are name and length
         [128, 192, 256].forEach(function(length) {
             results.push({name: algorithmName, length: length});
         });
@@ -273,12 +249,6 @@ function allAlgorithmSpecifiersFor(algorithmName) {
 }
 
 
-// Create every possible valid usages parameter, given legal
-// usages. Note that an empty usages parameter is not always valid.
-//
-// There is an optional parameter - mandatoryUsages. If provided,
-// it should be an array containing those usages of which one must be
-// included.
 function allValidUsages(validUsages, emptyIsValid, mandatoryUsages) {
     if (typeof mandatoryUsages === "undefined") {
         mandatoryUsages = [];
@@ -302,7 +272,7 @@ function allValidUsages(validUsages, emptyIsValid, mandatoryUsages) {
         okaySubsets.push([]);
     }
 
-    okaySubsets.push(validUsages.concat(mandatoryUsages).concat(validUsages)); // Repeated values are allowed
+    okaySubsets.push(validUsages.concat(mandatoryUsages).concat(validUsages));
     return okaySubsets;
 }
 
@@ -310,23 +280,15 @@ function unique(names) {
     return [...new Set(names)];
 }
 
-// Algorithm name specifiers are case-insensitive. Generate several
-// case variations of a given name.
 function allNameVariants(name, slowTest) {
     var upCaseName = name.toUpperCase();
     var lowCaseName = name.toLowerCase();
     var mixedCaseName = upCaseName.substring(0, 1) + lowCaseName.substring(1);
 
-    // for slow tests effectively cut the amount of work in third by only
-    // returning one variation
     if (slowTest) return [mixedCaseName];
     return unique([upCaseName, lowCaseName, mixedCaseName]);
 }
 
-// Builds a hex string representation for an array-like input.
-// "bytes" can be an Array of bytes, an ArrayBuffer, or any TypedArray.
-// The output looks like this:
-//    ab034c99
 function bytesToHexString(bytes)
 {
     if (!bytes)
@@ -368,10 +330,6 @@ function byteView(source) {
     return new Uint8Array(source);
 }
 
-// Compares two ArrayBuffer or ArrayBufferView objects. If bitCount is
-// omitted, the two values must be the same length and have the same contents
-// in every byte. If bitCount is included, only that leading number of bits
-// have to match.
 function equalBuffers(a, b, bitCount) {
     const aBytes = byteView(a);
     const bBytes = byteView(b);
@@ -403,14 +361,10 @@ function equalBuffers(a, b, bitCount) {
     return (aBytes[length] & mask) === (bBytes[length] & mask);
 }
 
-// Returns a copy of the sourceBuffer it is sent.
 function copyBuffer(sourceBuffer) {
     return new Uint8Array(byteView(sourceBuffer));
 }
 
-// Are two Jwk objects "the same"? That is, does the object returned include
-// matching values for each property that was expected? It's okay if the
-// returned object has extra methods; they aren't checked.
 function equalJwk(expected, got) {
     var fields = Object.keys(expected);
     var fieldName;
@@ -428,7 +382,6 @@ function equalJwk(expected, got) {
     return true;
 }
 
-// Jwk format wants Base 64 without the typical padding at the end.
 function byteArrayToUnpaddedBase64(byteArray){
     var binaryString = "";
     for (var i=0; i<byteArray.byteLength; i++){

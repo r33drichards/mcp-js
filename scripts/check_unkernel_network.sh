@@ -1,5 +1,3 @@
-# Sourced after the guide has started its networked Compose services. Use the
-# same HTTP API and polling function, but a test-only private destination.
 cat > compose.check.yaml <<'YAML'
 services:
   mcp:

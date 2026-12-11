@@ -1,6 +1,4 @@
 name: Node Compatibility Full
-# Intentionally opt-in: the full 16-shard suite requires self-hosted Railway
-# runners. Dispatch manually when that runner capacity is available.
 on:
   workflow_dispatch:
 concurrency:

@@ -1,10 +1,3 @@
-//! URLPattern ops backed by the `urlpattern` crate (the spec
-//! implementation Deno uses). Pattern compilation and input
-//! canonicalization happen in Rust via the crate's browser-integration
-//! `quirks` module; the JS wrapper (web_compat/urlpattern.js) executes the
-//! generated ECMAScript regexes, because matching semantics are defined in
-//! terms of JS RegExp.
-
 use deno_core::op2;
 use deno_error::JsErrorBox;
 use urlpattern::UrlPatternOptions;
@@ -20,8 +13,6 @@ fn op_urlpattern_parse(
     #[string] base_url: Option<String>,
     ignore_case: bool,
 ) -> Result<quirks::UrlPattern, JsErrorBox> {
-    // catch_unwind: a panic in the parser stack would otherwise abort the
-    // process (ops cannot unwind across the V8 boundary).
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let init = quirks::process_construct_pattern_input(input, base_url.as_deref())
             .map_err(|e| JsErrorBox::type_error(e.to_string()))?;

@@ -9,12 +9,9 @@ use aws_config;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-/// Compatibility name for the shared blob backend used by heaps, filesystems and runtime payloads.
 pub use mcp_metadata_store::blob::BlobStorage as HeapStorage;
 
 fn validate_blob_key(name: &str) -> Result<(), String> {
-    // Blob keys use slash separators on every backend. Path::components alone
-    // normalizes repeated separators, embedded dots, and trailing separators.
     if name.contains('\\')
         || name.split('/').any(|part| matches!(part, "" | "." | ".."))
         || Path::new(name)
@@ -26,9 +23,6 @@ fn validate_blob_key(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Consumer-side ceilings for the two filesystem object kinds. Chunk writers
-/// emit at most 4 MiB of plaintext and retain compressed bytes only when they
-/// are smaller; tree writers enforce the matching serialized-node ceiling.
 pub const MAX_FS_CHUNK_BLOB_BYTES: usize = 4 * 1024 * 1024 + 1;
 pub const MAX_FS_TREE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
@@ -140,9 +134,6 @@ async fn collect_s3_body(
     Ok(out)
 }
 
-/// In-memory blob backend. Primarily for tests and the `FsStore::in_memory`
-/// constructor, but kept in the normal build so integration test crates (which
-/// compile the lib without `--cfg test`) can use it.
 #[derive(Clone, Default)]
 pub struct MemoryHeapStorage {
     map: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
@@ -153,8 +144,6 @@ impl MemoryHeapStorage {
         Self::default()
     }
 
-    // Used only by the dedicated embedded artifact backend after the policy
-    // drops the last metadata reference to this object.
     pub(super) fn remove_exclusive_object(&self, name: &str) {
         self.map.lock().unwrap().remove(name);
     }
@@ -205,7 +194,7 @@ impl HeapStorage for MemoryHeapStorage {
         Ok(self.map.lock().unwrap().contains_key(name))
     }
     async fn warm(&self, _name: &str) -> Result<(), String> {
-        Ok(()) // already local
+        Ok(())
     }
 }
 
@@ -221,16 +210,12 @@ enum HostBlobRequest {
     Contains(String, oneshot::Sender<Result<bool, String>>),
 }
 
-/// V8-worker-safe blob handle. Only the pump owns the actual backend; dropping
-/// it on host crash closes this generation's channel and fences old workers.
 #[derive(Clone)]
 pub struct HostBlobStorage {
     tx: mpsc::Sender<HostBlobRequest>,
 }
 
 impl HostBlobStorage {
-    /// Spawn the returned pump on the owning host's Tokio executor. Never run
-    /// the pump on a blocking worker or retain it across a host incarnation.
     pub fn bridge(
         storage: Arc<dyn HeapStorage>,
     ) -> (Self, impl std::future::Future<Output = ()> + Send + 'static) {
@@ -312,9 +297,6 @@ impl HeapStorage for HostBlobStorage {
             .await
     }
 }
-/// Persistent blob storage backed by a host-owned sled database.
-/// Under Turmoil, invoke this only on the owning simulated host; V8 workers
-/// must use a host-command bridge rather than this sled handle.
 #[derive(Clone)]
 pub struct SledHeapStorage {
     db: sled::Db,
@@ -450,7 +432,6 @@ impl FileHeapStorage {
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(std::path::Path::new("."));
                 Self::ensure_directory(parent)?;
-                // Another writer may create it while we synchronize its parent.
                 match std::fs::create_dir(path) {
                     Ok(()) => Self::sync_directory(parent),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
@@ -573,8 +554,6 @@ impl FileHeapStorage {
         let path = self.dir.join(name);
         let parent = path.parent().ok_or("invalid blob parent")?;
         if durable {
-            // Root provisioning and newly created descendants must be durable
-            // before a sibling writer can publish an object below them.
             let _creation = self
                 .creation
                 .lock()
@@ -592,15 +571,10 @@ impl FileHeapStorage {
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && child.is_dir() => (),
                     Err(e) => return Err(e.to_string()),
                 }
-                // Sync within the configured root, also covering a directory
-                // that a concurrent instance has just created. Never walk above
-                // an existing root to reopen unrelated ancestors.
                 Self::sync_directory(&directory)?;
                 directory = child;
             }
         } else {
-            // Cache data is reconstructible. Create the directory lazily and
-            // publish atomically without syncing the local cache to disk.
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let temp = parent.join(format!(".object-{}", uuid::Uuid::new_v4()));
@@ -813,7 +787,6 @@ impl HeapStorage for FileHeapStorage {
         let mut out = Vec::new();
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
-            // A backend dir that was never written to has nothing to list.
             Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
             Err(e) => return Err(e.to_string()),
         };
@@ -846,7 +819,7 @@ impl HeapStorage for FileHeapStorage {
     }
     async fn warm(&self, name: &str) -> Result<(), String> {
         validate_blob_key(name)?;
-        Ok(()) // this backend IS the local layer
+        Ok(())
     }
 }
 
@@ -855,17 +828,11 @@ pub struct S3HeapStorage {
     bucket: String,
     owner: crate::owner_storage::OwnerStorage,
     client: Arc<S3Client>,
-    // The runtime the S3 client (and its hyper connection pool / IO reactor)
-    // was created on. S3 calls are dispatched here even when invoked from
-    // another runtime — e.g. the isolate's current-thread runtime during an
-    // fs-snapshot blob fetch. Awaiting the aws future directly on a different
-    // runtime hangs because the connection's IO reactor lives on this one.
     runtime: tokio::runtime::Handle,
 }
 
 pub(crate) enum S3DeploymentMarker {
     Absent,
-    // S3 can return 403 for a missing key when ListBucket is not granted.
     Forbidden,
     Stored { bytes: Vec<u8>, etag: Option<String> },
 }
@@ -877,18 +844,12 @@ impl S3HeapStorage {
             .await;
         let mut s3_builder = aws_sdk_s3::config::Builder::from(&config);
 
-        // Point at an S3-compatible store (MinIO, etc.) when a custom endpoint
-        // is configured. The modern SDK also honors AWS_ENDPOINT_URL on its own,
-        // but set it explicitly so behavior is independent of loader specifics.
         if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL") {
             if !endpoint.is_empty() {
                 s3_builder = s3_builder.endpoint_url(endpoint);
             }
         }
 
-        // Path-style addressing — required by most S3-compatible stores
-        // (MinIO and friends serve `host/bucket/key`, not `bucket.host/key`).
-        // Real AWS uses virtual-hosted style, so this stays off unless asked.
         let force_path_style = std::env::var("AWS_S3_FORCE_PATH_STYLE")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
@@ -899,7 +860,6 @@ impl S3HeapStorage {
         Self::from_client(bucket, S3Client::from_conf(s3_builder.build()))
     }
 
-    /// Explicit clients support embedders and isolated endpoint contract tests.
     pub fn from_client(bucket: impl Into<String>, client: S3Client) -> Self {
         Self {
             bucket: bucket.into(),
@@ -954,7 +914,6 @@ impl S3HeapStorage {
         };
         match conditional.send().await {
             Ok(_) => Ok(()),
-            // Compare the winning value on readback.
             Err(error)
                 if error
                     .raw_response()
@@ -998,8 +957,6 @@ impl S3HeapStorage {
         let bucket = self.bucket.clone();
         let key = self.object_key(name)?;
         let data = data.to_vec();
-        // Run on the S3 client's own runtime (see `runtime` field), awaiting the
-        // JoinHandle — which is safe to poll from any runtime.
         self.on_runtime(async move {
             client
                 .put_object()
@@ -1091,15 +1048,8 @@ impl HeapStorage for S3HeapStorage {
     }
 }
 
-/// Default local-cache capacity (8 GiB). Large enough that small/medium working
-/// sets stay fully cached, bounded enough that a multi-TB primary never tries to
-/// mirror itself onto local disk.
 pub const DEFAULT_CACHE_CAPACITY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-/// Size-bounded record of what currently lives in the local cache. Eviction is
-/// FIFO by insertion (a simple, allocation-free approximation of LRU); the
-/// primary remains the source of truth, so an evicted blob is simply re-fetched
-/// and re-cached on the next `get`.
 #[derive(Default)]
 struct CacheBound {
     entries: HashMap<String, (u64, u64)>,
@@ -1150,7 +1100,6 @@ impl CacheBound {
             self.evictable.remove(&id);
             self.reserved.remove(&id);
         }
-        // Evicted keys are no longer tracked by any staging operation.
         if let Some(owners) = self.pins.remove(name) {
             for owner in owners {
                 self.staging.get_mut(&owner).expect("active reservation").remove(name);
@@ -1187,7 +1136,6 @@ impl CacheBound {
     }
 }
 
-/// Reservations for resident and queued chunks, released when staging ends.
 struct CachePins<'a, P: HeapStorage + Clone> {
     cache: &'a WriteThroughCacheHeapStorage<P>,
     owner: u64,
@@ -1213,13 +1161,6 @@ impl<P: HeapStorage + Clone> Drop for CachePins<'_, P> {
     }
 }
 
-/// Write-through cache that wraps any primary HeapStorage with a **size-bounded**
-/// local filesystem cache.
-/// On put: writes to both the local FS cache and the primary storage.
-/// On get: checks the FS cache first; falls back to the primary and caches the
-/// result locally. At capacity, eviction prefers the oldest entry outside
-/// any staging reservation. If the staged data exceeds capacity, the cache
-/// can still evict reserved entries. The primary remains untouched.
 #[derive(Clone)]
 pub struct WriteThroughCacheHeapStorage<P: HeapStorage + Clone> {
     primary: P,
@@ -1232,7 +1173,6 @@ impl<P: HeapStorage + Clone> WriteThroughCacheHeapStorage<P> {
         Self::with_capacity_bytes(primary, cache_dir, DEFAULT_CACHE_CAPACITY_BYTES)
     }
 
-    /// Build a write-through cache capped at `cap_bytes` of resident local data.
     pub fn with_capacity_bytes(primary: P, cache_dir: impl Into<PathBuf>, cap_bytes: u64) -> Self {
         Self {
             primary,
@@ -1244,8 +1184,6 @@ impl<P: HeapStorage + Clone> WriteThroughCacheHeapStorage<P> {
         }
     }
 
-    /// File cache operations are synchronous. Serialize writes and eviction
-    /// accounting so eviction cannot delete a key another task just reinserted.
     fn cache_blob(&self, name: &str, data: &[u8]) -> Result<(), String> {
         validate_blob_key(name)?;
         let mut bound = self.bound.lock().unwrap();
@@ -1293,20 +1231,17 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
     async fn put_immutable(&self, name: &str, data: &[u8]) -> Result<(), String> {
         validate_blob_key(name)?;
         self.primary.put_immutable(name, data).await?;
-        // The primary is durable; an unavailable cache must not invalidate it.
         let _ = self.cache_blob(name, data);
         Ok(())
     }
 
     async fn put(&self, name: &str, data: &[u8]) -> Result<(), String> {
         validate_blob_key(name)?;
-        // Write-through: write to both FS cache and primary
         self.primary.put(name, data).await?;
         self.cache_blob(name, data)
     }
     async fn get(&self, name: &str) -> Result<Vec<u8>, String> {
         validate_blob_key(name)?;
-        // Check FS cache first
         {
             let _bound = self.bound.lock().unwrap();
             let path = self.cache.dir.join(name);
@@ -1316,9 +1251,7 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
                 Err(_) => (),
             }
         }
-        // Cache miss: fetch from primary and populate cache
         let data = self.primary.get(name).await?;
-        // Best-effort cache population; don't fail if local write fails
         if let Err(e) = self.cache_blob(name, &data) {
             tracing::warn!("Failed to populate FS cache for {}: {}", name, e);
         }
@@ -1348,7 +1281,6 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
     }
     async fn delete(&self, name: &str) -> Result<(), String> {
         validate_blob_key(name)?;
-        // Remove from both layers; the cache delete is best-effort.
         {
             let mut bound = self.bound.lock().unwrap();
             bound.forget(name);
@@ -1373,7 +1305,6 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
     }
 }
 
-/// S3 with local filesystem write-through cache.
 pub type S3WithFsCacheHeapStorage = WriteThroughCacheHeapStorage<S3HeapStorage>;
 
 #[derive(Clone)]
@@ -1457,7 +1388,6 @@ impl HeapStorage for AnyHeapStorage {
         }
     }
 }
-/// Compatibility adapter; new callers can use the shared blob backend directly.
 pub struct RuntimeHeapStorage<T: HeapStorage>(pub T);
 #[async_trait]
 impl<T: HeapStorage> HeapStorage for RuntimeHeapStorage<T> {
@@ -1475,9 +1405,6 @@ impl<T: HeapStorage> HeapStorage for RuntimeHeapStorage<T> {
     }
 }
 
-/// Shared construction used by all storage domains; callers retain their own
-/// enablement and directory defaults. Creating an S3 client must happen on the
-/// runtime that will perform its I/O.
 pub enum BlobBackendConfig {
     Directory {
         path: PathBuf,

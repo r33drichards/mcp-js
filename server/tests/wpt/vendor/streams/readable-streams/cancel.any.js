@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/rs-utils.js
 'use strict';
 
 promise_test(t => {
@@ -33,8 +30,6 @@ promise_test(t => {
 
   const reader = rs.getReader();
 
-  // We call delay multiple times to avoid cancelling too early for the
-  // source to enqueue at least one chunk.
   const cancel = delay(5).then(() => delay(5)).then(() => delay(5)).then(() => {
     const cancelPromise = reader.cancel();
     assert_false(cancellationFinished, 'cancellation in source should happen later');
@@ -252,7 +247,7 @@ promise_test(async () => {
   });
 
   const reader = rs.getReader();
-  reader.read().catch(() => {}); // No await.
+  reader.read().catch(() => {});
   await delay(0);
   await Promise.all([reader.cancel(), reader.closed]);
 

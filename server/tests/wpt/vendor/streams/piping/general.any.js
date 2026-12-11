@@ -1,5 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/recording-streams.js
 'use strict';
 
 test(() => {
@@ -117,14 +115,12 @@ promise_test(() => {
 
     assert_array_equals(written, targetValues, 'the correct values must be written');
 
-    // Ensure both readable and writable are closed by the time the pipe finishes.
     return Promise.all([
       rs.getReader().closed,
       ws.getWriter().closed
     ]);
   });
 
-  // NOTE: no requirement on *when* the pipe finishes; that is left to implementations.
 
 }, 'Piping from a ReadableStream from which lots of chunks are synchronously readable');
 

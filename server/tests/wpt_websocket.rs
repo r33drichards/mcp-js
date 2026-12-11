@@ -1,21 +1,3 @@
-/// Web Platform Tests gate for the WebSocket implementation.
-///
-/// Runs the vendored `tests/wpt/websockets/*.any.js` files (see
-/// `tests/wpt/README.md` for provenance) inside the real Engine against a
-/// local echo server, and compares each file's outcome to
-/// `tests/wpt/websocket_expectations.json`. A newly failing file fails this
-/// test; a newly passing file also fails it, so the manifest stays honest —
-/// update the manifest in the same change that fixes the implementation.
-///
-/// These live outside `tests/wpt/vendor/` on purpose: `wpt_harness.rs` walks
-/// that tree and runs every file serverlessly, which websockets tests cannot
-/// be. This runner supplies the echo server they need, so it keeps its own
-/// manifest while sharing the vendored `resources/testharness.js`.
-///
-/// The WPT files are sloppy-mode scripts (undeclared-variable assignments),
-/// so they are evaluated via indirect eval in global scope rather than being
-/// concatenated into the (strict) ES module the engine executes.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Once};
@@ -66,8 +48,6 @@ async fn start_echo_server() -> String {
                         break;
                     }
                 }
-                // Keep polling after a Close so tungstenite's auto-queued
-                // close reply is flushed before the socket drops.
                 Message::Close(_) => continue,
                 _ => {}
             }
@@ -84,8 +64,6 @@ async fn start_echo_server() -> String {
 }
 
 fn build_engine() -> Engine {
-    // WPT runs against an allow-all policy: the suite tests API conformance,
-    // not the policy layer (websocket_e2e.rs covers that).
     let chain = Arc::new(PolicyChain::new(vec![], EvalMode::All));
     let tmp = std::env::temp_dir().join(format!(
         "mcp-wpt-ws-{}-{}",
@@ -125,9 +103,6 @@ async fn run_js(engine: &Engine, code: String) -> Result<String, String> {
     Err("timeout waiting for execution".to_string())
 }
 
-/// Build the per-file runner script: bootstrap globals, load testharness,
-/// register the completion hook, load the substituted constants helper and
-/// the test file, then await completion and throw on any failing subtest.
 fn build_runner_script(addr: &str, testharness: &str, constants: &str, test_file: &str) -> String {
     let host = addr.split(':').next().unwrap();
     let port = addr.split(':').nth(1).unwrap();
@@ -139,7 +114,6 @@ fn build_runner_script(addr: &str, testharness: &str, constants: &str, test_file
         .replace("{{ports[h2][0]}}", port)
         .replace("{{hosts[alt][www]}}", "alt.example");
 
-    // `location` must stringify to its href: tests do `new URL(x, location)`.
     let bootstrap = format!(
         r#"globalThis.location = {{
             protocol: 'http:',
@@ -154,7 +128,7 @@ fn build_runner_script(addr: &str, testharness: &str, constants: &str, test_file
 
     format!(
         r#"
-        const __geval = eval; // indirect eval: global scope, sloppy mode
+        const __geval = eval;
         __geval({bootstrap});
         __geval({testharness});
         const __completion = new Promise((resolve) => {{
@@ -171,8 +145,6 @@ fn build_runner_script(addr: &str, testharness: &str, constants: &str, test_file
             __geval({test_file});
             __result = await __completion;
         }} finally {{
-            // Always drop open sockets — a test that leaves one open (or a
-            // load-time throw) must not hang the execution's event loop.
             __mcpV8WebSocketCloseAll();
         }}
         const __failures = __result.tests.filter((t) => t.status !== 0);
@@ -241,8 +213,6 @@ async fn wpt_websockets_match_expectations() {
         }
     }
 
-    // Every entry in the manifest must correspond to a vendored file, so the
-    // expected-fail list can't silently rot.
     for file in expectations.keys() {
         if !test_files.contains(file) {
             mismatches.push(format!(

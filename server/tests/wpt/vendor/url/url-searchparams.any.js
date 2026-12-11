@@ -39,18 +39,14 @@ function runURLSearchParamTests() {
     assert_equals(url.search, '?a=b&c=d')
     assert_equals(searchParams.toString(), 'a=b&c=d')
 
-    // Test that setting 'search' propagates to the URL object's query object.
     url.search = 'e=f&g=h'
     assert_equals(url.search, '?e=f&g=h')
     assert_equals(searchParams.toString(), 'e=f&g=h')
 
-    // ..and same but with a leading '?'.
     url.search = '?e=f&g=h'
     assert_equals(url.search, '?e=f&g=h')
     assert_equals(searchParams.toString(), 'e=f&g=h')
 
-    // And in the other direction, altering searchParams propagates
-    // back to 'search'.
     searchParams.append('i', ' j ')
     assert_equals(url.search, '?e=f&g=h&i=+j+')
     assert_equals(url.searchParams.toString(), 'e=f&g=h&i=+j+')

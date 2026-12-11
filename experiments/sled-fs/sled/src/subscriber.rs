@@ -12,8 +12,6 @@ use std::{
 #[cfg(not(feature = "testing"))]
 use std::collections::HashMap as Map;
 
-// we avoid HashMap while testing because
-// it makes tests non-deterministic
 #[cfg(feature = "testing")]
 use std::collections::BTreeMap as Map;
 
@@ -21,25 +19,18 @@ use crate::*;
 
 static ID_GEN: AtomicUsize = AtomicUsize::new(0);
 
-/// An event that happened to a key that a subscriber is interested in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Event {
-    /// A new complete (key, value) pair
     Insert {
-        /// The key that has been set
         key: IVec,
-        /// The value that has been set
         value: IVec,
     },
-    /// A deleted key
     Remove {
-        /// The key that has been removed
         key: IVec,
     },
 }
 
 impl Event {
-    /// Return the key associated with the `Event`
     pub fn key(&self) -> &IVec {
         match self {
             Event::Insert { key, .. } | Event::Remove { key } => key,
@@ -49,46 +40,6 @@ impl Event {
 
 type Senders = Map<usize, (Option<Waker>, SyncSender<OneShot<Option<Event>>>)>;
 
-/// A subscriber listening on a specified prefix
-///
-/// `Subscriber` implements both `Iterator<Item = Event>`
-/// and `Future<Output=Option<Event>>`
-///
-/// # Examples
-///
-/// Synchronous, blocking subscriber:
-/// ```
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// use sled::{Config, Event};
-/// let config = Config::new().temporary(true);
-///
-/// let tree = config.open()?;
-///
-/// // watch all events by subscribing to the empty prefix
-/// let mut subscriber = tree.watch_prefix(vec![]);
-///
-/// let tree_2 = tree.clone();
-/// let thread = std::thread::spawn(move || {
-///     tree.insert(vec![0], vec![1])
-/// });
-///
-/// // `Subscription` implements `Iterator<Item=Event>`
-/// for event in subscriber.take(1) {
-///     match event {
-///         Event::Insert{ key, value } => assert_eq!(key.as_ref(), &[0]),
-///         Event::Remove {key } => {}
-///     }
-/// }
-///
-/// # thread.join().unwrap();
-/// # Ok(())
-/// # }
-/// ```
-/// Aynchronous, non-blocking subscriber:
-///
-/// `Subscription` implements `Future<Output=Option<Event>>`.
-///
-/// `while let Some(event) = (&mut subscriber).await { /* use it */ }`
 pub struct Subscriber {
     id: usize,
     rx: Receiver<OneShot<Option<Event>>>,
@@ -104,9 +55,6 @@ impl Drop for Subscriber {
 }
 
 impl Subscriber {
-    /// Attempts to wait for a value on this `Subscriber`, returning
-    /// an error if no event arrives within the provided `Duration`
-    /// or if the backing `Db` shuts down.
     pub fn next_timeout(
         &mut self,
         mut timeout: Duration,

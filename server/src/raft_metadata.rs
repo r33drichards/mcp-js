@@ -1,5 +1,3 @@
-//! Optional binary metadata adapter over the existing Raft state machine.
-//! Reads are local committed reads; a pending CAS mismatch remains provisional.
 use crate::cluster::{CasRequest, ClusterNode, LogEntry};
 use mcp_metadata_store::{MetadataStore, Result, Row, Write};
 use std::{collections::BTreeSet, sync::Arc};
@@ -153,7 +151,6 @@ impl MetadataStore for RaftMetadataStore {
         {
             return Err("Raft metadata request exceeds RPC size limit".into());
         }
-        // A pending-state mismatch is exposed through provisional_conflicts().
         self.node
             .cas_with_or_forward(key, expected, value, extra)
             .await

@@ -1,8 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/rs-utils.js
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
-// META: script=../resources/rs-test-templates.js
 'use strict';
 
 test(() => {
@@ -234,8 +229,6 @@ promise_test(async () => {
 
   controller.close();
 
-  // The branches are created with HWM 0, so we need to read from at least one of them
-  // to observe the stream becoming closed.
   const read1 = await reader1.read(new Uint8Array(1));
   assert_equals(read1.done, true, 'first read from branch1 should be done');
 
@@ -413,7 +406,6 @@ promise_test(async () => {
 
   const rs = recordingReadableStream({ type: 'bytes' });
 
-  // Create two branches, each with a HWM of 0. This should result in no chunks being pulled.
   rs.tee();
 
   await flushAsyncEvents();
@@ -592,12 +584,10 @@ promise_test(async () => {
   const read2 = reader2.read(new Uint8Array([0x22]));
   await flushAsyncEvents();
 
-  // We are reading into branch1's buffer.
   const byobRequest1 = rs.controller.byobRequest;
   assert_not_equals(byobRequest1, null);
   assert_typed_array_equals(byobRequest1.view, new Uint8Array([0x11]), 'byobRequest1.view');
 
-  // Cancelling branch1 should not affect the BYOB request.
   const cancel1 = reader1.cancel();
   const result1 = await read1;
   assert_equals(result1.done, true);
@@ -606,7 +596,6 @@ promise_test(async () => {
   const byobRequest2 = rs.controller.byobRequest;
   assert_typed_array_equals(byobRequest2.view, new Uint8Array([0x11]), 'byobRequest2.view');
 
-  // Cancelling branch1 should invalidate the BYOB request.
   const cancel2 = reader2.cancel();
   await cancelCalled;
   const byobRequest3 = rs.controller.byobRequest;
@@ -639,12 +628,10 @@ promise_test(async () => {
   const read2 = reader2.read(new Uint8Array([0x22]));
   await flushAsyncEvents();
 
-  // We are reading into branch1's buffer.
   const byobRequest1 = rs.controller.byobRequest;
   assert_not_equals(byobRequest1, null);
   assert_typed_array_equals(byobRequest1.view, new Uint8Array([0x11]), 'byobRequest1.view');
 
-  // Cancelling branch2 should not affect the BYOB request.
   const cancel2 = reader2.cancel();
   const result2 = await read2;
   assert_equals(result2.done, true);
@@ -653,7 +640,6 @@ promise_test(async () => {
   const byobRequest2 = rs.controller.byobRequest;
   assert_typed_array_equals(byobRequest2.view, new Uint8Array([0x11]), 'byobRequest2.view');
 
-  // Cancelling branch1 should invalidate the BYOB request.
   const cancel1 = reader1.cancel();
   await cancelCalled;
   const byobRequest3 = rs.controller.byobRequest;
@@ -677,10 +663,8 @@ promise_test(async () => {
   const read2 = reader2.read(new Uint8Array([0x22]));
   await flushAsyncEvents();
 
-  // We are reading into branch1's buffer.
   assert_typed_array_equals(rs.controller.byobRequest.view, new Uint8Array([0x11]), 'first byobRequest.view');
 
-  // Cancelling branch2 should not affect the BYOB request.
   reader2.cancel();
   const result2 = await read2;
   assert_equals(result2.done, true);
@@ -688,11 +672,9 @@ promise_test(async () => {
   await flushAsyncEvents();
   assert_typed_array_equals(rs.controller.byobRequest.view, new Uint8Array([0x11]), 'second byobRequest.view');
 
-  // Respond to the BYOB request.
   rs.controller.byobRequest.view[0] = 0x33;
   rs.controller.byobRequest.respond(1);
 
-  // branch1 should receive the read chunk.
   const result1 = await read1;
   assert_equals(result1.done, false);
   assert_typed_array_equals(result1.value, new Uint8Array([0x33]), 'first read() from branch1');
@@ -710,10 +692,8 @@ promise_test(async () => {
   const read2 = reader2.read(new Uint8Array([0x22]));
   await flushAsyncEvents();
 
-  // We are reading into branch1's buffer.
   assert_typed_array_equals(rs.controller.byobRequest.view, new Uint8Array([0x11]), 'first byobRequest.view');
 
-  // Cancelling branch1 should not affect the BYOB request.
   reader1.cancel();
   const result1 = await read1;
   assert_equals(result1.done, true);
@@ -721,11 +701,9 @@ promise_test(async () => {
   await flushAsyncEvents();
   assert_typed_array_equals(rs.controller.byobRequest.view, new Uint8Array([0x11]), 'second byobRequest.view');
 
-  // Respond to the BYOB request.
   rs.controller.byobRequest.view[0] = 0x33;
   rs.controller.byobRequest.respond(1);
 
-  // branch2 should receive the read chunk.
   const result2 = await read2;
   assert_equals(result2.done, false);
   assert_typed_array_equals(result2.value, new Uint8Array([0x33]), 'first read() from branch2');
@@ -805,14 +783,12 @@ promise_test(async () => {
   });
   const [reader1, reader2] = rs.tee().map(branch => branch.getReader({ mode: 'byob' }));
 
-  // Wait for each branch's start() promise to resolve.
   await flushAsyncEvents();
 
   const read2 = reader2.read(new Uint8Array([0x22]));
   const read1 = reader1.read(new Uint8Array([0x11]));
   await flushAsyncEvents();
 
-  // branch2 should provide the BYOB request.
   const byobRequest = rs.controller.byobRequest;
   assert_typed_array_equals(byobRequest.view, new Uint8Array([0x22]), 'first BYOB request');
   byobRequest.view[0] = 0x01;
@@ -840,17 +816,14 @@ promise_test(async () => {
   const read2 = reader2.read(new Uint8Array([0x22]));
   await flushAsyncEvents();
 
-  // There should be no BYOB request.
   assert_equals(rs.controller.byobRequest, null, 'first BYOB request');
 
-  // Close the stream.
   rs.controller.close();
 
   const result1 = await read1;
   assert_equals(result1.done, true, 'read from branch1 should be done');
   assert_equals(result1.value, undefined, 'read from branch1');
 
-  // branch2 should get its buffer back.
   const result2 = await read2;
   assert_equals(result2.done, true, 'read from branch2 should be done');
   assert_typed_array_equals(result2.value, new Uint8Array([0x22]).subarray(0, 0), 'read from branch2');
@@ -869,17 +842,14 @@ promise_test(async () => {
   const read1 = reader1.read(new Uint8Array([0x11]));
   await flushAsyncEvents();
 
-  // There should be no BYOB request.
   assert_equals(rs.controller.byobRequest, null, 'first BYOB request');
 
-  // Close the stream.
   rs.controller.close();
 
   const result2 = await read2;
   assert_equals(result2.done, true, 'read from branch2 should be done');
   assert_equals(result2.value, undefined, 'read from branch2');
 
-  // branch1 should get its buffer back.
   const result1 = await read1;
   assert_equals(result1.done, true, 'read from branch1 should be done');
   assert_typed_array_equals(result1.value, new Uint8Array([0x11]).subarray(0, 0), 'read from branch1');
@@ -896,15 +866,12 @@ promise_test(async () => {
   const read2 = reader2.read(new Uint8Array([0x22]));
   await flushAsyncEvents();
 
-  // branch1 should provide the BYOB request.
   const byobRequest = rs.controller.byobRequest;
   assert_typed_array_equals(byobRequest.view, new Uint8Array([0x11]), 'first BYOB request');
 
-  // Close the stream.
   rs.controller.close();
   byobRequest.respond(0);
 
-  // Both branches should get their buffers back.
   const result1 = await read1;
   assert_equals(result1.done, true, 'first read should be done');
   assert_typed_array_equals(result1.value, new Uint8Array([0x11]).subarray(0, 0), 'first read');
@@ -994,8 +961,6 @@ promise_test(async t => {
 
   const view1 = result1.value;
   const view2 = result2.value;
-  // The first stream has the transferred buffer, but the second stream has the
-  // cloned buffer.
   const underlying = new Uint8Array([0x01, 0x02, 0x03]).buffer;
   assert_typed_array_equals(view1, new Uint8Array(underlying, 2), 'reader1 value');
   assert_typed_array_equals(view2, new Uint8Array([0x03]), 'reader2 value');

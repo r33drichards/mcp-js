@@ -1,5 +1,3 @@
-// META: global=window,dedicatedworker
-
 test(t => {
   const c = new AbortController(),
         s = c.signal;

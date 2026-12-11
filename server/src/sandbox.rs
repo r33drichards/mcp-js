@@ -1,60 +1,10 @@
-//! OS-level sandbox layer (`--sandbox-manifest`), powered by the [nono] crate.
-//!
-//! The flag takes a nono capability manifest — the JSON format defined by
-//! nono's `capability-manifest` schema — and **composes** it with the
-//! capabilities the server needs to function. nono's capability model is
-//! additive (grants are an allow-list; duplicates deduplicate), so the final
-//! capability set is the union of two layers:
-//!
-//! 1. **The manifest**, converted verbatim through nono's own
-//!    `CapabilityManifest -> CapabilitySet` conversion: extra filesystem
-//!    grants (e.g. `run_js` script roots), the network mode, and port
-//!    allowlists, all in nono's schema and semantics.
-//! 2. **The server baseline**, derived from the parsed CLI configuration
-//!    (see [`SandboxPlan`]): storage directories read-write,
-//!    configuration/policy/WASM inputs read-only, system library paths
-//!    read-only, and bind grants for the configured listener ports.
-//!
-//! The manifest never needs to restate what the server already knows about
-//! itself — a minimal `{"version": "0.1.0"}` manifest yields a confined
-//! server with baseline grants and nono's default (unrestricted) network.
-//! The one thing the baseline never does is widen *egress*: outbound network
-//! posture is exactly what the manifest says, so `"network": {"mode":
-//! "blocked"}` holds even when a configured feature (S3, JWKS, fetch
-//! policies) would want to dial out — the server warns and starts anyway.
-//!
-//! The sandbox is applied before the tokio runtime or the V8 platform spawn
-//! a single thread (Landlock confines the calling thread and everything it
-//! spawns afterwards), and is irreversible for the lifetime of the process.
-//! It sits *underneath* the OPA policy layer: policies decide what JS may
-//! ask for; the OS sandbox bounds what the process can do even if V8, the
-//! policy chain, or the server itself is compromised.
-//!
-//! Fail-closed contract, in two parts:
-//! - If the platform cannot enforce the composed capability set (unsupported
-//!   OS, Landlock disabled), startup aborts rather than running unconfined.
-//! - Manifest features that only work under nono's CLI supervisor — network
-//!   `proxy` mode (and its `allow_domains`/`endpoints` filtering), `dns:
-//!   false`, `credentials`, `rollback`, filesystem `deny` rules,
-//!   `exec_strategy: supervised` — are rejected at startup rather than
-//!   silently ignored: this server applies the sandbox in-process, where
-//!   only kernel-expressible rules (path grants, port allowlists, block-all)
-//!   exist.
-//!
-//! [nono]: https://github.com/nolabs-ai/nono
-
 use crate::cli::{Cli, StoreKind};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// Default heap directory when `--heap-store dir` is set without `--heap-dir`.
-/// Must match the fallback in `main.rs`.
 pub const DEFAULT_HEAP_DIR: &str = "/tmp/mcp-v8-heaps";
 
-/// Disposable worker metadata stays beside, rather than inside, the primary
-/// sled directory so aborted children cannot leave unknown entries in a live
-/// database directory.
 pub fn execution_worker_dir(cli: &Cli) -> PathBuf {
     worker_dir_for_session(Path::new(&cli.session_db_path))
 }
@@ -65,31 +15,17 @@ pub fn worker_dir_for_session(path: &Path) -> PathBuf {
     PathBuf::from(directory)
 }
 
-/// The server-baseline layer: everything the process needs to function,
-/// derived from the CLI configuration and composed underneath the
-/// user-supplied manifest.
-///
-/// Derivation is pure (no syscalls beyond path existence checks in the
-/// caller) so it can be unit-tested without confining the test process.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SandboxPlan {
-    /// Directories granted recursive read-write (created before applying).
     pub write_dirs: BTreeSet<PathBuf>,
-    /// Paths granted recursive read-only access (files or directories).
     pub read_paths: BTreeSet<PathBuf>,
-    /// Listener ports that must remain bindable when the manifest blocks
-    /// the network.
     pub bind_ports: Vec<u16>,
 }
 
 impl SandboxPlan {
-    /// Derive the baseline capability plan from the parsed CLI.
     pub fn from_cli(cli: &Cli) -> Self {
         let mut plan = SandboxPlan::default();
 
-        // ── Read-write: every node-local store the server opens ────────────
-        // The session db is unconditional (session log, heap tags, execution
-        // registry, cluster db all live under it).
         plan.write_dirs.insert(PathBuf::from(&cli.session_db_path));
         plan.write_dirs.insert(execution_worker_dir(cli));
         if cli.heap_store == StoreKind::Dir {
@@ -114,10 +50,6 @@ impl SandboxPlan {
             plan.write_dirs.insert(PathBuf::from(cache));
         }
 
-        // ── Read-only: configuration inputs resolved after the sandbox ─────
-        // The --config file itself is parsed before apply, but flags that
-        // point at files (@file prompts, WASM modules, JSON configs, local
-        // Rego policies) are read inside async_main, i.e. post-confinement.
         if let Some(config) = &cli.config {
             plan.read_paths.insert(PathBuf::from(config));
         }
@@ -130,8 +62,6 @@ impl SandboxPlan {
         .into_iter()
         .flatten()
         {
-            // Mirrors resolve_text_or_file: "@path" reads a file, "@@" is a
-            // literal-@ escape, anything else is inline text.
             if let Some(path) = value.strip_prefix('@') {
                 if !path.starts_with('@') {
                     plan.read_paths.insert(PathBuf::from(path));
@@ -145,15 +75,11 @@ impl SandboxPlan {
         }
         for opt in [&cli.wasm_config, &cli.fetch_header_config, &cli.mcp_config, &cli.policies_json] {
             if let Some(value) = opt {
-                // Each of these accepts a file path or inline JSON; inline
-                // JSON never names an existing file.
                 if Path::new(value).is_file() {
                     plan.read_paths.insert(PathBuf::from(value));
                 }
             }
         }
-        // Local Rego policies referenced from the policies config as
-        // file:// URLs are loaded (and may be reloaded) after confinement.
         if let Some(policies) = &cli.policies_json {
             let json = if Path::new(policies).is_file() {
                 std::fs::read_to_string(policies).ok()
@@ -167,7 +93,6 @@ impl SandboxPlan {
             }
         }
 
-        // ── Listeners ──────────────────────────────────────────────────────
         plan.bind_ports = [cli.http_port, cli.sse_port, cli.cluster_port]
             .into_iter()
             .flatten()
@@ -177,10 +102,6 @@ impl SandboxPlan {
     }
 }
 
-/// Extract the file path from the `--wasm-module` remainder
-/// (`/path/to.wasm[:max_memory]`), mirroring `load_wasm_modules`: the suffix
-/// after the last `:` is a size only if it parses as one, otherwise the whole
-/// remainder is the path.
 fn wasm_entry_path(rest: &str) -> PathBuf {
     if let Some((path, suffix)) = rest.rsplit_once(':') {
         let is_size = {
@@ -197,7 +118,6 @@ fn wasm_entry_path(rest: &str) -> PathBuf {
     PathBuf::from(rest)
 }
 
-/// Recursively collect `file://` URL targets from a policies JSON value.
 fn collect_file_urls(value: &serde_json::Value, out: &mut BTreeSet<PathBuf>) {
     match value {
         serde_json::Value::String(s) => {
@@ -219,9 +139,6 @@ fn collect_file_urls(value: &serde_json::Value, out: &mut BTreeSet<PathBuf>) {
     }
 }
 
-/// Whether any configured feature wants outbound network access. Used only
-/// to *warn* when the manifest blocks the network anyway — the manifest owns
-/// the egress posture.
 fn needs_outbound(cli: &Cli) -> bool {
     cli.heap_store == StoreKind::S3
         || cli.fs_store == StoreKind::S3
@@ -230,30 +147,18 @@ fn needs_outbound(cli: &Cli) -> bool {
         || cli.cluster_port.is_some()
         || cli.join.is_some()
         || !cli.peers.is_empty()
-        // A policies config can enable JS fetch() and can point at remote OPA
-        // servers; either way the process needs egress.
         || cli.policies_json.is_some()
-        // Fetch header injection only matters if fetch is reachable, and the
-        // OAuth form dials a token endpoint itself.
         || !cli.fetch_headers.is_empty()
         || cli.fetch_header_config.is_some()
-        // SSE MCP server modules dial out; stdio ones only spawn children.
         || cli.mcp_servers.iter().any(|entry| entry.contains("=sse:"))
         || cli.mcp_config.is_some()
         || cli.allow_external_modules
 }
 
-/// System paths every confined server needs read (and execute, for spawning
-/// stdio MCP servers / policy-gated subprocesses): shared libraries,
-/// interpreters, TLS roots, resolver config. Paths that do not exist on the
-/// host are skipped.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn system_read_paths() -> Vec<&'static str> {
     #[cfg(target_os = "linux")]
     {
-        // /proc/self canonicalizes to this process's /proc/<pid> at grant
-        // time, so the grant is scoped to our own procfs entry (V8 and glibc
-        // probe maps/status there), not to other processes'.
         vec![
             "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/nix",
             "/proc/self",
@@ -275,8 +180,6 @@ fn system_read_paths() -> Vec<&'static str> {
     }
 }
 
-/// Validate that the manifest stays within the subset nono can enforce
-/// in-process (kernel rules only — no supervising parent, no proxy).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reject_supervisor_features(manifest: &nono::manifest::CapabilityManifest) -> Result<()> {
     use nono::manifest::{ExecStrategy, NetworkMode};
@@ -328,11 +231,6 @@ fn reject_supervisor_features(manifest: &nono::manifest::CapabilityManifest) -> 
     }
 }
 
-/// Load the manifest from a file path or inline JSON — the same dual form
-/// the other JSON-valued flags accept. Inline JSON is how the structured
-/// `sandbox` config-file section (and the NixOS module's attrset option)
-/// arrives: the config loader re-serializes the section and passes it as
-/// this flag's value.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn load_manifest(value: &str) -> Result<nono::manifest::CapabilityManifest> {
     use nono::manifest::CapabilityManifest;
@@ -351,7 +249,6 @@ fn load_manifest(value: &str) -> Result<nono::manifest::CapabilityManifest> {
     CapabilityManifest::from_json(&json).map_err(|e| anyhow::anyhow!("--sandbox-manifest: {e}"))
 }
 
-/// Grant `path` (auto-detecting file vs directory) at `mode`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn grant(
     caps: nono::CapabilitySet,
@@ -368,12 +265,6 @@ fn grant(
     })
 }
 
-/// Apply the OS sandbox: the user manifest composed with the server baseline.
-///
-/// Must be called while the process is still single-threaded: Landlock
-/// confines the calling thread and everything it spawns afterwards, so the
-/// tokio runtime and the V8 platform must not exist yet. `main()` enforces
-/// this ordering.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn apply(cli: &Cli) -> Result<()> {
     use nono::manifest::NetworkMode;
@@ -382,7 +273,6 @@ pub fn apply(cli: &Cli) -> Result<()> {
     let Some(manifest_value) = &cli.sandbox_manifest else {
         return Ok(());
     };
-    // For logs and errors: inline JSON would be noise, a path is a name.
     let manifest_name = if Path::new(manifest_value).is_file() {
         manifest_value.as_str()
     } else {
@@ -402,39 +292,29 @@ pub fn apply(cli: &Cli) -> Result<()> {
         );
     }
 
-    // Layer 1: the manifest, verbatim, through nono's own conversion.
     let mut caps = CapabilitySet::try_from(&manifest)
         .map_err(|e| anyhow::anyhow!("--sandbox-manifest {manifest_name}: {e}"))?;
 
-    // Layer 2: the server baseline. Grants are additive and deduplicated by
-    // nono, so composing on top of the manifest cannot narrow it.
     let owner = crate::owner_storage::OwnerStorage::from_cli(cli).map_err(anyhow::Error::msg)?;
     let mut scoped_cli = cli.clone();
     owner.apply_sandbox_paths(&mut scoped_cli);
     let mut plan = SandboxPlan::from_cli(&scoped_cli);
     if owner.is_authenticated() && !cli.metadata_only {
-        // Keep the write-once marker separate from legacy application data.
         for root in owner.local_roots(cli) {
             plan.write_dirs.insert(crate::owner_binding::prepare_marker_dir(&root)?);
         }
     }
 
     if cli.cluster_port.is_some() {
-        // Raft terms, membership and voter state belong to the physical node.
         plan.write_dirs.insert(Path::new(&cli.session_db_path).join(format!("cluster-{}", cli.node_id)));
     } else if let Some(path) = std::env::var_os("MCP_V8_HTTP_FUNCTIONS_DIR") {
         plan.write_dirs.insert(owner.directory(Path::new(&path)));
     }
 
-    // Every guest execution re-execs this binary as a disposable worker after
-    // confinement. Grant only the current executable, not its containing
-    // workspace, so process isolation composes with the filesystem allow-list.
     let current_exe = std::env::current_exe()
         .context("--sandbox-manifest: failed to resolve the server executable")?;
     caps = grant(caps, &current_exe, AccessMode::Read)?;
 
-    // Storage directories must exist to be granted (kernel rules attach to
-    // real inodes); the server would create them later anyway.
     for dir in &plan.write_dirs {
         std::fs::create_dir_all(dir).with_context(|| {
             format!("--sandbox-manifest: failed to create writable dir {}", dir.display())
@@ -457,7 +337,6 @@ pub fn apply(cli: &Cli) -> Result<()> {
             caps = grant(caps, path, AccessMode::Read)?;
         }
     }
-    // Device nodes the runtime touches: null sink and entropy sources.
     for dev in ["/dev/null", "/dev/urandom", "/dev/random", "/dev/zero"] {
         let path = Path::new(dev);
         if path.exists() {
@@ -465,7 +344,6 @@ pub fn apply(cli: &Cli) -> Result<()> {
             caps = grant(caps, path, mode)?;
         }
     }
-    // AWS SDK credential/config files, only when an S3 backend is configured.
     if cli.s3_bucket.is_some() {
         if let Some(home) = std::env::var_os("HOME") {
             let aws = Path::new(&home).join(".aws");
@@ -475,8 +353,6 @@ pub fn apply(cli: &Cli) -> Result<()> {
         }
     }
 
-    // Network: the manifest owns the egress posture; the baseline only adds
-    // bind grants for listeners the configuration says must serve.
     let blocked = manifest
         .network
         .as_ref()
@@ -516,8 +392,6 @@ pub fn apply(cli: &Cli) -> Result<()> {
         let fallback = Sandbox::apply_with_abi(&caps, &abi)
             .map_err(|e| anyhow::anyhow!("--sandbox-manifest: failed to apply sandbox: {e}"))?;
         if let nono::sandbox::SeccompNetFallback::ProxyOnly { .. } = fallback {
-            // Unreachable: proxy mode is rejected above, and the other
-            // variants (None / inline BlockAll) need no follow-up.
             anyhow::bail!("--sandbox-manifest: unexpected proxy-only seccomp fallback");
         }
     }
@@ -536,7 +410,6 @@ pub fn apply(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-/// Stub for platforms without an OS sandbox backend: fail closed.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn apply(cli: &Cli) -> Result<()> {
     if cli.sandbox_manifest.is_none() {
@@ -675,7 +548,6 @@ mod manifest_tests {
 
     #[test]
     fn minimal_manifest_is_accepted_and_converts() {
-        // nono resolves grant paths at conversion time, so they must exist.
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("policy.rego");
         std::fs::write(&file, "package x").unwrap();
@@ -750,8 +622,6 @@ mod manifest_tests {
         let ok = manifest(r#"{"version":"0.1.0","rollback":{"enabled":false}}"#);
         reject_supervisor_features(&ok).expect("disabled rollback is a no-op");
 
-        // rollback.enabled also fails nono's own validate() (it requires
-        // exec_strategy supervised), so assert on our earlier, clearer error.
         let bad = manifest(
             r#"{"version":"0.1.0","rollback":{"enabled":true},"process":{"exec_strategy":"supervised"}}"#,
         );

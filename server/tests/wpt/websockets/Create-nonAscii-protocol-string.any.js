@@ -1,8 +1,3 @@
-// META: script=constants.sub.js
-// META: variant=?default
-// META: variant=?wss
-// META: variant=?wpt_flags=h2
-
 test(function() {
   var nonAsciiProtocol = "\u0080echo";
   var wsocket;

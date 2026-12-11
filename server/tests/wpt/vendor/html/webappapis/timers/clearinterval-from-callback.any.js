@@ -8,7 +8,6 @@ async_test((t) => {
 
         clearInterval(handle);
 
-        // Make the test succeed after the callback would've run next.
         setInterval(t.step_func_done(), 750);
       } else {
         assert_unreached();

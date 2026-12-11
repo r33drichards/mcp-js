@@ -5,7 +5,7 @@ use tempfile::TempDir;
 
 fn t(seconds: i64) -> Time {
     DateTime::from_timestamp(1_767_225_600 + seconds, 0).unwrap()
-} // 2026-01-01 UTC
+}
 fn definition(policy: Policy) -> Definition {
     Definition {
         name: Some("check".into()),
@@ -39,9 +39,9 @@ fn conservative_defaults_and_grace() {
         }
     );
     let (_dir, mut core, _) = setup(Policy::default());
-    core.observe(t(66)).unwrap(); // outside the five-second grace
+    core.observe(t(66)).unwrap();
     assert!(core.claim(t(66)).unwrap().is_none());
-    core.observe(t(125)).unwrap(); // inclusive grace
+    core.observe(t(125)).unwrap();
     assert_eq!(core.claim(t(125)).unwrap().unwrap().due_at, t(120));
 }
 
@@ -59,7 +59,7 @@ fn missed_run_policies_have_a_bounded_single_recovery_decision() {
         });
         core.observe(t(250)).unwrap();
         assert_eq!(due(&core), expected);
-        core.observe(t(251)).unwrap(); // never drain the old backlog in later ticks
+        core.observe(t(251)).unwrap();
         assert_eq!(due(&core), expected);
         assert_eq!(core.schedules()[0].next_due, Some(t(300)));
     }
@@ -244,7 +244,7 @@ fn crash_after_claim_before_submission_is_unknown_not_replayed() {
     });
     core.observe(t(60)).unwrap();
     let first = core.claim(t(60)).unwrap().unwrap();
-    drop(core); // also represents submission followed by a lost acknowledgement
+    drop(core);
     let mut core = support::reopen(dir.path());
     core.observe(t(120)).unwrap();
     assert!(core.claim(t(120)).unwrap().is_none());
@@ -254,7 +254,7 @@ fn crash_after_claim_before_submission_is_unknown_not_replayed() {
     ));
     assert!(core.finish(&first, Outcome::Succeeded, t(120)).is_err());
     core.acknowledge_stopped(first.occurrence_id).unwrap();
-    assert!(core.claim(t(121)).unwrap().is_none()); // acknowledging never retries
+    assert!(core.claim(t(121)).unwrap().is_none());
     core.observe(t(180)).unwrap();
     assert_eq!(core.claim(t(180)).unwrap().unwrap().due_at, t(180));
 }
@@ -357,7 +357,7 @@ fn disable_delete_stop_new_admission_but_preserve_admitted_work() {
         assert_eq!(core.schedules().is_empty(), delete);
     }
     let (_dir, mut core, id) = setup(Policy::default());
-    core.disable(id).unwrap(); // disable wins the admission race
+    core.disable(id).unwrap();
     core.observe(t(60)).unwrap();
     assert!(core.occurrences().is_empty());
 }
@@ -395,7 +395,7 @@ fn capacity_is_bounded_and_dropped_slots_do_not_reappear() {
     core.observe(t(183)).unwrap();
     assert!(core.claim(t(183)).unwrap().is_none());
     core.observe(t(240)).unwrap();
-    assert_eq!(core.occurrences().len(), 2); // only terminal history is evicted
+    assert_eq!(core.occurrences().len(), 2);
     assert_eq!(core.claim(t(240)).unwrap().unwrap().due_at, t(240));
 }
 
@@ -484,7 +484,7 @@ fn numeric_weekdays_and_dom_dow_use_standard_or_semantics() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = support::reopen(dir.path());
     let mut def = definition(Policy::default());
-    def.cron = "0 0 15 * 0".into(); // next Sunday is Jan 4, not Jan 15
+    def.cron = "0 0 15 * 0".into();
     core.create(def, t(0)).unwrap();
     assert_eq!(core.schedules()[0].next_due, Some(t(3 * 86400)));
 }

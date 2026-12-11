@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=resources/decompression-input.js
-
 'use strict';
 
 for (const [format, chunkValue] of compressedBytes) {

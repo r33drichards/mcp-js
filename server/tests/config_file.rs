@@ -1,10 +1,3 @@
-/// End-to-end tests for single-file configuration (`--config`).
-///
-/// Each test spawns the real server binary with a config file and observes
-/// which HTTP port actually serves, since the port is the easiest
-/// externally-visible effect of a config value. Precedence under test:
-/// explicit CLI flag > MCP_V8_* env var > config file > built-in default.
-
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -12,7 +5,6 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 
-/// Reserve a free localhost port (released before the server binds it).
 async fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind to an ephemeral port");
     listener.local_addr().unwrap().port()
@@ -40,7 +32,6 @@ fn spawn_server(args: &[&str], envs: &[(&str, &str)]) -> Child {
     command.kill_on_drop(true).spawn().expect("spawn server binary")
 }
 
-/// Poll the OpenAPI endpoint until the server answers on `port`.
 async fn wait_for_http(port: u16) {
     let url = format!("http://127.0.0.1:{port}/api-doc/openapi.json");
     let client = reqwest::Client::new();
@@ -72,10 +63,6 @@ async fn toml_config_file_configures_the_server() {
     let port = free_port().await;
     let rego_path = dir.path().join("fetch.rego");
     std::fs::write(&rego_path, "package mcp.fetch\n\ndefault allow = false\n").unwrap();
-    // Beyond the port: a kebab-case key, a heap-axis setting, and the
-    // `fetch_headers` + `policies` structured sections — all parsed, routed
-    // through the inline-JSON loaders, and compiled at startup, so a break
-    // anywhere in that chain keeps the server from coming up.
     let config = format!(
         r#"{base}heap-store = "dir"
 heap_dir = "{heaps}"
@@ -189,10 +176,6 @@ async fn env_var_beats_config_file() {
 
 #[tokio::test]
 async fn structured_sandbox_section_reaches_the_sandbox_layer() {
-    // The [sandbox] table is re-serialized to inline JSON and routed to
-    // --sandbox-manifest. Assert on the supervisor-feature rejection, which
-    // fires after manifest parsing but before any kernel-support probe, so
-    // the test proves the wiring on hosts with and without Landlock alike.
     let dir = temp_dir("sandbox-section");
     let config_path = write_config(
         &dir,

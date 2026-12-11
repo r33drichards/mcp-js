@@ -1,7 +1,3 @@
-// node:perf_hooks — user timing and function timing over the shared web
-// performance timeline. Runtime lifecycle metrics and histograms require
-// host support and are intentionally not exposed here.
-
 const bridge = globalThis.__mcpV8Performance;
 
 function invalidArgType(name, expected, value) {

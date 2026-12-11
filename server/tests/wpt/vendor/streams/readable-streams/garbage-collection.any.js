@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=/common/gc.js
 'use strict';
 
 promise_test(async () => {
@@ -83,7 +80,6 @@ promise_test(async () => {
   })();
   await garbageCollect();
   const {value, done} = await promise;
-  // If we get here, the test passed.
   assert_equals(value, 'words', 'value should be words');
   assert_false(done, 'we should not be done');
 

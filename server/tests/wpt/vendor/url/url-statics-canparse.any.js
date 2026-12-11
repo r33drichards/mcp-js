@@ -1,4 +1,3 @@
-// This intentionally does not use resources/urltestdata.json to preserve resources.
 [
   {
     "url": undefined,

@@ -1,7 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/assertions.js
-// META: script=/wasm/jsapi/memory/assertions.js
-
 test(() => {
     const argument = { initial: 5, minimum: 6 };
     assert_throws_js(TypeError, () => new WebAssembly.Memory(argument));

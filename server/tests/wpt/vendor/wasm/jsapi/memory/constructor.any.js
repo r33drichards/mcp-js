@@ -1,7 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-// META: script=/wasm/jsapi/assertions.js
-// META: script=/wasm/jsapi/memory/assertions.js
-
 test(() => {
   assert_function_name(WebAssembly.Memory, "Memory", "WebAssembly.Memory");
 }, "name");
@@ -72,7 +68,6 @@ test(() => {
       assert_unreached(`Should not call [[HasProperty]] with ${x}`);
     },
     get(o, x) {
-      // Due to the requirement not to supply both minimum and initial, we need to ignore one of them.
       switch (x) {
         case "shared":
           return false;

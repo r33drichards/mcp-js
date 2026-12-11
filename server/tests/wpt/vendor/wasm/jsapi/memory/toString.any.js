@@ -1,5 +1,3 @@
-// META: global=window,dedicatedworker,jsshell
-
 test(() => {
   const argument = { "initial": 0 };
   const memory = new WebAssembly.Memory(argument);

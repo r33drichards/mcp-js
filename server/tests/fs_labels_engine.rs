@@ -1,6 +1,3 @@
-//! Engine-level fs label operations: push (reject-and-rebase / force), reset
-//! (reflog-validated), set/list/log. These back the MCP, HTTP, and CLI surfaces.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -43,7 +40,6 @@ fn hexid(b: u8) -> String {
     ca_to_hex(&[b; 32])
 }
 
-/// An engine whose fs-snapshot pointer moves are gated by an inline Rego policy.
 fn engine_with_policy(rego: &str) -> Arc<Engine> {
     use server::engine::opa::{build_policy_chain, EvalMode, OperationPolicies, PolicySource};
     let dir = std::env::temp_dir().join(format!("mcp-fssnap-rego-{}", std::process::id()));
@@ -102,7 +98,6 @@ async fn invoke_as_tenant(
 
 #[tokio::test]
 async fn fs_snapshot_policy_denies_push_to_protected_label() {
-    // Allow any op except a push to the "protected" label.
     let rego = r#"
 package mcp.fs_snapshot
 default allow = false
@@ -115,13 +110,10 @@ allow if {
     let e = engine_with_policy(rego);
     let c0 = hexid(0);
 
-    // Push to an ordinary label is allowed.
     assert!(e.fs_push("main".to_string(), c0.clone(), None, false, None).await.is_ok());
 
-    // Push to the protected label is denied by policy.
     let err = e.fs_push("protected".to_string(), c0.clone(), None, false, None).await.unwrap_err();
     assert!(err.to_string().contains("denied by policy"), "unexpected error: {err}");
-    // And the label was never created.
     assert_eq!(e.fs_resolve_label("protected".to_string()).await.unwrap(), None);
 }
 
@@ -190,14 +182,12 @@ async fn push_creates_then_advances_with_expected() {
     let c0 = hexid(0);
     let c1 = hexid(1);
 
-    // First push to a fresh label creates it.
     match e.fs_push("main".to_string(), c0.clone(), None, false, None).await.unwrap() {
         FsPushOutcome::Advanced { ca_id, .. } => assert_eq!(ca_id, c0),
         other => panic!("expected Advanced, got {other:?}"),
     }
     assert_eq!(e.fs_resolve_label("main".to_string()).await.unwrap(), Some(c0.clone()));
 
-    // Fast-forward with the correct expected head succeeds.
     match e.fs_push("main".to_string(), c1.clone(), Some(c0.clone()), false, None).await.unwrap() {
         FsPushOutcome::Advanced { ca_id, .. } => assert_eq!(ca_id, c1),
         other => panic!("expected Advanced, got {other:?}"),
@@ -213,14 +203,12 @@ async fn push_with_stale_expected_is_rejected_then_force_wins() {
     e.fs_push("main".to_string(), c0.clone(), None, false, None).await.unwrap();
     e.fs_push("main".to_string(), c1.clone(), Some(c0.clone()), false, None).await.unwrap();
 
-    // A push expecting the now-stale c0 is rejected with the real current head.
     match e.fs_push("main".to_string(), c2.clone(), Some(c0.clone()), false, None).await.unwrap() {
         FsPushOutcome::Rejected { current, .. } => assert_eq!(current, Some(c1.clone())),
         other => panic!("expected Rejected, got {other:?}"),
     }
     assert_eq!(e.fs_resolve_label("main".to_string()).await.unwrap(), Some(c1.clone()));
 
-    // Force overrides the conflict.
     match e.fs_push("main".to_string(), c2.clone(), None, true, None).await.unwrap() {
         FsPushOutcome::Advanced { ca_id, .. } => assert_eq!(ca_id, c2),
         other => panic!("expected Advanced, got {other:?}"),
@@ -237,11 +225,9 @@ async fn reset_requires_reflog_membership_unless_overridden() {
     e.fs_push("main".to_string(), c0.clone(), None, false, None).await.unwrap();
     e.fs_push("main".to_string(), c1.clone(), Some(c0.clone()), false, None).await.unwrap();
 
-    // c0 is in the reflog → reset allowed.
     e.fs_reset("main".to_string(), c0.clone(), false, None).await.unwrap();
     assert_eq!(e.fs_resolve_label("main".to_string()).await.unwrap(), Some(c0.clone()));
 
-    // A CA id never seen by this label is rejected without allow_unlogged.
     assert!(e.fs_reset("main".to_string(), unlogged.clone(), false, None).await.is_err());
     e.fs_reset("main".to_string(), unlogged.clone(), true, None).await.unwrap();
     assert_eq!(e.fs_resolve_label("main".to_string()).await.unwrap(), Some(unlogged));
@@ -293,7 +279,6 @@ async fn push_and_reset_messages_surface_in_the_reflog_view() {
     assert_eq!(log[1].message.as_deref(), Some("apply migration"));
     assert_eq!(log[2].message.as_deref(), Some("revert migration"));
 
-    // An oversized message is rejected at the engine boundary.
     let too_long = "x".repeat(8192);
     let err = e
         .fs_push("main".to_string(), c1.clone(), Some(c0.clone()), false, Some(too_long))
@@ -306,7 +291,6 @@ async fn push_and_reset_messages_surface_in_the_reflog_view() {
 async fn log_limit_returns_the_most_recent_entries_oldest_first() {
     let e = engine();
 
-    // Build a history of 5 moves: create, then four fast-forwards.
     let ids: Vec<String> = (0..5).map(hexid).collect();
     e.fs_push("main".to_string(), ids[0].clone(), None, false, None).await.unwrap();
     for i in 1..5 {
@@ -315,16 +299,13 @@ async fn log_limit_returns_the_most_recent_entries_oldest_first() {
             .unwrap();
     }
 
-    // No limit → full history.
     assert_eq!(e.fs_label_log("main".to_string(), None).await.unwrap().len(), 5);
 
-    // limit=2 → the two most recent moves, still oldest-first within the window.
     let tail = e.fs_label_log("main".to_string(), Some(2)).await.unwrap();
     assert_eq!(tail.len(), 2);
     assert_eq!(tail[0].to, ids[3]);
     assert_eq!(tail[1].to, ids[4]);
 
-    // A limit larger than the history is clamped to what exists; limit=0 is empty.
     assert_eq!(e.fs_label_log("main".to_string(), Some(100)).await.unwrap().len(), 5);
     assert_eq!(e.fs_label_log("main".to_string(), Some(0)).await.unwrap().len(), 0);
 }

@@ -1,15 +1,8 @@
 use server::engine::execution::ExecutionRegistry;
 use server::engine::module_loader::ModuleLoaderConfig;
 use server::engine::{Engine, initialize_v8};
-/// Tests for ES module import support — verifies that `npm:`, `jsr:`, and
-/// URL imports are resolved via the network module loader and executed.
-///
-/// Network-dependent tests are marked `#[ignore]` because they require
-/// unrestricted HTTP access to esm.sh. Run them with:
-///   cargo test --test module_imports -- --ignored
 use std::sync::{Arc, Once};
 
-// ── Module specifier resolution unit tests ──────────────────────────────
 
 #[test]
 fn test_npm_specifier_resolves() {
@@ -104,7 +97,6 @@ fn create_test_engine() -> Engine {
     Engine::new_stateless(16 * 1024 * 1024, 60, 4).with_execution_registry(Arc::new(registry))
 }
 
-/// Create an engine with external modules explicitly allowed (for network-dependent tests).
 fn create_test_engine_with_external_modules() -> Engine {
     let tmp = std::env::temp_dir().join(format!(
         "mcp-module-test-ext-{}-{}",
@@ -124,7 +116,6 @@ fn create_test_engine_with_external_modules() -> Engine {
         .with_execution_registry(Arc::new(registry))
 }
 
-/// Create an engine with external modules explicitly blocked.
 fn create_test_engine_modules_blocked() -> Engine {
     let tmp = std::env::temp_dir().join(format!(
         "mcp-module-test-blocked-{}-{}",
@@ -175,7 +166,6 @@ async fn run_and_wait(engine: &Engine, code: &str) -> Result<String, String> {
     Err("Execution did not complete within timeout".to_string())
 }
 
-// ── Top-level await execution ────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_top_level_await_resolves() {
@@ -200,7 +190,6 @@ async fn test_top_level_await_with_async_iife_also_works() {
     ensure_v8();
     let engine = Engine::from_engine(create_test_engine());
 
-    // The old workaround should still work
     let code = r#"
 const result = await (async () => {
     return await Promise.resolve(99);
@@ -216,7 +205,6 @@ console.log("got", result);
     );
 }
 
-// ── Plain JS unaffected ─────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_plain_js_unaffected_by_module_support() {
@@ -240,7 +228,6 @@ async fn test_plain_js_with_dynamic_import_keyword() {
     );
 }
 
-// ── npm imports (network required) ──────────────────────────────────────
 
 #[tokio::test]
 #[ignore]
@@ -262,7 +249,6 @@ console.log(camelCase("hello_world"));
     assert_eq!(result.unwrap(), "");
 }
 
-// ── jsr imports (network required) ──────────────────────────────────────
 
 #[tokio::test]
 #[ignore]
@@ -284,7 +270,6 @@ console.log(camelCase("hello_world"));
     assert_eq!(result.unwrap(), "");
 }
 
-// ── URL imports (network required) ──────────────────────────────────────
 
 #[tokio::test]
 #[ignore]
@@ -306,7 +291,6 @@ console.log(camelCase("foo_bar"));
     assert_eq!(result.unwrap(), "");
 }
 
-// ── Module with console output (network required) ───────────────────────
 
 #[tokio::test]
 #[ignore]
@@ -352,7 +336,6 @@ console.log("Result:", result);
     panic!("Execution did not complete within timeout");
 }
 
-// ── npm cowsay (network required) ───────────────────────────────────────
 
 #[tokio::test]
 #[ignore]
@@ -402,7 +385,6 @@ console.log(result);
     panic!("Execution did not complete within timeout");
 }
 
-// ── Deno-style URL import of TypeScript (network required) ──────────────
 
 #[tokio::test]
 #[ignore]
@@ -446,9 +428,6 @@ console.log(pascalCase("hello_world"));
     panic!("Execution did not complete within timeout");
 }
 
-// ══════════════════════════════════════════════════════════════════════════
-// External module blocking tests (no network required)
-// ══════════════════════════════════════════════════════════════════════════
 
 #[test]
 fn test_data_url_source_preserves_query_characters() {
@@ -1349,9 +1328,6 @@ fn test_resolve_npm_allowed_when_external_enabled() {
     assert_eq!(result.unwrap().as_str(), "https://esm.sh/lodash-es@4.17.21");
 }
 
-// ══════════════════════════════════════════════════════════════════════════
-// Engine-level blocking tests (no network required)
-// ══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
 async fn test_engine_blocks_npm_import_by_default() {
@@ -1432,7 +1408,7 @@ async fn test_engine_plain_js_works_when_modules_blocked() {
 #[tokio::test]
 async fn test_default_engine_blocks_external_modules() {
     ensure_v8();
-    let engine = Engine::from_engine(create_test_engine()); // uses default (blocked)
+    let engine = Engine::from_engine(create_test_engine());
 
     let code = r#"import { camelCase } from "npm:lodash-es@4.17.21";
 camelCase("hello_world");"#;

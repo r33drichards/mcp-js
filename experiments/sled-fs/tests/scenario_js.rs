@@ -1,4 +1,3 @@
-//! Opt-in integration: the same JS scenario runner linked against Turmoil-backed sled.
 #![cfg(feature = "scenario")]
 
 use engine_cluster_tests::scenario::{
@@ -719,8 +718,6 @@ fn stalled_console_owner_fails_execution_and_releases_worker() {
 
     let (finished, wait_for_finish) = std::sync::mpsc::channel();
     let (deadline, wait_for_deadline) = tokio::sync::oneshot::channel();
-    // A regression can stop simulated time. Release the pump from a wall-clock
-    // watchdog in that case so the test fails and can still shut down the worker.
     let watchdog = std::thread::spawn(move || {
         if wait_for_finish.recv_timeout(Duration::from_secs(12)).is_err() {
             let _ = deadline.send(());
@@ -737,7 +734,6 @@ fn stalled_console_owner_fails_execution_and_releases_worker() {
             .open()
             .unwrap();
         let registry = Arc::new(ExecutionRegistry::from_db(db).unwrap());
-        // Hold the receiver open without polling it until execution finishes.
         let (bridge, _pump) = HostConsoleBridge::new(registry.clone());
         let engine = Engine::new_stateless(64 << 20, 30, 1)
             .with_execution_registry(registry)
@@ -784,15 +780,6 @@ fn stale_console_writer_is_fenced_after_fresh_reopen() {
     use std::time::Duration;
     use turmoil::net::TcpListener;
 
-    // NOTE: a genuinely in-flight worker cannot be crashed mid-JS under
-    // turmoil 0.7.2 + this engine: the host runtime's simulated clock is
-    // frozen while the awaited spawn_blocking worker runs (probed via CI:
-    // the watcher never observes mid-flight; Sim::crash only runs between
-    // steps). The worker therefore always completes before the crash, and
-    // its console output is legitimately durable. What MUST hold — and what
-    // this regression now checks deterministically — is that a console
-    // writer captured before the crash is fenced against the reopened
-    // generation, and that completed pre-crash output survives.
     let stage = Arc::new(AtomicUsize::new(0));
     let generation = Arc::new(AtomicUsize::new(0));
     let bridge_slot: Arc<OnceLock<Arc<HostConsoleBridge>>> = Arc::new(OnceLock::new());
@@ -875,9 +862,6 @@ fn stale_console_writer_is_fenced_after_fresh_reopen() {
         if generation.load(Ordering::SeqCst) == 2 { break; }
     }
     assert_eq!(generation.load(Ordering::SeqCst), 2, "fresh DB did not reopen");
-    // NOTE: no stage.store here — the client already set stage=2 (JS done),
-    // and the reopened host may have already advanced it to 3; overwriting
-    // would clobber that progress.
     for _ in 0..50_000 {
         sim.step().unwrap();
         if stage.load(Ordering::SeqCst) == 3 { break; }

@@ -1,4 +1,3 @@
-//! Bounded, replayable fault-sequence fuzzing of the real cluster HTTP handler.
 use scheduler_raft_audit::cluster::{
     AppendEntriesRequest, AppendEntriesResponse, ClusterConfig, ClusterNode, ClusterStatus,
     LogEntry, RequestVoteRequest, RequestVoteResponse, serve_cluster_connection,
@@ -16,15 +15,11 @@ const RECEIPT: &str = "fuzz/committed-receipt";
 const STABLE_VALUE: &str = "committed-once";
 const STEPS: usize = 24;
 
-// No ambient randomness: the workload and turmoil's scheduler both derive from
-// the same printed seed, so a failed case can be replayed verbatim.
 fn draw(state: &mut u64) -> u64 {
     *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
     *state ^ (*state >> 33)
 }
 
-// A failed connection, timeout, or incomplete reply is expected under faults;
-// an intact HTTP response is checked by the caller.
 async fn request(method: &str, path: &str, body: &[u8]) -> Option<(u16, String)> {
     let exchange = async {
         let mut stream = TcpStream::connect(("node", PORT)).await?;
@@ -118,7 +113,6 @@ fn run_seed(seed: u64) {
                 CLUSTER_TOKEN.into(),
             )
             .unwrap();
-            // Establish a committed prefix that arbitrary later RPCs may not rewrite.
             let boot = AppendEntriesRequest {
                 term: 1, leader_id: "bootstrap".into(), prev_log_index: 0, prev_log_term: 0,
                 entries: vec![LogEntry {
@@ -142,7 +136,6 @@ fn run_seed(seed: u64) {
                         if let Some(Err(panic)) = done {
                             panic!("cluster handler panicked: {panic}");
                         }
-                        // Hyper may return an I/O error when turmoil drops a connection.
                     }
                 }
             }
@@ -158,7 +151,6 @@ fn run_seed(seed: u64) {
         };
         let mut last_term = 0;
         check_safety(&node, &mut last_term, seed, 0).await;
-        // Prove that the simulation actually reached the production HTTP handler.
         let mut reached = false;
         for _ in 0..20 {
             if let Some((code, body)) = request("GET", "/raft/status", b"").await {
@@ -259,7 +251,6 @@ fn run_seed(seed: u64) {
                     }
                 }
             }
-            // Inspect the actual node even when the response was lost or partitioned.
             check_safety(&node, &mut last_term, seed, step).await;
         }
         turmoil::repair("client", "node");
@@ -277,7 +268,7 @@ fn run_seed(seed: u64) {
         }
         assert!(recovered, "seed={seed}: could not query after repair");
         check_safety(&node, &mut last_term, seed, STEPS + 1).await;
-        tokio::time::sleep(Duration::from_millis(5)).await; // Let the host reap any panicked handler.
+        tokio::time::sleep(Duration::from_millis(5)).await;
         Ok(())
     });
     sim.run()

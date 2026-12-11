@@ -1,85 +1,9 @@
-//! Fully serializable (ACID) multi-`Tree` transactions
-//!
-//! # Examples
-//! ```
-//! # use sled::{transaction::TransactionResult, Config};
-//! # fn main() -> TransactionResult<()> {
-//!
-//! let config = Config::new().temporary(true);
-//! let db1 = config.open().unwrap();
-//! let db = db1.open_tree(b"a").unwrap();
-//!
-//! // Use write-only transactions as a writebatch:
-//! db.transaction(|db| {
-//!     db.insert(b"k1", b"cats")?;
-//!     db.insert(b"k2", b"dogs")?;
-//!     Ok(())
-//! })?;
-//!
-//! // Atomically swap two items:
-//! db.transaction(|db| {
-//!     let v1_option = db.remove(b"k1")?;
-//!     let v1 = v1_option.unwrap();
-//!     let v2_option = db.remove(b"k2")?;
-//!     let v2 = v2_option.unwrap();
-//!
-//!     db.insert(b"k1", v2)?;
-//!     db.insert(b"k2", v1)?;
-//!
-//!     Ok(())
-//! })?;
-//!
-//! assert_eq!(&db.get(b"k1")?.unwrap(), b"dogs");
-//! assert_eq!(&db.get(b"k2")?.unwrap(), b"cats");
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! Transactions also work on tuples of `Tree`s,
-//! preserving serializable ACID semantics!
-//! In this example, we treat two trees like a
-//! work queue, atomically apply updates to
-//! data and move them from the unprocessed `Tree`
-//! to the processed `Tree`.
-//!
-//! ```
-//! # use sled::{transaction::{TransactionResult, Transactional}, Config};
-//! # fn main() -> TransactionResult<()> {
-//!
-//! let config = Config::new().temporary(true);
-//! let db = config.open().unwrap();
-//!
-//! let unprocessed = db.open_tree(b"unprocessed items").unwrap();
-//! let processed = db.open_tree(b"processed items").unwrap();
-//!
-//! // An update somehow gets into the tree, which we
-//! // later trigger the atomic processing of.
-//! unprocessed.insert(b"k3", b"ligers").unwrap();
-//!
-//! // Atomically process the new item and move it
-//! // between `Tree`s.
-//! (&unprocessed, &processed)
-//!     .transaction(|(unprocessed, processed)| {
-//!         let unprocessed_item = unprocessed.remove(b"k3")?.unwrap();
-//!         let mut processed_item = b"yappin' ".to_vec();
-//!         processed_item.extend_from_slice(&unprocessed_item);
-//!         processed.insert(b"k3", processed_item)?;
-//!         Ok(())
-//!     })?;
-//!
-//! assert_eq!(unprocessed.get(b"k3").unwrap(), None);
-//! assert_eq!(&processed.get(b"k3").unwrap().unwrap(), b"yappin' ligers");
-//! # Ok(())
-//! # }
-//! ```
 #![allow(clippy::module_name_repetitions)]
 use std::{cell::RefCell, fmt, rc::Rc};
 
 #[cfg(not(feature = "testing"))]
 use std::collections::HashMap as Map;
 
-// we avoid HashMap while testing because
-// it makes tests non-deterministic
 #[cfg(feature = "testing")]
 use std::collections::BTreeMap as Map;
 
@@ -88,9 +12,6 @@ use crate::{
     Tree,
 };
 
-/// A transaction that will
-/// be applied atomically to the
-/// Tree.
 #[derive(Clone)]
 pub struct TransactionalTree {
     pub(super) tree: Tree,
@@ -99,18 +20,9 @@ pub struct TransactionalTree {
     pub(super) flush_on_commit: Rc<RefCell<bool>>,
 }
 
-/// An error type that is returned from the closure
-/// passed to the `transaction` method.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UnabortableTransactionError {
-    /// An internal conflict has occurred and the `transaction` method will
-    /// retry the passed-in closure until it succeeds. This should never be
-    /// returned directly from the user's closure, as it will create an
-    /// infinite loop that never returns. This is why it is hidden.
     Conflict,
-    /// A serious underlying storage issue has occurred that requires
-    /// attention from an operator or a remediating system, such as
-    /// corruption.
     Storage(Error),
 }
 
@@ -155,24 +67,11 @@ impl<E> From<UnabortableTransactionError> for ConflictableTransactionError<E> {
     }
 }
 
-/// An error type that is returned from the closure
-/// passed to the `transaction` method.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConflictableTransactionError<T = Error> {
-    /// A user-provided error type that indicates the transaction should abort.
-    /// This is passed into the return value of `transaction` as a direct Err
-    /// instance, rather than forcing users to interact with this enum
-    /// directly.
     Abort(T),
     #[doc(hidden)]
-    /// An internal conflict has occurred and the `transaction` method will
-    /// retry the passed-in closure until it succeeds. This should never be
-    /// returned directly from the user's closure, as it will create an
-    /// infinite loop that never returns. This is why it is hidden.
     Conflict,
-    /// A serious underlying storage issue has occurred that requires
-    /// attention from an operator or a remediating system, such as
-    /// corruption.
     Storage(Error),
 }
 
@@ -198,18 +97,9 @@ impl<E: std::error::Error> std::error::Error
     }
 }
 
-/// An error type that is returned from the closure
-/// passed to the `transaction` method.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransactionError<T = Error> {
-    /// A user-provided error type that indicates the transaction should abort.
-    /// This is passed into the return value of `transaction` as a direct Err
-    /// instance, rather than forcing users to interact with this enum
-    /// directly.
     Abort(T),
-    /// A serious underlying storage issue has occurred that requires
-    /// attention from an operator or a remediating system, such as
-    /// corruption.
     Storage(Error),
 }
 
@@ -232,8 +122,6 @@ impl<E: std::error::Error> std::error::Error for TransactionError<E> {
     }
 }
 
-/// A transaction-related `Result` which is used for transparently handling
-/// concurrency-related conflicts when running transaction closures.
 pub type ConflictableTransactionResult<T, E = ()> =
     std::result::Result<T, ConflictableTransactionError<E>>;
 
@@ -243,9 +131,6 @@ impl<T> From<Error> for ConflictableTransactionError<T> {
     }
 }
 
-/// A transaction-related `Result` which is used for returning the
-/// final result of a transaction after potentially running the provided
-/// closure several times due to underlying conflicts.
 pub type TransactionResult<T, E = ()> =
     std::result::Result<T, TransactionError<E>>;
 
@@ -256,7 +141,6 @@ impl<T> From<Error> for TransactionError<T> {
 }
 
 impl TransactionalTree {
-    /// Set a key to a new value
     pub fn insert<K, V>(
         &self,
         key: K,
@@ -273,7 +157,6 @@ impl TransactionalTree {
         Ok(old)
     }
 
-    /// Remove a key
     pub fn remove<K>(
         &self,
         key: K,
@@ -287,7 +170,6 @@ impl TransactionalTree {
         old
     }
 
-    /// Get the value associated with a key
     pub fn get<K: AsRef<[u8]>>(
         &self,
         key: K,
@@ -301,7 +183,6 @@ impl TransactionalTree {
             return Ok(second_try.clone());
         }
 
-        // not found in a cache, need to hit the backing db
         let mut guard = pin();
         let get = loop {
             if let Ok(get) = self.tree.get_inner(key.as_ref(), &mut guard)? {
@@ -314,7 +195,6 @@ impl TransactionalTree {
         Ok(get)
     }
 
-    /// Atomically apply multiple inserts and removals.
     pub fn apply_batch(
         &self,
         batch: &Batch,
@@ -329,21 +209,10 @@ impl TransactionalTree {
         Ok(())
     }
 
-    /// Flush the database before returning from the transaction.
     pub fn flush(&self) {
         *self.flush_on_commit.borrow_mut() = true;
     }
 
-    /// Generate a monotonic ID. Not guaranteed to be
-    /// contiguous or idempotent, can produce different values in the
-    /// same transaction in case of conflicts.
-    /// Written to disk every `idgen_persist_interval`
-    /// operations, followed by a blocking flush. During recovery, we
-    /// take the last recovered generated ID and add 2x
-    /// the `idgen_persist_interval` to it. While persisting, if the
-    /// previous persisted counter wasn't synced to disk yet, we will do
-    /// a blocking flush to fsync the latest counter, ensuring
-    /// that we will never give out the same counter twice.
     pub fn generate_id(&self) -> Result<u64> {
         self.tree.context.pagecache.generate_id_inner()
     }
@@ -376,7 +245,6 @@ impl TransactionalTree {
     }
 }
 
-/// A type which allows for pluggable transactional capabilities
 pub struct TransactionalTrees {
     inner: Vec<TransactionalTree>,
 }
@@ -407,9 +275,6 @@ impl TransactionalTrees {
             tree.commit()?;
         }
 
-        // when the peg drops, it ensures all updates
-        // written to the log since its creation are
-        // recovered atomically
         peg.seal_batch()
     }
 
@@ -430,30 +295,17 @@ impl TransactionalTrees {
     }
 }
 
-/// A simple constructor for `Err(TransactionError::Abort(_))`
 pub fn abort<A, T>(t: T) -> ConflictableTransactionResult<A, T> {
     Err(ConflictableTransactionError::Abort(t))
 }
 
-/// A type that may be transacted on in sled transactions.
 pub trait Transactional<E = ()> {
-    /// An internal reference to an internal proxy type that
-    /// mediates transactional reads and writes.
     type View;
 
-    /// An internal function for creating a top-level
-    /// transactional structure.
     fn make_overlay(&self) -> Result<TransactionalTrees>;
 
-    /// An internal function for viewing the transactional
-    /// subcomponents based on the top-level transactional
-    /// structure.
     fn view_overlay(overlay: &TransactionalTrees) -> Self::View;
 
-    /// Runs a transaction, possibly retrying the passed-in closure if
-    /// a concurrent conflict is detected that would cause a violation
-    /// of serializability. This is the only trait method that
-    /// you're most likely to use directly.
     fn transaction<F, A>(&self, f: F) -> TransactionResult<A, E>
     where
         F: Fn(&Self::View) -> ConflictableTransactionResult<A, E>,
@@ -462,7 +314,6 @@ pub trait Transactional<E = ()> {
             let tt = self.make_overlay()?;
             let view = Self::view_overlay(&tt);
 
-            // NB locks must exist until this function returns.
             let locks = if let Ok(l) = tt.stage() {
                 l
             } else {

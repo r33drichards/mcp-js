@@ -40,8 +40,6 @@ writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
 writeFileSync(lockPath, JSON.stringify(lock, null, 2) + '\n');
 JS
 
-# Pack and test with native musl Node and the same Bun image used by Noisy.
-# npm's host-libc check and the native addon selection run inside Alpine.
 docker run --rm --platform linux/amd64 --user 0:0 --entrypoint sh \
   -v "$stage/source:/source:ro" -v "$stage/artifacts:/artifacts" \
   oven/bun:1.4.4-alpine -eu -c '

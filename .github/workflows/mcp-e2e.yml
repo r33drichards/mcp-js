@@ -3,18 +3,12 @@ name: MCP Programmatic Tool Calling E2E
 on:
   push:
     branches: [ main ]
-    # The job exercises the server package, its in-tree tests, and the
-    # workspace/dev-shell definitions. Pushes that touch none of those
-    # cannot change the outcome. Every main-target PR runs the required check.
     paths:
       - 'server/**'
       - 'nix/**'
       - 'flake.nix'
       - 'flake.lock'
       - 'shell.nix'
-      # The OAuth step runs cargo at the workspace root, which parses every
-      # member manifest during workspace construction. The server does not
-      # depend on these crates, so only their manifests are inputs.
       - 'mcp-v8-client/Cargo.toml'
       - 'mcp-v8-uniffi/Cargo.toml'
       - 'mcp-v8-uniffi-python/Cargo.toml'
@@ -25,17 +19,12 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
-  # Weekly full run regardless of paths, so a long stretch of unrelated
-  # pushes cannot leave these tests unverified.
   schedule:
     - cron: '23 6 * * 2'
 
 permissions:
   contents: read
 
-# A newer run supersedes an in-flight run of the same kind; the group is
-# scoped by event so a push can never cancel the weekly scheduled run or
-# a manual dispatch.
 concurrency:
   group: mcp-e2e-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -72,10 +61,6 @@ jobs:
       - name: Run MCP programmatic tool calling E2E test
         run: |
 
-          # Start the HTTP server with an MCP server connection.
-          # The MCP server is another mcp-js instance running in stateless
-          # stdio MCP mode (the default: no heap/fs persistence), providing
-          # the "run_js" tool.
           policy=$(jq -cn --arg url "file://$PWD/server/tests/fixtures/mcp_e2e.rego" '{mcp_tools:{policies:[{url:$url}]}}')
           $SERVER_BIN --http-port 8080 --policies-json "$policy" \
             --mcp-server "tools=stdio:bash:$PWD/server/tests/fixtures/stdio_upstream.sh:${SERVER_BIN}" &
@@ -84,7 +69,6 @@ jobs:
           cleanup() { kill $SERVER_PID 2>/dev/null || true; }
           trap cleanup EXIT
 
-          # Wait for the HTTP server to be ready (up to 30s)
           echo "Waiting for server to be ready..."
           for i in $(seq 1 30); do
             HTTP_CODE=$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' \
@@ -99,7 +83,6 @@ jobs:
             sleep 1
           done
 
-          # ── Test 1: mcp.servers lists the connected server ──────────────
           echo ""
           echo "=== Test 1: mcp.servers ==="
           CODE='const servers = mcp.servers; console.log(JSON.stringify(servers));'
@@ -118,7 +101,6 @@ jobs:
           EXEC_ID=$(jq -r '.execution_id' /tmp/t1_submit.json)
           echo "Execution ID: $EXEC_ID"
 
-          # Poll until complete
           for i in $(seq 1 30); do
             RESP=$(curl -s http://localhost:8080/api/executions/${EXEC_ID})
             STATUS=$(echo "$RESP" | jq -r '.status')
@@ -135,7 +117,6 @@ jobs:
           OUTPUT=$(curl -s "http://localhost:8080/api/executions/${EXEC_ID}/output" | jq -r '.data')
           echo "Output: $OUTPUT"
 
-          # Verify "tools" is in the server list
           echo "$OUTPUT" | grep -q '"tools"'
           if [ $? -ne 0 ]; then
             echo "FAIL: mcp.servers does not contain 'tools'"
@@ -143,7 +124,6 @@ jobs:
           fi
           echo "PASS: mcp.servers contains 'tools'"
 
-          # ── Test 2: mcp.listTools() returns run_js tool ─────────────────
           echo ""
           echo "=== Test 2: mcp.listTools() ==="
           CODE='const tools = mcp.listTools("tools"); console.log(JSON.stringify(tools.map(t => t.name)));'
@@ -176,10 +156,8 @@ jobs:
           fi
           echo "PASS: mcp.listTools contains 'run_js'"
 
-          # ── Test 3: mcp.callTool() executes JS on remote MCP server ─────
           echo ""
           echo "=== Test 3: mcp.callTool() ==="
-          # Call run_js on the MCP server: it should execute "2+3" and return output
           CODE='const result = await mcp.callTool("tools", "run_js", { code: "console.log(JSON.stringify({sum: 2+3, greeting: \"hello from mcp\"}))" }); console.log(JSON.stringify(result));'
 
           SUBMIT=$(curl -s -o /tmp/t3_submit.json -w '%{http_code}' \
@@ -204,8 +182,6 @@ jobs:
           OUTPUT=$(curl -s "http://localhost:8080/api/executions/${EXEC_ID}/output" | jq -r '.data')
           echo "Output: $OUTPUT"
 
-          # The output is the console.log'd JSON from callTool — verify it
-          # contains our expected string and is not an error
           echo "$OUTPUT" | grep -q 'hello from mcp'
           if [ $? -ne 0 ]; then
             echo "FAIL: mcp.callTool result does not contain expected output"
@@ -213,7 +189,6 @@ jobs:
           fi
           echo "PASS: mcp.callTool successfully executed code on MCP server"
 
-          # ── Test 4: mcp.listTools() without server filter ───────────────
           echo ""
           echo "=== Test 4: mcp.listTools() without filter ==="
           CODE='const tools = mcp.listTools(); console.log(JSON.stringify(tools.length > 0));'

@@ -19,7 +19,6 @@ const posixyCwd = common.isWindows ?
 
 const resolveTests = [
   [ path.win32.resolve,
-    // Arguments                               result
     [[['c:/blah\\blah', 'd:/games', 'c:../a'], 'c:\\blah\\a'],
      [['c:/ignore', 'd:\\a/b\\c/d', '\\e.exe'], 'd:\\e.exe'],
      [['c:/ignore', 'c:/some/file'], 'c:\\some\\file'],
@@ -36,7 +35,6 @@ const resolveTests = [
     ],
   ],
   [ path.posix.resolve,
-    // Arguments                    result
     [[['/var/lib', '../', 'file/'], '/var/file'],
      [['/var/lib', '/../', 'file/'], '/file'],
      [['a/b/c/', '../../..'], posixyCwd],
@@ -66,8 +64,6 @@ resolveTests.forEach(([resolve, tests]) => {
 assert.strictEqual(failures.length, 0, failures.join('\n'));
 
 if (common.isWindows) {
-  // Test resolving the current Windows drive letter from a spawned process.
-  // See https://github.com/nodejs/node/issues/7215
   const currentDriveLetter = path.parse(process.cwd()).root.substring(0, 2);
   const resolveFixture = fixtures.path('path-resolve.js');
   const spawnResult = child.spawnSync(
@@ -77,7 +73,6 @@ if (common.isWindows) {
 }
 
 if (!common.isWindows) {
-  // Test handling relative paths to be safe when process.cwd() fails.
   process.cwd = () => '';
   assert.strictEqual(process.cwd(), '');
   const resolved = path.resolve();

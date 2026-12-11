@@ -1,14 +1,3 @@
-/// RSS growth measurement for V8 isolate create/destroy cycles.
-///
-/// This test measures whether RSS grows across iterations of creating
-/// and destroying V8 isolates — the same pattern used by fuzz targets.
-/// Run WITHOUT ASAN to establish baseline; compare with ASAN CI results.
-///
-/// Hypotheses:
-///   H1: ASAN shadow memory overhead — RSS flat without ASAN
-///   H2: V8 internal caches/pools — RSS grows with and without ASAN
-///   H3: Code-level resource leak — RSS grows proportional to leak size
-
 use std::sync::Once;
 use server::engine::{ExecutionConfig, WasmModule, initialize_v8, execute_stateless, execute_stateful};
 
@@ -20,7 +9,6 @@ fn ensure_v8() {
     });
 }
 
-/// Get current RSS in KB using ps (works on macOS and Linux).
 fn get_rss_kb() -> usize {
     let output = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
@@ -30,10 +18,7 @@ fn get_rss_kb() -> usize {
     rss_str.trim().parse::<usize>().unwrap_or(0)
 }
 
-/// Measure RSS growth over N iterations of a closure.
-/// Returns (initial_rss_kb, final_rss_kb, per_iter_growth_kb).
 fn measure_rss_growth<F: FnMut()>(label: &str, iterations: usize, mut f: F) -> (usize, usize, f64) {
-    // Warm up: run a few iterations to stabilize V8 internal state.
     for _ in 0..5 {
         f();
     }

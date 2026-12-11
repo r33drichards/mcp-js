@@ -6,7 +6,7 @@ const assert = require('assert');
 const b = Buffer.alloc(1, 'a');
 const c = Buffer.alloc(1, 'c');
 const d = Buffer.alloc(2, 'aa');
-const e = new Uint8Array([ 0x61, 0x61 ]); // ASCII 'aa', same as d
+const e = new Uint8Array([ 0x61, 0x61 ]);
 
 assert.strictEqual(b.compare(c), -1);
 assert.strictEqual(c.compare(d), 1);

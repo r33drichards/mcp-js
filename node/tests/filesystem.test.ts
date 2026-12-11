@@ -12,7 +12,6 @@ function runner(engine: EngineLike): (code: string) => Promise<RunResult> {
     JSON.parse(await engine.callToolAsync("run_js", JSON.stringify({ code }), undefined, undefined));
 }
 
-/** Every string a native failure carries, whatever shape the binding gives the error. */
 function failureText(error: unknown): string {
   return [String(error), JSON.stringify(error)].join(" ");
 }
@@ -101,7 +100,6 @@ test("native fs_* methods share the guest hook chain and report typed failures",
   try {
     assert.equal(engine.hostFilesystemEnabled(), true);
 
-    // Native writes are rewritten by the same pre hook the guest sees.
     await engine.fsWriteFile(alias, bytes.buffer);
     assert.equal(existsSync(alias), false);
     assert.deepEqual(new Uint8Array(readFileSync(redirected)), bytes);
@@ -111,7 +109,6 @@ test("native fs_* methods share the guest hook chain and report typed failures",
       JSON.stringify(Array.from(bytes)),
     );
 
-    // Text, append, metadata, listing, rename, remove.
     const text = join(dir, "notes.txt");
     await engine.fsWriteFile(text, new TextEncoder().encode("héllo").buffer);
     await engine.fsAppendFile(text, new TextEncoder().encode(" wörld").buffer);
@@ -135,7 +132,6 @@ test("native fs_* methods share the guest hook chain and report typed failures",
     await engine.fsRemove(join(dir, "a"), true);
     assert.equal(await engine.fsExists(join(dir, "a")), false);
 
-    // Typed failures: not found, invalid UTF-8, and hook denial.
     await rejectsWith(engine.fsReadFile(join(dir, "missing.txt")), /ENOENT/);
     await rejectsWith(engine.fsReadTextFile(redirected), /invalid UTF-8/);
     await rejectsWith(engine.fsReadFile(denied), /denied by pre hook \(denied path\)/);
@@ -143,7 +139,6 @@ test("native fs_* methods share the guest hook chain and report typed failures",
     await rejectsWith(engine.fsCanonicalPath(join(dir, "missing.txt")), /ENOENT/);
     assert.equal(readFileSync(denied, "utf8"), "secret");
 
-    // Engines without a filesystem configuration reject native calls.
     const plain = Engine.createStateless(64n, 1n);
     try {
       assert.equal(plain.hostFilesystemEnabled(), false);

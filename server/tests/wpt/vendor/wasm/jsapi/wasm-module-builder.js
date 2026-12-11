@@ -1,17 +1,6 @@
-// Copyright 2016 the V8 project authors. All rights reserved.
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-
-// Used for encoding f32 and double constants to bits.
 let byte_view = new Uint8Array(8);
 let data_view = new DataView(byte_view.buffer);
 
-// The bytes function receives one of
-//  - several arguments, each of which is either a number or a string of length
-//    1; if it's a string, the charcode of the contained character is used.
-//  - a single array argument containing the actual arguments
-//  - a single string; the returned buffer will contain the char codes of all
-//    contained characters.
 function bytes(...input) {
   if (input.length == 1 && typeof input[0] == 'array') input = input[0];
   if (input.length == 1 && typeof input[0] == 'string') {
@@ -32,7 +21,6 @@ function bytes(...input) {
   return view.buffer;
 }
 
-// Header declaration constants
 var kWasmH0 = 0;
 var kWasmH1 = 0x61;
 var kWasmH2 = 0x73;
@@ -51,23 +39,21 @@ var kMaxVarInt64Size = 10;
 
 let kDeclNoLocals = 0;
 
-// Section declaration constants
 let kUnknownSectionCode = 0;
-let kTypeSectionCode = 1;        // Function signature declarations
-let kImportSectionCode = 2;      // Import declarations
-let kFunctionSectionCode = 3;    // Function declarations
-let kTableSectionCode = 4;       // Indirect function table and other tables
-let kMemorySectionCode = 5;      // Memory attributes
-let kGlobalSectionCode = 6;      // Global declarations
-let kExportSectionCode = 7;      // Exports
-let kStartSectionCode = 8;       // Start function declaration
-let kElementSectionCode = 9;     // Elements section
-let kCodeSectionCode = 10;       // Function code
-let kDataSectionCode = 11;       // Data segments
-let kDataCountSectionCode = 12;  // Data segment count (between Element & Code)
-let kTagSectionCode = 13;        // Tag section (between Memory & Global)
+let kTypeSectionCode = 1;
+let kImportSectionCode = 2;
+let kFunctionSectionCode = 3;
+let kTableSectionCode = 4;
+let kMemorySectionCode = 5;
+let kGlobalSectionCode = 6;
+let kExportSectionCode = 7;
+let kStartSectionCode = 8;
+let kElementSectionCode = 9;
+let kCodeSectionCode = 10;
+let kDataSectionCode = 11;
+let kDataCountSectionCode = 12;
+let kTagSectionCode = 13;
 
-// Name section types
 let kModuleNameCode = 0;
 let kFunctionNamesCode = 1;
 let kLocalNamesCode = 2;
@@ -86,19 +72,16 @@ globalThis.kNoSuperType = kNoSuperType;
 let kHasMaximumFlag = 1;
 let kSharedHasMaximumFlag = 3;
 
-// Segment flags
 let kActiveNoIndex = 0;
 let kPassive = 1;
 let kActiveWithIndex = 2;
 let kPassiveWithElements = 5;
 
-// Function declaration flags
 let kDeclFunctionName   = 0x01;
 let kDeclFunctionImport = 0x02;
 let kDeclFunctionLocals = 0x04;
 let kDeclFunctionExport = 0x08;
 
-// Local types
 let kWasmStmt = 0x40;
 let kWasmI32 = 0x7f;
 let kWasmI64 = 0x7e;
@@ -106,17 +89,14 @@ let kWasmF32 = 0x7d;
 let kWasmF64 = 0x7c;
 let kWasmS128 = 0x7b;
 
-// Packed storage types
 let kWasmI8 = 0x78;
 let kWasmI16 = 0x77;
 
-// These are defined as negative integers to distinguish them from positive type
-// indices.
 let kWasmNullFuncRef = -0x0d;
 let kWasmNullExternRef = -0x0e;
 let kWasmNullRef = -0x0f;
 let kWasmFuncRef = -0x10;
-let kWasmAnyFunc = kWasmFuncRef;  // Alias named as in the JS API spec
+let kWasmAnyFunc = kWasmFuncRef;
 let kWasmExternRef = -0x11;
 let kWasmAnyRef = -0x12;
 let kWasmEqRef = -0x13;
@@ -124,10 +104,9 @@ let kWasmI31Ref = -0x14;
 let kWasmStructRef = -0x15;
 let kWasmArrayRef = -0x16;
 
-// Use the positive-byte versions inside function bodies.
 let kLeb128Mask = 0x7f;
 let kFuncRefCode = kWasmFuncRef & kLeb128Mask;
-let kAnyFuncCode = kFuncRefCode;  // Alias named as in the JS API spec
+let kAnyFuncCode = kFuncRefCode;
 let kExternRefCode = kWasmExternRef & kLeb128Mask;
 let kAnyRefCode = kWasmAnyRef & kLeb128Mask;
 let kEqRefCode = kWasmEqRef & kLeb128Mask;
@@ -174,7 +153,6 @@ let kSegmentZero = 0;
 
 let kTagAttribute = 0;
 
-// Useful signatures
 let kSig_i_i = makeSig([kWasmI32], [kWasmI32]);
 let kSig_l_l = makeSig([kWasmI64], [kWasmI64]);
 let kSig_i_l = makeSig([kWasmI64], [kWasmI32]);
@@ -254,7 +232,6 @@ Object.assign(globalThis, {
   makeSig, makeSig_v_x, makeSig_v_xx, makeSig_r_v, makeSig_r_x, makeSig_r_xx
 });
 
-// Opcodes
 let kExprUnreachable = 0x00;
 let kExprNop = 0x01;
 let kExprBlock = 0x02;
@@ -446,19 +423,16 @@ let kExprRefNull = 0xd0;
 let kExprRefIsNull = 0xd1;
 let kExprRefFunc = 0xd2;
 
-// Prefix opcodes
 let kGCPrefix = 0xfb;
 let kNumericPrefix = 0xfc;
 let kSimdPrefix = 0xfd;
 let kAtomicPrefix = 0xfe;
 
-// Use these for multi-byte instructions (opcode > 0x7F needing two LEB bytes):
 function GCInstr(opcode) {
   if (opcode <= 0x7F) return [kGCPrefix, opcode];
   return [kGCPrefix, 0x80 | (opcode & 0x7F), opcode >> 7];
 }
 
-// GC opcodes
 let kExprStructNew = 0x00;
 let kExprStructNewDefault = 0x01;
 let kExprStructGet = 0x02;
@@ -491,7 +465,6 @@ let kExprI31New = 0x1c;
 let kExprI31GetS = 0x1d;
 let kExprI31GetU = 0x1e;
 
-// Numeric opcodes.
 let kExprMemoryInit = 0x08;
 let kExprDataDrop = 0x09;
 let kExprMemoryCopy = 0x0a;
@@ -503,7 +476,6 @@ let kExprTableGrow = 0x0f;
 let kExprTableSize = 0x10;
 let kExprTableFill = 0x11;
 
-// Atomic opcodes.
 let kExprAtomicNotify = 0x00;
 let kExprI32AtomicWait = 0x01;
 let kExprI64AtomicWait = 0x02;
@@ -572,7 +544,6 @@ let kExprI64AtomicCompareExchange8U = 0x4c;
 let kExprI64AtomicCompareExchange16U = 0x4d;
 let kExprI64AtomicCompareExchange32U = 0x4e;
 
-// Simd opcodes.
 let kExprS128LoadMem = 0x00;
 let kExprS128StoreMem = 0x01;
 let kExprI32x4Splat = 0x0c;
@@ -734,15 +705,12 @@ class Binary {
   }
 
   emit_string(string) {
-    // When testing illegal names, we pass a byte array directly.
     if (string instanceof Array) {
       this.emit_u32v(string.length);
       this.emit_bytes(string);
       return;
     }
 
-    // This is the hacky way to convert a JavaScript string to a UTF8 encoded
-    // string only containing single-byte characters.
     let string_utf8 = unescape(encodeURIComponent(string));
     this.emit_u32v(string_utf8.length);
     for (let i = 0; i < string_utf8.length; i++) {
@@ -776,15 +744,10 @@ class Binary {
   }
 
   emit_section(section_code, content_generator) {
-    // Emit section name.
     this.emit_u8(section_code);
-    // Emit the section to a temporary buffer: its full length isn't know yet.
     const section = new Binary;
     content_generator(section);
-    // Emit section length.
     this.emit_u32v(section.length);
-    // Copy the temporary buffer.
-    // Avoid spread because {section} can be huge.
     this.emit_bytes(section.trunc_buffer());
   }
 }
@@ -823,7 +786,6 @@ class WasmFunctionBuilder {
         throw new Error('invalid body (entries must be 8 bit numbers): ' + body);
     }
     this.body = body.slice();
-    // Automatically add the end for the function block to the body.
     this.body.push(kExprEnd);
     return this;
   }
@@ -984,11 +946,9 @@ class WasmModuleBuilder {
     this.explicit.push(this.createCustomSection(name, bytes));
   }
 
-  // We use {is_final = true} so that the MVP syntax is generated for
-  // signatures.
   addType(type, supertype_idx = kNoSuperType, is_final = true) {
-    var pl = type.params.length;   // should have params
-    var rl = type.results.length;  // should have results
+    var pl = type.params.length;
+    var rl = type.results.length;
     var type_copy = {params: type.params, results: type.results,
                      is_final: is_final, supertype: supertype_idx};
     this.types.push(type_copy);
@@ -1154,7 +1114,6 @@ class WasmModuleBuilder {
     if (this.tables.length == 0) {
       this.addTable(kWasmAnyFunc, 0);
     }
-    // Adjust the table to the correct size.
     let table = this.tables[0];
     const base = table.initial_size;
     const table_size = base + array.length;
@@ -1197,10 +1156,8 @@ class WasmModuleBuilder {
     let binary = new Binary;
     let wasm = this;
 
-    // Add header
     binary.emit_header();
 
-    // Add type section
     if (wasm.types.length > 0) {
       if (debug) print('emitting types @ ' + binary.length);
       binary.emit_section(kTypeSectionCode, section => {
@@ -1224,11 +1181,11 @@ class WasmModuleBuilder {
           if (type.supertype != kNoSuperType) {
             section.emit_u8(type.is_final ? kWasmSubtypeFinalForm
                                           : kWasmSubtypeForm);
-            section.emit_u8(1);  // supertype count
+            section.emit_u8(1);
             section.emit_u32v(type.supertype);
           } else if (!type.is_final) {
             section.emit_u8(kWasmSubtypeForm);
-            section.emit_u8(0);  // no supertypes
+            section.emit_u8(0);
           }
           if (type instanceof WasmStruct) {
             section.emit_u8(kWasmStructTypeForm);
@@ -1256,7 +1213,6 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add imports section
     if (wasm.imports.length > 0) {
       if (debug) print("emitting imports @ " + binary.length);
       binary.emit_section(kImportSectionCode, section => {
@@ -1274,18 +1230,18 @@ class WasmModuleBuilder {
             var has_max = (typeof imp.maximum) != "undefined";
             var is_shared = (typeof imp.shared) != "undefined";
             if (is_shared) {
-              section.emit_u8(has_max ? 3 : 2); // flags
+              section.emit_u8(has_max ? 3 : 2);
             } else {
-              section.emit_u8(has_max ? 1 : 0); // flags
+              section.emit_u8(has_max ? 1 : 0);
             }
-            section.emit_u32v(imp.initial); // initial
-            if (has_max) section.emit_u32v(imp.maximum); // maximum
+            section.emit_u32v(imp.initial);
+            if (has_max) section.emit_u32v(imp.maximum);
           } else if (imp.kind == kExternalTable) {
             section.emit_type(imp.type);
             var has_max = (typeof imp.maximum) != "undefined";
-            section.emit_u8(has_max ? 1 : 0); // flags
-            section.emit_u32v(imp.initial); // initial
-            if (has_max) section.emit_u32v(imp.maximum); // maximum
+            section.emit_u8(has_max ? 1 : 0);
+            section.emit_u32v(imp.initial);
+            if (has_max) section.emit_u32v(imp.maximum);
           } else if (imp.kind == kExternalTag) {
             section.emit_u32v(kTagAttribute);
             section.emit_u32v(imp.type);
@@ -1296,7 +1252,6 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add functions declarations
     if (wasm.functions.length > 0) {
       if (debug) print("emitting function decls @ " + binary.length);
       binary.emit_section(kFunctionSectionCode, section => {
@@ -1307,7 +1262,6 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add table section
     if (wasm.tables.length > 0) {
       if (debug) print ("emitting tables @ " + binary.length);
       binary.emit_section(kTableSectionCode, section => {
@@ -1322,14 +1276,12 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add memory section
     if (wasm.memory !== undefined) {
       if (debug) print("emitting memory @ " + binary.length);
       binary.emit_section(kMemorySectionCode, section => {
-        section.emit_u8(1);  // one memory entry
+        section.emit_u8(1);
         const has_max = wasm.memory.max !== undefined;
         const is_shared = wasm.memory.shared !== undefined;
-        // Emit flags (bit 0: reszeable max, bit 1: shared memory)
         if (is_shared) {
           section.emit_u8(has_max ? kSharedHasMaximumFlag : 2);
         } else {
@@ -1340,7 +1292,6 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add global section.
     if (wasm.globals.length > 0) {
       if (debug) print ("emitting globals @ " + binary.length);
       binary.emit_section(kGlobalSectionCode, section => {
@@ -1353,7 +1304,6 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add tags.
     if (wasm.tags.length > 0) {
       if (debug) print("emitting tags @ " + binary.length);
       binary.emit_section(kTagSectionCode, section => {
@@ -1365,7 +1315,6 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add export table.
     var mem_export = (wasm.memory !== undefined && wasm.memory.exp);
     var exports_count = wasm.exports.length + (mem_export ? 1 : 0);
     if (exports_count > 0) {
@@ -1385,7 +1334,6 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add start function section.
     if (wasm.start_index !== undefined) {
       if (debug) print("emitting start function @ " + binary.length);
       binary.emit_section(kStartSectionCode, section => {
@@ -1393,7 +1341,6 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add element segments
     if (wasm.element_segments.length > 0) {
       if (debug) print("emitting element segments @ " + binary.length);
       binary.emit_section(kElementSectionCode, section => {
@@ -1402,7 +1349,6 @@ class WasmModuleBuilder {
 
         for (let init of inits) {
           if (init.is_active) {
-            // Active segment.
             if (init.table == 0) {
               section.emit_u32v(kActiveNoIndex);
             } else {
@@ -1424,8 +1370,7 @@ class WasmModuleBuilder {
               section.emit_u32v(index);
             }
           } else {
-            // Passive segment.
-            section.emit_u8(kPassiveWithElements);  // flags
+            section.emit_u8(kPassiveWithElements);
             section.emit_u8(kWasmAnyFunc);
             section.emit_u32v(init.array.length);
             for (let index of init.array) {
@@ -1443,23 +1388,19 @@ class WasmModuleBuilder {
       });
     }
 
-    // If there are any passive data segments, add the DataCount section.
     if (wasm.data_segments.some(seg => !seg.is_active)) {
       binary.emit_section(kDataCountSectionCode, section => {
         section.emit_u32v(wasm.data_segments.length);
       });
     }
 
-    // Add function bodies.
     if (wasm.functions.length > 0) {
-      // emit function bodies
       if (debug) print("emitting code @ " + binary.length);
       binary.emit_section(kCodeSectionCode, section => {
         section.emit_u32v(wasm.functions.length);
         let header = new Binary;
         for (let func of wasm.functions) {
           header.reset();
-          // Function body length will be patched later.
           let local_decls = [];
           for (let l of func.locals || []) {
             if (l.i32_count > 0) {
@@ -1498,26 +1439,23 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add data segments.
     if (wasm.data_segments.length > 0) {
       if (debug) print("emitting data segments @ " + binary.length);
       binary.emit_section(kDataSectionCode, section => {
         section.emit_u32v(wasm.data_segments.length);
         for (let seg of wasm.data_segments) {
           if (seg.is_active) {
-            section.emit_u8(0);  // linear memory index 0 / flags
+            section.emit_u8(0);
             if (seg.is_global) {
-              // initializer is a global variable
               section.emit_u8(kExprGlobalGet);
               section.emit_u32v(seg.addr);
             } else {
-              // initializer is a constant
               section.emit_u8(kExprI32Const);
               section.emit_u32v(seg.addr);
             }
             section.emit_u8(kExprEnd);
           } else {
-            section.emit_u8(kPassive);  // flags
+            section.emit_u8(kPassive);
           }
           section.emit_u32v(seg.data.length);
           section.emit_bytes(seg.data);
@@ -1525,13 +1463,11 @@ class WasmModuleBuilder {
       });
     }
 
-    // Add any explicitly added sections
     for (let exp of wasm.explicit) {
       if (debug) print("emitting explicit @ " + binary.length);
       binary.emit_bytes(exp);
     }
 
-    // Add names.
     let num_function_names = 0;
     let num_functions_with_local_names = 0;
     for (let func of wasm.functions) {
@@ -1543,13 +1479,11 @@ class WasmModuleBuilder {
       if (debug) print('emitting names @ ' + binary.length);
       binary.emit_section(kUnknownSectionCode, section => {
         section.emit_string('name');
-        // Emit module name.
         if (wasm.name !== undefined) {
           section.emit_section(kModuleNameCode, name_section => {
             name_section.emit_string(wasm.name);
           });
         }
-        // Emit function names.
         if (num_function_names > 0) {
           section.emit_section(kFunctionNamesCode, name_section => {
             name_section.emit_u32v(num_function_names);
@@ -1560,7 +1494,6 @@ class WasmModuleBuilder {
             }
           });
         }
-        // Emit local names.
         if (num_functions_with_local_names > 0) {
           section.emit_section(kLocalNamesCode, name_section => {
             name_section.emit_u32v(num_functions_with_local_names);
@@ -1607,7 +1540,6 @@ function wasmSignedLeb(val, max_len = 5) {
   let res = [];
   for (let i = 0; i < max_len; ++i) {
     let v = val & 0x7f;
-    // If {v} sign-extended from 7 to 32 bits is equal to val, we are done.
     if (((v << 25) >> 25) == val) {
       res.push(v);
       return res;
@@ -1626,7 +1558,6 @@ function wasmI32Const(val) {
 globalThis.wasmI32Const = wasmI32Const;
 
 function wasmF32Const(f) {
-  // Write in little-endian order at offset 0.
   data_view.setFloat32(0, f, true);
   return [
     kExprF32Const, byte_view[0], byte_view[1], byte_view[2], byte_view[3]
@@ -1635,7 +1566,6 @@ function wasmF32Const(f) {
 globalThis.wasmI32Const = wasmI32Const;
 
 function wasmF64Const(f) {
-  // Write in little-endian order at offset 0.
   data_view.setFloat64(0, f, true);
   return [
     kExprF64Const, byte_view[0], byte_view[1], byte_view[2],

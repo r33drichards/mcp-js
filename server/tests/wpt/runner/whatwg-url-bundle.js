@@ -1,5 +1,3 @@
-// Bundled whatwg-url 17.1.0 (+ tr46 6.0.0, webidl-conversions 8.0.1,
-// punycode 2.3.1) via tools/compat/bundle-whatwg-url.py. Do not edit.
 (function () {
 'use strict';
 var __modules = {};
@@ -11,17 +9,12 @@ function __require(id) {
   return m.exports;
 }
 __modules["@exodus/bytes/encoding.js"] = function (module, exports, require) {
-// legacy multi-byte encodings: not needed, runtime is UTF-8 only
 
 };
 __modules["@exodus/bytes/whatwg.js"] = function (module, exports, require) {
 
-// UTF-8-only percentEncodeAfterEncoding: this runtime never parses URLs
-// under a legacy document encoding.
 "use strict";
 const utf8 = new TextEncoder();
-// percentEncodeSet is a string of printable-ASCII characters to encode;
-// C0 controls, DEL and non-ASCII bytes are always encoded.
 exports.percentEncodeAfterEncoding = function (encoding, input, percentEncodeSet, spaceAsPlus = false) {
   const bytes = utf8.encode(input);
   let out = "";
@@ -41,56 +34,36 @@ exports.percentEncodeAfterEncoding = function (encoding, input, percentEncodeSet
 __modules["punycode"] = function (module, exports, require) {
 'use strict';
 
-/** Highest positive signed 32-bit float value */
-const maxInt = 2147483647; // aka. 0x7FFFFFFF or 2^31-1
+const maxInt = 2147483647;
 
-/** Bootstring parameters */
 const base = 36;
 const tMin = 1;
 const tMax = 26;
 const skew = 38;
 const damp = 700;
 const initialBias = 72;
-const initialN = 128; // 0x80
-const delimiter = '-'; // '\x2D'
+const initialN = 128;
+const delimiter = '-';
 
-/** Regular expressions */
 const regexPunycode = /^xn--/;
-const regexNonASCII = /[^\0-\x7F]/; // Note: U+007F DEL is excluded too.
-const regexSeparators = /[\x2E\u3002\uFF0E\uFF61]/g; // RFC 3490 separators
+const regexNonASCII = /[^\0-\x7F]/;
+const regexSeparators = /[\x2E\u3002\uFF0E\uFF61]/g;
 
-/** Error messages */
 const errors = {
 	'overflow': 'Overflow: input needs wider integers to process',
 	'not-basic': 'Illegal input >= 0x80 (not a basic code point)',
 	'invalid-input': 'Invalid input'
 };
 
-/** Convenience shortcuts */
 const baseMinusTMin = base - tMin;
 const floor = Math.floor;
 const stringFromCharCode = String.fromCharCode;
 
-/*--------------------------------------------------------------------------*/
 
-/**
- * A generic error utility function.
- * @private
- * @param {String} type The error type.
- * @returns {Error} Throws a `RangeError` with the applicable error message.
- */
 function error(type) {
 	throw new RangeError(errors[type]);
 }
 
-/**
- * A generic `Array#map` utility function.
- * @private
- * @param {Array} array The array to iterate over.
- * @param {Function} callback The function that gets called for every array
- * item.
- * @returns {Array} A new array of values returned by the callback function.
- */
 function map(array, callback) {
 	const result = [];
 	let length = array.length;
@@ -100,45 +73,19 @@ function map(array, callback) {
 	return result;
 }
 
-/**
- * A simple `Array#map`-like wrapper to work with domain name strings or email
- * addresses.
- * @private
- * @param {String} domain The domain name or email address.
- * @param {Function} callback The function that gets called for every
- * character.
- * @returns {String} A new string of characters returned by the callback
- * function.
- */
 function mapDomain(domain, callback) {
 	const parts = domain.split('@');
 	let result = '';
 	if (parts.length > 1) {
-		// In email addresses, only the domain name should be punycoded. Leave
-		// the local part (i.e. everything up to `@`) intact.
 		result = parts[0] + '@';
 		domain = parts[1];
 	}
-	// Avoid `split(regex)` for IE8 compatibility. See #17.
 	domain = domain.replace(regexSeparators, '\x2E');
 	const labels = domain.split('.');
 	const encoded = map(labels, callback).join('.');
 	return result + encoded;
 }
 
-/**
- * Creates an array containing the numeric code points of each Unicode
- * character in the string. While JavaScript uses UCS-2 internally,
- * this function will convert a pair of surrogate halves (each of which
- * UCS-2 exposes as separate characters) into a single code point,
- * matching UTF-16.
- * @see `punycode.ucs2.encode`
- * @see <https://mathiasbynens.be/notes/javascript-encoding>
- * @memberOf punycode.ucs2
- * @name decode
- * @param {String} string The Unicode input string (UCS-2).
- * @returns {Array} The new array of code points.
- */
 function ucs2decode(string) {
 	const output = [];
 	let counter = 0;
@@ -146,13 +93,10 @@ function ucs2decode(string) {
 	while (counter < length) {
 		const value = string.charCodeAt(counter++);
 		if (value >= 0xD800 && value <= 0xDBFF && counter < length) {
-			// It's a high surrogate, and there is a next character.
 			const extra = string.charCodeAt(counter++);
-			if ((extra & 0xFC00) == 0xDC00) { // Low surrogate.
+			if ((extra & 0xFC00) == 0xDC00) {
 				output.push(((value & 0x3FF) << 10) + (extra & 0x3FF) + 0x10000);
 			} else {
-				// It's an unmatched surrogate; only append this code unit, in case the
-				// next code unit is the high surrogate of a surrogate pair.
 				output.push(value);
 				counter--;
 			}
@@ -163,25 +107,8 @@ function ucs2decode(string) {
 	return output;
 }
 
-/**
- * Creates a string based on an array of numeric code points.
- * @see `punycode.ucs2.decode`
- * @memberOf punycode.ucs2
- * @name encode
- * @param {Array} codePoints The array of numeric code points.
- * @returns {String} The new Unicode string (UCS-2).
- */
 const ucs2encode = codePoints => String.fromCodePoint(...codePoints);
 
-/**
- * Converts a basic code point into a digit/integer.
- * @see `digitToBasic()`
- * @private
- * @param {Number} codePoint The basic numeric code point value.
- * @returns {Number} The numeric value of a basic code point (for use in
- * representing integers) in the range `0` to `base - 1`, or `base` if
- * the code point does not represent a value.
- */
 const basicToDigit = function(codePoint) {
 	if (codePoint >= 0x30 && codePoint < 0x3A) {
 		return 26 + (codePoint - 0x30);
@@ -195,56 +122,27 @@ const basicToDigit = function(codePoint) {
 	return base;
 };
 
-/**
- * Converts a digit/integer into a basic code point.
- * @see `basicToDigit()`
- * @private
- * @param {Number} digit The numeric value of a basic code point.
- * @returns {Number} The basic code point whose value (when used for
- * representing integers) is `digit`, which needs to be in the range
- * `0` to `base - 1`. If `flag` is non-zero, the uppercase form is
- * used; else, the lowercase form is used. The behavior is undefined
- * if `flag` is non-zero and `digit` has no uppercase form.
- */
 const digitToBasic = function(digit, flag) {
-	//  0..25 map to ASCII a..z or A..Z
-	// 26..35 map to ASCII 0..9
 	return digit + 22 + 75 * (digit < 26) - ((flag != 0) << 5);
 };
 
-/**
- * Bias adaptation function as per section 3.4 of RFC 3492.
- * https://tools.ietf.org/html/rfc3492#section-3.4
- * @private
- */
 const adapt = function(delta, numPoints, firstTime) {
 	let k = 0;
 	delta = firstTime ? floor(delta / damp) : delta >> 1;
 	delta += floor(delta / numPoints);
-	for (/* no initialization */; delta > baseMinusTMin * tMax >> 1; k += base) {
+	for ( ; delta > baseMinusTMin * tMax >> 1; k += base) {
 		delta = floor(delta / baseMinusTMin);
 	}
 	return floor(k + (baseMinusTMin + 1) * delta / (delta + skew));
 };
 
-/**
- * Converts a Punycode string of ASCII-only symbols to a string of Unicode
- * symbols.
- * @memberOf punycode
- * @param {String} input The Punycode string of ASCII-only symbols.
- * @returns {String} The resulting string of Unicode symbols.
- */
 const decode = function(input) {
-	// Don't use UCS-2.
 	const output = [];
 	const inputLength = input.length;
 	let i = 0;
 	let n = initialN;
 	let bias = initialBias;
 
-	// Handle the basic code points: let `basic` be the number of input code
-	// points before the last delimiter, or `0` if there is none, then copy
-	// the first basic code points to the output.
 
 	let basic = input.lastIndexOf(delimiter);
 	if (basic < 0) {
@@ -252,25 +150,17 @@ const decode = function(input) {
 	}
 
 	for (let j = 0; j < basic; ++j) {
-		// if it's not a basic code point
 		if (input.charCodeAt(j) >= 0x80) {
 			error('not-basic');
 		}
 		output.push(input.charCodeAt(j));
 	}
 
-	// Main decoding loop: start just after the last delimiter if any basic code
-	// points were copied; start at the beginning otherwise.
 
-	for (let index = basic > 0 ? basic + 1 : 0; index < inputLength; /* no final expression */) {
+	for (let index = basic > 0 ? basic + 1 : 0; index < inputLength;  ) {
 
-		// `index` is the index of the next character to be consumed.
-		// Decode a generalized variable-length integer into `delta`,
-		// which gets added to `i`. The overflow checking is easier
-		// if we increase `i` as we go, then subtract off its starting
-		// value at the end to obtain `delta`.
 		const oldi = i;
-		for (let w = 1, k = base; /* no condition */; k += base) {
+		for (let w = 1, k = base;  ; k += base) {
 
 			if (index >= inputLength) {
 				error('invalid-input');
@@ -304,8 +194,6 @@ const decode = function(input) {
 		const out = output.length + 1;
 		bias = adapt(i - oldi, out, oldi == 0);
 
-		// `i` was supposed to wrap around from `out` to `0`,
-		// incrementing `n` each time, so we'll fix that now:
 		if (floor(i / out) > maxInt - n) {
 			error('overflow');
 		}
@@ -313,7 +201,6 @@ const decode = function(input) {
 		n += floor(i / out);
 		i %= out;
 
-		// Insert `n` at position `i` of the output.
 		output.splice(i++, 0, n);
 
 	}
@@ -321,28 +208,17 @@ const decode = function(input) {
 	return String.fromCodePoint(...output);
 };
 
-/**
- * Converts a string of Unicode symbols (e.g. a domain name label) to a
- * Punycode string of ASCII-only symbols.
- * @memberOf punycode
- * @param {String} input The string of Unicode symbols.
- * @returns {String} The resulting Punycode string of ASCII-only symbols.
- */
 const encode = function(input) {
 	const output = [];
 
-	// Convert the input in UCS-2 to an array of Unicode code points.
 	input = ucs2decode(input);
 
-	// Cache the length.
 	const inputLength = input.length;
 
-	// Initialize the state.
 	let n = initialN;
 	let delta = 0;
 	let bias = initialBias;
 
-	// Handle the basic code points.
 	for (const currentValue of input) {
 		if (currentValue < 0x80) {
 			output.push(stringFromCharCode(currentValue));
@@ -352,19 +228,13 @@ const encode = function(input) {
 	const basicLength = output.length;
 	let handledCPCount = basicLength;
 
-	// `handledCPCount` is the number of code points that have been handled;
-	// `basicLength` is the number of basic code points.
 
-	// Finish the basic string with a delimiter unless it's empty.
 	if (basicLength) {
 		output.push(delimiter);
 	}
 
-	// Main encoding loop:
 	while (handledCPCount < inputLength) {
 
-		// All non-basic code points < n have been handled already. Find the next
-		// larger one:
 		let m = maxInt;
 		for (const currentValue of input) {
 			if (currentValue >= n && currentValue < m) {
@@ -372,8 +242,6 @@ const encode = function(input) {
 			}
 		}
 
-		// Increase `delta` enough to advance the decoder's <n,i> state to <m,0>,
-		// but guard against overflow.
 		const handledCPCountPlusOne = handledCPCount + 1;
 		if (m - n > floor((maxInt - delta) / handledCPCountPlusOne)) {
 			error('overflow');
@@ -387,9 +255,8 @@ const encode = function(input) {
 				error('overflow');
 			}
 			if (currentValue === n) {
-				// Represent delta as a generalized variable-length integer.
 				let q = delta;
-				for (let k = base; /* no condition */; k += base) {
+				for (let k = base;  ; k += base) {
 					const t = k <= bias ? tMin : (k >= bias + tMax ? tMax : k - bias);
 					if (q < t) {
 						break;
@@ -416,17 +283,6 @@ const encode = function(input) {
 	return output.join('');
 };
 
-/**
- * Converts a Punycode string representing a domain name or an email address
- * to Unicode. Only the Punycoded parts of the input will be converted, i.e.
- * it doesn't matter if you call it on a string that has already been
- * converted to Unicode.
- * @memberOf punycode
- * @param {String} input The Punycoded domain name or email address to
- * convert to Unicode.
- * @returns {String} The Unicode representation of the given Punycode
- * string.
- */
 const toUnicode = function(input) {
 	return mapDomain(input, function(string) {
 		return regexPunycode.test(string)
@@ -435,17 +291,6 @@ const toUnicode = function(input) {
 	});
 };
 
-/**
- * Converts a Unicode string representing a domain name or an email address to
- * Punycode. Only the non-ASCII parts of the domain name will be converted,
- * i.e. it doesn't matter if you call it with a domain that's already in
- * ASCII.
- * @memberOf punycode
- * @param {String} input The domain name or email address to convert, as a
- * Unicode string.
- * @returns {String} The Punycode representation of the given domain name or
- * email address.
- */
 const toASCII = function(input) {
 	return mapDomain(input, function(string) {
 		return regexNonASCII.test(string)
@@ -454,23 +299,9 @@ const toASCII = function(input) {
 	});
 };
 
-/*--------------------------------------------------------------------------*/
 
-/** Define the public API */
 const punycode = {
-	/**
-	 * A string representing the current Punycode.js version number.
-	 * @memberOf punycode
-	 * @type String
-	 */
 	'version': '2.3.1',
-	/**
-	 * An object of methods to convert from JavaScript's internal character
-	 * representation (UCS-2) to Unicode code points, and back.
-	 * @see <https://mathiasbynens.be/notes/javascript-encoding>
-	 * @memberOf punycode
-	 * @type Object
-	 */
 	'ucs2': {
 		'decode': ucs2decode,
 		'encode': ucs2encode
@@ -562,22 +393,16 @@ function validateLabel(label, {
   useSTD3ASCIIRules,
   isBidi
 }) {
-  // "must be satisfied for a non-empty label"
   if (label.length === 0) {
     return true;
   }
 
-  // "1. The label must be in Unicode Normalization Form NFC."
   if (label.normalize("NFC") !== label) {
     return false;
   }
 
   const codePoints = Array.from(label);
 
-  // "2. If CheckHyphens, the label must not contain a U+002D HYPHEN-MINUS character in both the
-  // third and fourth positions."
-  //
-  // "3. If CheckHyphens, the label must neither begin nor end with a U+002D HYPHEN-MINUS character."
   if (checkHyphens) {
     if ((codePoints[2] === "-" && codePoints[3] === "-") ||
         (label.startsWith("-") || label.endsWith("-"))) {
@@ -585,39 +410,30 @@ function validateLabel(label, {
     }
   }
 
-  // "4. If not CheckHyphens, the label must not begin with “xn--”."
   if (!checkHyphens) {
     if (label.startsWith("xn--")) {
       return false;
     }
   }
 
-  // "5. The label must not contain a U+002E ( . ) FULL STOP."
   if (label.includes(".")) {
     return false;
   }
 
-  // "6. The label must not begin with a combining mark, that is: General_Category=Mark."
   if (regexes.combiningMarks.test(codePoints[0])) {
     return false;
   }
 
-  // "7. Each code point in the label must only have certain Status values according to Section 5"
   for (const ch of codePoints) {
     const codePoint = ch.codePointAt(0);
     const [status] = findStatus(codePoint);
     if (transitionalProcessing) {
-      // "For Transitional Processing (deprecated), each value must be valid."
       if (status !== STATUS_MAPPING.valid) {
         return false;
       }
     } else if (status !== STATUS_MAPPING.valid && status !== STATUS_MAPPING.deviation) {
-      // "For Nontransitional Processing, each value must be either valid or deviation."
       return false;
     }
-    // "In addition, if UseSTD3ASCIIRules=true and the code point is an ASCII code point (U+0000..U+007F), then it must
-    // be a lowercase letter (a-z), a digit (0-9), or a hyphen-minus (U+002D). (Note: This excludes uppercase ASCII
-    // A-Z which are mapped in UTS #46 and disallowed in IDNA2008.)"
     if (useSTD3ASCIIRules && codePoint <= 0x7F) {
       if (!/^(?:[a-z]|[0-9]|-)$/u.test(ch)) {
         return false;
@@ -625,8 +441,6 @@ function validateLabel(label, {
     }
   }
 
-  // "8. If CheckJoiners, the label must satisify the ContextJ rules"
-  // https://tools.ietf.org/html/rfc5892#appendix-A
   if (checkJoiners) {
     let last = 0;
     for (const [i, ch] of codePoints.entries()) {
@@ -636,7 +450,6 @@ function validateLabel(label, {
             continue;
           }
           if (ch === "\u200C") {
-            // TODO: make this more efficient
             const next = codePoints.indexOf("\u200C", i + 1);
             const test = next < 0 ? codePoints.slice(last) : codePoints.slice(last, next);
             if (regexes.validZWNJ.test(test.join(""))) {
@@ -650,12 +463,9 @@ function validateLabel(label, {
     }
   }
 
-  // "9. If CheckBidi, and if the domain name is a Bidi domain name, then the label must satisfy..."
-  // https://tools.ietf.org/html/rfc5893#section-2
   if (checkBidi && isBidi) {
     let rtl;
 
-    // 1
     if (regexes.bidiS1LTR.test(codePoints[0])) {
       rtl = false;
     } else if (regexes.bidiS1RTL.test(codePoints[0])) {
@@ -665,14 +475,13 @@ function validateLabel(label, {
     }
 
     if (rtl) {
-      // 2-4
       if (!regexes.bidiS2.test(label) ||
           !regexes.bidiS3.test(label) ||
           (regexes.bidiS4EN.test(label) && regexes.bidiS4AN.test(label))) {
         return false;
       }
     } else if (!regexes.bidiS5.test(label) ||
-               !regexes.bidiS6.test(label)) { // 5-6
+               !regexes.bidiS6.test(label)) {
       return false;
     }
   }
@@ -695,17 +504,13 @@ function isBidiDomain(labels) {
 }
 
 function processing(domainName, options) {
-  // 1. Map.
   let string = mapChars(domainName, options);
 
-  // 2. Normalize.
   string = string.normalize("NFC");
 
-  // 3. Break.
   const labels = string.split(".");
   const isBidi = isBidiDomain(labels);
 
-  // 4. Convert/Validate.
   let error = false;
   for (const [i, origLabel] of labels.entries()) {
     let label = origLabel;
@@ -733,7 +538,6 @@ function processing(domainName, options) {
       transitionalProcessingForThisLabel = false;
     }
 
-    // No need to validate if we already know there is an error.
     if (error) {
       continue;
     }
@@ -898,18 +702,7 @@ function toNumber(value, options) {
   return options.globals.Number(value);
 }
 
-// Round x to the nearest integer, choosing the even integer if it lies halfway between two.
 function evenRound(x) {
-  // There are four cases for numbers with fractional part being .5:
-  //
-  // case |     x     | floor(x) | round(x) | expected | x <> 0 | x % 1 | x & 1 |   example
-  //   1  |  2n + 0.5 |  2n      |  2n + 1  |  2n      |   >    |  0.5  |   0   |  0.5 ->  0
-  //   2  |  2n + 1.5 |  2n + 1  |  2n + 2  |  2n + 2  |   >    |  0.5  |   1   |  1.5 ->  2
-  //   3  | -2n - 0.5 | -2n - 1  | -2n      | -2n      |   <    | -0.5  |   0   | -0.5 ->  0
-  //   4  | -2n - 1.5 | -2n - 2  | -2n - 1  | -2n - 2  |   <    | -0.5  |   1   | -1.5 -> -2
-  // (where n is a non-negative integer)
-  //
-  // Branch here for cases 1 and 4
   if ((x > 0 && (x % 1) === +0.5 && (x & 1) === 0) ||
         (x < 0 && (x % 1) === -0.5 && (x & 1) === 1)) {
     return censorNegativeZero(Math.floor(x));
@@ -927,8 +720,6 @@ function sign(x) {
 }
 
 function modulo(x, y) {
-  // https://tc39.github.io/ecma262/#eqn-modulo
-  // Note that http://stackoverflow.com/a/4467559/3191 does NOT work for large modulos
   const signMightNotMatch = x % y;
   if (sign(y) !== sign(signMightNotMatch)) {
     return signMightNotMatch + y;
@@ -986,13 +777,10 @@ function createIntegerConversion(bitLength, { unsigned }) {
     }
     x = integerPart(x);
 
-    // Math.pow(2, 64) is not accurately representable in JavaScript, so try to avoid these per-spec operations if
-    // possible. Hopefully it's an optimization for the non-64-bitLength cases too.
     if (x >= lowerBound && x <= upperBound) {
       return x;
     }
 
-    // These will not work great for bitLength of 64, but oh well. See the README for more details.
     x = modulo(x, twoToTheBitLength);
     if (!unsigned && x >= twoToOneLessThanTheBitLength) {
       return x - twoToTheBitLength;
@@ -1134,9 +922,6 @@ exports.DOMString = (value, options = {}) => {
 exports.ByteString = (value, options = {}) => {
   const x = exports.DOMString(value, options);
 
-  // A Unicode regexp gives identical results here, but is ~5x slower on 16-bit strings:
-  // https://issues.chromium.org/issues/472892241
-  // eslint-disable-next-line require-unicode-regexp
   if (/[^\x00-\xFF]/.test(x)) {
     throw makeException(TypeError, "is not a valid ByteString", options);
   }
@@ -1198,7 +983,6 @@ function isSharedArrayBufferGrowable(value) {
 
 function isArrayBufferDetached(value) {
   try {
-    // eslint-disable-next-line no-new
     new Uint8Array(value);
     return false;
   } catch {
@@ -1242,10 +1026,6 @@ exports.DataView = (value, options = {}) => {
   return exports.ArrayBufferView(value, options);
 };
 
-// Returns the unforgeable `TypedArray` constructor name or `undefined`,
-// if the `this` value isn't a valid `TypedArray` object.
-//
-// https://tc39.es/ecma262/#sec-get-%typedarray%.prototype-@@tostringtag
 const typedArrayNameGetter = Object.getOwnPropertyDescriptor(
   Object.getPrototypeOf(Uint8Array).prototype,
   Symbol.toStringTag
@@ -1271,7 +1051,6 @@ const typedArrayNameGetter = Object.getOwnPropertyDescriptor(
   };
 });
 
-// Common definitions
 
 exports.ArrayBufferView = (value, options = {}) => {
   if (!ArrayBuffer.isView(value)) {
@@ -1905,8 +1684,6 @@ const URLSearchParams = require("whatwg-url/lib/URLSearchParams");
 const URL = require("whatwg-url/lib/URL");
 
 exports.implementation = class URLImpl {
-  // Unlike the spec, we duplicate some code between the constructor and canParse, because we want to give useful error
-  // messages in the constructor that distinguish between the different causes of failure.
   constructor(globalObject, [url, base]) {
     let parsedBase = null;
     if (base !== undefined) {
@@ -1925,8 +1702,6 @@ exports.implementation = class URLImpl {
 
     this._url = parsedURL;
 
-    // We cannot invoke the "new URLSearchParams object" algorithm without going through the constructor, which strips
-    // question mark by default. Therefore the doNotStripQMark hack is used.
     this._query = URLSearchParams.createImpl(globalObject, [query], { doNotStripQMark: true });
     this._query._url = this;
   }
@@ -2834,7 +2609,6 @@ module.exports = {
 __modules["whatwg-url/lib/infra"] = function (module, exports, require) {
 "use strict";
 
-// Note that we take code points as JS numbers, not JS strings.
 
 function isASCIIDigit(c) {
   return c >= 0x30 && c <= 0x39;
@@ -2879,7 +2653,6 @@ function p(char) {
   return char.codePointAt(0);
 }
 
-// https://url.spec.whatwg.org/#percent-encode
 function percentEncode(c) {
   let hex = c.toString(16).toUpperCase();
   if (hex.length === 1) {
@@ -2889,7 +2662,6 @@ function percentEncode(c) {
   return `%${hex}`;
 }
 
-// https://url.spec.whatwg.org/#percent-decode
 function percentDecodeBytes(input) {
   const output = new Uint8Array(input.byteLength);
   let outputIndex = 0;
@@ -2909,72 +2681,57 @@ function percentDecodeBytes(input) {
   return output.slice(0, outputIndex);
 }
 
-// https://url.spec.whatwg.org/#string-percent-decode
 function percentDecodeString(input) {
   const bytes = utf8Encode(input);
   return percentDecodeBytes(bytes);
 }
 
-// https://url.spec.whatwg.org/#c0-control-percent-encode-set
 function isC0ControlPercentEncode(c) {
   return c <= 0x1F || c > 0x7E;
 }
 
-// https://url.spec.whatwg.org/#fragment-percent-encode-set
 const extraFragmentPercentEncodeSet = new Set([p(" "), p("\""), p("<"), p(">"), p("`")]);
 function isFragmentPercentEncode(c) {
   return isC0ControlPercentEncode(c) || extraFragmentPercentEncodeSet.has(c);
 }
 
-// https://url.spec.whatwg.org/#query-percent-encode-set
 const extraQueryPercentEncodeSet = new Set([p(" "), p("\""), p("#"), p("<"), p(">")]);
 const extraQueryPercentEncodeChars = String.fromCodePoint(...[...extraQueryPercentEncodeSet].sort());
 function isQueryPercentEncode(c) {
   return isC0ControlPercentEncode(c) || extraQueryPercentEncodeSet.has(c);
 }
 
-// https://url.spec.whatwg.org/#special-query-percent-encode-set
 const extraSpecialQueryPercentEncodeSet = new Set([...extraQueryPercentEncodeSet, p("'")]);
 const extraSpecialQueryPercentEncodeChars = String.fromCodePoint(...[...extraSpecialQueryPercentEncodeSet].sort());
 function isSpecialQueryPercentEncode(c) {
   return isC0ControlPercentEncode(c) || extraSpecialQueryPercentEncodeSet.has(c);
 }
 
-// https://url.spec.whatwg.org/#path-percent-encode-set
 const extraPathPercentEncodeSet = new Set([p("?"), p("`"), p("{"), p("}"), p("^")]);
 function isPathPercentEncode(c) {
   return isQueryPercentEncode(c) || extraPathPercentEncodeSet.has(c);
 }
 
-// https://url.spec.whatwg.org/#userinfo-percent-encode-set
 const extraUserinfoPercentEncodeSet =
   new Set([p("/"), p(":"), p(";"), p("="), p("@"), p("["), p("\\"), p("]"), p("|")]);
 function isUserinfoPercentEncode(c) {
   return isPathPercentEncode(c) || extraUserinfoPercentEncodeSet.has(c);
 }
 
-// https://url.spec.whatwg.org/#component-percent-encode-set
 const extraComponentPercentEncodeSet = new Set([p("$"), p("%"), p("&"), p("+"), p(",")]);
 function isComponentPercentEncode(c) {
   return isUserinfoPercentEncode(c) || extraComponentPercentEncodeSet.has(c);
 }
 
-// https://url.spec.whatwg.org/#application-x-www-form-urlencoded-percent-encode-set
 const extraURLEncodedPercentEncodeSet = new Set([p("!"), p("'"), p("("), p(")"), p("~")]);
 function isURLEncodedPercentEncode(c) {
   return isComponentPercentEncode(c) || extraURLEncodedPercentEncodeSet.has(c);
 }
 
-// https://url.spec.whatwg.org/#code-point-percent-encode-after-encoding
-// https://url.spec.whatwg.org/#utf-8-percent-encode
-// Assuming encoding is always utf-8 allows us to trim one of the logic branches. TODO: support encoding.
-// The "-Internal" variant here has code points as JS strings. The external version used by other files has code points
-// as JS numbers, like the rest of the codebase.
 function utf8PercentEncodeCodePointInternal(codePoint, percentEncodePredicate) {
   const bytes = utf8Encode(codePoint);
   let output = "";
   for (const byte of bytes) {
-    // Our percentEncodePredicate operates on bytes, not code points, so this is slightly different from the spec.
     if (!percentEncodePredicate(byte)) {
       output += String.fromCharCode(byte);
     } else {
@@ -2989,8 +2746,6 @@ function utf8PercentEncodeCodePoint(codePoint, percentEncodePredicate) {
   return utf8PercentEncodeCodePointInternal(String.fromCodePoint(codePoint), percentEncodePredicate);
 }
 
-// https://url.spec.whatwg.org/#string-percent-encode-after-encoding
-// https://url.spec.whatwg.org/#string-utf-8-percent-encode
 function utf8PercentEncodeString(input, percentEncodePredicate, spaceAsPlus = false) {
   let output = "";
   for (const codePoint of input) {
@@ -3160,13 +2915,6 @@ function endsInANumber(input) {
 }
 
 function domainParser(domain, validationErrors = null, beStrict = false) {
-  // A domain-to-ASCII validation error is reported whenever the strict Unicode ToASCII (CheckHyphens,
-  // UseSTD3ASCIIRules, and VerifyDnsLength all true) fails, even when the relaxed parameters used
-  // for non-strict parsing succeed. This step does not itself fail the algorithm.
-  //
-  // Spec divergence (performance): the URL Standard runs this strict pass unconditionally, but when
-  // beStrict is false its only effect is that validation error, so we skip it when we are neither
-  // being strict nor collecting validation errors.
   if (beStrict || validationErrors) {
     const strictResult = domainParserToASCII(domain, true);
     if (strictResult === null) {
@@ -3180,7 +2928,6 @@ function domainParser(domain, validationErrors = null, beStrict = false) {
 
   let result;
   if (infra.isASCIIString(domain)) {
-    // For web compatibility an ASCII domain is returned lowercased regardless of ToASCII's outcome.
     result = domain.toLowerCase();
   } else {
     result = domainParserToASCII(domain, false);
@@ -3246,7 +2993,7 @@ module.exports = {
 };
 __modules["whatwg-url/lib/url-state-machine"] = function (module, exports, require) {
 "use strict";
-require("@exodus/bytes/encoding.js"); // for legacy multi-byte encodings
+require("@exodus/bytes/encoding.js");
 const { percentEncodeAfterEncoding } = require("@exodus/bytes/whatwg.js");
 
 const infra = require("whatwg-url/lib/infra");
@@ -3605,7 +3352,7 @@ function parseOpaqueHost(input, validationErrors) {
 
 function findTheIPv6AddressCompressedPieceIndex(address) {
   let longestIndex = null;
-  let longestSize = 1; // only find elements > 1
+  let longestSize = 1;
   let foundIndex = null;
   let foundSize = 0;
 
@@ -3638,7 +3385,6 @@ function serializeHost(host) {
     return serializeIPv4(host);
   }
 
-  // IPv6 serializer
   if (host instanceof Array) {
     return `[${serializeIPv6(host)}]`;
   }
@@ -3647,7 +3393,6 @@ function serializeHost(host) {
 }
 
 function trimControlChars(string) {
-  // Avoid using regexp because of this V8 bug: https://issues.chromium.org/issues/42204424
 
   let start = 0;
   let end = string.length;
@@ -3740,10 +3485,9 @@ function URLStateMachine(input, base, encoding, url, stateOverride, validationEr
     const c = this.input[this.pointer];
     const cStr = isNaN(c) ? undefined : String.fromCodePoint(c);
 
-    // exec state machine
     const ret = this[`parse ${this.state}`](c, cStr);
     if (!ret) {
-      break; // terminate algorithm
+      break;
     } else if (ret === failure) {
       this.failure = true;
       break;
@@ -3962,7 +3706,6 @@ URLStateMachine.prototype["parse authority"] = function parseAuthority(c, cStr) 
     }
     this.atSignSeen = true;
 
-    // careful, this iterates over the buffer's code points, independently of this.pointer
     for (const codePointStr of this.buffer) {
       const codePoint = codePointStr.codePointAt(0);
 
@@ -4381,7 +4124,6 @@ module.exports.serializeURL = serializeURL;
 module.exports.serializePath = serializePath;
 
 module.exports.serializeURLOrigin = function (url) {
-  // https://url.spec.whatwg.org/#concept-url-origin
   switch (url.scheme) {
     case "blob": {
       const pathURL = module.exports.parseURL(serializePath(url));
@@ -4404,16 +4146,8 @@ module.exports.serializeURLOrigin = function (url) {
         port: url.port
       });
     case "file":
-      // The spec says:
-      // > Unfortunate as it is, this is left as an exercise to the reader. When in doubt, return a new opaque origin.
-      // Browsers tested so far:
-      // - Chrome says "file://", but treats file: URLs as cross-origin for most (all?) purposes; see e.g.
-      //   https://bugs.chromium.org/p/chromium/issues/detail?id=37586
-      // - Firefox says "null", but treats file: URLs as same-origin sometimes based on directory stuff; see
-      //   https://developer.mozilla.org/en-US/docs/Archive/Misc_top_level/Same-origin_policy_for_file:_URIs
       return "null";
     default:
-      // serializing an opaque origin returns "null"
       return "null";
   }
 };
@@ -4457,7 +4191,6 @@ module.exports.serializeInteger = function (integer) {
 };
 
 module.exports.parseURL = function (input, options = {}) {
-  // We don't handle blobs, so this just delegates:
   return module.exports.basicURLParse(input, {
     baseURL: options.baseURL,
     encoding: options.encoding
@@ -4467,7 +4200,6 @@ module.exports.parseURL = function (input, options = {}) {
 module.exports.parseURLWithValidationErrors = function (input, options = {}) {
   const validationErrors = [];
 
-  // We don't handle blobs, so this just delegates:
   const url = basicURLParse(input, {
     baseURL: options.baseURL,
     encoding: options.encoding
@@ -4927,7 +4659,6 @@ function p(char) {
   return char.codePointAt(0);
 }
 
-// https://url.spec.whatwg.org/#concept-urlencoded-parser
 function parseUrlencoded(input) {
   const sequences = strictlySplitByteSequence(input, p("&"));
   const output = [];
@@ -4958,14 +4689,11 @@ function parseUrlencoded(input) {
   return output;
 }
 
-// https://url.spec.whatwg.org/#concept-urlencoded-string-parser
 function parseUrlencodedString(input) {
   return parseUrlencoded(utf8Encode(input));
 }
 
-// https://url.spec.whatwg.org/#concept-urlencoded-serializer
 function serializeUrlencoded(tuples) {
-  // TODO: accept and use encoding argument
 
   let output = "";
   for (const [i, tuple] of tuples.entries()) {
@@ -5013,15 +4741,12 @@ module.exports = {
 __modules["whatwg-url/lib/utils"] = function (module, exports, require) {
 "use strict";
 
-// Returns "Type(value) is Object" in ES terminology.
 function isObject(value) {
   return (typeof value === "object" && value !== null) || typeof value === "function";
 }
 
 const call = Function.call.bind(Function.call);
 
-// Like `Object.assign`, but using `[[GetOwnProperty]]` and `[[DefineOwnProperty]]`
-// instead of `[[Get]]` and `[[Set]]` and only allowing objects
 function define(target, source) {
   for (const key of Reflect.ownKeys(source)) {
     const descriptor = Reflect.getOwnPropertyDescriptor(source, key);
@@ -5053,9 +4778,6 @@ function initCtorRegistry(globalObject) {
 
   const ctorRegistry = Object.create(null);
 
-  // In addition to registering all the WebIDL2JS-generated types in the constructor registry,
-  // we also register a few intrinsics that we make use of in generated code, since they are not
-  // easy to grab from the globalObject variable.
   ctorRegistry["%Object.prototype%"] = globalObject.Object.prototype;
   ctorRegistry["%IteratorPrototype%"] = Object.getPrototypeOf(
     Object.getPrototypeOf(new globalObject.Array()[Symbol.iterator]())
@@ -5223,18 +4945,13 @@ function getMethod(value, property, errPrefix = "The provided value") {
 }
 
 function createAsyncFromSyncIterator(syncIterator) {
-  // Instead of re-implementing CreateAsyncFromSyncIterator and %AsyncFromSyncIteratorPrototype%,
-  // we use yield* inside an async generator function to achieve the same result.
 
-  // Wrap the sync iterator inside a sync iterable, so we can use it with yield*.
   const syncIterable = {
     [Symbol.iterator]: () => syncIterator
   };
-  // Create an async generator function and immediately invoke it.
   const asyncIterator = (async function* () {
     return yield* syncIterable;
   })();
-  // Return as an async iterator record.
   return asyncIterator;
 }
 
@@ -5256,14 +4973,7 @@ function convertAsyncSequence(object, itemConverter, errPrefix = "The provided v
     object,
     method,
     type,
-    // The wrapperSymbol ensures that if the async sequence is used as a return value,
-    // that it exposes the original JavaScript value.
-    // https://webidl.spec.whatwg.org/#js-async-iterable
     [wrapperSymbol]: object,
-    // Implement the async iterator protocol, so users can iterate
-    // the async sequence directly (e.g. with for await...of)
-    // instead of needing to call a separate helper function to open the async sequence.
-    // https://webidl.spec.whatwg.org/#async-sequence-open
     [Symbol.asyncIterator]() {
       return openAsyncSequence(object, method, type, itemConverter, `${errPrefix}'s iterator`);
     }

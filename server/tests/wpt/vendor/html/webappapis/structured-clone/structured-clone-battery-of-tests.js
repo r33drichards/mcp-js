@@ -1,5 +1,3 @@
-/* This file is mostly a remix of @zcorpan’s web worker test suite */
-
 structuredCloneBatteryOfTests = [];
 
 function check(description, input, callback, requiresDocument = false) {
@@ -164,7 +162,6 @@ check('Number 9007199254740992', new Number(9007199254740992), compare_obj('Numb
 check('Number -9007199254740992', new Number(-9007199254740992), compare_obj('Number'));
 check('Number 9007199254740994', new Number(9007199254740994), compare_obj('Number'));
 check('Number -9007199254740994', new Number(-9007199254740994), compare_obj('Number'));
-// BigInt does not have a non-throwing constructor
 check('BigInt -9007199254740994n', Object(-9007199254740994n), compare_obj('BigInt'));
 
 check('Array Number objects', [new Number(0.2),
@@ -209,7 +206,6 @@ check('Object Date objects', {'0':new Date(0),
                               '8.64e15':new Date(8.64e15)}, compare_Object(enumerate_props(compare_Date)));
 
 function compare_RegExp(expected_source) {
-  // XXX ES6 spec doesn't define exact serialization for `source` (it allows several ways to escape)
   return function(actual, input) {
     if (typeof actual === 'string')
       assert_unreached(actual);
@@ -303,8 +299,6 @@ function b(str) {
   return parseInt(str, 2);
 }
 function encode_cesu8(codeunits) {
-  // http://www.unicode.org/reports/tr26/ section 2.2
-  // only the 3-byte form is supported
   const rv = [];
   codeunits.forEach(function(codeunit) {
     rv.push(b('11100000') + ((codeunit & b('1111000000000000')) >> 12));
@@ -368,8 +362,6 @@ function compare_FileList(actual, input) {
   assert_true(actual instanceof FileList, 'instanceof FileList');
   assert_equals(actual.length, input.length, 'length');
   assert_not_equals(actual, input);
-  // XXX when there's a way to populate or construct a FileList,
-  // check the items in the FileList
 }
 function func_FileList_empty() {
   const input = document.createElement('input');
@@ -530,8 +522,6 @@ structuredCloneBatteryOfTests.push({
   }
 });
 
-/* The tests below are inspired by @zcorpan’s work but got some
-more substantial changed due to their previous async setup */
 
 function get_canvas_1x1_transparent_black() {
   const canvas = document.createElement('canvas');
@@ -558,7 +548,6 @@ function compare_ImageBitmap(actual, input) {
     assert_unreached(actual);
   assert_true(actual instanceof ImageBitmap, 'instanceof ImageBitmap');
   assert_not_equals(actual, input);
-  // XXX paint the ImageBitmap on a canvas and check the data
 }
 
 structuredCloneBatteryOfTests.push({
@@ -634,7 +623,6 @@ check('ObjectPrototype must lose its exotic-ness when cloned',
     assert_true(copy instanceof Object);
 
     const newProto = { some: 'proto' };
-    // Must not throw:
     Object.setPrototypeOf(copy, newProto);
 
     assert_equals(Object.getPrototypeOf(copy), newProto);
@@ -697,7 +685,6 @@ structuredCloneBatteryOfTests.push({
       const copy = await runner.structuredClone(sab);
       compare_ArrayBuffer(sab, copy);
     } catch (e) {
-      // If we're cross-origin isolated, cloning SABs should not fail.
       if (e instanceof DOMException && e.code === DOMException.DATA_CLONE_ERR) {
         assert_false(self.crossOriginIsolated);
       } else {

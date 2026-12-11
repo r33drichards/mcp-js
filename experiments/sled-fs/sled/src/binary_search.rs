@@ -19,16 +19,12 @@ pub fn binary_search(key: &[u8], s: &[IVec]) -> Result<usize, usize> {
     while size > 1 {
         let half = size / 2;
         let mid = base + half;
-        // mid is always in [0, size), that means mid is >= 0 and < size.
-        // mid >= 0: by definition
-        // mid < size: mid = size / 2 + size / 4 + size / 8 ...
         #[allow(unsafe_code)]
         let l = unsafe { s.get_unchecked(mid).as_ref() };
         let cmp = fastcmp(l, key);
         base = if cmp == Greater { base } else { mid };
         size -= half;
     }
-    // base is always in [0, size) because base <= mid.
     #[allow(unsafe_code)]
     let l = unsafe { s.get_unchecked(base).as_ref() };
     let cmp = fastcmp(l, key);

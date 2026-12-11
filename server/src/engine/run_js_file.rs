@@ -1,63 +1,29 @@
-//! Policy-gated file loading for the `run_js` tool.
-//!
-//! When a caller supplies a `file` path instead of inline `code`, the server
-//! reads that file **from its own filesystem** and executes its contents.
-//! Because this is a host-side read driven by caller input, it is OFF by
-//! default and unlocked only by one of:
-//!
-//!   - `--allow-run-js-file` — allow reading any path the server process can
-//!     access (the easy "allow all" switch), or
-//!   - a `run_js_file` policy in `--policies-json` — a Rego/OPA chain decides,
-//!     per path, which files may be read (e.g. restrict to a directory).
-//!
-//! The path is canonicalized (symlinks and `..` resolved) before policy
-//! evaluation and reading, so a policy that authorizes by directory prefix
-//! cannot be bypassed with `../` segments.
-
 use std::sync::Arc;
 
 use serde::Serialize;
 
 use super::hooks::{HookChain, PreOutcome};
 
-/// How `run_js` file-path reads are authorized.
 #[derive(Clone, Debug)]
 pub enum RunJsFilePolicy {
-    /// Allow reading any path the server process can access
-    /// (`--allow-run-js-file`).
     AllowAll,
-    /// Evaluate each path against a hook chain — pre hooks (which may deny
-    /// the read or rewrite the path) followed by the policy chain
-    /// (`run_js_file` in `--policies-json`).
     Policy(Arc<HookChain>),
 }
 
-/// Input handed to a `run_js_file` policy for each read.
 #[derive(Serialize)]
 struct RunJsFilePolicyInput<'a> {
-    /// Always `"read"` — the only operation on a script file.
     operation: &'a str,
-    /// Canonicalized (symlink- and `..`-resolved) absolute path.
     path: &'a str,
-    /// `X-MCP-*` headers from the MCP session, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     mcp_headers: Option<&'a serde_json::Value>,
 }
 
 impl RunJsFilePolicy {
-    /// Authorize and read `path`, returning its contents as a UTF-8 string.
-    ///
-    /// Returns an error if the path cannot be canonicalized (e.g. it does not
-    /// exist), if the policy denies the read, or if the file is not valid
-    /// UTF-8.
     pub async fn read(
         &self,
         path: &str,
         mcp_headers: Option<&serde_json::Value>,
     ) -> Result<String, String> {
-        // Canonicalize first so policies (and our own checks) see the real,
-        // symlink-resolved path rather than caller-controlled `..` segments.
-        // This also surfaces a clear not-found error before policy evaluation.
         let canonical = tokio::fs::canonicalize(path)
             .await
             .map_err(|e| format!("run_js file '{}': {}", path, e))?;
@@ -72,9 +38,6 @@ impl RunJsFilePolicy {
             })
             .map_err(|e| format!("run_js file policy input error: {}", e))?;
 
-            // When a pre hook rewrites the path, the normalizer re-canonicalizes
-            // it immediately, so later hooks — and the policy, which runs last —
-            // keep the "policies see canonicalized paths" invariant.
             fn canonicalize_path(input: &mut serde_json::Value) -> Result<(), String> {
                 let path = input
                     .get("path")
@@ -164,7 +127,6 @@ mod tests {
     }
 
     fn rego_allow_under_dir(dir: &str) -> String {
-        // Allow only paths beginning with `dir`.
         format!(
             r#"
 package mcp.run_js_file
@@ -200,8 +162,6 @@ allow if {{
         let script = allowed_dir.join("ok.js");
         std::fs::write(&script, "console.log('ok');\n").unwrap();
 
-        // Canonicalize the directory for the rule so it matches the
-        // canonicalized path the policy receives.
         let canonical_allowed = std::fs::canonicalize(&allowed_dir).unwrap();
         let chain = chain_from_rego(
             dir.path(),

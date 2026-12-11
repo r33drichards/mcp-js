@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/rs-test-templates.js
 'use strict';
 
 templatedRSEmpty('ReadableStream with byte source (empty)', () => {

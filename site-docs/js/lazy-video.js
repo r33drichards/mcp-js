@@ -1,5 +1,3 @@
-// Lazy-load <video data-src> elements: the media is only fetched once the
-// player scrolls near the viewport, keeping initial page loads light.
 document.addEventListener("DOMContentLoaded", function () {
   var videos = Array.prototype.slice.call(
     document.querySelectorAll("video[data-src]")
@@ -25,7 +23,6 @@ document.addEventListener("DOMContentLoaded", function () {
     video.dataset.loaded = "true";
   }
 
-  // Fallback for browsers without IntersectionObserver: load eagerly.
   if (!("IntersectionObserver" in window)) {
     videos.forEach(load);
     return;

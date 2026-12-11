@@ -1,4 +1,3 @@
-//! Real runner process, HTTP listener and MCP transport. No live credentials.
 use chrono::{Duration as Delta, Utc};
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
@@ -271,7 +270,6 @@ async fn real_http_mcp_auth_validation_and_management() {
         error,
         json!({"error":"operation_failed","outcome":"uncertain","retry_safe":false})
     );
-    // Errors do not echo source, paths, credential values or backend error details.
     let invalid_definition=runner.tool(OPERATOR,"create",json!({"definition":{"code":"secret-source","cron":"bad","timezone":"UTC","policy":{"missed":"Skip","overlap":"Skip","retry":{"max_retries":0,"delay_seconds":0}}}})).await;
     assert_eq!(invalid_definition["error"], "operation_failed");
     runner.child.kill().await.unwrap();
@@ -356,7 +354,6 @@ async fn cancellation_after_disable_and_explicit_recovery_keep_existing_semantic
         .find(|o| o["id"] == first_occurrence)
         .unwrap();
     assert!(first_record["status"].get("Cancelling").is_some(), "{view}");
-    // An explicit false attestation does not release Unknown capacity.
     assert_eq!(
         runner
             .tool(
@@ -397,7 +394,6 @@ async fn cancellation_after_disable_and_explicit_recovery_keep_existing_semantic
             .unwrap()["enabled"],
         true
     );
-    // Integrated recovery can abandon unresolved Cancelling only after explicit attestation.
     assert_eq!(runner.http(RECOVERY,json!({"action":"acknowledge_stopped","occurrence_id":first_occurrence,"dispatcher_and_work_quiesced":true})).await.0,200);
     assert!(
         runner.list().await["occurrences"]

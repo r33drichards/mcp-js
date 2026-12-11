@@ -1,9 +1,3 @@
-// node:module — createRequire over the builtin registry. Every served
-// node: module is imported eagerly so the require() a bundler emits
-// (`const require = createRequire(import.meta.url)`) can hand back its
-// CJS shape — the default export — synchronously. Only builtins resolve:
-// file and package requires throw MODULE_NOT_FOUND, pointing at import.
-
 import assert from 'node:assert';
 import asyncHooks from 'node:async_hooks';
 import buffer from 'node:buffer';
@@ -41,7 +35,6 @@ import workerThreads from 'node:worker_threads';
 import zlib from 'node:zlib';
 
 const builtins = new Map([
-    // Legacy require-able http internals, aliased onto the http module.
     ['_http_agent', { Agent: http.Agent, globalAgent: http.globalAgent }],
     ['_http_client', { ClientRequest: http.ClientRequest }],
     ['_http_common', {
@@ -74,7 +67,7 @@ const builtins = new Map([
     ['http', http],
     ['http2', http2],
     ['https', https],
-    ['module', undefined], // replaced below; the Map must know the name
+    ['module', undefined],
     ['net', net],
     ['os', os],
     ['path', path],
@@ -99,10 +92,6 @@ if (typeof __mcpV8InternalEsmResolve !== 'undefined') {
     builtins.set('internal/modules/esm/resolve', __mcpV8InternalEsmResolve);
 }
 
-// Matches Node: subpath builtins are listed, alias names are not. The
-// _http_* legacy aliases stay require-able but unlisted — the registry
-// contract (builtin_modules_matches_registry) pins this list to the
-// modules the loader actually serves.
 export const builtinModules = Object.freeze(
     [...builtins.keys()].filter((name) =>
         name !== 'assert/strict' && !name.startsWith('internal/')
@@ -785,7 +774,6 @@ export function createRequire(_filename) {
 }
 
 export function syncBuiltinESMExports() {
-    // Builtins here are plain ESM with live bindings; nothing to sync.
 }
 
 const moduleHooks = globalThis.__mcpV8ModuleHooks ??= [];

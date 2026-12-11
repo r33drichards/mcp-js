@@ -1,13 +1,5 @@
-// META: global=window,worker
-// META: script=third_party/pako/pako_inflate.min.js
-// META: script=resources/decompress.js
-// META: script=resources/formats.js
-// META: timeout=long
-
 'use strict';
 
-// This test asserts that compressing '' doesn't affect the compressed data.
-// Example: compressing ['Hello', '', 'Hello'] results in 'HelloHello'
 
 async function compressChunkList(chunkList, format) {
   const cs = new CompressionStream(format);
@@ -49,7 +41,6 @@ for (const format of formats) {
     promise_test(async t => {
       const compressedData = await compressChunkList(chunkList, format);
       const decompressedData = await decompressDataOrPako(compressedData, format);
-      // check that we got the same result as our original string
       assert_array_equals(expectedValue, decompressedData, 'value should match');
     }, `the result of compressing [${chunkList}] with ${format} should be 'HelloHello'`);
   }

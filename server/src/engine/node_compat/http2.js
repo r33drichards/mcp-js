@@ -1,16 +1,3 @@
-// node:http2 — client subset over the policy-gated http2 ops, sized for
-// stock gRPC clients (@grpc/grpc-js). Server-side APIs are not provided.
-//
-// The transport lives host-side (server/src/engine/http2.rs): sessions are
-// policy-gated at connect, every stream is policy-gated and gets fetch
-// header-injection rules applied at open, so gRPC credentials configured
-// via --fetch-header never exist inside the isolate.
-//
-// Deliberate divergences from Node:
-// - `options.createConnection` / custom sockets are ignored — the host owns
-//   the transport (that is the security model). `session.socket` is a stub.
-// - Only client sessions exist; `createServer` and push streams throw.
-
 import { EventEmitter } from 'node:events';
 import { Buffer } from 'node:buffer';
 
@@ -23,7 +10,6 @@ function ops() {
     return bound;
 }
 
-// ── base64 <-> bytes (op payloads are base64) ───────────────────────────
 
 function b64FromBytes(bytes) {
     let bin = '';
@@ -41,7 +27,6 @@ function bytesFromB64(b64) {
     return out;
 }
 
-// ── constants (the tables grpc-js reads) ────────────────────────────────
 
 export const sensitiveHeaders = Symbol('nodejs.http2.sensitiveHeaders');
 
@@ -83,14 +68,13 @@ export const constants = Object.freeze({
     HTTP2_METHOD_GET: 'GET',
 });
 
-// ── ClientHttp2Stream ───────────────────────────────────────────────────
 
 class ClientHttp2Stream extends EventEmitter {
     constructor(session) {
         super();
         this._session = session;
         this._rid = null;
-        this._pendingOpen = null; // resolves when the op-side stream exists
+        this._pendingOpen = null;
         this._writeChain = Promise.resolve();
         this._writableEnded = false;
         this._closed = false;
@@ -101,17 +85,12 @@ class ClientHttp2Stream extends EventEmitter {
         this.id = undefined;
     }
 
-    // Node Duplex subset. Data is sent in write order via a promise chain so
-    // frames never interleave.
     write(chunk, encoding, callback) {
         if (typeof encoding === 'function') {
             callback = encoding;
             encoding = undefined;
         }
         if (this._writableEnded || this._closed) {
-            // Node keeps the write side usable after the peer finishes its
-            // response (e.g. a gRPC trailers-only reply): late writes are
-            // discarded, not errors — the call's outcome comes from events.
             if (callback) callback();
             return true;
         }
@@ -123,9 +102,6 @@ class ClientHttp2Stream extends EventEmitter {
             .then(
                 () => { if (callback) callback(); },
                 (err) => {
-                    // Same reasoning at the transport level: if the peer
-                    // already concluded the stream, the failed write is
-                    // moot; otherwise surface it.
                     if (self._closed) { if (callback) callback(); return; }
                     if (callback) callback(err);
                     else self._fail(err);
@@ -149,11 +125,6 @@ class ClientHttp2Stream extends EventEmitter {
             .then(
                 () => { if (callback) callback(); },
                 (_err) => {
-                    // A failed half-close carries no user data. The common
-                    // cause is the peer completing the RPC (trailers or
-                    // reset) before our empty END_STREAM frame — the read
-                    // side delivers the call's real outcome either way, so
-                    // this must not surface as a client error.
                     if (callback) callback();
                 });
         return this;
@@ -171,7 +142,6 @@ class ClientHttp2Stream extends EventEmitter {
         return this;
     }
 
-    // http2stream.close(code): send RST_STREAM and finish locally.
     close(code, callback) {
         if (this._closed) {
             if (callback) callback();
@@ -192,7 +162,7 @@ class ClientHttp2Stream extends EventEmitter {
 
     destroy(_error) { this.close(constants.NGHTTP2_CANCEL); }
 
-    setTimeout(_ms, _cb) { /* not implemented; execution timeout governs */ }
+    setTimeout(_ms, _cb) {   }
 
     _opened() {
         return this._pendingOpen || Promise.reject(new Error('stream not started'));
@@ -243,9 +213,6 @@ class ClientHttp2Stream extends EventEmitter {
             }
             const headers = response.headers || {};
             headers[':status'] = response.status;
-            // The flags argument carries NGHTTP2_FLAG_END_STREAM for
-            // trailers-only responses — consumers (grpc-js) read the gRPC
-            // status from the headers when that bit is set.
             this.emit('response', headers, response.endStream ? constants.NGHTTP2_FLAG_END_STREAM : 0);
             if (response.endStream) {
                 if (this.rstCode === undefined) this.rstCode = constants.NGHTTP2_NO_ERROR;
@@ -275,7 +242,7 @@ class ClientHttp2Stream extends EventEmitter {
                     this.emit('error', err);
                     this._finishClose();
                     return;
-                } else { // "error"
+                } else {
                     this._drop();
                     this._fail(new Error(event.message || 'http2 stream error'));
                     return;
@@ -305,7 +272,6 @@ function toBytes(chunk, encoding) {
     return new Uint8Array(Buffer.from(String(chunk), encoding || 'utf8'));
 }
 
-// ── ClientHttp2Session ──────────────────────────────────────────────────
 
 class ClientHttp2Session extends EventEmitter {
     constructor(authority, _options) {
@@ -318,10 +284,6 @@ class ClientHttp2Session extends EventEmitter {
 
         const url = typeof authority === 'string' ? authority : String(authority);
         const host = url.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-        // Stub socket for channelz-style introspection and event attachment;
-        // the real transport is host-side and its peer address is not
-        // exposed to the isolate. It is an EventEmitter because consumers
-        // (e.g. @grpc/grpc-js) attach close/error handlers to it.
         const socket = new EventEmitter();
         socket.remoteAddress = host.replace(/:\d+$/, '');
         socket.remotePort = Number((host.match(/:(\d+)$/) || [])[1]) || undefined;
@@ -354,7 +316,6 @@ class ClientHttp2Session extends EventEmitter {
         if (this._closed) throw new Error('session is closed');
         const map = {};
         for (const name of Object.keys(headers || {})) {
-            // Symbol keys (sensitiveHeaders) are naturally excluded here.
             const value = headers[name];
             if (value === undefined || value === null) continue;
             map[name] = Array.isArray(value) ? value.join(', ') : String(value);
@@ -362,25 +323,17 @@ class ClientHttp2Session extends EventEmitter {
         const endStream = !!(options && options.endStream);
         const stream = new ClientHttp2Stream(this);
         const self = this;
-        // Node allows request() (and writes) immediately after connect();
-        // the open promise is created eagerly so write()/end() can chain on
-        // it, and resolves once the session handshake and the op-side open
-        // (policy + header injection) complete.
         stream._pendingOpen = this._connectPromise.then(async () => {
             const raw = await ops().request(self._rid, JSON.stringify(map), endStream);
             const result = JSON.parse(raw);
             stream._rid = result.rid;
             stream.id = result.rid;
         });
-        // _run and the write chain both consume the promise; this guard
-        // keeps an early failure from being an unhandled rejection.
         stream._pendingOpen.catch(() => {});
         stream._run();
         return stream;
     }
 
-    // Flow-control introspection (consumers log these; the real windows are
-    // managed host-side by the h2 crate). Static defaults are reported.
     get state() {
         return {
             effectiveLocalWindowSize: 65535,
@@ -443,7 +396,6 @@ class ClientHttp2Session extends EventEmitter {
     }
 }
 
-// ── module surface ──────────────────────────────────────────────────────
 
 export function connect(authority, options, listener) {
     if (typeof options === 'function') {

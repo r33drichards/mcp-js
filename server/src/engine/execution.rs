@@ -1,11 +1,3 @@
-//! Execution registry — tracks in-flight and completed V8 executions.
-//!
-//! Each execution is assigned a UUID, tracked in an in-memory `DashMap`, and
-//! has its console pages indexed by a per-execution runtime tree (`"ex:{id}"`).
-//! Server registries store those payloads in the S3/filesystem blob backend.
-//! Supports querying console output by line offset or byte offset, and
-//! cancellation via V8's `IsolateHandle::terminate_execution()`.
-
 use dashmap::DashMap;
 use deno_core::v8;
 use mcp_metadata_store::{MetadataStore, RuntimeStore, RuntimeTree};
@@ -14,13 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use super::artifacts::ArtifactMeta;
 
-// ── Types ────────────────────────────────────────────────────────────────
 
 pub type ExecutionId = String;
 
-/// Maximum bytes assembled into one console-output response.
 pub const MAX_CONSOLE_OUTPUT_PAGE_BYTES: u64 = 1024 * 1024;
-/// Maximum logical lines selected by one console-output response.
 pub const MAX_CONSOLE_OUTPUT_PAGE_LINES: u64 = 10_000;
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,25 +34,20 @@ impl std::fmt::Display for ExecutionStatus {
     }
 }
 
-/// In-memory record for an execution.
 pub struct ExecutionRecord {
     pub id: ExecutionId,
     pub status: ExecutionStatus,
     pub isolate_handle: Option<v8::IsolateHandle>,
-    /// True only after the background task has joined its V8 execution.
     pub stopped: bool,
     pub result: Option<String>,
     pub heap: Option<String>,
-    /// Resulting filesystem snapshot CA id (hex), independent of the heap.
     pub fs: Option<String>,
     pub error: Option<String>,
     pub started_at: String,
     pub completed_at: Option<String>,
-    /// Artifacts emitted by this execution via `artifact(key, mime, bytes)`.
     pub artifacts: Vec<ArtifactMeta>,
 }
 
-/// Summary returned by `list()`.
 #[derive(Debug, Clone, Serialize, uniffi::Record)]
 pub struct ExecutionSummary {
     #[serde(rename = "execution_id")]
@@ -73,18 +57,15 @@ pub struct ExecutionSummary {
     pub completed_at: Option<String>,
 }
 
-/// A page of console output, including both line and byte coordinates.
 #[derive(Debug, Clone, Serialize, uniffi::Record)]
 pub struct ConsoleOutputPage {
     pub data: String,
 
-    // Line coordinates
     pub start_line: u64,
     pub end_line: u64,
     pub next_line_offset: u64,
     pub total_lines: u64,
 
-    // Byte coordinates
     pub start_byte: u64,
     pub end_byte: u64,
     pub next_byte_offset: u64,
@@ -93,11 +74,7 @@ pub struct ConsoleOutputPage {
     pub has_more: bool,
 }
 
-// ── ExecutionRegistry ────────────────────────────────────────────────────
 
-/// Maximum number of execution records and console trees retained at once.
-/// Admission evicts the oldest stopped terminal execution before accepting
-/// another record; running work is never selected for eviction.
 pub const MAX_RETAINED_EXECUTIONS: usize = 1_024;
 
 #[derive(Clone)]
@@ -135,14 +112,7 @@ impl ExecutionRegistry {
         })
     }
 
-    /// Reuse a host-owned sled database instead of opening a second path.
-    /// The caller guarantees exclusive ownership for this host incarnation.
     pub fn from_db(db: sled::Db) -> Result<Self, String> {
-        // Host-owned mode: no registry-level payload store. Blobs live in the
-        // host-owned SledHeapStorage/FsStore; console pages stay inline in the
-        // existing ex:<id> trees, while a RuntimeStore on the same database
-        // persists deployment-wide quota accounting without changing their
-        // legacy raw-page encoding.
         let console_quota =
             RuntimeStore::new(Arc::new(mcp_metadata_store::SledStore(db.clone())))?;
         Ok(Self {
@@ -158,7 +128,6 @@ impl ExecutionRegistry {
         })
     }
 
-    /// Append one WAL console page on the owning host, never from a V8 worker.
     pub fn write_console_page(&self, id: &str, seq: u64, bytes: &[u8]) -> Result<(), String> {
         let tree = self.tree(&format!("ex:{}", id))?;
         tree.insert(seq.to_be_bytes(), bytes)
@@ -209,7 +178,6 @@ impl ExecutionRegistry {
         self
     }
 
-    /// Keep local sled metadata encodings while storing payloads in the selected blob backend.
     pub fn with_local_blob_factory<F>(mut self, factory: F) -> Result<Self, String>
     where
         F: std::future::Future<
@@ -234,7 +202,6 @@ impl ExecutionRegistry {
         Ok(self)
     }
 
-    /// Override the blob backend for artifacts without moving console payloads.
     pub(crate) fn with_local_artifact_blobs(
         mut self,
         blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
@@ -283,9 +250,6 @@ impl ExecutionRegistry {
         Ok(())
     }
 
-    /// Return every retained execution id, its start time, and whether it is
-    /// safe to evict. Local console trees left by a prior process are stale;
-    /// durable records are eligible only after reaching a terminal state.
     fn retained_executions(&self) -> Result<Vec<(String, String, bool)>, String> {
         if self.remote.is_some() {
             let mut retained = Vec::new();
@@ -382,7 +346,6 @@ impl ExecutionRegistry {
         Ok(())
     }
 
-    /// Register a new execution. Returns its backend tree for console output.
     pub fn register(&self, id: &str) -> Result<RuntimeTree, String> {
         let _retention = self
             .retention_lock
@@ -413,7 +376,6 @@ impl ExecutionRegistry {
         Ok(tree)
     }
 
-    /// Open the tree of outstanding artifact upload grants.
     pub fn artifact_uploads_tree(&self) -> Result<RuntimeTree, String> {
         self.tree("artifact_uploads")
             .map_err(|e| format!("Failed to open artifact uploads tree: {}", e))
@@ -424,7 +386,6 @@ impl ExecutionRegistry {
         self.tree("artifacts")
     }
 
-    /// Open the keyed artifact tree, using the artifact override if configured.
     pub fn artifacts_tree(&self) -> Result<RuntimeTree, String> {
         if let Some(store) = &self.artifact_payloads {
             return Ok(store.tree("artifacts"));
@@ -433,18 +394,15 @@ impl ExecutionRegistry {
             .map_err(|e| format!("Failed to open artifacts tree: {}", e))
     }
 
-    /// Record the artifacts an execution emitted via `artifact()`.
     pub fn set_artifacts(&self, id: &str, artifacts: Vec<ArtifactMeta>) {
         if let Some(mut record) = self.executions.get_mut(id) {
             record.artifacts = artifacts;
         }
     }
 
-    /// Store the V8 isolate handle for cancellation support.
     pub fn set_isolate_handle(&self, id: &str, handle: v8::IsolateHandle) {
         if let Some(mut record) = self.executions.get_mut(id) {
             if matches!(record.status, ExecutionStatus::Cancelled) {
-                // Cancel can race with startup, before a handle is published.
                 handle.terminate_execution();
                 return;
             }
@@ -469,14 +427,12 @@ impl ExecutionRegistry {
         self.executions.get(id).is_some_and(|record| record.stopped)
     }
 
-    /// Clear the isolate handle (e.g., after execution completes).
     pub fn clear_isolate_handle(&self, id: &str) {
         if let Some(mut record) = self.executions.get_mut(id) {
             record.isolate_handle = None;
         }
     }
 
-    /// Mark execution as completed with its result.
     pub fn complete(&self, id: &str, output: String, heap: Option<String>) {
         if let Some(mut record) = self.executions.get_mut(id) {
             if !matches!(record.status, ExecutionStatus::Running) {
@@ -490,14 +446,12 @@ impl ExecutionRegistry {
         }
     }
 
-    /// Record the resulting filesystem snapshot CA id (independent of the heap).
     pub fn set_fs(&self, id: &str, fs: Option<String>) {
         if let Some(mut record) = self.executions.get_mut(id) {
             record.fs = fs;
         }
     }
 
-    /// Mark execution as failed.
     pub fn fail(&self, id: &str, error: String) {
         if let Some(mut record) = self.executions.get_mut(id) {
             if !matches!(record.status, ExecutionStatus::Running) {
@@ -510,7 +464,6 @@ impl ExecutionRegistry {
         }
     }
 
-    /// Mark execution as timed out.
     pub fn timed_out(&self, id: &str) {
         if let Some(mut record) = self.executions.get_mut(id) {
             if !matches!(record.status, ExecutionStatus::Running) {
@@ -523,7 +476,6 @@ impl ExecutionRegistry {
         }
     }
 
-    /// Cancel a running execution. Terminates V8 isolate.
     pub fn cancel(&self, id: &str) -> Result<(), String> {
         let mut record = self
             .executions
@@ -548,7 +500,6 @@ impl ExecutionRegistry {
         }
     }
 
-    /// Cancel every currently running execution. Returns the number cancelled.
     pub fn cancel_all(&self) -> u64 {
         let running: Vec<ExecutionId> = self
             .executions
@@ -559,7 +510,6 @@ impl ExecutionRegistry {
         running.iter().filter(|id| self.cancel(id).is_ok()).count() as u64
     }
 
-    /// Get execution status and result.
     fn local_info(&self, id: &str) -> Option<ExecutionInfo> {
         self.executions.get(id).map(|r| ExecutionInfo {
             id: r.id.clone(),
@@ -593,7 +543,6 @@ impl ExecutionRegistry {
             .transpose()
     }
 
-    /// List all executions.
     pub fn list(&self) -> Result<Vec<ExecutionSummary>, String> {
         let mut entries = std::collections::BTreeMap::new();
         if self.remote.is_some() {
@@ -627,8 +576,6 @@ impl ExecutionRegistry {
         Ok(entries.into_values().collect())
     }
 
-    /// Reclaim unreachable managed local objects. Every registry using the same
-    /// directory must participate; active readers/writers make maintenance busy.
     pub fn collect_runtime_objects(
         registries: &[&Self],
         minimum_age: std::time::Duration,
@@ -646,14 +593,10 @@ impl ExecutionRegistry {
         RuntimeStore::collect_runtime_objects(&stores, minimum_age)
     }
 
-    /// Get the execution status string for a given ID.
     pub fn get_status(&self, id: &str) -> Option<String> {
         self.executions.get(id).map(|r| r.status.to_string())
     }
 
-    /// Query console output with dual mode: line-based or byte-based offsets.
-    /// If `byte_offset` is provided, byte-offset mode is used (takes precedence).
-    /// Otherwise, line-offset mode is used.
     pub fn get_console_output(
         &self,
         id: &str,
@@ -851,19 +794,16 @@ impl ExecutionRegistry {
     }
 }
 
-/// Execution info returned to callers.
 #[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 pub struct ExecutionInfo {
     pub id: ExecutionId,
     pub status: String,
     pub result: Option<String>,
     pub heap: Option<String>,
-    /// Resulting filesystem snapshot CA id (hex), independent of the heap.
     pub fs: Option<String>,
     pub error: Option<String>,
     pub started_at: String,
     pub completed_at: Option<String>,
-    /// Artifacts emitted by this execution via `artifact(key, mime, bytes)`.
     pub artifacts: Vec<ArtifactMeta>,
 }
 
@@ -941,7 +881,6 @@ mod tests {
             let registry = registry.with_retention_limit(1);
             let old = registry.register("old").unwrap();
             old.insert(0u64.to_be_bytes(), b"old output").unwrap();
-            // Exercise a full deployment without allocating 256 MiB in the fixture.
             db.open_tree("__runtime_console_quota:v1")
                 .unwrap()
                 .insert(b"retained_bytes", &MAX_RETAINED_CONSOLE_BYTES.to_be_bytes())
@@ -1020,6 +959,6 @@ mod persistence_tests {
                 .data,
             "persisted output\n"
         );
-        assert!(second.cancel("durable").is_err()); // A persisted record is not a local isolate.
+        assert!(second.cancel("durable").is_err());
     }
 }

@@ -1,42 +1,23 @@
-// META: global=window,worker
-// META: script=resources/decompression-input.js
-
-// This test checks that DecompressionStream behaves according to the standard
-// when the input is corrupted. To avoid a combinatorial explosion in the
-// number of tests, we only mutate one field at a time, and we only test
-// "interesting" values.
-
 'use strict';
 
-// The many different cases are summarised in this data structure.
 const expectations = [
   {
     format: 'deflate',
 
-    // Decompresses to 'expected output'.
     baseInput: deflateChunkValue,
 
-    // See RFC1950 for the definition of the various fields used by deflate:
-    // https://tools.ietf.org/html/rfc1950.
     fields: [
       {
-        // The function of this field. This matches the name used in the RFC.
         name: 'CMF',
 
-        // The offset of the field in bytes from the start of the input.
         offset: 0,
 
-        // The length of the field in bytes.
         length: 1,
 
         cases: [
           {
-            // The value to set the field to. If the field contains multiple
-            // bytes, all the bytes will be set to this value.
             value: 0,
 
-            // The expected result. 'success' means the input is decoded
-            // successfully. 'error' means that the stream will be errored.
             result: 'error'
           }
         ]
@@ -46,8 +27,6 @@ const expectations = [
         offset: 1,
         length: 1,
 
-        // FLG contains a 4-bit checksum (FCHECK) which is calculated in such a
-        // way that there are 4 valid values for this field.
         cases: [
           {
             value: 218,
@@ -62,7 +41,6 @@ const expectations = [
             result: 'success'
           },
           {
-            // The remaining 252 values cause an error.
             value: 157,
             result: 'error'
           }
@@ -70,8 +48,6 @@ const expectations = [
       },
       {
         name: 'DATA',
-        // In general, changing any bit of the data will trigger a checksum
-        // error. Only the last byte does anything else.
         offset: 18,
         length: 1,
         cases: [
@@ -101,11 +77,8 @@ const expectations = [
   {
     format: 'gzip',
 
-    // Decompresses to 'expected output'.
     baseInput: gzipChunkValue,
 
-    // See RFC1952 for the definition of the various fields used by gzip:
-    // https://tools.ietf.org/html/rfc1952.
     fields: [
       {
         name: 'ID',
@@ -135,11 +108,11 @@ const expectations = [
         length: 1,
         cases: [
           {
-            value: 1, // FTEXT
+            value: 1,
             result: 'success'
           },
           {
-            value: 2, // FHCRC
+            value: 2,
             result: 'error'
           }
         ]
@@ -150,7 +123,6 @@ const expectations = [
         length: 4,
         cases: [
           {
-            // Any value is valid for this field.
             value: 255,
             result: 'success'
           }
@@ -162,7 +134,6 @@ const expectations = [
         length: 1,
         cases: [
           {
-            // Any value is accepted.
             value: 255,
             result: 'success'
           }
@@ -174,7 +145,6 @@ const expectations = [
         length: 1,
         cases: [
           {
-            // Any value is accepted.
             value: 128,
             result: 'success'
           }
@@ -183,7 +153,6 @@ const expectations = [
       {
         name: 'DATA',
 
-        // The last byte of the data is the most interesting.
         offset: 26,
         length: 1,
         cases: [
@@ -203,7 +172,6 @@ const expectations = [
         length: 4,
         cases: [
           {
-            // Any change will error the stream.
             value: 0,
             result: 'error'
           }
@@ -215,7 +183,6 @@ const expectations = [
         length: 4,
         cases: [
           {
-            // A mismatch will error the stream.
             value: 1,
             result: 'error'
           }
@@ -226,7 +193,6 @@ const expectations = [
   {
     format: 'brotli',
 
-    // Decompresses to 'expected output'.
     baseInput: brotliChunkValue,
 
     fields: []
@@ -309,14 +275,6 @@ for (const { format, baseInput, fields } of expectations) {
 }
 
 promise_test(async () => {
-  // Data generated in Python:
-  // ```py
-  // h = b"thequickbrownfoxjumped\x00"
-  // words = h.split()
-  // zdict = b''.join(words)
-  // co = zlib.compressobj(zdict=zdict)
-  // cd = co.compress(h) + co.flush()
-  // ```
   const { result } = await tryDecompress(new Uint8Array([
     0x78, 0xbb, 0x74, 0xee, 0x09, 0x59, 0x2b, 0xc1, 0x2e, 0x0c, 0x00, 0x74, 0xee, 0x09, 0x59
   ]), 'deflate');

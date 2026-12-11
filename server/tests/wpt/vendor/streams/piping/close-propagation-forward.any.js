@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
 const error1 = new Error('error1!');
@@ -407,9 +404,8 @@ promise_test(() => {
   rs.controller.enqueue('a');
   rs.controller.close();
 
-  // Flush async events and verify that no shutdown occurs.
   return flushAsyncEvents().then(() => {
-    assert_array_equals(ws.events, ['write', 'a']); // no 'close'
+    assert_array_equals(ws.events, ['write', 'a']);
     assert_equals(pipeComplete, false, 'the pipe must not be complete');
 
     resolveWritePromise();
@@ -442,7 +438,6 @@ promise_test(() => {
   rs.controller.enqueue('a');
   rs.controller.close();
 
-  // Flush async events and verify that no shutdown occurs.
   return flushAsyncEvents().then(() => {
     assert_array_equals(ws.events, ['write', 'a'],
       'the chunk must have been written, but close must not have happened');

@@ -8,5 +8,4 @@ execFileSync(process.execPath, ['node_modules/typescript/bin/tsc', '-p', 'tsconf
 if (!existsSync('dist/index.js') || !existsSync('dist/index.d.ts')) {
   throw new Error('TypeScript build did not emit ESM and declarations');
 }
-// TypeScript preserves .d.ts source files only when they are explicitly copied.
 cpSync('src/schema.d.ts', 'dist/schema.d.ts');

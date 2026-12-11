@@ -1,17 +1,14 @@
-// META: title=Headers normalize values
-// META: global=window,worker
-
 "use strict";
 
 const expectations = {
   "name1": [" space ", "space"],
   "name2": ["\ttab\t", "tab"],
   "name3": [" spaceAndTab\t", "spaceAndTab"],
-  "name4": ["\r\n newLine", "newLine"], //obs-fold cases
+  "name4": ["\r\n newLine", "newLine"],
   "name5": ["newLine\r\n ", "newLine"],
   "name6": ["\r\n\tnewLine", "newLine"],
   "name7": ["\t\f\tnewLine\n", "\f\tnewLine"],
-  "name8": ["newLine\xa0", "newLine\xa0"], // \xa0 == non breaking space
+  "name8": ["newLine\xa0", "newLine\xa0"],
 };
 
 test(function () {

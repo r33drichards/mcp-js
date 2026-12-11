@@ -1,33 +1,20 @@
-// TextEncoder / TextDecoder (WHATWG Encoding Standard).
-//
-// TextEncoder is pure JS (always UTF-8, USVString conversion replaces lone
-// surrogates, encodeInto included). TextDecoder delegates to encoding_rs
-// ops for the full label table, fatal mode, ignoreBOM, and stateful
-// streaming. Replaces the compact UTF-8-only bootstrap versions (detected
-// by the missing encodeInto).
 (function () {
     'use strict';
-    // Install unless a full implementation is already present. The probe
-    // also upgrades heaps restored from snapshots that carry the older
-    // UTF-8-only bootstrap classes (which ignored the label argument).
     try {
         if (new globalThis.TextDecoder('utf-16le')
                 .decode(new Uint8Array([0x68, 0x00])) === 'h' &&
             typeof globalThis.TextEncoder.prototype.encodeInto === 'function') {
             return;
         }
-    } catch (_) { /* absent or broken: install below */ }
+    } catch (_) {   }
     var opNormalize = Deno.core.ops.op_encoding_normalize;
     var opDecodeOneshot = Deno.core.ops.op_encoding_decode_oneshot;
     var opNewDecoder = Deno.core.ops.op_encoding_new_decoder;
     var opDecodeStream = Deno.core.ops.op_encoding_decode_stream;
     var opCloseDecoder = Deno.core.ops.op_encoding_close_decoder;
 
-    // ── TextEncoder ─────────────────────────────────────────────────────
     var encoderBrand = new WeakMap();
 
-    // Encode `str` (with lone surrogates replaced by U+FFFD) into `out`
-    // starting at 0; stop when out is full. Returns [read units, written bytes].
     function encodeUtf8Into(str, out, cap) {
         var read = 0, written = 0;
         var i = 0;
@@ -41,7 +28,7 @@
                     units = 2;
                 }
             }
-            if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd; // lone surrogate
+            if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd;
             var need = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
             if (written + need > cap) break;
             if (need === 1) {
@@ -78,8 +65,6 @@
             var str = input === undefined ? '' : String(input);
             var out = new Uint8Array(str.length * 3);
             var rw = encodeUtf8Into(str, out, out.length);
-            // A single code point can need 4 bytes but occupies 2 units, so
-            // 3*length always suffices; astral pairs need 4 <= 6.
             return out.slice(0, rw[1]);
         }
         encodeInto(source, destination) {
@@ -103,11 +88,10 @@
     });
     globalThis.TextEncoder = TextEncoder;
 
-    // ── TextDecoder ─────────────────────────────────────────────────────
     var decoderData = new WeakMap();
     var registry = typeof FinalizationRegistry === 'function'
         ? new FinalizationRegistry(function (rid) {
-            try { opCloseDecoder(rid); } catch (_) { /* isolate teardown */ }
+            try { opCloseDecoder(rid); } catch (_) {   }
         })
         : null;
 
@@ -119,7 +103,6 @@
 
     function toBytes(input, method) {
         if (input === undefined) return new Uint8Array(0);
-        // Detached buffers count as empty per WebIDL get-a-copy semantics.
         try {
             if (input instanceof ArrayBuffer ||
                 (typeof SharedArrayBuffer === 'function' && input instanceof SharedArrayBuffer)) {

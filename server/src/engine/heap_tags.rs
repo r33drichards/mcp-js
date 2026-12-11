@@ -56,7 +56,6 @@ impl HeapTagStore {
         format!("{}{}", HT_PREFIX, heap)
     }
 
-    /// Replace all tags for a heap. Pass an empty map to clear tags.
     pub async fn set_tags(&self, heap: &str, tags: HashMap<String, String>) -> Result<(), String> {
         let key = Self::make_key(heap);
         let value =
@@ -70,13 +69,11 @@ impl HeapTagStore {
         self.db.put(Write::new("heap_tags", key.as_bytes(), value.into_bytes())).await
     }
 
-    /// Get all tags for a heap. Returns empty map if no tags exist.
     pub async fn get_tags(&self, heap: &str) -> Result<HashMap<String, String>, String> {
         let key = Self::make_key(heap);
 
         if let Some(ref cluster) = self.cluster_node {
             let pairs = cluster.scan_prefix(&key)?;
-            // Exact match: only the entry whose key equals our key
             for (k, v) in pairs {
                 if k == key {
                     let tags: HashMap<String, String> = serde_json::from_str(&v)
@@ -93,9 +90,6 @@ impl HeapTagStore {
         }
     }
 
-    /// Atomically merge tags into a heap's existing tags.
-    /// Existing keys not in `tags` are preserved. Keys in `tags` overwrite existing values.
-    /// This is safe for concurrent use — uses backend compare-and-swap.
     pub async fn merge_tags(
         &self,
         heap: &str,
@@ -104,10 +98,6 @@ impl HeapTagStore {
         let key = Self::make_key(heap);
 
         if let Some(ref cluster) = self.cluster_node {
-            // In cluster mode, read-modify-write through the cluster.
-            // The Raft log serializes writes, but two concurrent merge_tags
-            // may read stale data. This is a known limitation — last writer wins
-            // for same-key conflicts, but different keys may be lost.
             let existing = self.get_tags(heap).await?;
             let mut merged = existing;
             merged.extend(tags);
@@ -130,8 +120,6 @@ impl HeapTagStore {
         Err("heap tag contention: retry merge".into())
     }
 
-    /// Delete tags from a heap. If `keys` is None, delete all tags.
-    /// If `keys` is Some, delete only the specified keys.
     pub async fn delete_tags(
         &self,
         heap: &str,
@@ -139,11 +127,9 @@ impl HeapTagStore {
     ) -> Result<(), String> {
         match keys {
             None => {
-                // Delete all tags — write empty map as tombstone
                 self.set_tags(heap, HashMap::new()).await
             }
             Some(keys_to_remove) => {
-                // Read-modify-write: remove specific keys
                 let mut tags = self.get_tags(heap).await?;
                 for k in &keys_to_remove {
                     tags.remove(k);
@@ -153,7 +139,6 @@ impl HeapTagStore {
         }
     }
 
-    /// Find heaps whose tags contain all the specified key-value pairs.
     pub async fn query_by_tags(
         &self,
         filter: HashMap<String, String>,

@@ -1,5 +1,3 @@
-//! Revisioned publication with durable, per-key operation receipts.
-//! Object I/O precedes metadata commitment; uncertain acknowledgements are not conflicts.
 use crate::{
     MetadataStore, Result, Write,
     content::{ContentObjects, ObjectKind, ObjectRef},
@@ -150,8 +148,6 @@ impl MetadataPublication {
             .map(|bytes| Record::decode(&bytes))
             .transpose()
     }
-    /// A missing receipt is not a cancellation or failure proof: an earlier
-    /// mutation may still be in flight, or this replica's read may be stale.
     pub async fn replay(&self, request: &Publication) -> Result<Option<PublishOutcome>> {
         Self::validate(request)?;
         let Some(bytes) = self
@@ -184,9 +180,6 @@ impl MetadataPublication {
             .map(Record::decode)
             .transpose()?
             .map(|r| r.revision);
-        // Read the operation receipt AFTER the primary snapshot. An intervening
-        // publication changes the primary, making the final CAS fail; it cannot
-        // overwrite a reused operation receipt with a different request.
         if let Some(outcome) = self.replay(request).await? {
             return Ok(outcome);
         }
@@ -235,7 +228,6 @@ impl MetadataPublication {
         }
     }
 }
-/// Ordered object publication. Receipts allow safe retries after a lost acknowledgement.
 pub struct ObjectPublication {
     pub objects: ContentObjects,
     pub metadata: MetadataPublication,

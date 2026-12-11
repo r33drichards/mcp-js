@@ -1,19 +1,15 @@
 use crate::*;
 
-/// A simple map that can be used to store metadata
-/// for the pagecache tenant.
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct Meta {
     pub(crate) inner: BTreeMap<IVec, PageId>,
 }
 
 impl Meta {
-    /// Retrieve the `PageId` associated with an identifier
     pub(crate) fn get_root(&self, table: &[u8]) -> Option<PageId> {
         self.inner.get(table).cloned()
     }
 
-    /// Set the `PageId` associated with an identifier
     pub(crate) fn set_root(
         &mut self,
         name: IVec,
@@ -22,12 +18,10 @@ impl Meta {
         self.inner.insert(name, pid)
     }
 
-    /// Remove the page mapping for a given identifier
     pub(crate) fn del_root(&mut self, name: &[u8]) -> Option<PageId> {
         self.inner.remove(name)
     }
 
-    /// Return the current rooted tenants in Meta
     pub(crate) fn tenants(&self) -> BTreeMap<IVec, PageId> {
         self.inner.clone()
     }
@@ -42,8 +36,6 @@ impl Meta {
     }
 }
 
-/// Open or create a new disk-backed Tree with its own keyspace,
-/// accessible from the `Db` via the provided identifier.
 pub(crate) fn open_tree<V>(
     context: &Context,
     raw_name: V,
@@ -54,8 +46,6 @@ where
 {
     let name = raw_name.into();
 
-    // we loop because creating this Tree may race with
-    // concurrent attempts to open the same one.
     loop {
         match context.pagecache.meta_pid_for_name(&name, guard) {
             Ok(root_id) => {
@@ -71,7 +61,6 @@ where
             Err(other) => return Err(other),
         }
 
-        // set up empty leaf
         let leaf = Node::default();
         let (leaf_id, leaf_ptr) = context.pagecache.allocate(leaf, guard)?;
 
@@ -81,9 +70,7 @@ where
             name
         );
 
-        // set up root index
 
-        // vec![0] represents a prefix-encoded empty prefix
         let root = Node::new_root(leaf_id);
         let (root_id, root_ptr) = context.pagecache.allocate(root, guard)?;
 
@@ -97,8 +84,6 @@ where
         )?;
 
         if res.is_err() {
-            // clean up the tree we just created if we couldn't
-            // install it.
             let _ = context
                 .pagecache
                 .free(root_id, root_ptr, guard)?

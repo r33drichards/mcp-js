@@ -1,11 +1,3 @@
-// Copyright 2013-2016 The rust-url developers.
-//
-// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
-// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
-// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
-// option. This file may not be copied, modified, or distributed
-// except according to those terms.
-
 use alloc::borrow::Cow;
 use alloc::string::String;
 use core::fmt::{self, Formatter, Write};
@@ -16,13 +8,10 @@ use crate::Url;
 use form_urlencoded::EncodingOverride;
 use percent_encoding::{percent_encode, utf8_percent_encode, AsciiSet, CONTROLS};
 
-/// https://url.spec.whatwg.org/#fragment-percent-encode-set
 const FRAGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>').add(b'`');
 
-/// https://url.spec.whatwg.org/#path-percent-encode-set
 const PATH: &AsciiSet = &FRAGMENT.add(b'#').add(b'?').add(b'{').add(b'}').add(b'^');
 
-/// https://url.spec.whatwg.org/#userinfo-percent-encode-set
 pub(crate) const USERINFO: &AsciiSet = &PATH
     .add(b'/')
     .add(b':')
@@ -37,11 +26,8 @@ pub(crate) const USERINFO: &AsciiSet = &PATH
 
 pub(crate) const PATH_SEGMENT: &AsciiSet = &PATH.add(b'/').add(b'%');
 
-// The backslash (\) character is treated as a path separator in special URLs
-// so it needs to be additionally escaped in that case.
 pub(crate) const SPECIAL_PATH_SEGMENT: &AsciiSet = &PATH_SEGMENT.add(b'\\');
 
-// https://url.spec.whatwg.org/#query-state
 const QUERY: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'<').add(b'>');
 const SPECIAL_QUERY: &AsciiSet = &QUERY.add(b'\'');
 
@@ -49,10 +35,6 @@ pub type ParseResult<T> = Result<T, ParseError>;
 
 macro_rules! simple_enum_error {
     ($($name: ident => $description: expr,)+) => {
-        /// Errors that can occur during parsing.
-        ///
-        /// This may be extended in the future so exhaustive matching is
-        /// forbidden.
         #[derive(PartialEq, Eq, Clone, Copy, Debug)]
         #[non_exhaustive]
         pub enum ParseError {
@@ -106,17 +88,11 @@ impl From<::idna::Errors> for ParseError {
 
 macro_rules! syntax_violation_enum {
     ($($name: ident => $description: literal,)+) => {
-        /// Non-fatal syntax violations that can occur during parsing.
-        ///
-        /// This may be extended in the future so exhaustive matching is
-        /// forbidden.
         #[derive(PartialEq, Eq, Clone, Copy, Debug)]
         #[non_exhaustive]
         pub enum SyntaxViolation {
             $(
-                /// ```text
                 #[doc = $description]
-                /// ```
                 $name,
             )+
         }
@@ -375,14 +351,12 @@ impl Parser<'_> {
         }
     }
 
-    /// https://url.spec.whatwg.org/#concept-basic-url-parser
     pub fn parse_url(mut self, input: &str) -> ParseResult<Url> {
         let input = Input::new_trim_c0_control_and_space(input, self.violation_fn);
         if let Ok(remaining) = self.parse_scheme(input.clone()) {
             return self.parse_with_scheme(remaining);
         }
 
-        // No-scheme state
         if let Some(base_url) = self.base_url {
             if input.starts_with('#') {
                 self.fragment_only(base_url, input)
@@ -402,7 +376,6 @@ impl Parser<'_> {
     }
 
     pub fn parse_scheme<'i>(&mut self, mut input: Input<'i>) -> Result<Input<'i>, ()> {
-        // starts_with will also fail for empty strings so we can skip that comparison for perf
         if !input.starts_with(ascii_alpha) {
             return Err(());
         }
@@ -418,7 +391,6 @@ impl Parser<'_> {
                 }
             }
         }
-        // EOF before ':'
         if self.context == Context::Setter {
             Ok(input)
         } else {
@@ -446,19 +418,16 @@ impl Parser<'_> {
                 self.parse_file(input, scheme_type, base_file_url)
             }
             SchemeType::SpecialNotFile => {
-                // special relative or authority state
                 let (slashes_count, remaining) = input.count_matching(|c| matches!(c, '/' | '\\'));
                 if let Some(base_url) = self.base_url {
                     if slashes_count < 2
                         && base_url.scheme() == &self.serialization[..scheme_end as usize]
                     {
-                        // "Cannot-be-a-base" URLs only happen with "not special" schemes.
                         debug_assert!(!base_url.cannot_be_a_base());
                         self.serialization.clear();
                         return self.parse_relative(input, scheme_type, base_url);
                     }
                 }
-                // special authority slashes state
                 self.log_violation_if(ExpectedDoubleSlash, || {
                     input
                         .clone()
@@ -472,18 +441,15 @@ impl Parser<'_> {
         }
     }
 
-    /// Scheme other than file, http, https, ws, ws, ftp.
     fn parse_non_special(
         mut self,
         input: Input<'_>,
         scheme_type: SchemeType,
         scheme_end: u32,
     ) -> ParseResult<Url> {
-        // path or authority state (
         if let Some(input) = input.split_prefix("//") {
             return self.after_double_slash(input, scheme_type, scheme_end);
         }
-        // Anarchist URL (no authority)
         let path_start = to_u32(self.serialization.len())?;
         let username_end = path_start;
         let host_start = path_start;
@@ -516,16 +482,13 @@ impl Parser<'_> {
         base_file_url: Option<&Url>,
     ) -> ParseResult<Url> {
         use crate::SyntaxViolation::Backslash;
-        // file state
         debug_assert!(self.serialization.is_empty());
         let (first_char, input_after_first_char) = input.split_first();
         if matches!(first_char, Some('/') | Some('\\')) {
             self.log_violation_if(SyntaxViolation::Backslash, || first_char == Some('\\'));
-            // file slash state
             let (next_char, input_after_next_char) = input_after_first_char.split_first();
             if matches!(next_char, Some('/') | Some('\\')) {
                 self.log_violation_if(Backslash, || next_char == Some('\\'));
-                // file host state
                 self.serialization.push_str("file://");
                 let scheme_end = "file".len() as u32;
                 let host_start = "file://".len() as u32;
@@ -538,9 +501,6 @@ impl Parser<'_> {
                 } else {
                     let path_start = self.serialization.len();
                     self.serialization.push('/');
-                    // Path start state: one leading slash is the root that
-                    // was just pushed. (The old leading-empty-segment trim
-                    // used to paper over this; whatwg/url#544 removed it.)
                     let (first, rest) = remaining.split_first();
                     let remaining = if matches!(first, Some('/') | Some('\\')) {
                         rest
@@ -550,8 +510,6 @@ impl Parser<'_> {
                     self.parse_path(SchemeType::File, &mut has_host, path_start, remaining)
                 };
 
-                // For file URLs that have a host and whose path starts
-                // with the windows drive letter we just remove the host.
                 if !has_host {
                     self.serialization
                         .drain(host_start as usize..host_end as usize);
@@ -579,9 +537,6 @@ impl Parser<'_> {
                 let mut host_end = host_start;
                 let mut host = HostInternal::None;
                 if let Some(base_url) = base_file_url {
-                    // spec update (whatwg/url#963): the base host is always
-                    // kept; the base's drive letter is copied only when the
-                    // input has no drive letter of its own.
                     if let Some(host_str) = base_url.host_str() {
                         self.serialization.push_str(host_str);
                         host_end = self.serialization.len();
@@ -595,7 +550,6 @@ impl Parser<'_> {
                         }
                     }
                 }
-                // If c is the EOF code point, U+002F (/), U+005C (\), U+003F (?), or U+0023 (#), then decrease pointer by one
                 let parse_path_input = if let Some(c) = first_char {
                     if c == '/' || c == '\\' || c == '?' || c == '#' {
                         input
@@ -632,7 +586,6 @@ impl Parser<'_> {
         if let Some(base_url) = base_file_url {
             match first_char {
                 None => {
-                    // Copy everything except the fragment
                     let before_fragment = match base_url.fragment_start {
                         Some(i) => &base_url.serialization[..i as usize],
                         None => &*base_url.serialization,
@@ -645,7 +598,6 @@ impl Parser<'_> {
                     })
                 }
                 Some('?') => {
-                    // Copy everything up to the query string
                     let before_query = match (base_url.query_start, base_url.fragment_start) {
                         (None, None) => &*base_url.serialization,
                         (Some(i), _) | (None, Some(i)) => base_url.slice(..i),
@@ -687,8 +639,6 @@ impl Parser<'_> {
                             remaining,
                         )
                     } else {
-                        // spec update (whatwg/url#963): a Windows drive
-                        // letter no longer erases the base's file host.
                         self.serialization.push_str("file://");
                         let scheme_end = "file".len() as u32;
                         let host_start = "file://".len();
@@ -751,12 +701,10 @@ impl Parser<'_> {
         scheme_type: SchemeType,
         base_url: &Url,
     ) -> ParseResult<Url> {
-        // relative state
         debug_assert!(self.serialization.is_empty());
         let (first_char, input_after_first_char) = input.split_first();
         match first_char {
             None => {
-                // Copy everything except the fragment
                 let before_fragment = match base_url.fragment_start {
                     Some(i) => &base_url.serialization[..i as usize],
                     None => &*base_url.serialization,
@@ -769,7 +717,6 @@ impl Parser<'_> {
                 })
             }
             Some('?') => {
-                // Copy everything up to the query string
                 let before_query = match (base_url.query_start, base_url.fragment_start) {
                     (None, None) => &*base_url.serialization,
                     (Some(i), _) | (None, Some(i)) => base_url.slice(..i),
@@ -785,7 +732,6 @@ impl Parser<'_> {
                 })
             }
             Some('#') => self.fragment_only(base_url, input),
-            // A backslash is a slash only in special schemes.
             Some(c) if c == '/' || (c == '\\' && scheme_type.is_special()) => {
                 let (slashes_count, remaining) = input.count_matching(|c| matches!(c, '/' | '\\'));
                 if slashes_count >= 2 {
@@ -832,10 +778,7 @@ impl Parser<'_> {
                     (Some(i), _) | (None, Some(i)) => base_url.slice(..i),
                 };
                 self.serialization.push_str(before_query);
-                // FIXME spec says just "remove last entry", not the "pop" algorithm
                 self.pop_path(scheme_type, base_url.path_start as usize);
-                // A special url always has a path.
-                // A path always starts with '/'
                 if self.serialization.len() == base_url.path_start as usize
                     && (SchemeType::from(base_url.scheme()).is_special() || !input.is_empty())
                 {
@@ -875,8 +818,6 @@ impl Parser<'_> {
     ) -> ParseResult<Url> {
         self.serialization.push('/');
         self.serialization.push('/');
-        // special authority ignore slashes state: additional slashes and
-        // backslashes before the authority are skipped.
         if scheme_type.is_special() {
             loop {
                 let (c, rest) = input.split_first();
@@ -887,18 +828,15 @@ impl Parser<'_> {
                 }
             }
         }
-        // authority state
         let before_authority = self.serialization.len();
         let (username_end, remaining) = self.parse_userinfo(input, scheme_type)?;
         let has_authority = before_authority != self.serialization.len();
-        // host state
         let host_start = to_u32(self.serialization.len())?;
         let (host_end, host, port, remaining) =
             self.parse_host_and_port(remaining, scheme_end, scheme_type)?;
         if host == HostInternal::None && has_authority {
             return Err(ParseError::EmptyHost);
         }
-        // path state
         let path_start = to_u32(self.serialization.len())?;
         let remaining = self.parse_path_start(scheme_type, &mut true, remaining);
         self.with_query_and_fragment(
@@ -914,7 +852,6 @@ impl Parser<'_> {
         )
     }
 
-    /// Return (username_end, remaining)
     fn parse_userinfo<'i>(
         &mut self,
         mut input: Input<'i>,
@@ -942,10 +879,6 @@ impl Parser<'_> {
         let (mut userinfo_char_count, remaining) = match last_at {
             None => return Ok((to_u32(self.serialization.len())?, input)),
             Some((0, remaining)) => {
-                // Otherwise, if one of the following is true
-                // c is the EOF code point, U+002F (/), U+003F (?), or U+0023 (#)
-                // url is special and c is U+005C (\)
-                // If @ flag is set and buffer is the empty string, validation error, return failure.
                 if let (Some(c), _) = remaining.split_first() {
                     if c == '/' || c == '?' || c == '#' || (scheme_type.is_special() && c == '\\') {
                         return Err(ParseError::EmptyHost);
@@ -963,9 +896,7 @@ impl Parser<'_> {
             let (c, utf8_c) = input.next_utf8().unwrap();
             userinfo_char_count -= 1;
             if c == ':' && username_end.is_none() {
-                // Start parsing password
                 username_end = Some(to_u32(self.serialization.len())?);
-                // We don't add a colon if the password is empty
                 if userinfo_char_count > 0 {
                     self.serialization.push(':');
                     has_password = true;
@@ -1000,7 +931,6 @@ impl Parser<'_> {
         let host_end = to_u32(self.serialization.len())?;
         if let Host::Domain(h) = &host {
             if h.is_empty() {
-                // Port with an empty host
                 if remaining.starts_with(":") {
                     return Err(ParseError::EmptyHost);
                 }
@@ -1033,8 +963,6 @@ impl Parser<'_> {
         if scheme_type.is_file() {
             return Parser::get_file_host(input);
         }
-        // Undo the Input abstraction here to avoid allocating in the common case
-        // where the host part of the input does not contain any tab or newline
         let input_str = input.chars.as_str();
         let mut inside_square_brackets = false;
         let mut has_ignored_chars = false;
@@ -1118,8 +1046,6 @@ impl Parser<'_> {
     }
 
     pub fn file_host(input: Input<'_>) -> ParseResult<(bool, Cow<'_, str>, Input<'_>)> {
-        // Undo the Input abstraction here to avoid allocating in the common case
-        // where the host part of the input does not contain any tab or newline
         let input_str = input.chars.as_str();
         let mut has_ignored_chars = false;
         let mut non_ignored_chars = 0;
@@ -1193,34 +1119,24 @@ impl Parser<'_> {
     ) -> Input<'i> {
         let path_start = self.serialization.len();
         let (maybe_c, remaining) = input.split_first();
-        // If url is special, then:
         if scheme_type.is_special() {
             if maybe_c == Some('\\') {
-                // If c is U+005C (\), validation error.
                 self.log_violation(SyntaxViolation::Backslash);
             }
-            // A special URL always has a non-empty path.
             if !self.serialization.ends_with('/') {
                 self.serialization.push('/');
-                // We have already made sure the forward slash is present.
                 if maybe_c == Some('/') || maybe_c == Some('\\') {
                     return self.parse_path(scheme_type, has_host, path_start, remaining);
                 }
             }
             return self.parse_path(scheme_type, has_host, path_start, input);
         } else if maybe_c == Some('?') || maybe_c == Some('#') {
-            // Otherwise, if state override is not given and c is U+003F (?),
-            // set url’s query to the empty string and state to query state.
-            // Otherwise, if state override is not given and c is U+0023 (#),
-            // set url’s fragment to the empty string and state to fragment state.
-            // The query and path states will be handled by the caller.
             return input;
         }
 
         if maybe_c.is_some() && maybe_c != Some('/') {
             self.serialization.push('/');
         }
-        // Otherwise, if c is not the EOF code point:
         self.parse_path(scheme_type, has_host, path_start, input)
     }
 
@@ -1231,7 +1147,6 @@ impl Parser<'_> {
         path_start: usize,
         mut input: Input<'i>,
     ) -> Input<'i> {
-        // it's much faster to call utf8_percent_encode in bulk
         fn push_pending(
             serialization: &mut String,
             start_str: &str,
@@ -1254,15 +1169,12 @@ impl Parser<'_> {
             }
         }
 
-        // Relative path state
         loop {
             let mut segment_start = self.serialization.len();
             let mut ends_with_slash = false;
             let mut start_str = input.chars.as_str();
             loop {
                 let input_before_c = input.clone();
-                // bypass input.next() and manually handle ascii_tab_or_new_line
-                // in order to encode string slices in bulk
                 let c = if let Some(c) = input.chars.next() {
                     c
                 } else {
@@ -1353,7 +1265,6 @@ impl Parser<'_> {
                 &self.serialization[segment_start..self.serialization.len()]
             };
             match segment_before_slash {
-                // If buffer is a double-dot path segment, shorten url’s path,
                 ".." | "%2e%2e" | "%2e%2E" | "%2E%2e" | "%2E%2E" | "%2e." | "%2E." | ".%2e"
                 | ".%2E" => {
                     debug_assert!(self.serialization.as_bytes()[segment_start - 1] == b'/');
@@ -1369,13 +1280,10 @@ impl Parser<'_> {
                     }
                     self.shorten_path(scheme_type, path_start);
 
-                    // and then if neither c is U+002F (/), nor url is special and c is U+005C (\), append the empty string to url’s path.
                     if ends_with_slash && !self.serialization.ends_with('/') {
                         self.serialization.push('/');
                     }
                 }
-                // Otherwise, if buffer is a single-dot path segment and if neither c is U+002F (/),
-                // nor url is special and c is U+005C (\), append the empty string to url’s path.
                 "." | "%2e" | "%2E" => {
                     self.serialization.truncate(segment_start);
                     if !self.serialization.ends_with('/') {
@@ -1383,12 +1291,10 @@ impl Parser<'_> {
                     }
                 }
                 _ => {
-                    // If url’s scheme is "file", url’s path is empty, and buffer is a Windows drive letter, then
                     if scheme_type.is_file()
                         && segment_start == path_start + 1
                         && is_windows_drive_letter(segment_before_slash)
                     {
-                        // Replace the second code point in buffer with U+003A (:).
                         if let Some(c) = segment_before_slash.chars().next() {
                             self.serialization.truncate(segment_start);
                             self.serialization.push(c);
@@ -1397,8 +1303,6 @@ impl Parser<'_> {
                                 self.serialization.push('/');
                             }
                         }
-                        // spec update (whatwg/url#963): the host is kept
-                        // even when the path starts with a drive letter.
                         let _ = &has_host;
                     }
                 }
@@ -1407,8 +1311,6 @@ impl Parser<'_> {
                 break;
             }
         }
-        // spec update (whatwg/url#544): leading empty path segments in
-        // file URLs are preserved.
 
         input
     }
@@ -1420,9 +1322,7 @@ impl Parser<'_> {
     ) -> bool {
         let url_before_segment = &serialization[..serialization.len() - 1];
         if let Some(segment_before_start) = url_before_segment.rfind('/') {
-            // Do not remove the root slash
             segment_before_start >= path_start
-                // Or, in file URLs, a windows drive letter slash
                 && !(is_file
                     && path_starts_with_windows_drive_letter(
                         &serialization[segment_before_start..],
@@ -1432,29 +1332,22 @@ impl Parser<'_> {
         }
     }
 
-    /// https://url.spec.whatwg.org/#shorten-a-urls-path
     fn shorten_path(&mut self, scheme_type: SchemeType, path_start: usize) {
-        // If path is empty, then return.
         if self.serialization.len() == path_start {
             return;
         }
-        // If url’s scheme is "file", path’s size is 1, and path[0] is a normalized Windows drive letter, then return.
         if scheme_type.is_file()
             && is_normalized_windows_drive_letter(&self.serialization[path_start..])
         {
             return;
         }
-        // Remove path’s last item.
         self.pop_path(scheme_type, path_start);
     }
 
-    /// https://url.spec.whatwg.org/#pop-a-urls-path
     fn pop_path(&mut self, scheme_type: SchemeType, path_start: usize) {
         if self.serialization.len() > path_start {
             let slash_position = self.serialization[path_start..].rfind('/').unwrap();
-            // + 1 since rfind returns the position before the slash.
             let segment_start = path_start + slash_position + 1;
-            // Don’t pop a Windows drive letter
             if !(scheme_type.is_file()
                 && is_normalized_windows_drive_letter(&self.serialization[segment_start..]))
             {
@@ -1493,21 +1386,10 @@ impl Parser<'_> {
         mut path_start: u32,
         remaining: Input<'_>,
     ) -> ParseResult<Url> {
-        // Special case for anarchist URL's with a leading empty path segment
-        // This prevents web+demo:/.//not-a-host/ or web+demo:/path/..//not-a-host/,
-        // when parsed and then serialized, from ending up as web+demo://not-a-host/
-        // (they end up as web+demo:/.//not-a-host/).
-        //
-        // If url’s host is null, url does not have an opaque path,
-        // url’s path’s size is greater than 1, and url’s path[0] is the empty string,
-        // then append U+002F (/) followed by U+002E (.) to output.
         let scheme_end_as_usize = scheme_end as usize;
         let path_start_as_usize = path_start as usize;
         if path_start_as_usize == scheme_end_as_usize + 1 {
-            // Anarchist URL
             if self.serialization[path_start_as_usize..].starts_with("//") {
-                // Case 1: The base URL did not have an empty path segment, but the resulting one does
-                // Insert the "/." prefix
                 self.serialization.insert_str(path_start_as_usize, "/.");
                 path_start += 2;
             }
@@ -1515,8 +1397,6 @@ impl Parser<'_> {
         } else if path_start_as_usize == scheme_end_as_usize + 3
             && &self.serialization[scheme_end_as_usize..path_start_as_usize] == ":/."
         {
-            // Anarchist URL with leading empty path segment
-            // The base URL has a "/." between the host and the path
             assert_eq!(self.serialization.as_bytes()[path_start_as_usize], b'/');
             if self
                 .serialization
@@ -1525,8 +1405,6 @@ impl Parser<'_> {
                 .copied()
                 != Some(b'/')
             {
-                // Case 2: The base URL had an empty path segment, but the resulting one does not
-                // Remove the "/." prefix
                 self.serialization
                     .replace_range(scheme_end_as_usize..path_start_as_usize, ":");
                 path_start -= 2;
@@ -1550,7 +1428,6 @@ impl Parser<'_> {
         })
     }
 
-    /// Return (query_start, fragment_start)
     fn parse_query_and_fragment(
         &mut self,
         scheme_type: SchemeType,
@@ -1597,8 +1474,6 @@ impl Parser<'_> {
 
             fn next(&mut self) -> Option<Self::Item> {
                 let start = self.input.chars.as_str();
-                // bypass self.input.next() in order to get string slices
-                // which are faster to operate on
                 while let Some(c) = self.input.chars.next() {
                     match c {
                         ascii_tab_or_new_line_pattern!() => {
@@ -1647,7 +1522,6 @@ impl Parser<'_> {
 
         while let Some((part, is_finished)) = part_iter.next() {
             match query_encoding_override {
-                // slightly faster to be repetitive and not convert text to Cow
                 Some(o) => self.serialization.extend(percent_encode(&o(part), set)),
                 None => self
                     .serialization
@@ -1692,8 +1566,6 @@ impl Parser<'_> {
 
             fn next(&mut self) -> Option<Self::Item> {
                 let start = self.input.chars.as_str();
-                // bypass self.input.next() in order to get string slices
-                // which are faster to operate on
                 while let Some(c) = self.input.chars.next() {
                     match c {
                         ascii_tab_or_new_line_pattern!() => {
@@ -1753,13 +1625,6 @@ fn check_url_code_point(vfn: &dyn Fn(SyntaxViolation), c: char, input: &Input<'_
     }
 }
 
-// Non URL code points:
-// U+0000 to U+0020 (space)
-// " # % < > [ \ ] ^ ` { | }
-// U+007F to U+009F
-// surrogates
-// U+FDD0 to U+FDEF
-// Last two of each plane: U+__FFFE to U+__FFFF for __ in 00 to 10 hex
 #[inline]
 fn is_url_code_point(c: char) -> bool {
     matches!(c,
@@ -1779,19 +1644,16 @@ fn is_url_code_point(c: char) -> bool {
         '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
 }
 
-/// https://url.spec.whatwg.org/#c0-controls-and-space
 #[inline]
 fn c0_control_or_space(ch: char) -> bool {
-    ch <= ' ' // U+0000 to U+0020
+    ch <= ' '
 }
 
-/// https://infra.spec.whatwg.org/#ascii-tab-or-newline
 #[inline]
 fn ascii_tab_or_new_line(ch: char) -> bool {
     matches!(ch, ascii_tab_or_new_line_pattern!())
 }
 
-/// https://url.spec.whatwg.org/#ascii-alpha
 #[inline]
 pub fn ascii_alpha(ch: char) -> bool {
     ch.is_ascii_alphabetic()
@@ -1810,15 +1672,11 @@ fn is_normalized_windows_drive_letter(segment: &str) -> bool {
     is_windows_drive_letter(segment) && segment.as_bytes()[1] == b':'
 }
 
-/// Whether the scheme is file:, the path has a single segment, and that segment
-/// is a Windows drive letter
 #[inline]
 pub fn is_windows_drive_letter(segment: &str) -> bool {
     segment.len() == 2 && starts_with_windows_drive_letter(segment)
 }
 
-/// Whether path starts with a root slash
-/// and a windows drive letter eg: "/c:" or "/a:/"
 fn path_starts_with_windows_drive_letter(s: &str) -> bool {
     if let Some(c) = s.as_bytes().first() {
         matches!(c, b'/' | b'\\' | b'?' | b'#') && starts_with_windows_drive_letter(&s[1..])
@@ -1834,19 +1692,14 @@ fn starts_with_windows_drive_letter(s: &str) -> bool {
         && (s.len() == 2 || matches!(s.as_bytes()[2], b'/' | b'\\' | b'?' | b'#'))
 }
 
-/// https://url.spec.whatwg.org/#start-with-a-windows-drive-letter
 fn starts_with_windows_drive_letter_segment(input: &Input<'_>) -> bool {
     let mut input = input.clone();
     match (input.next(), input.next(), input.next()) {
-        // its first two code points are a Windows drive letter
-        // its third code point is U+002F (/), U+005C (\), U+003F (?), or U+0023 (#).
         (Some(a), Some(b), Some(c))
             if ascii_alpha(a) && matches!(b, ':' | '|') && matches!(c, '/' | '\\' | '?' | '#') =>
         {
             true
         }
-        // its first two code points are a Windows drive letter
-        // its length is 2
         (Some(a), Some(b), None) if ascii_alpha(a) && matches!(b, ':' | '|') => true,
         _ => false,
     }
@@ -1854,7 +1707,6 @@ fn starts_with_windows_drive_letter_segment(input: &Input<'_>) -> bool {
 
 #[inline]
 fn fast_u16_to_str(
-    // max 5 digits for u16 (65535)
     buffer: &mut [u8; 5],
     mut value: u16,
 ) -> &str {
@@ -1869,7 +1721,5 @@ fn fast_u16_to_str(
         }
     }
 
-    // SAFETY: we know the values in the buffer from the
-    // current index on will be a number
     unsafe { core::str::from_utf8_unchecked(&buffer[index..]) }
 }

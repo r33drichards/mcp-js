@@ -1,9 +1,3 @@
-//! Loopback-only TCP capability: node:net / node:http servers and clients.
-//!
-//! Off by default — without a NetTcpConfig the shims keep their inert,
-//! capability-model-explaining behavior. With it, traffic works but only
-//! over the loopback interface.
-
 use std::sync::Once;
 
 use server::engine::{
@@ -153,7 +147,6 @@ fn non_loopback_addresses_are_refused() {
     let result = run_with_net(
         r#"
         const net = await import('node:net');
-        // Wildcard binds are rewritten to loopback rather than exposed.
         const server = net.createServer();
         const bound = await new Promise((resolve, reject) => {
             server.on('error', reject);
@@ -162,7 +155,6 @@ fn non_loopback_addresses_are_refused() {
         if (bound !== '127.0.0.1') throw new Error('wildcard bind not pinned: ' + bound);
         await new Promise((resolve) => server.close(resolve));
 
-        // Outbound connections to non-loopback addresses are refused.
         const error = await new Promise((resolve) => {
             const socket = net.connect(80, '93.184.216.34');
             socket.on('error', resolve);

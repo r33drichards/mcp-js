@@ -1,13 +1,10 @@
 function assert_ArrayBuffer(actual, { size=0, shared=false, detached=false }, message) {
-  // https://github.com/WebAssembly/spec/issues/840
-  // See https://github.com/whatwg/html/issues/5380 for why not `self.SharedArrayBuffer`
   const isShared = !("isView" in actual.constructor);
   assert_equals(isShared, shared, `${message}: constructor`);
   const sharedString = shared ? "Shared" : "";
   assert_equals(actual.toString(), `[object ${sharedString}ArrayBuffer]`, `${message}: toString()`);
   assert_equals(Object.getPrototypeOf(actual).toString(), `[object ${sharedString}ArrayBuffer]`, `${message}: prototype toString()`);
   if (detached) {
-    // https://github.com/tc39/ecma262/issues/678
     let byteLength;
     try {
       byteLength = actual.byteLength;
@@ -33,7 +30,6 @@ function assert_Memory(memory, { size=0, shared=false }) {
                 "prototype");
   assert_true(Object.isExtensible(memory), "extensible");
 
-  // https://github.com/WebAssembly/spec/issues/840
   assert_equals(memory.buffer, memory.buffer, "buffer should be idempotent");
   assert_ArrayBuffer(memory.buffer, { size, shared });
 }

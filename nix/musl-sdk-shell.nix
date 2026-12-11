@@ -17,7 +17,6 @@ pkgs.mkShell {
   ];
 
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "${tools}cc";
-  # A UniFFI cdylib must use the same dynamic musl libc as its host process.
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = "-C target-feature=-crt-static";
   CC_x86_64_unknown_linux_musl = "${tools}cc";
   CXX_x86_64_unknown_linux_musl = "${tools}c++";

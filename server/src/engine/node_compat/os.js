@@ -1,4 +1,3 @@
-// node:os — fixed values for the sandboxed runtime.
 const os = {
     EOL: '\n',
     devNull: '/dev/null',

@@ -27,11 +27,6 @@ fn log_writebatch() -> crate::Result<()> {
     log.reserve(REPLACE, PID, &IVec::from(b"4"), &guard)?.complete()?;
     log.reserve(REPLACE, PID, &IVec::from(b"5"), &guard)?.complete()?;
 
-    // simulate a torn batch by
-    // writing an LSN higher than
-    // is possible to recover into
-    // a batch manifest before
-    // some writes.
     let batch_res =
         log.reserve(REPLACE, PID, &BatchManifest::default(), &guard)?;
     log.reserve(REPLACE, PID, &IVec::from(b"6"), &guard)?.complete()?;
@@ -75,7 +70,6 @@ fn more_log_reservations_than_buffers() -> Result<()> {
         )
     }
     for res in reservations.into_iter().rev() {
-        // abort in reverse order
         res.abort()?;
     }
 
@@ -109,7 +103,7 @@ fn non_contiguous_log_flush() -> Result<()> {
 }
 
 #[test]
-#[cfg(not(miri))] // can't create threads
+#[cfg(not(miri))]
 fn concurrent_logging() -> Result<()> {
     use std::thread;
 
@@ -327,8 +321,6 @@ fn log_chunky_iterator() {
 #[test]
 fn multi_segment_log_iteration() -> Result<()> {
     common::setup_logger();
-    // ensure segments are being linked
-    // ensure trailers are valid
     let config = Config::new().temporary(true).segment_size(512);
 
     let total_seg_overhead = SEG_HEADER_LEN;
@@ -348,7 +340,6 @@ fn multi_segment_log_iteration() -> Result<()> {
     }
     log.flush()?;
 
-    // start iterating just past the first segment header
     let mut iter = log.iter_from(SEG_HEADER_LEN as Lsn);
 
     for _ in 0..48 {

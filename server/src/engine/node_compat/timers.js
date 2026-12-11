@@ -1,8 +1,3 @@
-// node:timers — the runtime timer globals under Node's module name. The
-// globals already return Node-style Timeout handles (ref/unref/refresh,
-// numeric valueOf), so this is a re-export plus the promises namespace.
-// Legacy enroll/unenroll/active are not provided.
-
 import promises from 'node:timers/promises';
 
 const g = globalThis;

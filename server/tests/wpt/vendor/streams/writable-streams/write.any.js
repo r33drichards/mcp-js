@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
 const error1 = new Error('error1');
@@ -258,8 +255,6 @@ promise_test(() => {
   const WritableStreamDefaultWriter = writer.constructor;
   assert_throws_js(TypeError, () => new WritableStreamDefaultWriter(stream),
                    'should not be able to construct on locked stream');
-  // If stream.[[writer]] no longer points to |writer| then the closed Promise
-  // won't work properly.
   return Promise.all([writer.close(), writer.closed]);
 }, 'failing DefaultWriter constructor should not release an existing writer');
 

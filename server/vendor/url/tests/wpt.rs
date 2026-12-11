@@ -1,13 +1,3 @@
-// Copyright 2013-2014 The rust-url developers.
-//
-// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
-// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
-// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
-// option. This file may not be copied, modified, or distributed
-// except according to those terms.
-
-//! Data-driven tests imported from web-platform-tests
-
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -15,15 +5,11 @@ use std::fmt::Write;
 use std::sync::Mutex;
 use url::Url;
 
-// https://rustwasm.github.io/wasm-bindgen/wasm-bindgen-test/usage.html
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use wasm_bindgen_test::{console_log, wasm_bindgen_test, wasm_bindgen_test_configure};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 wasm_bindgen_test_configure!(run_in_browser);
 
-// wpt has its own test driver, but we shoe-horn this into wasm_bindgen_test
-// which will discard stdout and stderr. So, we make println! go to
-// console.log(), so we see failures that do not result in panics.
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 static PRINT_BUF: Mutex<Option<String>> = Mutex::new(None);
@@ -142,7 +128,6 @@ fn main() {
 
     let mut errors = vec![];
 
-    // Copied from https://github.com/web-platform-tests/wpt/blob/master/url/
     let url_json: Vec<Value> = serde_json::from_str(include_str!("urltestdata.json"))
         .expect("JSON parse error in urltestdata.json");
     let url_tests = url_json

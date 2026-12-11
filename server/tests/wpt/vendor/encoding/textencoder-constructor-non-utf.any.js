@@ -1,11 +1,8 @@
-// META: title=Encoding API: Legacy encodings
-// META: script=resources/encodings.js
-
 encodings_table.forEach(function(section) {
     section.encodings.forEach(function(encoding) {
         if (encoding.name !== 'replacement') {
             test(function() {
-                assert_equals(new TextDecoder(encoding.name).encoding, encoding.name.toLowerCase()); // ASCII names only, so safe
+                assert_equals(new TextDecoder(encoding.name).encoding, encoding.name.toLowerCase());
             }, 'Encoding argument supported for decode: ' + encoding.name);
         }
 

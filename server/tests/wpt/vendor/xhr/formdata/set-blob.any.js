@@ -1,5 +1,3 @@
-// META: title=formData.set(blob) and formData.set(file)
-
 "use strict";
 
 const formData = new FormData();

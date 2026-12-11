@@ -108,8 +108,6 @@ fn child_process_fork_relays_node_ipc() {
     let victim = child.with_extension("victim");
     std::fs::write(&victim, "keep").unwrap();
     let victim_path = serde_json::to_string(victim.to_str().unwrap()).unwrap();
-    // Nix may place node outside the default executable search path. Resolve
-    // the test executable in the harness without passing its PATH to the child.
     let node = std::process::Command::new("node")
         .args(["-p", "process.execPath"])
         .output()

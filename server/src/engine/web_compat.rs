@@ -1,19 +1,5 @@
-//! Web-platform compatibility layer (WinterTC Minimum Common API).
-//!
-//! Injects pure-JS implementations of the DOM/HTML plumbing that
-//! deno_core's bare runtime lacks: Event/EventTarget and subclasses,
-//! DOMException, AbortController/AbortSignal, structuredClone,
-//! MessageChannel/MessagePort, reportError, self, navigator, and
-//! performance. Everything lives in the V8 heap (no ops), so it survives
-//! heap-snapshot persistence; each file is guarded to be a no-op when
-//! re-injected into a restored heap that already has the globals.
-//!
-//! Must be injected after `timers::inject_timers` (AbortSignal.timeout and
-//! MessagePort delivery use setTimeout) and before sandbox hardening.
-
 use deno_core::JsRuntime;
 
-/// (script name, source) pairs, in dependency order.
 const WEB_COMPAT_FILES: &[(&str, &str)] = &[
     ("<web-compat-events>", include_str!("web_compat/events.js")),
     (
@@ -30,10 +16,6 @@ fn user_agent_prelude() -> String {
     )
 }
 
-/// Later-stage files: these depend on the encoding layer (injected by
-/// `encoding::inject_encoding`) and on each other in order — the vendored
-/// web-streams-polyfill provides TransformStream for the encoder/decoder
-/// and compression streams.
 fn extras_sources() -> Vec<(&'static str, String)> {
     vec![
         (

@@ -1,7 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/rs-utils.js
-// META: script=../resources/test-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
 function duckTypedPassThroughTransform() {
@@ -51,7 +47,6 @@ promise_test(() => {
 
   sequentialReadableStream(5).pipeThrough(transform);
 
-  // The test harness should complain about unhandled rejections by then.
   return flushAsyncEvents();
 
 }, 'Piping through a transform errored on the writable end does not cause an unhandled promise rejection');

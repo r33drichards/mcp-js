@@ -1,7 +1,3 @@
-// URLPattern over the urlpattern crate (spec implementation; same
-// integration shape as Deno's): Rust compiles the pattern to per-component
-// ECMAScript regex source + canonicalizes match inputs, JS executes the
-// regexes and builds the result objects.
 (function () {
     'use strict';
     if (typeof globalThis.URLPattern === 'function' &&
@@ -63,8 +59,6 @@
                     "Failed to construct 'URLPattern': " + (e && e.message ? e.message : e));
             }
             var regexps = {};
-            // The URLPattern spec compiles component regexes with the 'v'
-            // (unicodeSets) flag.
             var flags = ignoreCase ? 'vi' : 'v';
             for (var i = 0; i < COMPONENTS.length; i++) {
                 var c = compiled[COMPONENTS[i]];

@@ -2,7 +2,6 @@ use server::engine::fs_store::{FsStore, Manifest};
 use server::engine::fs_mount::SessionMount;
 use std::path::PathBuf;
 
-/// Build a base manifest from `(path, bytes)` pairs and return the store + id.
 async fn base_with(files: &[(&str, &[u8])]) -> (FsStore, blake3::Hash) {
     let store = FsStore::in_memory();
     let mut m = Manifest::default();
@@ -21,9 +20,9 @@ async fn upper_shadows_base_and_whiteout_hides_base() {
 
     assert_eq!(mnt.read("a.txt".as_ref()).await.unwrap(), b"base");
     mnt.write("a.txt".as_ref(), b"override").await.unwrap();
-    assert_eq!(mnt.read("a.txt".as_ref()).await.unwrap(), b"override"); // upper wins
+    assert_eq!(mnt.read("a.txt".as_ref()).await.unwrap(), b"override");
     mnt.unlink("a.txt".as_ref()).await.unwrap();
-    assert!(mnt.read("a.txt".as_ref()).await.is_err()); // whiteout hides base
+    assert!(mnt.read("a.txt".as_ref()).await.is_err());
 }
 
 #[tokio::test]
@@ -104,20 +103,15 @@ async fn rename_moves_content_and_whiteouts_source() {
 
 #[tokio::test]
 async fn rename_moves_implicit_directory_recursively() {
-    // `dir` is an implicit directory (no exact entry) holding two files, one of
-    // which is shadowed by an upper write. Renaming the directory must move all
-    // descendants and leave nothing behind at the old prefix.
     let (store, base) = base_with(&[("dir/file", b"one"), ("dir/sub/deep", b"two")]).await;
     let mut m = SessionMount::pull(store.clone(), base).await.unwrap();
     m.write("dir/file".as_ref(), b"override").await.unwrap();
 
     m.rename("dir".as_ref(), "newdir".as_ref()).await.unwrap();
 
-    // Old paths are gone; the directory no longer exists.
     assert!(m.read("dir/file".as_ref()).await.is_err());
     assert!(m.read("dir/sub/deep".as_ref()).await.is_err());
     assert!(!m.exists("dir".as_ref()).await);
-    // New paths carry the moved content, including the upper override.
     assert_eq!(m.read("newdir/file".as_ref()).await.unwrap(), b"override");
     assert_eq!(m.read("newdir/sub/deep".as_ref()).await.unwrap(), b"two");
     assert!(m.exists("newdir".as_ref()).await);
@@ -129,20 +123,15 @@ async fn rename_rejects_moving_a_directory_into_its_own_subtree() {
     let (store, base) = base_with(&[("dir/file", b"x")]).await;
     let mut m = SessionMount::pull(store.clone(), base).await.unwrap();
     assert!(m.rename("dir".as_ref(), "dir/inner".as_ref()).await.is_err());
-    // The original tree is untouched.
     assert_eq!(m.read("dir/file".as_ref()).await.unwrap(), b"x");
 }
 
 #[tokio::test]
 async fn rename_rejects_moving_a_directory_onto_its_own_ancestor() {
-    // Overlapping subtrees: moving `a/b/*` up into `a` would make the first
-    // move's destination (`a/b/z` <- `a/b/b/z`) the second move's source,
-    // silently losing the original `a/b/z`. The rename must be rejected whole.
     let (store, base) = base_with(&[("a/b/z", b"one"), ("a/b/b/z", b"two")]).await;
     let mut m = SessionMount::pull(store.clone(), base).await.unwrap();
     let err = m.rename("a/b".as_ref(), "a".as_ref()).await.unwrap_err();
     assert!(err.to_string().contains("ENOTEMPTY"), "got: {err}");
-    // The original tree is untouched.
     assert_eq!(m.read("a/b/z".as_ref()).await.unwrap(), b"one");
     assert_eq!(m.read("a/b/b/z".as_ref()).await.unwrap(), b"two");
 }

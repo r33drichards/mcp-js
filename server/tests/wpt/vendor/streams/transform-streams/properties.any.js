@@ -1,4 +1,3 @@
-// META: global=window,worker
 'use strict';
 
 const transformerMethods = {
@@ -19,8 +18,6 @@ const transformerMethods = {
 for (const method in transformerMethods) {
   const { length, trigger } = transformerMethods[method];
 
-  // Some semantic tests of how transformer methods are called can be found in general.js, as well as in the test files
-  // specific to each method.
   promise_test(() => {
     let argCount;
     const ts = new TransformStream({

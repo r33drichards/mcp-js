@@ -1,7 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
-// META: script=../resources/rs-utils.js
-// META: script=../resources/recording-streams.js
 'use strict';
 
 const error1 = new Error('error1!');
@@ -21,7 +17,6 @@ promise_test(t => {
 
   const pipePromise = rs.pipeTo(ws, { preventCancel: true });
 
-  // Wait and make sure it doesn't do any reading.
   return flushAsyncEvents().then(() => {
     ws.controller.error(error1);
   })
@@ -50,7 +45,6 @@ promise_test(() => {
   const ws = recordingWritableStream({
     write() {
       if (!resolveWritePromise) {
-        // first write
         return new Promise(resolve => {
           resolveWritePromise = resolve;
         });
@@ -64,7 +58,6 @@ promise_test(() => {
   assert_equals(writer.desiredSize, 0, 'after writing the writer\'s desiredSize must be 0');
   writer.releaseLock();
 
-  // firstWritePromise won't settle until we call resolveWritePromise.
 
   const pipePromise = rs.pipeTo(ws);
 
@@ -85,7 +78,6 @@ promise_test(() => {
   const ws = recordingWritableStream({
     write() {
       if (!resolveWritePromise) {
-        // first write
         return new Promise(resolve => {
           resolveWritePromise = resolve;
         });
@@ -133,7 +125,6 @@ promise_test(() => {
   const ws = recordingWritableStream({
     write() {
       if (!resolveWritePromise) {
-        // first write
         return new Promise(resolve => {
           resolveWritePromise = resolve;
         });
@@ -147,7 +138,6 @@ promise_test(() => {
   assert_equals(writer.desiredSize, 2, 'after writing the writer\'s desiredSize must be 2');
   writer.releaseLock();
 
-  // firstWritePromise won't settle until we call resolveWritePromise.
 
   const pipePromise = rs.pipeTo(ws);
 
@@ -169,8 +159,6 @@ class StepTracker {
     this.wakers = [];
   }
 
-  // Returns promise which resolves when step `n` is reached. Also schedules step n + 1 to happen shortly after the
-  // promise is resolved.
   waitThenAdvance(n) {
     if (this.waiters[n] === undefined) {
       this.waiters[n] = new Promise(resolve => {
@@ -234,8 +222,6 @@ promise_test(() => {
         assert_array_equals(chunksFinishedWriting, [], 'at step 2, zero chunks must have finished writing');
         assert_array_equals(ws.events, ['write', 'a'], 'at step 2, one chunk must have been written');
 
-        // When 'a' (the very first chunk) was enqueued, it was immediately used to fulfill the outstanding read request
-        // promise, leaving the queue empty.
         assert_array_equals(desiredSizes, [1],
                             'at step 2, the desiredSize at the last enqueue (step 1) must have been 1');
         assert_equals(rs.controller.desiredSize, 1, 'at step 2, the current desiredSize must be 1');
@@ -245,9 +231,6 @@ promise_test(() => {
         assert_array_equals(chunksFinishedWriting, [], 'at step 4, zero chunks must have finished writing');
         assert_array_equals(ws.events, ['write', 'a'], 'at step 4, one chunk must have been written');
 
-        // When 'b' was enqueued at step 3, the queue was also empty, since immediately after enqueuing 'a' at
-        // step 1, it was dequeued in order to fulfill the read() call that was made at step 0. Thus the queue
-        // had size 1 (thus desiredSize of 0).
         assert_array_equals(desiredSizes, [1, 0],
                             'at step 4, the desiredSize at the last enqueue (step 3) must have been 0');
         assert_equals(rs.controller.desiredSize, 0, 'at step 4, the current desiredSize must be 0');
@@ -257,9 +240,6 @@ promise_test(() => {
         assert_array_equals(chunksFinishedWriting, [], 'at step 6, zero chunks must have finished writing');
         assert_array_equals(ws.events, ['write', 'a'], 'at step 6, one chunk must have been written');
 
-        // When 'c' was enqueued at step 5, the queue was not empty; it had 'b' in it, since 'b' will not be read until
-        // the first write completes at step 9. Thus, the queue size is 2 after enqueuing 'c', giving a desiredSize of
-        // -1.
         assert_array_equals(desiredSizes, [1, 0, -1],
                             'at step 6, the desiredSize at the last enqueue (step 5) must have been -1');
         assert_equals(rs.controller.desiredSize, -1, 'at step 6, the current desiredSize must be -1');
@@ -269,8 +249,6 @@ promise_test(() => {
         assert_array_equals(chunksFinishedWriting, [], 'at step 8, zero chunks must have finished writing');
         assert_array_equals(ws.events, ['write', 'a'], 'at step 8, one chunk must have been written');
 
-        // When 'd' was enqueued at step 7, the situation is the same as before, leading to a queue containing 'b', 'c',
-        // and 'd'.
         assert_array_equals(desiredSizes, [1, 0, -1, -2],
                             'at step 8, the desiredSize at the last enqueue (step 7) must have been -2');
         assert_equals(rs.controller.desiredSize, -2, 'at step 8, the current desiredSize must be -2');

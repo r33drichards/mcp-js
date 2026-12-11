@@ -93,7 +93,7 @@ class Engine:
                     raise EngineError(str(error)) from error
                 self._native = None
 
-    def __enter__(self) -> Engine:  # noqa: PYI034 - Python 3.10 lacks typing.Self
+    def __enter__(self) -> Engine:
         with self._lock:
             if self._native is None:
                 raise EngineError("engine is closed")

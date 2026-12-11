@@ -1,5 +1,3 @@
-// META: global=window,worker
-// META: script=../resources/test-utils.js
 'use strict';
 
 promise_test(() => {
@@ -27,7 +25,7 @@ promise_test(() => {
     },
     flush() {
       flushCalled = true;
-      return new Promise(() => {}); // never resolves
+      return new Promise(() => {});
     }
   }, undefined, { highWaterMark: 1 });
 

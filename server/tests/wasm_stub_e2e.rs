@@ -1,11 +1,3 @@
-//! End-to-end test for WASM module stubbing on the MCP surface.
-//!
-//! Starts an MCPJS server over stdio with a pre-loaded WASM module
-//! (`--wasm-module math=<fixtures>/add.wasm`). The server should advertise the
-//! module as a `runjs__wasm__math` stub in `tools/list`, and calling that stub
-//! should return instructional text telling the caller to use the module from
-//! JavaScript via `run_js` (the module is exposed as the `__wasm_math` global).
-
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::Duration;
@@ -22,12 +14,7 @@ struct WasmServer {
 }
 
 impl WasmServer {
-    /// Start an MCPJS server on stdio with `math=<fixtures>/add.wasm` loaded.
-    /// `extra_args` lets a test pass flags like `--wasm-stubs false` or
-    /// `--wasm-stub-prefix rj_`.
     async fn start_with_args(
-        // WASM is incompatible with heap persistence (heap snapshots disable
-        // WebAssembly), so this server runs heap-off; the dir is unused.
         _heap: &str,
         extra_args: &[&str],
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -139,7 +126,6 @@ async fn server_advertises_wasm_module_as_stub() -> Result<(), Box<dyn std::erro
         names,
     );
 
-    // The stub description should hint at run_js usage and the __wasm_ global.
     let stub = list["result"]["tools"]
         .as_array()
         .unwrap()
@@ -149,7 +135,6 @@ async fn server_advertises_wasm_module_as_stub() -> Result<(), Box<dyn std::erro
     let desc = stub["description"].as_str().unwrap_or_default();
     assert!(desc.contains("run_js"), "description: {}", desc);
     assert!(desc.contains("__wasm_math"), "description: {}", desc);
-    // add.wasm exports `add`.
     assert!(desc.contains("add"), "description should list exports: {}", desc);
 
     server.stop().await;
@@ -223,7 +208,6 @@ async fn wasm_stub_description_flag_sets_tool_description() -> Result<(), Box<dy
         "custom description should appear: {}",
         desc,
     );
-    // Auto-generated usage hint still present.
     assert!(desc.contains("__wasm_math"), "description: {}", desc);
 
     server.stop().await;
@@ -288,8 +272,6 @@ async fn wasm_stubs_disabled_flag_hides_stubs() -> Result<(), Box<dyn std::error
         names,
     );
 
-    // Calling the stub-shaped name now falls through to the normal dispatcher,
-    // which does not return stub instructions.
     let resp = server
         .send(json!({
             "jsonrpc": "2.0",

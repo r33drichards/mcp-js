@@ -1,5 +1,3 @@
-// META: title=Event constructors
-
 test(function() {
   assert_throws_js(
     TypeError,

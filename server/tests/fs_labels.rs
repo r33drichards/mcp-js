@@ -8,8 +8,8 @@ async fn cas_advances_only_from_expected_head() {
     let c2 = [2u8; 32];
     s.create("main", c0, None).await.unwrap();
 
-    assert!(s.cas("main", Some(c0), c1, None).await.unwrap()); // fast-forward ok
-    assert!(!s.cas("main", Some(c0), c2, None).await.unwrap()); // stale expectation rejected
+    assert!(s.cas("main", Some(c0), c1, None).await.unwrap());
+    assert!(!s.cas("main", Some(c0), c2, None).await.unwrap());
     assert_eq!(s.resolve("main").await.unwrap(), Some(c1));
 }
 
@@ -20,7 +20,7 @@ async fn reset_moves_pointer_and_reflog_records_history() {
     let c1 = [1u8; 32];
     s.create("main", c0, None).await.unwrap();
     s.cas("main", Some(c0), c1, None).await.unwrap();
-    s.force("main", c0, None).await.unwrap(); // reset back
+    s.force("main", c0, None).await.unwrap();
 
     assert_eq!(s.resolve("main").await.unwrap(), Some(c0));
     let log = s.log("main").await.unwrap();
@@ -44,7 +44,6 @@ async fn create_is_exclusive_and_resolve_unknown_is_none() {
 async fn cas_on_missing_label_requires_none_expectation() {
     let s = LabelStore::in_memory();
     let c1 = [1u8; 32];
-    // Wrong expectation against a non-existent label is rejected, not created.
     assert!(!s.cas("ghost", Some([0u8; 32]), c1, None).await.unwrap());
     assert_eq!(s.resolve("ghost").await.unwrap(), None);
 }
@@ -83,7 +82,6 @@ async fn reflog_records_optional_message_per_entry() {
     let c0 = [0u8; 32];
     let c1 = [1u8; 32];
     s.create("main", c0, Some("seed".into())).await.unwrap();
-    // A move without a message leaves the field absent.
     s.cas("main", Some(c0), c1, None).await.unwrap();
     s.force("main", c0, Some("roll back to seed".into())).await.unwrap();
 
@@ -107,11 +105,9 @@ async fn oversized_message_is_rejected_and_nothing_moves() {
         .unwrap_err();
     assert!(err.contains("message too long"), "got: {err}");
 
-    // The rejected push must not have advanced the head or appended a reflog entry.
     assert_eq!(s.resolve("main").await.unwrap(), Some(c0));
     assert_eq!(s.log("main").await.unwrap().len(), 1);
 
-    // Exactly at the cap is accepted.
     let at_cap = "y".repeat(MAX_MESSAGE_LEN);
     assert!(s.cas("main", Some(c0), c1, Some(at_cap)).await.unwrap());
 }

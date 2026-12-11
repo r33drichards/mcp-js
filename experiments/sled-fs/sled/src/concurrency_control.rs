@@ -62,7 +62,6 @@ pub(crate) fn write<'a>() -> Protector<'a> {
 impl ConcurrencyControl {
     fn enable(&self) {
         if self.active.fetch_or(RW_REQUIRED_BIT, SeqCst) < RW_REQUIRED_BIT {
-            // we are the first to set this bit
             while self.active.load(Acquire) != RW_REQUIRED_BIT {
                 std::sync::atomic::spin_loop_hint()
             }

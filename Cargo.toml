@@ -8,13 +8,8 @@ members = [
 ]
 resolver = "2"
 
-# V8-linked binaries with full debug info are ~600MB each and slow to link;
-# line tables keep usable panic backtraces at a fraction of the size.
 [profile.dev]
 debug = "line-tables-only"
 
 [patch.crates-io]
-# Fork-probe for the URL-parser benchmark (see docs/url-impl-benchmark.md):
-# rust-url with the whatwg/url#963 host-retention behavior.
 url = { path = "server/vendor/url" }
-

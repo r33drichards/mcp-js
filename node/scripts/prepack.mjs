@@ -16,5 +16,4 @@ for (const file of readdirSync('dist').filter(f => f.endsWith('.js'))) {
 const run = (command, args) => execFileSync(command, args, { encoding: 'utf8', timeout: 90000, env: { ...process.env, LD_LIBRARY_PATH: '', LD_PRELOAD: '', NODE_PATH: '', NODE_OPTIONS: '' } });
 const [libc] = JSON.parse(readFileSync('package.json', 'utf8')).libc;
 checkDependencies(run('readelf', ['-d', library]), run('ldd', [library]), libc);
-// Header checks alone cannot prove this is the engine. Execute the real API before packing.
 console.error(run(process.execPath, ['tests/consumer.mjs']));

@@ -8,8 +8,6 @@ use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-// A reported leader can lose its term while restarted peers catch up. Only a
-// committed acquisition establishes the owner used by the assertions below.
 async fn acquire_owner(
     nodes: &[Arc<ClusterNode>],
     definitions: &[Definition],
@@ -128,8 +126,6 @@ async fn fixed_cluster_takeover_restart_and_no_quorum_do_not_replay_consumed_wor
         b.claim(now + Delta::minutes(3)).await.unwrap().is_none(),
         "unknown holds overlap slot"
     );
-    // Remove quorum while keeping the old leader process alive. No committed
-    // mutation/claim may be released; cancel its wait and invalidate the owner.
     live[1 - second].shutdown();
     assert!(
         tokio::time::timeout(
@@ -163,8 +159,6 @@ async fn fixed_cluster_takeover_restart_and_no_quorum_do_not_replay_consumed_wor
     );
     c.observe(now + Delta::minutes(10)).await.unwrap();
     if let Some(next) = c.claim(now + Delta::minutes(10)).await.unwrap() {
-        // The timed-out create may legitimately commit on restart. It must
-        // never reopen the consumed occurrence or its blocked schedule.
         assert_ne!(next.schedule_id, consumed.schedule_id);
         assert_ne!(next.occurrence_id, consumed.occurrence_id);
     }
@@ -278,7 +272,6 @@ async fn durable_restart_helper() {
                 .is_none()
         );
     }
-    // Deliberately skip Rust destructors/graceful shutdown after durable ACK.
     std::process::exit(0);
 }
 

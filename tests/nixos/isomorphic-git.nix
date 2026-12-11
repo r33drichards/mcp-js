@@ -1,26 +1,12 @@
 { pkgs, mcp-js, ... }:
 
-# End-to-end proof that the sandbox `fs` object is a working Node-style
-# filesystem: a real `isomorphic-git` (vendored, offline) drives
-# git.init → writeFile → git.add → git.commit → git.push against an mcp-v8
-# server, and we verify the commit lands in a bare repo on a separate
-# git-over-HTTP server.
-#
-# The runtime never reaches the public internet (NixOS VMs are offline):
-#   * isomorphic-git is a self-contained ESM bundle served over localhost and
-#     imported as a URL module (gated by the modules policy);
-#   * git.push talks to a local git-http-backend (gated by the fetch policy).
 
 let
-  # ── Vendored, self-contained isomorphic-git bundle (git + http/web) ──────
   bundleDir = pkgs.runCommand "iso-git-bundle" { } ''
     mkdir -p "$out"
     cp ${./vendor/isomorphic-git-bundle.mjs} "$out/isomorphic-git-bundle.mjs"
   '';
 
-  # ── Policies ─────────────────────────────────────────────────────────────
-  # fs: the agent works under /tmp/work/. modules: allow the localhost URL
-  # import. fetch: allow git pushes to the localhost git server.
   fsPolicy = pkgs.writeText "fs.rego" ''
     package mcp.filesystem
     default allow = false
@@ -44,7 +30,6 @@ let
     allow if { input.url_parsed.host == "127.0.0.1" }
   '';
 
-  # ── Minimal git smart-HTTP server (git-http-backend CGI gateway) ─────────
   gitHttp = pkgs.writeText "git-http.py" ''
     import os, subprocess
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -98,7 +83,6 @@ in
     machine = { ... }: {
       imports = [ ../../nix/module.nix ];
 
-      # mcp-v8: stateless, fs + modules + fetch policies, external modules on.
       services.mcp-js = {
         enable = true;
         package = mcp-js;
@@ -113,10 +97,8 @@ in
           };
         };
       };
-      # isomorphic-git + a git checkout need more than the 8 MB default heap.
       systemd.services.mcp-js.environment.MCP_V8_HEAP_MEMORY_MAX = "512";
 
-      # Static server for the isomorphic-git bundle (imported as a URL module).
       systemd.services.iso-bundle = {
         description = "isomorphic-git bundle static server";
         wantedBy = [ "multi-user.target" ];
@@ -128,7 +110,6 @@ in
         };
       };
 
-      # git smart-HTTP server with a push-enabled bare repo.
       systemd.services.git-http = {
         description = "git smart-HTTP server (push target)";
         wantedBy = [ "multi-user.target" ];
@@ -153,11 +134,8 @@ in
 
       networking.firewall.allowedTCPPorts = [ 3000 ];
 
-      # git on the machine PATH so the test script can inspect the bare remote.
       environment.systemPackages = [ pkgs.git ];
 
-      # isomorphic-git runs with a 512 MB V8 heap; give the VM headroom on top
-      # of that plus the OS and the two helper servers.
       virtualisation.memorySize = 2048;
     };
   };
@@ -238,8 +216,6 @@ in
         assert body["errors"] is None, "push reported errors: " + out
 
     with subtest("the bare remote received the commit"):
-        # %H is the full hash so the 8-char commit_oid prefix matches (--oneline
-        # would abbreviate to 7 chars and miss).
         remote_log = machine.succeed("git -C " + shlex.quote("${gitRoot}/repo.git") + " log -1 --format='%H %s'").strip()
         print("remote log: " + remote_log)
         assert commit_oid in remote_log, f"remote missing commit {commit_oid}: {remote_log}"

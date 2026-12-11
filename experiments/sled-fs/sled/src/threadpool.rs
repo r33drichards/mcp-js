@@ -1,5 +1,3 @@
-//! A simple adaptive threadpool that returns a oneshot future.
-
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
@@ -14,7 +12,6 @@ use crate::{
     SeqCst,
 };
 
-// This is lower for CI reasons.
 #[cfg(windows)]
 const MAX_THREADS: usize = 16;
 
@@ -64,8 +61,6 @@ impl Queue {
 
         let len = queue.len();
 
-        // having held the mutex makes this linearized
-        // with the notify below.
         drop(queue);
 
         self.cv.notify_all();
@@ -125,9 +120,6 @@ fn perform_work(is_immortal: bool) {
     }
 }
 
-// Create up to MAX_THREADS dynamic blocking task worker threads.
-// Dynamic threads will terminate themselves if they don't
-// receive any work after one second.
 fn maybe_spawn_new_thread() -> Result<()> {
     debug_delay();
     let total_workers = TOTAL_THREAD_COUNT.load(Acquire);
@@ -167,7 +159,6 @@ fn spawn_new_thread(is_immortal: bool) -> Result<()> {
             let res = std::panic::catch_unwind(|| perform_work(is_immortal));
             TOTAL_THREAD_COUNT.fetch_sub(1, SeqCst);
             if is_immortal || res.is_err() {
-                // IO thread panicked, shut down the system
                 log::error!(
                     "IO thread unexpectedly terminated.
                     please report this error at the sled github repo. {:?}",
@@ -183,7 +174,6 @@ fn spawn_new_thread(is_immortal: bool) -> Result<()> {
         SPAWNING.store(false, SeqCst);
 
         if !E.compare_and_swap(false, true, Relaxed) {
-            // only execute this once
             warn!(
                 "Failed to dynamically increase the threadpool size: {:?}.",
                 e,
@@ -194,7 +184,6 @@ fn spawn_new_thread(is_immortal: bool) -> Result<()> {
     Ok(())
 }
 
-/// Spawn a function on the threadpool.
 pub fn spawn<F, R>(work: F) -> Result<OneShot<R>>
 where
     F: FnOnce() -> R + Send + 'static,

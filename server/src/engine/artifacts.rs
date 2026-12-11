@@ -1,19 +1,3 @@
-//! Keyed artifact store — lets sandboxed JS hand results of any content type
-//! back to the MCP client: images, audio, CSVs, JSON, arbitrary binary.
-//!
-//! JS calls `artifact(key, mime, bytes)` to store (or overwrite) an artifact
-//! under a caller-chosen key. Server registries store artifact payloads in S3 or files,
-//! with references in the runtime tree (`"artifacts"`), so they can be fetched
-//! later with the `get_artifact` MCP tool. The flow also runs the other way:
-//! a client asks the `get_artifact_upload_url` MCP tool for a one-time URL,
-//! sends a file's bytes to it over plain HTTP (or uses
-//! `PUT /api/artifacts/{key}` with its own credentials), and JS reads the
-//! file back with `artifact.get(key)` / `artifact.list()`. The MCP layer renders each
-//! artifact as the closest MCP-spec content block for its mime type —
-//! `image/*` → `ImageContent` and `audio/*` → `AudioContent` (base64 data +
-//! mimeType, the spec's way to put images/audio in front of a model), UTF-8
-//! payloads → `TextContent`, and other binary → base64 text.
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,71 +8,49 @@ use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
 use serde::Serialize;
 
-// ── Limits ───────────────────────────────────────────────────────────────
 
-/// Maximum payload size for a single artifact. Generous for model-bound
-/// images (Claude caps images at ~5 MB) while still bounding stored payloads.
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default aggregate logical retention budget for the ordinary engine store.
-/// Operators embedding the engine may select a different positive budget.
 pub const DEFAULT_ARTIFACT_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Maximum keyed artifacts retained by the ordinary and embedded stores.
 pub const DEFAULT_ARTIFACT_MAX_ENTRIES: usize = 4_096;
 
-/// Maximum artifact key length in bytes.
 pub const MAX_KEY_BYTES: usize = 256;
 
-/// Maximum mime-type length in bytes.
 pub const MAX_MIME_BYTES: usize = 128;
 
-// ── Types ────────────────────────────────────────────────────────────────
 
-/// Artifact metadata (everything except the payload bytes).
 #[derive(Debug, Clone, Serialize, serde::Deserialize, uniffi::Record)]
 pub struct ArtifactMeta {
     pub key: String,
     pub mime_type: String,
     pub size_bytes: u64,
     pub created_at: String,
-    /// Execution that (last) wrote this artifact, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
 }
 
-/// A stored artifact: metadata plus payload bytes.
 #[derive(Debug, Clone)]
 pub struct Artifact {
     pub meta: ArtifactMeta,
     pub bytes: Vec<u8>,
 }
 
-/// Transport-agnostic rendering of an artifact payload, keyed off the stored
-/// mime type. Artifacts are generic containers — any mime type, any bytes —
-/// and the MCP handlers map each variant to the closest MCP-spec content
-/// block: `Image` → `ImageContent`, `Audio` → `AudioContent` (both base64
-/// data + mimeType per the spec), everything else → `TextContent`.
 #[derive(Debug, Clone)]
 pub enum ArtifactContent {
-    /// `image/*` artifact → MCP `ImageContent` (base64 data + mime type).
     Image {
         data_base64: String,
         mime_type: String,
     },
-    /// `audio/*` artifact → MCP `AudioContent` (base64 data + mime type).
     Audio {
         data_base64: String,
         mime_type: String,
     },
-    /// UTF-8 payload of any other mime type → MCP `TextContent` (raw text).
     Text(String),
-    /// Any other binary payload → MCP `TextContent` carrying base64.
     Base64(String),
 }
 
 impl ArtifactContent {
-    /// Label for JSON metadata so callers know what they're getting.
     pub fn encoding(&self) -> &'static str {
         match self {
             ArtifactContent::Image { .. } => "image",
@@ -100,7 +62,6 @@ impl ArtifactContent {
 }
 
 impl Artifact {
-    /// Render the payload for an MCP tool result.
     pub fn content(&self) -> ArtifactContent {
         if self.meta.mime_type.starts_with("image/") {
             ArtifactContent::Image {
@@ -120,8 +81,6 @@ impl Artifact {
         }
     }
 
-    /// How `content()` will encode the payload, computed without rendering
-    /// (no base64 allocation — `content()` can be up to 16 MiB of encoding).
     pub fn encoding(&self) -> &'static str {
         if self.meta.mime_type.starts_with("image/") {
             "image"
@@ -135,11 +94,7 @@ impl Artifact {
     }
 }
 
-// ── Store ────────────────────────────────────────────────────────────────
 
-/// Backend-independent keyed artifact store. Values are encoded as
-/// `[u32 BE header_len][JSON header][payload bytes]` where the header carries
-/// the metadata (mime type, timestamp, writing execution).
 #[derive(Clone)]
 pub struct ArtifactStore {
     tree: mcp_metadata_store::RuntimeTree,
@@ -190,8 +145,6 @@ struct ArtifactLru {
     entries: HashMap<String, LruEntry>,
     oldest: BTreeMap<u64, String>,
     refs: HashMap<String, usize>,
-    // Only the private artifact-memory override is exclusively owned here.
-    // Shared/durable payloads retain their existing GC policy.
     memory: Option<Arc<super::heap_storage::MemoryHeapStorage>>,
     events: VecDeque<ArtifactEviction>,
     dropped_events: u64,
@@ -248,7 +201,6 @@ impl ArtifactLru {
                 .first_key_value()
                 .ok_or("artifact LRU index is empty")?;
             let key = key.clone();
-            // Only publish an eviction after the backend removes its metadata.
             tree.remove(key.as_bytes())?;
             let entry = self.remove(&key).ok_or("artifact LRU key is missing")?;
             let event = ArtifactEviction {
@@ -286,10 +238,6 @@ impl ArtifactStore {
         Self { tree, lru: None }
     }
 
-    /// Wrap an artifact index with logical LRU retention. The byte budget is
-    /// caller-selected and the entry-count budget is always enforced. All
-    /// users of the index in this process must share this handle; independently
-    /// constructed handles do not form a distributed budget.
     pub(crate) fn with_lru(
         mut self,
         max_bytes: u64,
@@ -307,7 +255,6 @@ impl ArtifactStore {
             let size = object.as_ref().map_or(meta.size_bytes, |r| r.size_bytes);
             items.push((header.access_rank, header.created_at, key, size, object));
         }
-        // Old records lack a rank and are ordered by creation time until read.
         items.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
         let mut state = ArtifactLru {
             limit: max_bytes,
@@ -372,8 +319,6 @@ impl ArtifactStore {
             .transpose()
     }
 
-    /// Validate and store an artifact, overwriting any previous value under
-    /// the same key. Returns the stored metadata.
     pub fn put(
         &self,
         key: &str,
@@ -420,7 +365,7 @@ impl ArtifactStore {
             )
         } else {
             None
-        }; // Explicit raw-tree callers retain legacy encodings.
+        };
         let header = StoredHeader {
             mime_type: mime_type.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -438,7 +383,6 @@ impl ArtifactStore {
         if let (Some(lru), Some(rank)) = (lru.as_mut(), access_rank) {
             let replaced = lru.entries.get(key).is_some_and(|old| old.object != object);
             lru.record(key, size, rank, object);
-            // A partial trim can retire some metadata before a later removal fails.
             let over_budget = lru.used > lru.limit || lru.entries.len() > lru.max_entries;
             lru.gc_pending |= replaced || over_budget;
             lru.trim(&self.tree, on_eviction)?;
@@ -460,12 +404,10 @@ impl ArtifactStore {
         })
     }
 
-    /// Fetch an artifact by key. `Ok(None)` when the key doesn't exist.
     pub fn get(&self, key: &str) -> Result<Option<Artifact>, String> {
         self.read_with_recency(key, |_| true)
     }
 
-    /// Private worker copies must preserve the parent's eviction order.
     pub(super) fn read_with_recency(
         &self,
         key: &str,
@@ -536,7 +478,6 @@ impl ArtifactStore {
             .map(|(_, key)| key.clone()).collect())
     }
 
-    /// List metadata for all stored artifacts, sorted by key.
     pub fn list(&self) -> Result<Vec<ArtifactMeta>, String> {
         let _guard = self
             .lru
@@ -559,10 +500,6 @@ impl ArtifactStore {
     }
 }
 
-/// Check a prospective artifact against the store's rules. `put` runs this
-/// itself; callers that need to tell a bad request from a storage failure
-/// (the REST upload handlers) run it first, so anything `put` then reports
-/// is the store's fault.
 pub fn validate(key: &str, mime_type: &str, size_bytes: usize) -> Result<(), String> {
     validate_key(key)?;
     validate_mime(mime_type)?;
@@ -590,9 +527,6 @@ fn validate_key(key: &str) -> Result<(), String> {
 }
 
 fn validate_mime(mime_type: &str) -> Result<(), String> {
-    // Also restrict to visible ASCII: the mime type is script-controlled
-    // and is served back verbatim as an HTTP Content-Type header, so
-    // whitespace/control bytes must never reach it.
     if mime_type.is_empty()
         || !mime_type.contains('/')
         || !mime_type.bytes().all(|b| (0x21..=0x7e).contains(&b))
@@ -650,41 +584,25 @@ fn decode_header(key: &str, value: &[u8]) -> Result<(ArtifactMeta, usize, Stored
     ))
 }
 
-// ── Upload grants ────────────────────────────────────────────────────────
 
-/// Default lifetime of an upload URL.
 pub const DEFAULT_UPLOAD_TTL_SECS: u64 = 600;
 
-/// Longest lifetime an upload URL may be given.
 pub const MAX_UPLOAD_TTL_SECS: u64 = 3600;
 
-/// Minimum gap between sweeps for expired grants. Issuing a grant must not
-/// scan the whole tree every time, or N outstanding URLs cost O(N²).
 const UPLOAD_SWEEP_INTERVAL_SECS: i64 = 60;
 
-/// Unix seconds of the last expired-grant sweep (process-wide).
 static LAST_UPLOAD_SWEEP: AtomicI64 = AtomicI64::new(0);
 
-/// Permission to upload one artifact, handed out as an unguessable token by
-/// the `get_artifact_upload_url` tool and redeemed once over plain HTTP — so
-/// a file's bytes travel out-of-band instead of through a tool call.
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct UploadGrant {
-    /// Key the upload will be stored under.
     pub key: String,
-    /// Mime type fixed when the URL was issued; `None` takes the upload
-    /// request's `Content-Type`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
-    /// Unix seconds after which the grant is dead.
     pub expires_at: i64,
-    /// Set while an upload is in flight, so a second request with the same
-    /// token is turned away before its body is read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reserved: bool,
 }
 
-/// Persistent store of outstanding upload grants, keyed by token.
 #[derive(Clone)]
 pub struct UploadGrants {
     tree: mcp_metadata_store::RuntimeTree,
@@ -696,8 +614,6 @@ impl UploadGrants {
         Self { tree }
     }
 
-    /// Issue a grant for `key`, returning its token. The key and mime type
-    /// are validated now so a bad request fails before any bytes are sent.
     pub fn issue(
         &self,
         key: &str,
@@ -717,8 +633,6 @@ impl UploadGrants {
             expires_at: now + ttl_secs.clamp(1, MAX_UPLOAD_TTL_SECS) as i64,
             reserved: false,
         };
-        // 256 bits from the OS: the token is the only credential on the
-        // upload route.
         let mut raw = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
         let token: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
@@ -729,14 +643,6 @@ impl UploadGrants {
         Ok((token, grant))
     }
 
-    /// Claim a live grant for one in-flight upload. The claim is an atomic
-    /// compare-and-swap, so of any number of concurrent requests with the
-    /// same token exactly one gets a reservation; the rest see `None`, as do
-    /// unknown, expired, and already-used tokens.
-    ///
-    /// The reservation hands the grant back when dropped, unless
-    /// [`UploadReservation::complete`] consumed it — so an upload that is
-    /// rejected or abandoned mid-body leaves the URL usable.
     pub fn reserve(&self, token: &str) -> Option<UploadReservation> {
         let current = self.tree.get(token.as_bytes()).ok()??;
         let grant: UploadGrant = serde_json::from_slice(&current).ok()?;
@@ -760,7 +666,6 @@ impl UploadGrants {
         })
     }
 
-    /// Drop expired grants, at most once per `UPLOAD_SWEEP_INTERVAL_SECS`.
     fn sweep_if_due(&self, now: i64) {
         let last = LAST_UPLOAD_SWEEP.load(Ordering::Relaxed);
         if now - last < UPLOAD_SWEEP_INTERVAL_SECS
@@ -773,7 +678,6 @@ impl UploadGrants {
         self.purge_expired(now);
     }
 
-    /// Drop grants that expired unused, so abandoned URLs don't accumulate.
     fn purge_expired(&self, now: i64) {
         for (token, value) in self.tree.iter().flatten() {
             let expired = serde_json::from_slice::<UploadGrant>(&value)
@@ -790,8 +694,6 @@ fn encode_grant(grant: &UploadGrant) -> Result<Vec<u8>, String> {
     serde_json::to_vec(grant).map_err(|e| format!("artifact upload: failed to encode grant: {}", e))
 }
 
-/// One in-flight upload's exclusive hold on a grant. See
-/// [`UploadGrants::reserve`].
 pub struct UploadReservation {
     grants: UploadGrants,
     token: String,
@@ -800,12 +702,10 @@ pub struct UploadReservation {
 }
 
 impl UploadReservation {
-    /// The grant being redeemed.
     pub fn grant(&self) -> &UploadGrant {
         &self.grant
     }
 
-    /// Consume the grant for good: the upload was stored.
     pub fn complete(mut self) {
         let _ = self.grants.tree.remove(self.token.as_bytes());
         self.completed = true;
@@ -817,19 +717,13 @@ impl Drop for UploadReservation {
         if self.completed {
             return;
         }
-        // Hand the grant back. (If it expired meanwhile it stays dead:
-        // `reserve` checks the expiry.)
         if let Ok(value) = encode_grant(&self.grant) {
             let _ = self.grants.tree.insert(self.token.as_bytes(), value);
         }
     }
 }
 
-// ── Per-execution OpState entry ──────────────────────────────────────────
 
-/// Stored in deno_core's `OpState`; connects the `artifact()` op to the store
-/// and records what the current execution emitted (shared with the spawning
-/// task, which files it on the execution record after the run).
 #[derive(Clone)]
 pub struct ArtifactState {
     pub store: ArtifactStore,
@@ -849,10 +743,7 @@ impl ArtifactState {
     }
 }
 
-// ── Op definition ────────────────────────────────────────────────────────
 
-/// Sync op: validate and store one artifact. Called from JS via the
-/// `artifact(key, mime, bytes)` global.
 #[op2(fast)]
 fn op_artifact_write(
     state: &mut OpState,
@@ -876,8 +767,6 @@ fn op_artifact_write(
             }
         },
     );
-    // These events came from this write, not a drain of the engine-wide queue.
-    // Emit after the store lock is released, even if a later removal failed.
     if let Some(console) = console {
         for warning in warnings {
             console.write_message(&warning, 2);
@@ -893,8 +782,6 @@ fn op_artifact_write(
     Ok(())
 }
 
-/// Sync op: metadata for one artifact as a JSON string (`"null"` when the key
-/// doesn't exist). Backs `artifact.get(key)`.
 #[op2]
 #[string]
 fn op_artifact_meta(state: &mut OpState, #[string] key: &str) -> Result<String, JsErrorBox> {
@@ -907,13 +794,10 @@ fn op_artifact_meta(state: &mut OpState, #[string] key: &str) -> Result<String, 
     serde_json::to_string(&meta).map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
-/// Sync op: payload bytes for one artifact. Backs `artifact.get(key)`.
 #[op2]
 #[buffer]
 fn op_artifact_read(state: &mut OpState, #[string] key: &str) -> Result<Vec<u8>, JsErrorBox> {
     let artifact_state = state.borrow_mut::<ArtifactState>();
-    // The metadata and payload ops belong to one JS read; another execution
-    // may evict or replace the key in between. Preserve the same snapshot.
     artifact_state
         .pending_read
         .take()
@@ -922,8 +806,6 @@ fn op_artifact_read(state: &mut OpState, #[string] key: &str) -> Result<Vec<u8>,
         .ok_or_else(|| JsErrorBox::generic(format!("artifact '{key}' not found")))
 }
 
-/// Sync op: metadata for all stored artifacts as a JSON array string. Backs
-/// `artifact.list()`.
 #[op2]
 #[string]
 fn op_artifact_list(state: &mut OpState) -> Result<String, JsErrorBox> {
@@ -932,7 +814,6 @@ fn op_artifact_list(state: &mut OpState) -> Result<String, JsErrorBox> {
     serde_json::to_string(&metas).map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
-// ── Extension registration ───────────────────────────────────────────────
 
 deno_core::extension!(
     artifacts_ext,
@@ -944,15 +825,11 @@ deno_core::extension!(
     ],
 );
 
-/// Create the artifacts extension for use in `RuntimeOptions::extensions`.
 pub fn create_extension() -> deno_core::Extension {
     artifacts_ext::init()
 }
 
-// ── Inject the artifact JS global ────────────────────────────────────────
 
-/// Install the `globalThis.artifact` wrapper. Must run after the runtime is
-/// created (with the artifacts extension) but before user code runs.
 pub fn inject_artifact(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
         .execute_script("<artifact-setup>", ARTIFACT_JS_WRAPPER.to_string())
@@ -960,7 +837,6 @@ pub fn inject_artifact(runtime: &mut JsRuntime) -> Result<(), String> {
         .map_err(|e| format!("Failed to install artifact wrapper: {}", e))
 }
 
-/// Overload for JsRuntimeForSnapshot (stateful mode).
 pub fn inject_artifact_snapshot(
     runtime: &mut deno_core::JsRuntimeForSnapshot,
 ) -> Result<(), String> {
@@ -970,14 +846,6 @@ pub fn inject_artifact_snapshot(
         .map_err(|e| format!("Failed to install artifact wrapper: {}", e))
 }
 
-/// `artifact(key, mime, bytes)` — store an artifact for the MCP client.
-/// Accepts a Uint8Array/TypedArray/ArrayBuffer payload, or a string (which is
-/// UTF-8 encoded). Same key overwrites.
-///
-/// `artifact.get(key)` — read an artifact back (e.g. a file uploaded through
-/// a `get_artifact_upload_url` URL): `{ key, mime_type, size_bytes, created_at,
-/// execution_id?, bytes: Uint8Array }`, or `null` when the key doesn't exist.
-/// `artifact.list()` — metadata for every stored artifact.
 const ARTIFACT_JS_WRAPPER: &str = r#"
 (function() {
     globalThis.artifact = function artifact(key, mime, bytes) {
@@ -1016,7 +884,6 @@ const ARTIFACT_JS_WRAPPER: &str = r#"
 })();
 "#;
 
-// ── Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1130,8 +997,6 @@ mod tests {
         use super::super::execution::ExecutionRegistry;
         let tmp = tempfile::tempdir().unwrap();
         let load = || {
-            // RuntimeStore's metadata thread releases its last sled handle
-            // asynchronously when the previous wrapper drops.
             let mut retries = 100;
             let registry = loop {
                 match ExecutionRegistry::new(tmp.path().to_str().unwrap()) {
@@ -1270,8 +1135,6 @@ mod tests {
         );
         let big = vec![0u8; MAX_ARTIFACT_BYTES + 1];
         assert!(store.put("k", "image/png", &big, None).is_err());
-        // The mime type is served back as an HTTP header — whitespace and
-        // control bytes must be rejected (header-injection guard).
         assert!(store.put("k", "image/png\r\nx: y", b"x", None).is_err());
         assert!(store.put("k", "image/ png", b"x", None).is_err());
     }
@@ -1342,11 +1205,9 @@ mod tests {
         let grants = temp_grants();
         let (token, grant) = grants.issue("k", None, 60).unwrap();
 
-        // While one upload holds the grant, a second request is turned away.
         let first = grants.reserve(&token).unwrap();
         assert!(grants.reserve(&token).is_none());
 
-        // An upload that ends without completing hands the grant back intact.
         drop(first);
         let again = grants.reserve(&token).unwrap();
         assert_eq!(again.grant(), &grant);
@@ -1378,8 +1239,6 @@ mod tests {
         assert!(grants.issue("", None, 60).is_err());
         assert!(grants.issue("k", Some("pdf"), 60).is_err());
 
-        // A grant already past its expiry can't be reserved, and a sweep
-        // removes it while leaving live grants alone.
         let stale = UploadGrant {
             key: "k".into(),
             mime_type: None,
@@ -1396,7 +1255,6 @@ mod tests {
         assert!(grants.tree.get("stale").unwrap().is_none());
         assert!(grants.reserve(&live).is_some());
 
-        // The lifetime is capped.
         let (_, grant) = grants.issue("k", None, u64::MAX).unwrap();
         assert!(grant.expires_at <= chrono::Utc::now().timestamp() + MAX_UPLOAD_TTL_SECS as i64);
     }
@@ -1417,8 +1275,6 @@ mod tests {
                 .unwrap()
         };
 
-        // Far enough past any real sweep that this one is due; an immediate
-        // second call is inside the interval and must not scan again.
         let now = chrono::Utc::now().timestamp() + 10 * UPLOAD_SWEEP_INTERVAL_SECS;
         insert_stale();
         grants.sweep_if_due(now);

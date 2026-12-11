@@ -1,13 +1,3 @@
-// node:net — address helpers plus Socket/Server. Raw TCP is deliberately
-// absent from the default sandbox: outbound networking goes through the
-// policy-gated fetch / WebSocket / node:http2 capabilities, where
-// per-request policy and server-side header injection hold (see
-// docs/node-http2-grpc-plan.md). When the host enables the loopback-only
-// TCP capability (Node-compatibility harnesses), `__mcpV8NetOps` is bound
-// before hardening and Socket/Server become real — pinned to 127.0.0.1 by
-// the Rust side. Without it they stay inert: constructing and configuring
-// works, moving bytes emits an error explaining the capability model.
-
 import { EventEmitter } from 'node:events';
 import { Duplex } from 'node:stream';
 import { Buffer } from 'node:buffer';
@@ -15,9 +5,6 @@ import { existsSync } from 'node:fs';
 
 const ops = globalThis.__mcpV8NetOps;
 
-// Shared count of open, refed net/dgram handles. The corpus harness's
-// end-of-test check consults it (like Node's active-handle accounting) so
-// reports wait for sockets to close or unref instead of racing them.
 function netHandleRegistry() {
     if (!globalThis.__mcpV8NetHandleCount) {
         try {
@@ -33,14 +20,8 @@ function netHandleRegistry() {
 }
 const handleRegistry = netHandleRegistry();
 
-// Unix-socket/pipe paths are emulated over loopback TCP: a listen(path)
-// records path -> port here and connect({path}) resolves it.
 const pipeRegistry = new Map();
 
-// Mixin: each handle contributes 1 while open and refed. `_loopReleased`
-// mirrors libuv: a socket whose FIN went out and whose peer EOF arrived no
-// longer keeps the event loop alive, even though the object stays usable
-// (unread data can still be drained later).
 function syncHandle(self, open) {
     self._handleOpen = open;
     const contribution =
@@ -54,16 +35,12 @@ const V4_SEG = '(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])';
 const V4_RE = new RegExp(`^${V4_SEG}\\.${V4_SEG}\\.${V4_SEG}\\.${V4_SEG}$`);
 
 export function isIPv4(input) {
-    // Node's isIP* are regex tests, so any value string-coerces first
-    // (objects with toString included).
     return V4_RE.test(String(input));
 }
 
 export function isIPv6(value) {
     let input = String(value);
     if (input.length === 0) return false;
-    // Scoped addresses: fe80::1%eth0. The zone id allows the same character
-    // set as Node's IPv6 regex.
     const pct = input.indexOf('%');
     if (pct !== -1) {
         const zone = input.slice(pct + 1);
@@ -71,7 +48,6 @@ export function isIPv6(value) {
         input = input.slice(0, pct);
     }
     if (input.includes('.')) {
-        // Mixed notation ::ffff:1.2.3.4
         const lastColon = input.lastIndexOf(':');
         if (lastColon === -1) return false;
         if (!isIPv4(input.slice(lastColon + 1))) return false;
@@ -135,9 +111,6 @@ function receivedRepr(value) {
     return `type ${type} (${String(value)})`;
 }
 
-// Node's validatePort: wrong TYPE is ERR_INVALID_ARG_TYPE, a number/string
-// with a bad VALUE (including '' and 65536+) is ERR_SOCKET_BAD_PORT; 0 is
-// valid here and fails later at the transport.
 export function validatePort(port, name = 'options.port') {
     if (typeof port !== 'number' && typeof port !== 'string') {
         const err = new TypeError(
@@ -237,8 +210,6 @@ function validateConnectOptions(options) {
     if (options.hints !== undefined) {
         const err = new TypeError(
             `The argument 'hints' is invalid. Received ${String(options.hints)}`);
-        // Valid dns hint combinations pass through; only obvious junk is
-        // rejected (0/1/2/4 combinations are fine).
         if (typeof options.hints !== 'number'
             || (options.hints & ~7) !== 0) {
             err.code = 'ERR_INVALID_ARG_VALUE';
@@ -263,11 +234,9 @@ function normalizeConnectArgs(args) {
         options = args[0];
         cb = args[1];
     } else if (typeof args[0] === 'string' && !/^\d+$/.test(args[0].trim())) {
-        // A non-numeric string is a pipe path (Node's isPipeName).
         options = { path: args[0] };
         cb = args[1];
     } else {
-        // Anything else lands in port — validatePort rejects bad values.
         options = { port: args[0] };
         if (typeof args[1] === 'string') {
             options.host = args[1];
@@ -279,9 +248,6 @@ function normalizeConnectArgs(args) {
     return [options, typeof cb === 'function' ? cb : undefined];
 }
 
-// Node's net/http constructors predate class syntax and are callable
-// without `new` (`net.Server(fn)` works); a Proxy apply trap preserves
-// that while keeping instanceof and prototype identity.
 function callable(Cls) {
     return new Proxy(Cls, {
         apply: (target, _thisArg, args) => new target(...args),
@@ -337,9 +303,6 @@ class SocketImpl extends Duplex {
         if (_options && _options.writable !== undefined) {
             this.writable = Boolean(_options.writable);
         }
-        // Fires on both the destroy path and graceful end+finish teardown.
-        // Persistent (not once): a reconnected socket closes again, and each
-        // close must null the rid so the next connect re-initializes state.
         this.on('close', () => this._teardown());
         this.on('finish', () => this._maybeDestroyAfterEof());
         if (_options && _options.signal) {
@@ -350,7 +313,6 @@ class SocketImpl extends Duplex {
                 err.code = 'ABORT_ERR';
                 this.destroy(err);
             };
-            // An already-aborted signal destroys without ever listening.
             if (signal.aborted) Promise.resolve().then(abort);
             else {
                 const onAbort = () => abort();
@@ -359,17 +321,11 @@ class SocketImpl extends Duplex {
                     signal.removeEventListener('abort', onAbort));
             }
         }
-        // The half-open enforcer is a real listener in Node (tests count it);
-        // the actual auto-end happens on transport EOF in _startReading.
         if (!this.allowHalfOpen) {
             this.on('end', function onReadableStreamEnd() {});
         }
     }
 
-    // Once the peer EOF has been seen the transport stops reading, so it no
-    // longer keeps the event loop alive (libuv semantics): unread data can
-    // still be drained and writes still work, but a socket nobody reads
-    // must not hang the run.
     _maybeDestroyAfterEof() {
         if (!this._eofReceived || this._loopReleased) return;
         this._loopReleased = true;
@@ -391,9 +347,6 @@ class SocketImpl extends Duplex {
         }
     }
 
-    // The handle object exists from connect() onward (Node semantics: tests
-    // install spies on _handle.setNoDelay/setKeepAlive right after calling
-    // connect, and may call _handle.close() to sever the transport).
     _createHandle() {
         const self = this;
         return {
@@ -422,14 +375,10 @@ class SocketImpl extends Duplex {
         this.localPort = info.localPort;
         this.localFamily = info.localFamily;
         this._server = server || null;
-        // Arm any timeout requested before the connection existed.
         if (this._timeoutMs > 0) this._touchTimeout();
         this._startReading();
     }
 
-    // A socket object can be dialed again after its previous connection
-    // finished (Node re-initializes the handle and stream state). Fresh
-    // sockets pass through unchanged.
     _resetForReconnect() {
         if (this._rid !== null || this.connecting) return;
         const rs = this._readableState;
@@ -476,20 +425,14 @@ class SocketImpl extends Duplex {
         const [options, cb] = normalizeConnectArgs(args);
         validateConnectOptions(options);
         this._resetForReconnect();
-        // onread: deliver reads into a caller-owned buffer via a callback
-        // instead of 'data' events.
         if (options.onread && typeof options.onread === 'object') {
             this._onread = options.onread;
-            // onread replaces 'data' delivery; a 'data' listener must not
-            // auto-resume and race the callback's manual pause/resume.
             if (this._readableState) this._readableState.paused = true;
         }
         const pipePath = options.path || options.socketPath;
         let port;
         if (pipePath !== undefined) {
             if (!pipeRegistry.has(String(pipePath))) {
-                // A path that exists but is not one of our listening pipes
-                // refuses the connection; a missing path is ENOENT.
                 let exists = false;
                 try {
                     exists = existsSync(String(pipePath));
@@ -510,9 +453,6 @@ class SocketImpl extends Duplex {
         }
         const host = options.host || options.hostname || '127.0.0.1';
         if (typeof options.lookup === 'function' && !isIPv4(host) && !isIPv6(host)) {
-            // Custom resolver: whatever it yields is dialed (loopback-gated
-            // by the transport); if it never calls back, nothing happens —
-            // matching Node.
             this.connecting = true;
             options.lookup(host, { family: options.family || 4 }, (error, address, family) => {
                 if (this.destroyed) return;
@@ -557,8 +497,6 @@ class SocketImpl extends Duplex {
             return this;
         }
         if (host !== 'localhost' && !isIPv4(host) && !isIPv6(host)) {
-            // The sandbox has no resolver; an unknown hostname surfaces the
-            // way Node reports a failed lookup.
             const err = new Error(`getaddrinfo ENOTFOUND ${host}`);
             err.code = 'ENOTFOUND';
             err.errno = -3008;
@@ -571,7 +509,6 @@ class SocketImpl extends Duplex {
             return this;
         }
         if (host === 'localhost') {
-            // A hostname resolves before dialing; IP literals skip 'lookup'.
             Promise.resolve().then(() => {
                 if (!this.destroyed) {
                     this.emit('lookup', null, '127.0.0.1', 4, host);
@@ -591,8 +528,6 @@ class SocketImpl extends Duplex {
         this.connecting = true;
         if (!this._handle) this._handle = this._createHandle();
         if (cb) this.once('connect', cb);
-        // Socket options apply once connected, after the connect callback
-        // (whose spies on _handle these calls are expected to hit).
         if (options.noDelay) {
             this.once('connect', () => this.setNoDelay(true));
         }
@@ -606,8 +541,6 @@ class SocketImpl extends Duplex {
 
     _dial(host, port, _options) {
         this.connecting = true;
-        // The blocklist applies to the resolved address, so a custom lookup
-        // that lands on a blocked IP is refused here too.
         const blockList = _options && _options.blockList;
         if (blockList && typeof blockList.check === 'function'
             && blockList.check(host, isIPv6(host) ? 'ipv6' : 'ipv4')) {
@@ -631,8 +564,6 @@ class SocketImpl extends Duplex {
             this.emit('ready');
         }, (error) => {
             this.connecting = false;
-            // Reshape transport failures into Node's connect error form:
-            // "connect ECONNREFUSED 127.0.0.1:80" with syscall/address/port.
             const raw = String(error && error.message || error);
             const parsed = /connect to ([^ ]+):(\d+) failed:.*\((E[A-Z]+)\)/.exec(raw);
             if (parsed) {
@@ -660,10 +591,6 @@ class SocketImpl extends Duplex {
         });
     }
 
-    // Deliver a chunk into the onread buffer(s) in buffer-sized slices, one
-    // callback per fill (the callback runs with the socket as `this`, so it
-    // may pause/resume). A pause mid-chunk stashes the remainder, which the
-    // read loop re-delivers on resume.
     _deliverOnread(chunk) {
         let offset = 0;
         while (offset < chunk.length) {
@@ -675,8 +602,6 @@ class SocketImpl extends Duplex {
             const n = Math.min(chunk.length - offset, view.length);
             for (let i = 0; i < n; i++) view[i] = chunk[offset + i];
             offset += n;
-            // The callback runs with the socket as `this`; returning false
-            // (or calling this.pause()) stops further delivery until resume.
             const ret = this._onread.callback.call(this, n, dst);
             if (ret === false && !this._explicitPaused) this.pause();
             if (this._explicitPaused && offset < chunk.length) {
@@ -690,16 +615,12 @@ class SocketImpl extends Duplex {
         const rid = this._rid;
         while (this._rid === rid && !this.destroyed) {
             if (this._explicitPaused) {
-                // Handle-level readStop: no transport reads (and no
-                // bytesRead growth) while the socket is explicitly paused.
                 await new Promise((resolve) => {
                     this.once('_readWake', resolve);
                     this.once('close', resolve);
                 });
                 continue;
             }
-            // onread mode: finish delivering a chunk that a pause interrupted
-            // before reading more from the transport.
             if (this._onreadRemainder) {
                 const rem = this._onreadRemainder;
                 this._onreadRemainder = null;
@@ -729,27 +650,16 @@ class SocketImpl extends Duplex {
             } else if (result.eof) {
                 this.readable = false;
                 this._eofReceived = true;
-                // onread allocates a buffer for the read that observes EOF,
-                // even though no data callback fires for it (Node parity).
                 if (this._onread && typeof this._onread.buffer === 'function') {
                     this._onread.buffer();
                 }
                 this.push(null);
                 if (!this.allowHalfOpen && !this._endSent
                     && !this._writableState.ended) {
-                    // The half-open enforcer ends the writable side after the
-                    // peer FIN. Deferring by a macrotask lets the readable
-                    // 'end' (a microtask) fire first, so its handlers still
-                    // observe a writable socket (Node semantics); it is not
-                    // gated on 'end' itself, since an unconsumed socket never
-                    // emits 'end' yet must still close. Scoped to this
-                    // connection so a reconnect does not inherit the timer.
                     const gen = this._connGen;
                     setTimeout(() => {
                         if (this._connGen === gen && !this._endSent
                             && !this.destroyed && !this._writableState.ended) {
-                            // Enforcer-driven end: not a user end(), so the
-                            // writeAfterFIN EPIPE path stays off for it.
                             this.writable = false;
                             super.end();
                         }
@@ -776,14 +686,6 @@ class SocketImpl extends Duplex {
     }
 
     write(chunk, encoding, callback) {
-        // Node's writeAfterFIN: once the peer FIN arrived on a
-        // !allowHalfOpen socket whose own end() was already sent, a write
-        // fails with EPIPE (asynchronously) and destroys the socket.
-        // writeAfterFIN (EPIPE + 'error' emit) applies only when the user
-        // ended this side and the peer FIN arrived. An auto-ended socket
-        // (half-open enforcer) instead routes the error through the normal
-        // write-after-end path, which delivers it to the callback without
-        // emitting 'error'.
         if (this._eofReceived && !this.allowHalfOpen && !this.destroyed
             && this._userEnded
             && this._writableState && this._writableState.ended) {
@@ -799,7 +701,6 @@ class SocketImpl extends Duplex {
             this.destroy(err);
             return false;
         }
-        // Node counts queued pre-connect bytes in bytesWritten immediately.
         if (chunk !== null && chunk !== undefined
             && (typeof chunk === 'string' || ArrayBuffer.isView(chunk))) {
             this.bytesWritten += Buffer.isBuffer(chunk)
@@ -820,7 +721,6 @@ class SocketImpl extends Duplex {
                     ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : 'utf8')
                     : chunk.byteLength;
         }
-        // Node drops writable as soon as end() is called.
         this.writable = false;
         this._userEnded = true;
         return super.end(chunk, encoding, callback);
@@ -835,8 +735,6 @@ class SocketImpl extends Duplex {
                 callback(err);
                 return;
             }
-            // Not connected yet: queue behind the connect; a destroy that
-            // beats the connect errors the write like Node.
             const onConnect = () => {
                 this.removeListener('close', onClose);
                 this._write(chunk, encoding, callback);
@@ -866,16 +764,9 @@ class SocketImpl extends Duplex {
         ops.write(this._rid, buf.toString('base64')).then(
             () => callback(),
             (error) => {
-                // A transport write error kills the socket in Node: the
-                // socket emits 'error' (via destroy) whether or not the
-                // write had a callback, and the callback also gets the
-                // error. The stream layer skips its own emit for destroyed
-                // streams, so the error surfaces exactly once.
                 const raw = String(error && error.message || error);
                 let err;
                 if (raw.includes('unknown socket id')) {
-                    // The transport was closed out from under the socket
-                    // (e.g. _handle.close()): Node reports write EBADF.
                     err = new Error('write EBADF');
                     err.code = 'EBADF';
                     err.syscall = 'write';
@@ -891,8 +782,6 @@ class SocketImpl extends Duplex {
         this._endSent = true;
         if (this._rid === null) {
             if (this.connecting) {
-                // end() before the connect resolved: send the FIN once the
-                // transport exists, or give up when the connect fails.
                 this.once('connect', () => {
                     if (this._rid !== null) {
                         ops.shutdown(this._rid).then(() => callback(), () => callback());
@@ -958,17 +847,11 @@ class SocketImpl extends Duplex {
 
     _touchTimeout() {
         this._clearTimeout();
-        // Once fired, activity does not re-arm the idle timer — only an
-        // explicit setTimeout() call does (matches observable Node behavior).
         if (this._timeoutMs > 0 && !this._timeoutFired && !this.destroyed) {
             this._timeoutTimer = setTimeout(() => {
                 this._timeoutFired = true;
                 this.emit('timeout');
             }, this._timeoutMs);
-            // The timer keeps the event loop alive only while the socket is
-            // connected and refed (Node ties it to the transport handle): an
-            // unconnected or unref'd socket's timeout still fires if the loop
-            // is otherwise alive, but never pins the loop by itself.
             if ((this._unrefed || this._rid === null) && this._timeoutTimer
                 && typeof this._timeoutTimer.unref === 'function') {
                 this._timeoutTimer.unref();
@@ -1003,8 +886,6 @@ class SocketImpl extends Duplex {
     }
 
     resetAndDestroy() {
-        // A linger-0 close on the transport sends a real RST, so the peer's
-        // pending read fails with ECONNRESET like Node.
         if (this._rid !== null && ops && ops.reset) {
             const rid = this._rid;
             this._rid = null;
@@ -1012,7 +893,6 @@ class SocketImpl extends Duplex {
             return this.destroy();
         }
         if (!this.connecting && !this.destroyed) {
-            // No transport to reset: Node errors with ERR_SOCKET_CLOSED.
             const err = new Error('Socket is closed');
             err.code = 'ERR_SOCKET_CLOSED';
             return this.destroy(err);
@@ -1022,9 +902,6 @@ class SocketImpl extends Duplex {
 
     setNoDelay(enable) {
         const value = enable === undefined ? true : Boolean(enable);
-        // Forward to the handle only on state changes, like Node. The real
-        // transport always runs with TCP_NODELAY; user-supplied handle
-        // objects (tests) observe the calls.
         if (value !== Boolean(this._noDelay)) {
             this._noDelay = value;
             if (this._handle && typeof this._handle.setNoDelay === 'function') {
@@ -1035,7 +912,6 @@ class SocketImpl extends Duplex {
     }
 
     setTypeOfService(value) {
-        // Node's validateNumber rejects non-numbers and NaN as a type error.
         if (typeof value !== 'number' || Number.isNaN(value)) {
             const err = new TypeError(
                 `The "tos" argument must be of type number. Received ${receivedRepr(value)}`);
@@ -1048,7 +924,6 @@ class SocketImpl extends Duplex {
             err.code = 'ERR_OUT_OF_RANGE';
             throw err;
         }
-        // No-op on the loopback transport (IP_TOS has no observable effect).
         this._tos = value;
         return this;
     }
@@ -1084,9 +959,6 @@ class SocketImpl extends Duplex {
         return this;
     }
 
-    // Node's pause() issues a handle-level readStop: a paused socket no
-    // longer keeps the event loop alive (that is what lets a process whose
-    // only handle is a paused connection exit).
     pause() {
         this._explicitPaused = true;
         if (this._readPromise && ops.unrefOpPromise) {
@@ -1120,7 +992,6 @@ class SocketImpl extends Duplex {
         this._unrefed = true;
         syncHandle(this, this._handleOpen);
         if (this._readPromise && ops.unrefOpPromise) ops.unrefOpPromise(this._readPromise);
-        // The idle timeout timer must not keep the loop alive either.
         if (this._timeoutTimer && typeof this._timeoutTimer.unref === 'function') {
             this._timeoutTimer.unref();
         }
@@ -1130,7 +1001,6 @@ class SocketImpl extends Duplex {
 
 class ServerImpl extends EventEmitter {
     constructor(options, connectionListener) {
-        // captureRejections (and other EventEmitter options) pass through.
         super(typeof options === 'object' && options !== null ? options : undefined);
         if (typeof options === 'function') {
             connectionListener = options;
@@ -1175,16 +1045,12 @@ class ServerImpl extends EventEmitter {
                 throw err;
             }
         } else if (typeof args[0] === 'function') {
-            // listen(cb): everything defaults.
         } else if (typeof args[0] === 'string' && !/^\d+$/.test(args[0])) {
-            // listen(path): pipe/unix-socket path, emulated over loopback.
             options.path = args[0];
         } else {
             options.port = args[0];
             if (typeof args[1] === 'string') options.host = args[1];
         }
-        // The callback is whatever trailing function was passed, however
-        // many host/backlog slots (possibly undefined) sit before it.
         const last = args[args.length - 1];
         if (typeof last === 'function') cb = last;
         if (options.signal !== undefined) {
@@ -1201,16 +1067,12 @@ class ServerImpl extends EventEmitter {
             else signal.addEventListener('abort', onAbort, { once: true });
         }
         if (typeof cb === 'function') this.once('listening', cb);
-        // Port takes precedence over path, and its validation throws before
-        // any pipe handling (listen({port: -1, path}) is a RangeError).
         const port = options.port === undefined || options.port === null
             ? 0 : validatePort(options.port);
         const pipePath = options.port !== undefined && options.port !== null
             ? undefined : options.path;
         if (options.fd !== undefined && pipePath === undefined
             && (options.port === undefined || options.port === null)) {
-            // Listening on an inherited fd is not supported; surface the
-            // error Node gives for a non-socket fd.
             const err = new Error('listen EINVAL: invalid argument');
             err.code = 'EINVAL';
             err.syscall = 'listen';
@@ -1219,8 +1081,6 @@ class ServerImpl extends EventEmitter {
         }
         if (pipePath !== undefined && typeof pipePath === 'string'
             && pipePath.includes('/')) {
-            // A pipe path in a directory that does not exist fails like Node
-            // (the emulated pipe would otherwise happily bind a TCP port).
             const dir = pipePath.slice(0, pipePath.lastIndexOf('/')) || '/';
             let dirExists = true;
             try {
@@ -1243,7 +1103,6 @@ class ServerImpl extends EventEmitter {
         try {
             json = ops.listen(String(host), port >>> 0);
         } catch (error) {
-            // Shape listen failures the way Node reports them.
             const raw = String(error && error.message || error);
             const codeMatch = /\((E[A-Z]+)\)/.exec(raw);
             let err;
@@ -1268,10 +1127,6 @@ class ServerImpl extends EventEmitter {
         }
         const info = JSON.parse(json);
         this._rid = info.rid;
-        // A listen with no host reports the unspecified address like Node
-        // (0.0.0.0 / ::); an explicit host reports where it actually bound
-        // (the sandbox pins wildcard/explicit binds to loopback). address()
-        // and _connectionKey use the same address so their forms agree.
         const reportedAddress = host === ''
             ? (info.family === 'IPv6' ? '::' : '0.0.0.0')
             : info.address;
@@ -1293,8 +1148,6 @@ class ServerImpl extends EventEmitter {
             });
         }
         Promise.resolve().then(() => {
-            // close() before this microtask suppresses 'listening' (and the
-            // listen callback with it), like Node.
             if (this.listening) this.emit('listening');
         });
         this._acceptLoop(info.rid);
@@ -1398,8 +1251,6 @@ class ServerImpl extends EventEmitter {
     }
 
     [Symbol.asyncDispose]() {
-        // Resolves once closed; a server that is not running resolves too
-        // (the not-running error is swallowed, matching Node).
         return new Promise((resolve) => this.close(() => resolve()));
     }
 
@@ -1408,8 +1259,6 @@ class ServerImpl extends EventEmitter {
         return this;
     }
 
-    // An async 'connection' listener that rejects routes the error to the
-    // socket, like Node's Server[Symbol.for('nodejs.rejection')].
     [Symbol.for('nodejs.rejection')](err, event, ...args) {
         if (event === 'connection' && args[0]
             && typeof args[0].destroy === 'function') {
@@ -1434,14 +1283,12 @@ class ServerImpl extends EventEmitter {
     }
 }
 
-// ── SocketAddress / BlockList (pure address arithmetic) ─────────────────
 
 function ipToBigInt(address, family) {
     if (family === 'ipv4') {
         const parts = address.split('.').map(Number);
         return BigInt(((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]);
     }
-    // Normalize IPv6 through expansion of '::'.
     let addr = address;
     if (addr.includes('.')) {
         const lastColon = addr.lastIndexOf(':');
@@ -1583,8 +1430,6 @@ export class BlockList {
         const matches = (fam, v) => this._ranges.some((r) =>
             r.family === fam && v >= r.start && v <= r.end);
         if (matches(family, value)) return true;
-        // IPv4-mapped IPv6 cross-matching: ::ffff:a.b.c.d and a.b.c.d name
-        // the same host on both rule families.
         const V4_MAPPED = 0xffffn << 32n;
         if (family === 'ipv6' && (value >> 32n) === 0xffffn) {
             return matches('ipv4', value & 0xffffffffn);
@@ -1608,7 +1453,6 @@ if (Symbol.asyncDispose) {
 
 export const Socket = callable(SocketImpl);
 export const Server = callable(ServerImpl);
-// Legacy alias predating the Socket name.
 export const Stream = Socket;
 
 export function connect(...args) {

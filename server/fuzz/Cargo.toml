@@ -10,11 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
-# The old `<1.0.220` pin (for swc_config 2.0.0's use of the removed
-# `serde::__private` API) is gone: the server now pulls swc_common ≥18, and
-# nono's build tooling requires serde ≥1.0.228.
 serde = "1.0.228"
-# Used by the fs fuzz targets: same versions the server crate uses.
 bincode = "1"
 blake3 = "1"
 futures = "0.3"
@@ -26,7 +22,6 @@ path = ".."
 git = "https://github.com/r33drichards/deno_core"
 rev = "986c8b20c87024cc335cf18f6d14d55c0719a394"
 
-# Prevent this from interfering with workspaces
 [workspace]
 members = ["."]
 
@@ -94,4 +89,3 @@ doc = false
 name = "fuzz_fs_content_merge"
 path = "fuzz_targets/fuzz_fs_content_merge.rs"
 doc = false
-

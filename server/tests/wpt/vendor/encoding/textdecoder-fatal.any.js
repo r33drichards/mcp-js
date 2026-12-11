@@ -1,6 +1,3 @@
-// META: global=window,dedicatedworker
-// META: title=Encoding API: Fatal flag
-
 var bad = [
     { encoding: 'utf-8', input: [0xFF], name: 'invalid code' },
     { encoding: 'utf-8', input: [0xC0], name: 'ends early' },
@@ -14,7 +11,6 @@ var bad = [
     { encoding: 'utf-8', input: [0xFC, 0x80, 0x80, 0x80, 0x80, 0x80], name: '> 0x10FFFF' },
     { encoding: 'utf-8', input: [0xFE, 0x80, 0x80, 0x80, 0x80, 0x80], name: 'obsolete lead byte' },
 
-    // Overlong encodings
     { encoding: 'utf-8', input: [0xC0, 0x80], name: 'overlong U+0000 - 2 bytes' },
     { encoding: 'utf-8', input: [0xE0, 0x80, 0x80], name: 'overlong U+0000 - 3 bytes' },
     { encoding: 'utf-8', input: [0xF0, 0x80, 0x80, 0x80], name: 'overlong U+0000 - 4 bytes' },
@@ -39,15 +35,12 @@ var bad = [
     { encoding: 'utf-8', input: [0xF8, 0x84, 0x8F, 0xBF, 0xBF], name: 'overlong U+10FFFF - 5 bytes' },
     { encoding: 'utf-8', input: [0xFC, 0x80, 0x84, 0x8F, 0xBF, 0xBF], name: 'overlong U+10FFFF - 6 bytes' },
 
-    // UTF-16 surrogates encoded as code points in UTF-8
     { encoding: 'utf-8', input: [0xED, 0xA0, 0x80], name: 'lead surrogate' },
     { encoding: 'utf-8', input: [0xED, 0xB0, 0x80], name: 'trail surrogate' },
     { encoding: 'utf-8', input: [0xED, 0xA0, 0x80, 0xED, 0xB0, 0x80], name: 'surrogate pair' },
 
     { encoding: 'utf-16le', input: [0x00], name: 'truncated code unit' },
-    // Mismatched UTF-16 surrogates are exercised in utf16-surrogates.html
 
-    // FIXME: Add legacy encoding cases
 ];
 
 bad.forEach(function(t) {

@@ -1,5 +1,3 @@
-// META: title=setTimeout and setInterval sequencing is correct even with 0 timeout
-// META: spec=https://html.spec.whatwg.org/#run-steps-after-a-timeout
 async_test(t => {
   let done = false;
   const id = setInterval(() => {

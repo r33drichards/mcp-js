@@ -99,7 +99,7 @@ test(function() {
     params.delete('a');
     params.append('a\uD83D\uDCA9b', 'c');
     assert_equals(params + '', 'a%F0%9F%92%A9b=c');
-}, 'Serialize \uD83D\uDCA9');  // Unicode Character 'PILE OF POO' (U+1F4A9)
+}, 'Serialize \uD83D\uDCA9');
 
 test(function() {
     var params;
@@ -107,7 +107,6 @@ test(function() {
     assert_equals(params.toString(), 'a=b&c=d&e=');
     params = new URLSearchParams('a = b &a=b&c=d%20');
     assert_equals(params.toString(), 'a+=+b+&a=b&c=d+');
-    // The lone '=' _does_ survive the roundtrip.
     params = new URLSearchParams('a=&a=b');
     assert_equals(params.toString(), 'a=&a=b');
 

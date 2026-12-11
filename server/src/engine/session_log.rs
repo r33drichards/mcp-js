@@ -10,24 +10,17 @@ use mcp_metadata_store::{MetadataStore, Row, SledStore, Write};
 pub struct SessionLogEntry {
     pub input_heap: Option<String>,
     pub output_heap: String,
-    /// Resulting filesystem snapshot CA id (hex), independent of the heap.
-    /// `None` for executions that ran without a mount. Defaults for entries
-    /// written before fs snapshots existed.
     #[serde(default)]
     pub output_fs: Option<String>,
     pub code: String,
-    pub timestamp: String, // ISO 8601 UTC
+    pub timestamp: String,
 }
 
-/// One session-log entry with its position in the log, for API/FFI/CLI
-/// responses. This is the typed shape `list_entries` returns; the MCP tool
-/// layer serializes it to JSON (and applies any `fields` projection) itself.
 #[derive(Debug, Clone, Serialize, uniffi::Record)]
 pub struct SessionSnapshotView {
     pub index: u64,
     pub input_heap: Option<String>,
     pub output_heap: String,
-    /// Resulting filesystem snapshot CA id (hex), independent of the heap.
     pub output_fs: Option<String>,
     pub code: String,
     pub timestamp: String,
@@ -46,14 +39,10 @@ impl SessionSnapshotView {
     }
 }
 
-/// Result of [`SessionLog::fork`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkOutcome {
-    /// Forked: the target session now starts from these heap/fs snapshots.
     Forked { heap: String, fs: Option<String> },
-    /// Target already had history; nothing was changed.
     TargetExists,
-    /// Source session had no history to fork from.
     SourceEmpty,
 }
 
@@ -61,15 +50,11 @@ fn now_iso8601() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-/// Key prefixes used when storing session log data in the Raft-replicated
-/// data tree.
 const SL_SESSION_PREFIX: &str = "sl:s:";
 const SL_ENTRY_PREFIX: &str = "sl:e:";
 const SL_RETENTION_PREFIX: &str = "sl:q:";
 const LOCAL_RETENTION_TREE: &str = "__mcp_session_retention";
 
-/// Aggregate session history is bounded by the product of these defaults:
-/// at most 256 sessions, each retaining at most 1,024 entries or 64 MiB.
 pub const MAX_RETAINED_SESSIONS: usize = 256;
 pub const MAX_SESSION_ENTRIES: u64 = 1_024;
 pub const MAX_SESSION_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
@@ -136,10 +121,7 @@ impl SessionRetention {
 
 #[derive(Clone)]
 pub struct SessionLog {
-    /// Standalone metadata backend. Cluster errors never fall back locally.
     db: Arc<dyn MetadataStore>,
-    /// When set, writes are routed through Raft consensus and reads come
-    /// from the cluster's replicated data tree.
     cluster_node: Option<ClusterStorage>,
     limits: SessionRetentionLimits,
 }
@@ -163,7 +145,6 @@ impl SessionLog {
         })
     }
 
-    /// Use an explicitly selected standalone metadata backend.
     pub fn from_store(db: Arc<dyn MetadataStore>) -> Self {
         Self {
             db,
@@ -191,9 +172,6 @@ impl SessionLog {
         self
     }
 
-    // --------------------------------------------------------------------
-    // Internal helpers for the cluster key scheme
-    // --------------------------------------------------------------------
 
     fn make_session_key(session: &str) -> String {
         format!("{}{}", SL_SESSION_PREFIX, session)
@@ -206,8 +184,6 @@ impl SessionLog {
     fn cluster_session_rows(cluster: &ClusterStorage, session: &str) -> Result<Vec<(String, String)>, String> {
         let prefix = Self::entry_prefix_for_session(session);
         let mut rows = cluster.scan_prefix(&prefix)?;
-        // Session names can contain colons. The suffix for an entry owned by
-        // this session is its sequence number, with no further separator.
         rows.retain(|(key, _)| !key[prefix.len()..].contains(':'));
         Ok(rows)
     }
@@ -233,7 +209,6 @@ impl SessionLog {
     }
 
     fn local_slot_key(slot: usize) -> [u8; 9] {
-        // Session entries, including historical ones, always have eight-byte keys.
         let mut key = [0; 9];
         key[0] = b'q';
         key[1..].copy_from_slice(&(slot as u64).to_be_bytes());
@@ -253,8 +228,6 @@ impl SessionLog {
         if session != LOCAL_RETENTION_TREE {
             return self.db.scan(session, b"", reverse, limit).await;
         }
-        // This tree may also contain a real session with the same name.
-        // Apply the limit after removing the internal quota records.
         let mut rows = self.db.scan(session, b"", reverse, None).await?;
         rows.retain(|(key, _)| key.len() == 8);
         if let Some(limit) = limit {
@@ -314,8 +287,6 @@ impl SessionLog {
         (0..slots).map(move |offset| (first + offset) % slots)
     }
 
-    /// Append the entry and its quota record in one conditional write. A
-    /// concurrent writer retries the same slot until its owner is known.
     pub async fn append(&self, session: &str, entry: SessionLogEntry) -> Result<u64, String> {
         Self::validate_session(session)?;
         let value = serde_json::to_string(&entry)
@@ -399,15 +370,12 @@ impl SessionLog {
                 if applied {
                     return Ok(Some(sequence));
                 }
-                // The leader may have committed a competing write before this
-                // follower has applied it. Re-read the same slot on retry.
                 tokio::task::yield_now().await;
             }
         }
         Ok(None)
     }
 
-    /// List all session names.
     pub async fn list_sessions(&self) -> Result<Vec<String>, String> {
         if let Some(ref cluster) = self.cluster_node {
             let pairs = cluster.scan_prefix(SL_SESSION_PREFIX)?;
@@ -427,7 +395,6 @@ impl SessionLog {
         Ok(names)
     }
 
-    /// List all entries for a session, oldest first.
     pub async fn list_entries(
         &self,
         session: &str,
@@ -450,7 +417,6 @@ impl SessionLog {
         }).collect()
     }
 
-    /// Get the latest entry for a session, if any.
     pub async fn get_latest(&self, session: &str) -> Result<Option<SessionLogEntry>, String> {
         if let Some(ref cluster) = self.cluster_node {
             let pairs = Self::cluster_session_rows(cluster, session)?;
@@ -468,14 +434,6 @@ impl SessionLog {
             .map(|(_,v)| serde_json::from_slice(v).map_err(|e| e.to_string())).transpose()
     }
 
-    /// Seed session `to` from session `from`'s latest snapshot (copy-on-write
-    /// session fork). Copies `from`'s most recent entry as `to`'s first entry,
-    /// so `to` resumes `from`'s heap+fs on its next execution but writes
-    /// subsequent snapshots under its own id — `from` is never modified.
-    ///
-    /// Idempotent: if `to` already has history, returns [`ForkOutcome::TargetExists`]
-    /// without changing anything. If `from` has no history, returns
-    /// [`ForkOutcome::SourceEmpty`].
     pub async fn fork(&self, from: &str, to: &str) -> Result<ForkOutcome, String> {
         if self.get_latest(to).await?.is_some() {
             return Ok(ForkOutcome::TargetExists);
@@ -499,14 +457,10 @@ impl SessionLog {
         }
     }
 
-    /// Flush all pending writes to disk.
     pub fn flush(&self) -> Result<(), String> {
         self.db.flush()
     }
 
-    // --------------------------------------------------------------------
-    // Shared formatting helper
-    // --------------------------------------------------------------------
 
 }
 
@@ -542,7 +496,6 @@ mod fork_tests {
             outcome,
             ForkOutcome::Forked { heap: "heap2".into(), fs: Some("fs2".into()) }
         );
-        // The child resumes the parent's LATEST heap+fs.
         let latest = log.get_latest("child").await.unwrap().unwrap();
         assert_eq!(latest.output_heap, "heap2");
         assert_eq!(latest.output_fs, Some("fs2".to_string()));
@@ -555,11 +508,9 @@ mod fork_tests {
         log.append("parent", entry("heap1", None)).await.unwrap();
         log.fork("parent", "child").await.unwrap();
 
-        // Advance the child independently.
         log.append("child", entry("heap-child", None)).await.unwrap();
 
         assert_eq!(log.get_latest("child").await.unwrap().unwrap().output_heap, "heap-child");
-        // Parent is unchanged by the child's writes.
         assert_eq!(log.get_latest("parent").await.unwrap().unwrap().output_heap, "heap1");
     }
 
@@ -571,7 +522,6 @@ mod fork_tests {
 
         let outcome = log.fork("parent", "child").await.unwrap();
         assert_eq!(outcome, ForkOutcome::TargetExists);
-        // Existing child history preserved.
         assert_eq!(log.get_latest("child").await.unwrap().unwrap().output_heap, "existing");
     }
 

@@ -1,9 +1,3 @@
-/// Integration tests for fetch header injection.
-///
-/// Uses a local allow-all Rego policy together with mock token and echo
-/// servers, configures an Engine with fetch header rules, runs JS `fetch()`
-/// calls, and asserts against the real outbound requests.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Once};
 
@@ -428,8 +422,6 @@ async fn static_injection_overwrites_caller_header_by_default() {
         &echo_server.url,
     )]));
 
-    // The sandbox pre-sets Authorization with a placeholder; the injected
-    // operator value must win so injection cannot be defeated from JS.
     run_fetch(
         &engine,
         &echo_server.url,

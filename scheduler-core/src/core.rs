@@ -15,9 +15,7 @@ pub type ScheduleId = u64;
 pub enum MissedRuns {
     #[default]
     Skip,
-    /// Coalesce all unobserved due slots into the newest one.
     RunOnce,
-    /// Keep at most this many newest slots, in chronological order; drop the rest.
     CatchUp { cap: usize },
 }
 
@@ -31,7 +29,6 @@ pub enum Overlap {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Retry {
-    /// Additional attempts after a confirmed failure. Unknown outcomes never retry.
     pub max_retries: u32,
     pub delay_seconds: u32,
 }
@@ -49,7 +46,6 @@ pub struct Limits {
     pub records: usize,
     pub outstanding: usize,
     pub running: usize,
-    /// A due slot at most this late is on time. Must be less than one minute.
     pub grace_seconds: u32,
 }
 
@@ -101,7 +97,6 @@ impl Definition {
         {
             return Err("schedule payload exceeds size limit".into());
         }
-        // A deliberate numeric five-field dialect. Do not inherit a backend's dialect.
         if self.cron.split_whitespace().count() != 5
             || !self
                 .cron
@@ -131,7 +126,6 @@ pub struct Schedule {
     pub enabled: bool,
     pub deleted: bool,
     pub next_due: Option<Time>,
-    /// Count of selected slots rejected by overlap or capacity; excludes old missed slots.
     pub rejected: u64,
 }
 
@@ -182,7 +176,6 @@ pub struct Invocation {
     pub code: String,
 }
 
-/// Failed means the executor has stopped. Timeout or lost acknowledgement is Unknown.
 #[derive(Clone, Debug)]
 pub enum Outcome {
     Succeeded,
@@ -201,9 +194,6 @@ struct State {
     occurrences: BTreeMap<u64, Occurrence>,
 }
 
-/// Local durable store or pure-memory consensus planner. Admission transitions
-/// are serialized through &mut self.
-/// Persistence errors poison this instance: reopen and recover before further work.
 pub struct Core {
     db: Option<sled::Db>,
     tree: Option<sled::Tree>,
@@ -228,8 +218,6 @@ fn detail(s: String) -> String {
 }
 
 impl Core {
-    /// Limits are stored on first creation and must match on subsequent opens.
-    /// Running receipts become Unknown; they are never resubmitted on recovery.
     pub fn open(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
         Self::from_config(
             sled::Config::default().path(path).flush_every_ms(None),
@@ -237,9 +225,6 @@ impl Core {
         )
     }
 
-    /// Dedicated local store, following SessionLog::from_config. The caller must
-    /// not write the reserved scheduler_state tree or share it with another core.
-    /// No Raft/cluster integration or distributed ownership is implied.
     pub fn from_config(config: sled::Config, limits: Limits) -> Result<Self> {
         limits.validate()?;
         if config.get_path().join("state.sqlite3").exists() {
@@ -293,9 +278,6 @@ impl Core {
         Ok(core)
     }
 
-    /// Build a pure-memory planner from a trusted checkpoint; no sled database
-    /// is opened and no provisional fsync is performed: an external consensus adapter must commit checkpoint()
-    /// before exposing any returned invocation. Recovery converts Running to Unknown.
     pub fn from_checkpoint(
         checkpoint: Option<&str>,
         limits: Limits,
@@ -337,7 +319,6 @@ impl Core {
         Ok(core)
     }
 
-    /// Opaque checkpoint for an external atomic persistence adapter.
     pub fn checkpoint(&self) -> Result<String> {
         if self.poisoned {
             return Err("store poisoned".into());
@@ -376,8 +357,6 @@ impl Core {
             self.poisoned = true;
             return Err("injected storage write failure".into());
         }
-        // The entire bounded snapshot is one key: cursors, receipts, identities,
-        // and outcomes change atomically. CAS also rejects an unexpected writer.
         let write = self.tree.as_ref().expect("durable tree").compare_and_swap(
             b"state",
             self.persisted.as_deref(),
@@ -403,8 +382,6 @@ impl Core {
             self.poisoned = true;
             return Err("injected flush failure after atomic write".into());
         }
-        // Atomic visibility is not durability: do not return an invocation until
-        // sled acknowledges the flush. Failure leaves the write's durability unknown.
         if let Err(e) = self.db.as_ref().expect("durable database").flush() {
             self.poisoned = true;
             return Err(format!(
@@ -427,11 +404,9 @@ impl Core {
     pub fn occurrences(&self) -> Vec<Occurrence> {
         self.state.occurrences.values().cloned().collect()
     }
-    /// Includes deleted schedules, whose definitions remain needed by unresolved work.
     pub fn definition(&self, id: ScheduleId) -> Option<&Definition> {
         self.state.schedules.get(&id).map(|s| &s.definition)
     }
-    /// Establish a durable no-future-admission fence for the exact attempt.
     pub fn reject_unadmitted(&mut self, id: u64, attempt: u32) -> Result<()> {
         let mut state = self.state.clone();
         let occurrence = state.occurrences.get_mut(&id).ok_or("unknown occurrence")?;
@@ -487,8 +462,6 @@ impl Core {
         self.stop_schedule(id, false)
     }
 
-    /// Persist intent without changing schedule enablement or releasing active capacity.
-    /// Pending work has no launch authority and can be cancelled immediately.
     pub fn request_cancel(&mut self, id: u64) -> Result<()> {
         let mut state = self.state.clone();
         let occurrence = state.occurrences.get_mut(&id).ok_or("unknown occurrence")?;
@@ -512,8 +485,6 @@ impl Core {
         self.commit(state)
     }
 
-    /// Observe wall time explicitly. Repeated/backward observations cannot rearm consumed slots.
-    /// Capped catch-up selects the newest cap slots once and discards older backlog.
     pub fn observe(&mut self, now: Time) -> Result<()> {
         if self.poisoned {
             return Err("store is poisoned".into());
@@ -574,7 +545,6 @@ impl Core {
                     schedule.rejected = schedule.rejected.saturating_add(1);
                     continue;
                 }
-                // Retain unresolved work; evict only oldest terminal receipts.
                 if state.occurrences.len() >= state.limits.records {
                     let old = state
                         .occurrences
@@ -609,8 +579,6 @@ impl Core {
         self.commit(state)
     }
 
-    /// Persist a Running receipt BEFORE returning an invocation. The caller must attempt it once.
-    /// A crash before submission intentionally loses this attempt rather than risking a duplicate.
     pub fn claim(&mut self, now: Time) -> Result<Option<Invocation>> {
         if self.poisoned {
             return Err("store is poisoned".into());
@@ -634,7 +602,6 @@ impl Core {
             }
             let schedule = &self.state.schedules[&o.schedule_id];
             if schedule.definition.policy.overlap != Overlap::Concurrent {
-                // Include earlier queued/backoff attempts so queue order stays FIFO.
                 let blocked = self.state.occurrences.values().any(|other| {
                     other.schedule_id == o.schedule_id
                         && other.id != o.id
@@ -709,8 +676,6 @@ impl Core {
         self.commit(state)
     }
 
-    /// Caller attests that execution has stopped. Release an unknown or cancelling slot without retrying it.
-    /// This does not establish whether external side effects occurred.
     pub fn acknowledge_stopped(&mut self, id: u64) -> Result<()> {
         let mut state = self.state.clone();
         let occurrence = state.occurrences.get_mut(&id).ok_or("unknown occurrence")?;
@@ -836,7 +801,6 @@ mod tests {
         assert!(core.claim(now + Duration::minutes(1)).is_err());
         drop(core);
         let mut recovered = reopen(dir.path());
-        // The claim never committed, so this pending receipt is safe to hand out.
         assert!(
             recovered
                 .claim(now + Duration::minutes(1))
@@ -866,7 +830,6 @@ mod tests {
         assert!(core.is_poisoned());
         assert!(core.claim(now + Duration::minutes(1)).is_err());
         assert!(core.observe(now + Duration::minutes(2)).is_err());
-        // A failed flush may still reach disk. Model that possible outcome explicitly.
         core.db.as_ref().unwrap().flush().unwrap();
         drop(core);
         let mut recovered = reopen(dir.path());

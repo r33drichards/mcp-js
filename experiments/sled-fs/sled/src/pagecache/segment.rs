@@ -1,59 +1,3 @@
-//! The `SegmentAccountant` is an allocator for equally-
-//! sized chunks of the underlying storage file (segments).
-//!
-//! It must maintain these critical safety properties:
-//!
-//! A. We must not overwrite existing segments when they
-//!    contain the most-recent stable state for a page.
-//! B. We must not overwrite existing segments when active
-//!    threads may have references to `LogOffset`'s that point
-//!    into those segments.
-//!
-//! To complicate matters, the `PageCache` only knows
-//! when it has put a page into an IO buffer, but it
-//! doesn't keep track of when that IO buffer is
-//! stabilized (until write coalescing is implemented).
-//!
-//! To address these safety concerns, we rely on
-//! these techniques:
-//!
-//! 1. We delay the reuse of any existing segment
-//!    by ensuring that we never deactivate a
-//!    segment until all data written into it, as
-//!    well as all data written to earlier segments,
-//!    has been written to disk and fsynced.
-//! 2. we use a `epoch::Guard::defer()` from
-//!    `IoBufs::write_to_log` that guarantees
-//!    that we defer all segment deactivation
-//!    until all threads are finished that
-//!    may have witnessed pointers into a segment
-//!    that will be marked for reuse in the future.
-//!
-//! Another concern that arises due to the fact that
-//! IO buffers may be written out-of-order is the
-//! correct recovery of segments. If there is data
-//! loss in recently written segments, we must be
-//! careful to preserve linearizability in the log.
-//! To do this, we must detect "torn segments" that
-//! were not able to be fully written before a crash
-//! happened.
-//!
-//! But what if we wrote a later segment before we
-//! were able to write its immediate predecessor segment,
-//! and then a crash happened? We must preserve
-//! linearizability, so we must not recover the later
-//! segment when its predecessor was lost in the crash.
-//!
-//! 3. This case is solved again by having a concept of
-//!    an "unstable tail" of segments that, during recovery,
-//!    must appear consecutively among the recovered
-//!    segments with the highest LSN numbers. We
-//!    prevent reuse of segments while they remain in
-//!    this "unstable tail" by only allowing them to be
-//!    reallocated after another later segment has written
-//!    a "stable consecutive lsn" into its own header
-//!    that is higher than ours.
-
 #![allow(unused_results)]
 
 use std::{collections::BTreeSet, mem};
@@ -63,7 +7,6 @@ use super::PageState;
 use crate::pagecache::*;
 use crate::*;
 
-/// A operation that can be applied asynchronously.
 #[derive(Debug, Clone)]
 pub(crate) enum SegmentOp {
     Link {
@@ -78,18 +21,12 @@ pub(crate) enum SegmentOp {
     },
 }
 
-/// The segment accountant keeps track of the logical blocks
-/// of storage. It scans through all segments quickly during
-/// recovery and attempts to locate torn segments.
 #[derive(Debug)]
 pub(crate) struct SegmentAccountant {
-    // static or one-time set
     config: RunningConfig,
 
-    // TODO these should be sharded to improve performance
     segments: Vec<Segment>,
 
-    // TODO put behind a single mutex
     free: BTreeSet<LogOffset>,
     tip: LogOffset,
     max_stabilized_lsn: Lsn,
@@ -179,27 +116,14 @@ struct Draining {
     latest_replacement_lsn: Lsn,
 }
 
-/// A `Segment` holds the bookkeeping information for
-/// a contiguous block of the disk. It may contain many
-/// fragments from different pages. Over time, we track
-/// when segments become reusable and allow them to be
-/// overwritten for new data.
 #[derive(Clone, Debug)]
 enum Segment {
-    /// the segment is marked for reuse, should never receive
-    /// new pids,
     Free(Free),
 
-    /// the segment is being written to or actively recovered, and
-    /// will have pages assigned to it
     Active(Active),
 
-    /// the segment is no longer being written to or recovered, and
-    /// will have pages marked as relocated from it
     Inactive(Inactive),
 
-    /// the segment is having its resident pages relocated before
-    /// becoming free
     Draining(Draining),
 }
 
@@ -250,9 +174,6 @@ impl Segment {
         })
     }
 
-    /// Transitions a segment to being in the `Inactive` state.
-    /// Returns the set of page replacements that happened
-    /// while this Segment was Active
     fn active_to_inactive(
         &mut self,
         lsn: Lsn,
@@ -263,7 +184,6 @@ impl Segment {
         let (inactive, ret) = if let Segment::Active(active) = self {
             assert!(lsn >= active.lsn);
 
-            // now we can push any deferred blob removals to the removed set
             for ptr in &active.deferred_rm_blob {
                 trace!(
                     "removing blob {} while transitioning \
@@ -356,13 +276,7 @@ impl Segment {
         }
     }
 
-    /// Add a pid to the Segment. The caller must provide
-    /// the Segment's LSN.
     fn insert_pid(&mut self, pid: PageId, lsn: Lsn, size: usize) {
-        // if this breaks, maybe we didn't implement the transition
-        // logic right in write_to_log, and maybe a thread is
-        // using the SA to add pids AFTER their calls to
-        // res.complete() worked.
         if let Segment::Active(active) = self {
             assert_eq!(
                 lsn, active.lsn,
@@ -439,9 +353,6 @@ impl Segment {
     ) -> Result<()> {
         match self {
             Segment::Active(active) => {
-                // we have received a removal before
-                // transferring this segment to Inactive, so
-                // we defer this pid's removal until the transfer.
                 active.deferred_rm_blob.insert(blob_ptr);
             }
             Segment::Inactive(_) | Segment::Draining(_) => {
@@ -469,7 +380,6 @@ impl Segment {
 }
 
 impl SegmentAccountant {
-    /// Create a new `SegmentAccountant` from previously recovered segments.
     pub(super) fn start(
         config: RunningConfig,
         snapshot: &Snapshot,
@@ -515,11 +425,8 @@ impl SegmentAccountant {
             usize::try_from(file_len / segment_size as u64).unwrap()
                 + if file_len % segment_size as u64 == 0 { 0 } else { 1 };
 
-        // generate segments from snapshot lids
         let mut segments = vec![Segment::default(); number_of_segments];
 
-        // sometimes the current segment is still empty, after only
-        // recovering the segment header but no valid messages yet
         if let Some(tip_lid) = snapshot.active_segment {
             let tip_idx =
                 usize::try_from(tip_lid / segment_size as LogOffset).unwrap();
@@ -608,7 +515,6 @@ impl SegmentAccountant {
             let segment_base = idx as LogOffset * segment_size as LogOffset;
 
             if segment_base >= self.tip {
-                // set tip above the beginning of any
                 self.tip = segment_base + segment_size as LogOffset;
                 trace!(
                     "raised self.tip to {} during SA initialization",
@@ -617,8 +523,6 @@ impl SegmentAccountant {
             }
 
             if segment.is_free() {
-                // this segment was not used in the recovered
-                // snapshot, so we can assume it is free
                 to_free.push(segment_base);
                 continue;
             }
@@ -642,8 +546,6 @@ impl SegmentAccountant {
             )?;
         }
 
-        // we want to complete all truncations because
-        // they could cause calls to `next` to block.
         for (_, promise) in self.async_truncations.split_off(&0) {
             promise.wait().expect("threadpool should not crash")?;
         }
@@ -690,7 +592,6 @@ impl SegmentAccountant {
 
         self.free.insert(lid);
 
-        // remove the old ordering from our list
         if let Segment::Free(Free { previous_lsn: Some(last_lsn) }) =
             self.segments[idx]
         {
@@ -702,11 +603,8 @@ impl SegmentAccountant {
             self.ordering.remove(&last_lsn);
         }
 
-        // we want to avoid aggressive truncation because it can cause
-        // blocking if we allocate a segment that was just truncated.
         let laziness_factor = 1;
 
-        // truncate if possible
         while self.tip != 0 && self.free.len() > laziness_factor {
             let last_segment = self.tip - self.config.segment_size as LogOffset;
             if self.free.contains(&last_segment) {
@@ -720,9 +618,6 @@ impl SegmentAccountant {
         Ok(())
     }
 
-    /// Asynchronously apply a GC-related operation. Used in a flat-combining
-    /// style that allows callers to avoid blocking while sending these
-    /// messages to this module.
     pub(super) fn apply_op(&mut self, op: &SegmentOp) -> Result<()> {
         use SegmentOp::*;
         match op {
@@ -734,10 +629,6 @@ impl SegmentAccountant {
         Ok(())
     }
 
-    /// Called by the `PageCache` when a page has been rewritten completely.
-    /// We mark all of the old segments that contained the previous state
-    /// from the page, and if the old segments are empty or clear enough to
-    /// begin accelerated cleaning we mark them as so.
     pub(super) fn mark_replace(
         &mut self,
         pid: PageId,
@@ -759,10 +650,6 @@ impl SegmentAccountant {
 
         let new_idx = self.segment_id(new_cache_info.pointer.lid());
 
-        // Do we need to schedule any blob cleanups?
-        // Not if we just moved the pointer without changing
-        // the underlying blob, as is the case with a single Blob
-        // with nothing else.
         let schedule_rm_blob = !(old_cache_infos.len() == 1
             && old_cache_infos[0].pointer.is_blob());
 
@@ -798,9 +685,6 @@ impl SegmentAccountant {
         Ok(())
     }
 
-    /// Called from `PageCache` when some state has been added
-    /// to a logical page at a particular offset. We ensure the
-    /// page is present in the segment's page set.
     pub(super) fn mark_link(&mut self, pid: PageId, cache_info: CacheInfo) {
         let _measure = Measure::new(&M.accountant_mark_link);
 
@@ -812,7 +696,6 @@ impl SegmentAccountant {
         let segment_lsn = cache_info.lsn / self.config.segment_size as Lsn
             * self.config.segment_size as Lsn;
 
-        // a race happened, and our Lsn does not apply anymore
         assert_eq!(
             segment.lsn(),
             segment_lsn,
@@ -844,7 +727,6 @@ impl SegmentAccountant {
             let can_drain = live_pct <= cleanup_threshold;
 
             if can_drain {
-                // can be cleaned
                 trace!(
                     "SA inserting {} into to_clean from possibly_clean_or_free_segment",
                     segment_start
@@ -857,7 +739,6 @@ impl SegmentAccountant {
         let segment_lsn = self.segments[idx].lsn();
 
         if self.segments[idx].can_free() {
-            // can be reused immediately
             let replacement_lsn = self.segments[idx].draining_to_free(lsn);
 
             if self.ordering.contains_key(&replacement_lsn) {
@@ -878,8 +759,6 @@ impl SegmentAccountant {
                     self.free_segment(segment_start)?;
                 }
             } else {
-                // replacement segment has already been freed, so we can
-                // go right to freeing this one too
                 self.free_segment(segment_start)?;
             }
         }
@@ -926,12 +805,6 @@ impl SegmentAccountant {
         Ok(())
     }
 
-    /// Called after the trailer of a segment has been written to disk,
-    /// indicating that no more pids will be added to a segment. Moves
-    /// the segment into the Inactive state.
-    ///
-    /// # Panics
-    /// The provided lsn and lid must exactly match the existing segment.
     fn deactivate_segment(&mut self, lsn: Lsn) -> Result<()> {
         let lid = self.ordering[&lsn];
         let idx = self.segment_id(lid);
@@ -957,8 +830,6 @@ impl SegmentAccountant {
 
         self.possibly_clean_or_free_segment(idx, lsn)?;
 
-        // if we have a lot of free segments in our whole file,
-        // let's start relocating the current tip to boil it down
         let free_segs = self.segments.iter().filter(|s| s.is_free()).count();
         let inactive_segs =
             self.segments.iter().filter(|s| s.is_inactive()).count();
@@ -1000,7 +871,6 @@ impl SegmentAccountant {
         Ok(lid)
     }
 
-    /// Returns the next offset to write a new segment in.
     pub(super) fn next(&mut self, lsn: Lsn) -> Result<LogOffset> {
         let _measure = Measure::new(&M.accountant_next);
 
@@ -1012,7 +882,6 @@ impl SegmentAccountant {
 
         trace!("evaluating free list {:?} in SA::next", &self.free);
 
-        // pop free or add to end
         let safe = self.free.iter().next().copied();
 
         let lid = if let Some(next) = safe {
@@ -1022,7 +891,6 @@ impl SegmentAccountant {
             self.bump_tip()?
         };
 
-        // pin lsn to this segment
         let idx = self.segment_id(lid);
 
         self.segments[idx].free_to_active(lsn);
@@ -1045,8 +913,6 @@ impl SegmentAccountant {
         Ok(lid)
     }
 
-    /// Returns an iterator over a snapshot of current segment
-    /// log sequence numbers and their corresponding file offsets.
     pub(super) fn segment_snapshot_iter_from(
         &mut self,
         lsn: Lsn,
@@ -1076,7 +942,6 @@ impl SegmentAccountant {
             .collect()
     }
 
-    // truncate the file to the desired length
     fn truncate(&mut self, at: LogOffset) -> Result<()> {
         trace!("asynchronously truncating file to length {}", at);
 
@@ -1119,8 +984,6 @@ impl SegmentAccountant {
     fn segment_id(&mut self, lid: LogOffset) -> SegmentId {
         let idx = assert_usize(lid / self.config.segment_size as LogOffset);
 
-        // TODO never resize like this, make it a single
-        // responsibility when the tip is bumped / truncated.
         if self.segments.len() < idx + 1 {
             self.segments.resize(idx + 1, Segment::default());
         }

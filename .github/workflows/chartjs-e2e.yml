@@ -33,10 +33,6 @@ jobs:
 
           mkdir -p /tmp/chart-out
 
-          # The example imports chart.js and svgcanvas from esm.sh, and in PNG
-          # mode fetches the resvg WASM binary and a font from unpkg.com — hence
-          # --allow-external-modules plus the two policies. Stateless (no heap
-          # store) is the default.
           POLICIES=$(cat <<EOF
           {
             "fetch": {"policies": [{"url": "file://$GITHUB_WORKSPACE/examples/chartjs/policies/fetch.rego"}]},
@@ -55,7 +51,6 @@ jobs:
           cleanup() { kill $SERVER_PID 2>/dev/null || true; }
           trap cleanup EXIT
 
-          # Wait for server to be ready (up to 30s)
           for i in $(seq 1 30); do
             HTTP_CODE=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
               http://localhost:8080/api/exec \
@@ -68,8 +63,6 @@ jobs:
             sleep 1
           done
 
-          # Submit a script and print its console output; fails the job if the
-          # execution does not complete.
           run_example() {
             local script="$1"
             local exec_id status resp
@@ -84,7 +77,6 @@ jobs:
             fi
             echo "Execution ID: $exec_id" >&2
 
-            # Poll for completion (up to 180s; the first run fetches the modules)
             for i in $(seq 1 180); do
               resp=$(curl -s "http://localhost:8080/api/executions/${exec_id}")
               status=$(echo "$resp" | jq -r '.status')
@@ -107,20 +99,16 @@ jobs:
             curl -s "http://localhost:8080/api/executions/${exec_id}/output" | jq -r '.data'
           }
 
-          # ── SVG mode (the committed default) ──────────────────────────────
           echo "==> SVG mode"
           run_example examples/chartjs/chart.js > /tmp/chart.svg
           head -c 200 /tmp/chart.svg; echo
 
           grep -q '<svg' /tmp/chart.svg
-          # Every category label made it through the shim's text path
           for label in Red Blue Yellow Green Purple Orange; do
             grep -q ">$label<" /tmp/chart.svg
           done
-          # The dataset itself was drawn: a red polyline with six vertices
           grep -qE 'stroke="red"[^/]*d=" M( [0-9.]+ [0-9.]+)( L [0-9.]+ [0-9.]+){6}"' /tmp/chart.svg
 
-          # ── PNG mode (resvg-wasm + fs write) ──────────────────────────────
           echo "==> PNG mode"
           sed 's/^const OUTPUT = "svg";/const OUTPUT = "png";/' \
             examples/chartjs/chart.js > /tmp/chart-png.js
@@ -130,7 +118,6 @@ jobs:
           run_example /tmp/chart-png.js
 
           test -f /tmp/chart-out/output.png
-          # PNG magic number, and a plausible size for a 400x300 chart
           head -c 8 /tmp/chart-out/output.png | od -An -tx1 | tr -d ' \n' \
             | grep -q '^89504e470d0a1a0a$'
           SIZE=$(stat -c %s /tmp/chart-out/output.png)

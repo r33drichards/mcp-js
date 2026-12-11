@@ -1,5 +1,3 @@
-// META: title=Blob constructor
-// META: script=../support/Blob.js
 'use strict';
 
 test(function() {
@@ -8,7 +6,6 @@ test(function() {
   assert_true(Blob instanceof Function, "Blob should be a function.");
 }, "Blob interface object");
 
-// Step 1.
 test(function() {
   var blob = new Blob();
   assert_true(blob instanceof Blob);
@@ -33,7 +30,6 @@ test(function() {
   assert_equals(blob.type, "");
 }, "Blob constructor with undefined as first argument");
 
-// blobParts argument (WebIDL).
 test(function() {
   var args = [
     null,
@@ -241,7 +237,6 @@ test(function() {
   ]);
 }, "Getters and value conversions should happen in order until an exception is thrown.");
 
-// XXX should add tests edge cases of ToLength(length)
 
 test(function() {
   assert_throws_exactly(test_error, function() {
@@ -302,7 +297,6 @@ test_blob(function() {
 });
 
 test_blob(function() {
-  // https://www.w3.org/Bugs/Public/show_bug.cgi?id=17652
   return new Blob([
     null,
     undefined,
@@ -361,10 +355,6 @@ test_blob(function() {
 });
 test_blob(function() {
   return new Blob([
-    // 0x535 3415053534150
-    // 0x535 = 0b010100110101 -> Sign = +, Exponent = 1333 - 1023 = 310
-    // 0x13415053534150 * 2**(-52)
-    // ==> 0x13415053534150 * 2**258 = 2510297372767036725005267563121821874921913208671273727396467555337665343087229079989707079680
     new Float64Array([2510297372767036725005267563121821874921913208671273727396467555337665343087229079989707079680])
   ]);
 }, {
@@ -500,7 +490,6 @@ test(function() {
 });
 
 var type_tests = [
-  // blobParts, type, expected type
   [[], '', ''],
   [[], 'a', 'a'],
   [[], 'A', 'a'],
@@ -508,17 +497,16 @@ var type_tests = [
   [[], 'TEXT/HTML', 'text/html'],
   [[], 'text/plain;charset=utf-8', 'text/plain;charset=utf-8'],
   [[], '\u00E5', ''],
-  [[], '\uD801\uDC7E', ''], // U+1047E
+  [[], '\uD801\uDC7E', ''],
   [[], ' image/gif ', ' image/gif '],
   [[], '\timage/gif\t', ''],
   [[], 'image/gif;\u007f', ''],
-  [[], '\u0130mage/gif', ''], // uppercase i with dot
-  [[], '\u0131mage/gif', ''], // lowercase dotless i
+  [[], '\u0130mage/gif', ''],
+  [[], '\u0131mage/gif', ''],
   [[], 'image/gif\u0000', ''],
-  // check that type isn't changed based on sniffing
-  [[0x3C, 0x48, 0x54, 0x4D, 0x4C, 0x3E], 'unknown/unknown', 'unknown/unknown'], // "<HTML>"
+  [[0x3C, 0x48, 0x54, 0x4D, 0x4C, 0x3E], 'unknown/unknown', 'unknown/unknown'],
   [[0x00, 0xFF], 'text/plain', 'text/plain'],
-  [[0x47, 0x49, 0x46, 0x38, 0x39, 0x61], 'image/png', 'image/png'], // "GIF89a"
+  [[0x47, 0x49, 0x46, 0x38, 0x39, 0x61], 'image/png', 'image/png'],
 ];
 
 type_tests.forEach(function(t) {

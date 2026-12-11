@@ -1,11 +1,6 @@
-// node:util — the commonly-used subset: format/inspect (delegating to a
-// compact inspector), promisify/callbackify, types checks, inherits,
-// TextEncoder/TextDecoder re-exports, deprecate, debuglog.
-
 function inspect(value, options) {
     const opts = typeof options === 'object' && options !== null ? options : {};
     const depth = opts.depth === undefined ? 2 : opts.depth;
-    // Unlike console formatting, util.inspect quotes top-level strings.
     if (typeof value === 'string') return `'${value}'`;
     return inspectValue(value, 0, depth === null ? Infinity : depth, []);
 }
@@ -37,7 +32,7 @@ function inspectValue(value, depth, maxDepth, seen) {
                 {},
                 (nested, nestedOptions) => inspect(nested, nestedOptions),
             ));
-        } catch { /* fall through */ }
+        } catch {   }
     }
     if (Array.isArray(value)) {
         const items = value.slice(0, 100).map((v) => inspectValue(v, next, maxDepth, seen));
@@ -201,7 +196,6 @@ const util = {
     TextDecoder: globalThis.TextDecoder,
 };
 
-// V8 stack-trace-backed approximation of util.getCallSites (Node 22+).
 export function getCallSites(frameCount = 10) {
     const stack = String(new Error().stack || '').split('\n').slice(2, 2 + frameCount);
     return stack.map((line) => {

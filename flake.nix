@@ -3,8 +3,6 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # v0.21.3 supports the current nixpkgs pin (25.05). The separate
-    # comparison harness uses its own newer nixpkgs and Crane pair.
     crane.url = "github:ipetkov/crane/v0.21.3";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
@@ -15,7 +13,6 @@
 
   outputs = { self, crane, nixpkgs, flake-utils, rust-overlay, ... }:
     let
-      # NixOS module – importable by any NixOS configuration
       nixosModules.mcp-js = import ./nix/module.nix;
     in
     (flake-utils.lib.eachDefaultSystem (system:
@@ -25,14 +22,10 @@
           overlays = [ rust-overlay.overlays.default ];
         };
 
-        # Single Rust toolchain used for both building and development.
-        # Using stable latest ensures all deps (including SWC) compile,
-        # while rust-overlay keeps it consistent across nix build & nix develop.
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "rustfmt" "clippy" ];
         };
 
-        # Nightly toolchain for cargo-fuzz (requires -Z flags)
         rustNightly = pkgs.rust-bin.nightly.latest.default.override {
           extensions = [ "rust-src" "rustfmt" "clippy" ];
         };
@@ -44,11 +37,6 @@
           ]
         );
 
-        # Pre-fetched rusty_v8 static library.
-        # The v8 crate's build.rs tries to download this at build time,
-        # which fails inside the Nix sandbox and on network-restricted
-        # CI runners.  Pre-fetching and setting RUSTY_V8_ARCHIVE avoids
-        # any network access during build.
         rustyV8Version = "152.2.0";
         rustyV8Target = {
           "x86_64-linux"   = "x86_64-unknown-linux-gnu";
@@ -145,7 +133,6 @@
           };
         };
 
-        # SQLite compiled to WASM via Emscripten — used by the sqlite-wasm example.
         packages.sqlite-wasm = import ./nix/sqlite-wasm.nix { inherit pkgs; };
         packages.docs-tools = docsTools;
         packages.npm-client = npmClient;
@@ -160,8 +147,6 @@
 
         packages.scheduler-runner = rustPackages.schedulerRunner;
         packages.default = rustPackages.server;
-        # Build-time outputs are not in the server's runtime closure. Publish
-        # them explicitly so a source edit can reuse the cached dependencies.
         packages.server-vendor = rustPackages.serverVendorDir;
         packages.server-deps = rustPackages.serverDeps;
         packages.scheduler-runner-deps = rustPackages.runnerDeps;
@@ -199,8 +184,6 @@
     )) // {
       inherit nixosModules;
 
-      # NixOS integration test – run with:
-      #   nix build .#checks.x86_64-linux.cluster-test
       checks.x86_64-linux =
         let
           pkgs = import nixpkgs {

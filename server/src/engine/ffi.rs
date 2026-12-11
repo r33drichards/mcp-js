@@ -1,10 +1,3 @@
-//! The engine's FFI surface: uniffi-exported records, error type, factory
-//! functions, and the exported `impl Engine` block, plus the builder used by
-//! Rust hosts. A child module of `engine`, so it works on the engine's own
-//! fields directly — there is no wrapper type and no delegation layer.
-//!
-//! Everything here is re-exported from `crate::engine`.
-
 use super::*;
 use super::ffi_config::{
     ArtifactStoreBackend, BlobStore, EngineConfig, ExecutionLimits, FilesystemAccess, StoreBackend,
@@ -18,8 +11,6 @@ use crate::bootstrap::{
 use crate::cli::StoreKind;
 use uniffi_builder_derive::UniffiBuilder;
 
-/// Runtime clones can be released on a Tokio worker when an execution ends.
-/// Nonblocking teardown avoids Tokio's panic when the last owner drops there.
 pub(super) struct OwnedRuntime(Option<tokio::runtime::Runtime>);
 
 impl std::ops::Deref for OwnedRuntime {
@@ -60,7 +51,6 @@ pub struct RuntimeShutdownResult {
     pub already_shutdown: bool,
 }
 
-/// Binary artifact payload for embedded callers (no transport encoding).
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct EmbeddedArtifact {
     pub metadata: ArtifactMeta,
@@ -86,7 +76,6 @@ pub struct ToolCallRequest {
     pub arguments_json: String,
     pub session_id: Option<String>,
     pub mcp_headers: Option<McpRequestHeaders>,
-    /// Optional execution-scoped host tools. Accepted only for `run_js`.
     pub host_tools: Option<Arc<host_tools::HostToolRun>>,
 }
 
@@ -97,7 +86,6 @@ pub struct RuntimeCapabilities {
     pub sessions: bool,
 }
 
-/// Classification of a native filesystem failure. Mirrors [`fs::FsErrorKind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FsErrorKind {
     NotFound,
@@ -135,15 +123,12 @@ pub enum FsEntryKind {
     Other,
 }
 
-/// Metadata returned by the native `fs_stat` / `fs_lstat` calls.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FsMetadata {
     pub kind: FsEntryKind,
     pub size: u64,
     pub readonly: bool,
-    /// Unix mode bits (type bits included); synthesized on other platforms.
     pub mode: u32,
-    /// Modification time in milliseconds since the Unix epoch, when known.
     pub modified_ms: Option<f64>,
 }
 
@@ -193,11 +178,8 @@ pub enum RuntimeError {
     ToolCall { message: String },
     #[error("operation failed: {message}")]
     Operation { message: String },
-    /// A native filesystem call failed. `message` is the same text the guest
-    /// `fs.*` wrapper would surface for the failure.
     #[error("filesystem operation failed: {message}")]
     FileSystem { kind: FsErrorKind, message: String },
-    /// A configuration builder's `build()` found a required field unset.
     #[error("{message}")]
     MissingRequiredField {
         record_type: String,
@@ -207,7 +189,6 @@ pub enum RuntimeError {
 }
 
 impl RuntimeError {
-    /// The error a `<Record>Builder::build()` reports for an unset required field.
     pub fn missing(record_type: &str, field: &str) -> Self {
         Self::MissingRequiredField {
             record_type: record_type.to_string(),
@@ -224,9 +205,6 @@ impl From<fs::FsError> for RuntimeError {
 }
 
 impl RuntimeError {
-    /// The bare error message, without the variant's display prefix. Transport
-    /// layers use this to keep wire-visible error strings identical to the
-    /// underlying operation error.
     pub fn message(&self) -> &str {
         match self {
             Self::InvalidConfig { message }
@@ -240,11 +218,9 @@ impl RuntimeError {
     }
 }
 
-/// A blob store record resolved into the bootstrap's per-axis fields.
 struct BlobStoreParts {
     kind: StoreKind,
     dir: Option<String>,
-    /// `(bucket, cache_dir)` for S3 stores.
     s3: Option<(Option<String>, Option<String>)>,
 }
 
@@ -275,9 +251,6 @@ fn blob_store_parts(store: Option<&BlobStore>, default_dir: &str) -> Result<Blob
 
 #[uniffi::export]
 impl Engine {
-    /// Enable hook/policy-gated host filesystem access without enabling
-    /// subprocesses. Equivalent to `create` with only `limits` and
-    /// `filesystem` set; `filesystem_policy_json` is `FilesystemAccess::policies_json`.
     #[uniffi::constructor]
     pub fn create_with_filesystem(
         heap_memory_max_mb: u64,
@@ -306,18 +279,10 @@ impl Engine {
         })
     }
 
-    /// True when this engine was constructed with a filesystem hook chain, so
-    /// guest `fs.*` calls and native file views are available.
     pub fn host_filesystem_enabled(&self) -> bool {
         self.fs_config.is_some()
     }
 
-    /// A native file view. `None` is the host filesystem behind the engine's
-    /// hook chain. `Some(session)` is that session's filesystem snapshot: the
-    /// same snapshot `run_js` mounts for the session, so native writes are
-    /// visible to the next run and guest writes to the next native read. Each
-    /// mutating call folds the change into a new snapshot recorded in the
-    /// session log, exactly as a run does.
     pub fn fs_view(self: Arc<Self>, session: Option<String>) -> Result<Arc<FsView>, RuntimeError> {
         if self.fs_config.is_none() {
             return Err(RuntimeError::Operation {
@@ -342,8 +307,6 @@ impl Engine {
         }))
     }
 
-    /// Wait for an execution to reach a terminal status and return its record,
-    /// including the heap and filesystem snapshot ids it produced.
     pub async fn await_execution(
         self: Arc<Self>,
         execution_id: String,
@@ -363,12 +326,10 @@ impl Engine {
         .await
     }
 
-    /// Read a file on the host filesystem; see `fs_view(None)`.
     pub async fn fs_read_file(self: Arc<Self>, path: String) -> Result<Vec<u8>, RuntimeError> {
         self.fs_view(None)?.read_file(path).await
     }
 
-    /// Read at most `max_bytes` bytes of a host file starting at `offset`.
     pub async fn fs_read_file_range(
         self: Arc<Self>,
         path: String,
@@ -378,68 +339,54 @@ impl Engine {
         self.fs_view(None)?.read_file_range(path, offset, max_bytes).await
     }
 
-    /// The canonical path of an existing host path.
     pub async fn fs_canonical_path(self: Arc<Self>, path: String) -> Result<String, RuntimeError> {
         self.fs_view(None)?.canonical_path(path).await
     }
 
-    /// Read a host file as UTF-8 text.
     pub async fn fs_read_text_file(self: Arc<Self>, path: String) -> Result<String, RuntimeError> {
         self.fs_view(None)?.read_text_file(path).await
     }
 
-    /// Create or replace a host file.
     pub async fn fs_write_file(self: Arc<Self>, path: String, data: Vec<u8>) -> Result<(), RuntimeError> {
         self.fs_view(None)?.write_file(path, data).await
     }
 
-    /// Append to a host file.
     pub async fn fs_append_file(self: Arc<Self>, path: String, data: Vec<u8>) -> Result<(), RuntimeError> {
         self.fs_view(None)?.append_file(path, data).await
     }
 
-    /// Metadata for a host path, following a final symlink.
     pub async fn fs_stat(self: Arc<Self>, path: String) -> Result<FsMetadata, RuntimeError> {
         self.fs_view(None)?.stat(path).await
     }
 
-    /// Metadata for a host path without following a final symlink.
     pub async fn fs_lstat(self: Arc<Self>, path: String) -> Result<FsMetadata, RuntimeError> {
         self.fs_view(None)?.lstat(path).await
     }
 
-    /// Names of a host directory's direct children.
     pub async fn fs_read_dir(self: Arc<Self>, path: String) -> Result<Vec<String>, RuntimeError> {
         self.fs_view(None)?.read_dir(path).await
     }
 
-    /// The target of a host symlink.
     pub async fn fs_read_link(self: Arc<Self>, path: String) -> Result<String, RuntimeError> {
         self.fs_view(None)?.read_link(path).await
     }
 
-    /// Create a host directory.
     pub async fn fs_make_dir(self: Arc<Self>, path: String, recursive: bool) -> Result<(), RuntimeError> {
         self.fs_view(None)?.make_dir(path, recursive).await
     }
 
-    /// Remove a host file or directory.
     pub async fn fs_remove(self: Arc<Self>, path: String, recursive: bool) -> Result<(), RuntimeError> {
         self.fs_view(None)?.remove(path, recursive).await
     }
 
-    /// Rename a host path.
     pub async fn fs_rename(self: Arc<Self>, from: String, to: String) -> Result<(), RuntimeError> {
         self.fs_view(None)?.rename(from, to).await
     }
 
-    /// Whether a host path exists.
     pub async fn fs_exists(self: Arc<Self>, path: String) -> Result<bool, RuntimeError> {
         self.fs_view(None)?.exists(path).await
     }
 
-    /// Construct a local, capability-restricted engine for synchronous foreign
-    /// callers. Equivalent to `create` with only `limits` set.
     #[uniffi::constructor]
     pub fn create_stateless(
         heap_memory_max_mb: u64,
@@ -464,9 +411,6 @@ impl Engine {
         })
     }
 
-    /// Construct an engine from a builder-assembled [`EngineConfig`].
-    /// Persistent storage lives under `data_dir`, or under a temporary directory
-    /// when unset. The engine owns a Tokio runtime for foreign callers.
     #[uniffi::constructor]
     pub fn create(config: EngineConfig) -> Result<Arc<Self>, RuntimeError> {
         if config.artifact_max_total_bytes == Some(0) {
@@ -503,8 +447,6 @@ impl Engine {
                 message: "heap limit exceeds platform capacity".into(),
             })?;
 
-        // WASM modules are engine-level: heap snapshots bake the compiled
-        // modules in, so an engine has either a heap store or modules.
         let wasm_modules = config
             .wasm_modules
             .unwrap_or_default()
@@ -535,8 +477,6 @@ impl Engine {
             });
         }
 
-        // Bootstrap validates and compiles filesystem authority once for both
-        // ordinary host mode and snapshot read-through mode.
         let filesystem = config
             .filesystem
             .as_ref()
@@ -615,9 +555,6 @@ impl Engine {
             .as_ref()
             .and_then(|access| access.passthrough)
             .unwrap_or(false);
-        // The storage bootstrap is async (S3 clients capture the runtime they
-        // are built on). Drive it on the engine's own runtime from a helper
-        // thread so `create` works whether or not the caller is inside Tokio.
         let bootstrap = (|| -> Result<RuntimeBootstrap, RuntimeError> {
             let bootstrap = std::thread::scope(|scope| {
                 scope
@@ -657,18 +594,11 @@ impl Engine {
         let bootstrap = match bootstrap {
             Ok(bootstrap) => bootstrap,
             Err(error) => {
-                // A bare runtime must not be dropped inside an async caller;
-                // release it the way OwnedRuntime does.
                 runtime.shutdown_background();
                 return Err(error);
             }
         };
         let mut engine = bootstrap.build_with_runtime(runtime);
-        // The server bootstrap degrades gracefully when a store cannot be
-        // opened (a warning, then reduced capabilities). An embedded engine
-        // must instead fail: a caller that asked for persistence under a data
-        // directory would otherwise silently lose it, typically because another
-        // engine still holds the same directory.
         let stateful = engine.heap_enabled() || engine.fs_enabled();
         let unavailable = if engine.execution_registry.is_none() {
             Some("execution registry")
@@ -706,7 +636,6 @@ impl Engine {
         Ok(engine)
     }
 
-    /// Synchronous counterpart of shutdown for Python callers.
     pub fn close(&self) -> Result<RuntimeShutdownResult, RuntimeError> {
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(RuntimeError::Operation {
@@ -917,20 +846,16 @@ impl Engine {
             .map_err(operation_message)
     }
 
-    /// List every label and its current head CA id (hex).
     pub async fn fs_list_labels(&self) -> Result<Vec<FsLabelView>, RuntimeError> {
         self.fs_list_labels_with_context(FsSnapshotPolicyContext::default())
             .await
     }
 
-    /// Resolve a label to its current head CA id (hex), if it exists.
     pub async fn fs_resolve_label(&self, name: String) -> Result<Option<String>, RuntimeError> {
         self.fs_resolve_label_with_context(name, FsSnapshotPolicyContext::default())
             .await
     }
 
-    /// Create a label, or repoint an existing one, to a CA id. `message` is an
-    /// optional human note recorded on the reflog entry.
     pub async fn fs_set_label(
         &self,
         name: String,
@@ -946,8 +871,6 @@ impl Engine {
         .await
     }
 
-    /// The reflog for a label (hex-rendered), oldest first. When `limit` is
-    /// given, only the most recent `limit` entries are read and returned.
     pub async fn fs_label_log(
         &self,
         name: String,
@@ -957,9 +880,6 @@ impl Engine {
             .await
     }
 
-    /// Advance a label to a CA id. Default is reject-and-rebase: the move only
-    /// succeeds if the label's current head equals `expected` (or the label does
-    /// not yet exist and `expected` is `None`). `force` skips the check.
     pub async fn fs_push(
         &self,
         label: String,
@@ -979,9 +899,6 @@ impl Engine {
         .await
     }
 
-    /// Reset a label to an earlier CA id from its reflog (the rollback verb).
-    /// Unless `allow_unlogged` is set, the target must appear in the label's
-    /// reflog so resets stay within recorded history.
     pub async fn fs_reset(
         &self,
         label: String,
@@ -999,9 +916,6 @@ impl Engine {
         .await
     }
 
-    /// Three-way merge two snapshots into a new one. Structural merge prunes
-    /// equal subtrees by hash; a content-merge pass resolves text conflicts
-    /// before reporting the rest with diffs/markers.
     pub async fn fs_merge(
         &self,
         ours: String,
@@ -1070,7 +984,6 @@ impl Engine {
         }))
     }
 
-    /// Invoke a tool without blocking the foreign caller's host thread.
     pub async fn call_tool_async(
         self: Arc<Self>,
         name: String,
@@ -1088,7 +1001,6 @@ impl Engine {
         .await
     }
 
-    /// Read the original bytes of an artifact written by host or guest code.
     pub async fn read_artifact(&self, key: String) -> Result<EmbeddedArtifact, RuntimeError> {
         let engine = self.clone();
         self.run_native(async move {
@@ -1101,7 +1013,6 @@ impl Engine {
         .await
     }
 
-    /// Store bytes from an embedded host callback without serializing them through JS.
     pub async fn write_artifact(
         &self,
         key: String,
@@ -1117,16 +1028,12 @@ impl Engine {
         .await
     }
 
-    /// Drain this engine's recent artifact-capacity evictions (metadata only).
-    /// The queue holds the newest 128 notifications; dropped_events reports any
-    /// older notices overwritten since the last drain.
     pub fn take_artifact_evictions(&self) -> Result<super::artifacts::ArtifactEvictions, RuntimeError> {
         self.artifact_store()
             .and_then(|store| store.take_evictions())
             .map_err(operation_message)
     }
 
-    /// Invoke a typed tool request without blocking the foreign caller's host thread.
     pub async fn invoke_tool(&self, request: ToolCallRequest) -> Result<String, RuntimeError> {
         let engine = self.clone();
         self.on_runtime(async move {
@@ -1186,8 +1093,6 @@ impl Engine {
             if self.fs_snapshot_policy_allows(&input).await? {
                 Ok(ca_id)
             } else {
-                // A denied label is indistinguishable from an unknown one, so
-                // resolution cannot be used as a namespace-existence oracle.
                 Ok(None)
             }
         }
@@ -1377,10 +1282,6 @@ impl Engine {
             let theirs_root = load(&theirs)?;
             let base_root = base.as_deref().map(load).transpose()?;
 
-            // Every source must first pass the established snapshot-read
-            // authorization with its own `ca_id`. The aggregate merge check
-            // then exposes the complete validated set and merge behavior. All
-            // decisions happen before obtaining the store or reading content.
             for ca_id in [&ours, &theirs]
                 .into_iter()
                 .chain(base.as_ref().into_iter())
@@ -1448,7 +1349,7 @@ impl Engine {
                                     format!("fs_merge: store merged {}: {e}", c.path.display())
                                 })?;
                                 resolved.push((fs_tree::components_of(&c.path), Some(entry)));
-                                continue; // resolved — not a conflict
+                                continue;
                             }
                             fs_content_merge::ContentMergeResult::Conflict(cc) => {
                                 FsMergeConflictView {
@@ -1464,7 +1365,6 @@ impl Engine {
                             }
                         }
                     }
-                    // A modify/delete (or add on one side): no content to reconcile.
                     _ => FsMergeConflictView {
                         path: c.path.to_string_lossy().to_string(),
                         base: c.base.as_ref().map(entry_content_id),
@@ -1501,7 +1401,6 @@ impl Engine {
         result.map_err(operation_message)
     }
 
-    /// Preserve artifact content blocks for Rust transports without serializing them through JSON.
     pub async fn invoke_tool_response(
         &self,
         request: ToolCallRequest,
@@ -1540,8 +1439,6 @@ impl Engine {
             } else {
                 None
             };
-            // Register while protected from shutdown, but let cancellation,
-            // unrelated tools and shutdown proceed while this request waits.
             let submitted = crate::mcp_dispatch::submit_run_js(
                 self,
                 request.session_id.as_deref(),
@@ -1582,8 +1479,6 @@ impl Engine {
         Ok(result)
     }
 
-    /// Run a future on the caller's runtime when there is one and otherwise on
-    /// the library-created runtime, without blocking the foreign host thread.
     async fn on_runtime<T, Fut>(&self, operation: Fut) -> Result<T, RuntimeError>
     where
         T: Send + 'static,
@@ -1606,8 +1501,6 @@ impl Engine {
             })?
     }
 
-    /// Run one native filesystem operation under the lifecycle guard, so
-    /// shutdown waits for it as it does for tool calls.
     async fn run_native<T, Fut>(&self, operation: Fut) -> Result<T, RuntimeError>
     where
         T: Send + 'static,
@@ -1618,8 +1511,6 @@ impl Engine {
         self.on_runtime(operation).await
     }
 
-    /// The host filesystem service native callers share with guest `fs.*`
-    /// calls: the same hook chain and headers.
     fn host_fs_service(&self) -> Result<fs::FsService, RuntimeError> {
         let config = self.fs_config.as_ref().ok_or_else(|| RuntimeError::Operation {
             message: "filesystem access is not configured; set EngineConfig.filesystem".into(),
@@ -1627,11 +1518,6 @@ impl Engine {
         Ok(fs::FsService::host((**config).clone()))
     }
 
-    /// Run one native operation on a session's filesystem snapshot: mount the
-    /// session's latest snapshot (or an empty overlay), run the operation
-    /// through the shared service, and for a mutation fold the overlay into a
-    /// new snapshot recorded in the session log with the session's current
-    /// heap, so the next `run_js` in the session resumes both.
     async fn session_fs_run<T, F, Fut>(
         &self,
         session: String,
@@ -1679,8 +1565,6 @@ impl Engine {
                 .await
                 .map_err(|e| operation_message(format!("fs snapshot flush failed: {e}")))?;
             let output_fs = ca_to_hex(root.as_bytes());
-            // A no-op mutation (a mkdir on the overlay, say) folds to the same
-            // root and needs no log entry.
             if base.as_deref() != Some(output_fs.as_str()) {
                 self.check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
                     "push",
@@ -1708,8 +1592,6 @@ impl Engine {
         Ok(value)
     }
 
-    /// Wrap a fully configured runtime for Rust transports without creating a
-    /// second Tokio executor or crossing the FFI boundary.
     fn wrap(
         mut engine: Engine,
         tokio_runtime: Option<tokio::runtime::Runtime>,
@@ -1805,7 +1687,6 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// Dispatch a tool call against the full MCP tool catalog.
     pub async fn dispatch_tool(
         &self,
         session_id: Option<&str>,
@@ -1866,10 +1747,6 @@ fn parse_json_object(field: &str, json: &str) -> Result<Value, RuntimeError> {
     Ok(value)
 }
 
-/// A filesystem namespace for native callers: the host filesystem behind the
-/// engine's hook chain, or one session's content-addressed snapshot. Obtained
-/// from `Engine::fs_view`. Bytes cross the boundary as `bytes`; failures are
-/// `RuntimeError::FileSystem` with the same message the guest wrapper reports.
 #[derive(uniffi::Object)]
 pub struct FsView {
     engine: Arc<Engine>,
@@ -1903,7 +1780,6 @@ impl FsView {
 
 #[uniffi::export]
 impl FsView {
-    /// The session this view is bound to; `None` for the host filesystem.
     pub fn session(&self) -> Option<String> {
         self.session.clone()
     }
@@ -1912,8 +1788,6 @@ impl FsView {
         self.run(None, |fs| async move { fs.read_file(&path).await }).await
     }
 
-    /// Read at most `max_bytes` bytes starting at `offset`; fewer bytes are
-    /// returned only at end of file.
     pub async fn read_file_range(
         self: Arc<Self>,
         path: String,
@@ -1923,7 +1797,6 @@ impl FsView {
         self.run(None, move |fs| async move { fs.read_range(&path, offset, max_bytes).await }).await
     }
 
-    /// Read a file as UTF-8 text; invalid UTF-8 is an `InvalidData` failure.
     pub async fn read_text_file(self: Arc<Self>, path: String) -> Result<String, RuntimeError> {
         self.run(None, |fs| async move { fs.read_text(&path).await }).await
     }
@@ -1938,12 +1811,10 @@ impl FsView {
         self.run(Some(note), |fs| async move { fs.append_file(&path, &data).await }).await
     }
 
-    /// Metadata following a final symlink (Node `fs.stat`).
     pub async fn stat(self: Arc<Self>, path: String) -> Result<FsMetadata, RuntimeError> {
         self.run(None, |fs| async move { fs.stat(&path, true).await.map(FsMetadata::from) }).await
     }
 
-    /// Metadata without following a final symlink (Node `fs.lstat`).
     pub async fn lstat(self: Arc<Self>, path: String) -> Result<FsMetadata, RuntimeError> {
         self.run(None, |fs| async move { fs.stat(&path, false).await.map(FsMetadata::from) }).await
     }
@@ -1956,8 +1827,6 @@ impl FsView {
         self.run(None, |fs| async move { fs.readlink(&path).await }).await
     }
 
-    /// The canonical path of an existing path, gated as a `stat`. A snapshot
-    /// has no symlink resolution and returns the path itself.
     pub async fn canonical_path(self: Arc<Self>, path: String) -> Result<String, RuntimeError> {
         self.run(None, |fs| async move { fs.canonical_path(&path).await }).await
     }
@@ -1977,7 +1846,6 @@ impl FsView {
         self.run(Some(note), |fs| async move { fs.rename(&from, &to).await }).await
     }
 
-    /// Whether a path exists. Only the hook chain can fail this call.
     pub async fn exists(self: Arc<Self>, path: String) -> Result<bool, RuntimeError> {
         self.run(None, |fs| async move { fs.exists(&path).await }).await
     }
@@ -2060,8 +1928,6 @@ mod tests {
         let engine = Engine::create_with_filesystem(64, 5, config).unwrap();
         assert!(engine.host_filesystem_enabled());
 
-        // A pre-hook path rewrite applies to native writes and reads alike, and
-        // the guest reads the same bytes through the same chain.
         engine.clone().fs_write_file(alias.clone(), vec![0, 255, 10]).await.unwrap();
         assert!(!std::path::Path::new(&alias).exists());
         assert_eq!(std::fs::read(&redirected).unwrap(), vec![0, 255, 10]);
@@ -2105,7 +1971,6 @@ mod tests {
         engine.clone().fs_remove(format!("{root}/a"), true).await.unwrap();
         assert!(!engine.clone().fs_exists(format!("{root}/a")).await.unwrap());
 
-        // Typed failures.
         let missing = engine.clone().fs_read_file(format!("{root}/missing")).await.unwrap_err();
         assert!(
             matches!(missing, RuntimeError::FileSystem { kind: FsErrorKind::NotFound, .. }),
@@ -2125,7 +1990,6 @@ mod tests {
             other => panic!("unexpected error: {other}"),
         }
 
-        // Engines without a filesystem configuration reject native calls.
         let plain = Engine::create_stateless(64, 1).unwrap();
         assert!(!plain.host_filesystem_enabled());
         let error = plain.clone().fs_exists(root.clone()).await.unwrap_err();
@@ -2191,8 +2055,6 @@ mod tests {
             engine.read_artifact("image".into()).await.unwrap().bytes,
             vec![1, 2, 3]
         );
-        // Inspect the ordinary persistent artifact index before teardown. Reopening
-        // the database here would race with the engine's asynchronous shutdown.
         let registry = engine.execution_registry().unwrap();
         let persistent = super::super::artifacts::ArtifactStore::new(
             registry.persistent_artifacts_tree_for_test().unwrap(),
@@ -2430,8 +2292,6 @@ mod tests {
         assert!(dir.path().join("heaps").is_dir());
         engine.shutdown().await;
 
-        // While the first engine still holds the data directory, a second one
-        // fails instead of silently running without persistence.
         let error = match Engine::create(config.clone()) {
             Ok(_) => panic!("a data directory in use must be rejected"),
             Err(error) => error,
@@ -2439,7 +2299,6 @@ mod tests {
         assert!(error.to_string().contains("another engine"), "{error}");
         drop(engine);
 
-        // A second engine over the same data directory resumes the heap by hash.
         let engine = Engine::create(config).unwrap();
         let second = run_to_completion(&engine, "console.log(++globalThis.counter)", Some(heap.clone())).await;
         assert_eq!(output_of(&engine, &second.id), "42");
@@ -2481,8 +2340,6 @@ mod tests {
         Engine::create(builder.build().unwrap()).unwrap()
     }
 
-    /// Stateful engines answer `run_js` with an execution id; await it and
-    /// return the console output, the way an embedding host does.
     async fn run_js_in_session(engine: &Arc<Engine>, session: &str, code: &str) -> String {
         let result = engine
             .clone()
@@ -2507,7 +2364,6 @@ mod tests {
         let engine = snapshot_engine(dir.path(), true);
         assert!(engine.capabilities().filesystem && engine.capabilities().heap);
 
-        // A native write lands in the session's snapshot; the next run mounts it.
         let view = engine.clone().fs_view(Some("s1".to_string())).unwrap();
         assert_eq!(view.session().as_deref(), Some("s1"));
         view.clone().write_file("/work/a.txt".into(), b"hello".to_vec()).await.unwrap();
@@ -2520,8 +2376,6 @@ mod tests {
         .await;
         assert_eq!(guest, "hello");
 
-        // A guest write lands in the same snapshot; the next native read sees it,
-        // and the session's heap survives the native mutation in between.
         run_js_in_session(&engine, "s1", "await fs.writeFile('/work/b.txt', 'from guest')").await;
         view.clone().append_file("/work/a.txt".into(), b" world".to_vec()).await.unwrap();
         let mut names = view.clone().read_dir("/work".into()).await.unwrap();
@@ -2534,7 +2388,6 @@ mod tests {
         let heap_check = run_js_in_session(&engine, "s1", "console.log(globalThis.seen)").await;
         assert_eq!(heap_check, "hello");
 
-        // A no-op mutation adds no log entry; real ones do, carrying the heap forward.
         view.clone().make_dir("/work/empty".into(), true).await.unwrap();
         let snapshots = engine.list_session_snapshots("s1".to_string()).await.unwrap();
         let codes: Vec<&str> = snapshots.iter().map(|entry| entry.code.as_str()).collect();
@@ -2543,8 +2396,6 @@ mod tests {
         assert!(snapshots.iter().all(|entry| entry.output_fs.is_some()));
         assert_eq!(snapshots[3].output_heap, snapshots[2].output_heap, "native mutation keeps the heap");
 
-        // The policy applies to the snapshot namespace too, and views are explicit
-        // about which namespace they address.
         let denied = view.clone().read_file("/etc/hostname".into()).await.unwrap_err();
         assert!(matches!(denied, RuntimeError::FileSystem { kind: FsErrorKind::PermissionDenied, .. }), "{denied}");
         let missing = view.clone().read_file("/work/missing".into()).await.unwrap_err();
@@ -2555,7 +2406,6 @@ mod tests {
         assert!(engine.clone().fs_view(Some(String::new())).is_err());
         engine.shutdown().await;
 
-        // Without a snapshot store, only the host view exists.
         let policies = serde_json::json!({"policies": [{"url": format!("file://{}", dir.path().join("policy.rego").display())}]});
         let stateless = Engine::create_with_filesystem(64, 1, policies.to_string()).unwrap();
         assert!(stateless.clone().fs_view(Some("s1".to_string())).is_err());

@@ -2,7 +2,6 @@
 """Run bounded TLC checks and export normalized generated traces for Rust replay."""
 import argparse, hashlib, json, pathlib, re, subprocess, tempfile
 ROOT = pathlib.Path(__file__).resolve().parent
-# Keep supporting the previously verified v1.8.0 release binary.
 RELEASE_SHA = 'fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713'
 p = argparse.ArgumentParser(); p.add_argument('--jar', required=True); p.add_argument('--out', default=str(ROOT/'generated')); p.add_argument('--deep', action='store_true')
 p.add_argument('--jar-sha256', default=RELEASE_SHA, help='Expected SHA-256 from the pinned TLC build')

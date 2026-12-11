@@ -5,7 +5,7 @@ use tempfile::TempDir;
 
 fn t(seconds: i64) -> Time {
     DateTime::from_timestamp(1_767_225_600 + seconds, 0).unwrap()
-} // 2026-01-01 UTC
+}
 fn definition(policy: Policy) -> Definition {
     Definition {
         name: Some("check".into()),
@@ -87,6 +87,5 @@ fn crash_child() {
             core.finish(&run, Outcome::Succeeded, t(60)).unwrap();
         }
     }
-    // Exit without dropping Core/sled: each tested boundary must already be flushed.
     std::process::exit(23);
 }

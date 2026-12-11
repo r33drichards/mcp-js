@@ -36,7 +36,6 @@ self.test_blob_binary = (fn, expectations) => {
   }, desc);
 }
 
-// Assert that two TypedArray objects have the same byte values
 self.assert_equals_typed_array = (array1, array2) => {
   const [view1, view2] = [array1, array2].map((array) => {
     assert_true(array.buffer instanceof ArrayBuffer,

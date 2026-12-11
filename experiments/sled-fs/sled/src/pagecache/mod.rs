@@ -1,5 +1,3 @@
-//! `pagecache` is a lock-free pagecache and log for building high-performance
-//! databases.
 #![allow(unsafe_code)]
 
 pub mod constants;
@@ -65,70 +63,40 @@ pub use self::{
     logger::{Log, LogRead},
 };
 
-/// The offset of a segment. This equals its `LogOffset` (or the offset of any
-/// item contained inside it) divided by the configured `segment_size`.
 pub type SegmentId = usize;
 
-/// A file offset in the database log.
 pub type LogOffset = u64;
 
-/// A pointer to an blob blob.
 pub type BlobPointer = Lsn;
 
-/// The logical sequence number of an item in the database log.
 pub type Lsn = i64;
 
-/// A page identifier.
 pub type PageId = u64;
 
-/// Uses a non-varint `Lsn` to mark offsets.
 #[derive(Default, Clone, Copy, Ord, PartialOrd, Eq, PartialEq, Debug)]
 #[repr(transparent)]
 pub struct BatchManifest(pub Lsn);
 
-/// A buffer with an associated offset. Useful for
-/// batching many reads over a file segment.
 #[derive(Debug)]
 pub struct BasedBuf {
     pub buf: Vec<u8>,
     pub offset: LogOffset,
 }
 
-/// A byte used to disambiguate log message types
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum MessageKind {
-    /// The EVIL_BYTE is written as a canary to help
-    /// detect torn writes.
     Corrupted = 0,
-    /// Indicates that the following buffer corresponds
-    /// to a reservation for an in-memory operation that
-    /// failed to complete. It should be skipped during
-    /// recovery.
     Canceled = 1,
-    /// Indicates that the following buffer is used
-    /// as padding to fill out the rest of the segment
-    /// before sealing it.
     Cap = 2,
-    /// Indicates that the following buffer contains
-    /// an Lsn for the last write in an atomic writebatch.
     BatchManifest = 3,
-    /// Indicates that this page was freed from the pagetable.
     Free = 4,
-    /// Indicates that the last persisted ID was at least
-    /// this high.
     Counter = 5,
-    /// The meta page, stored inline
     InlineMeta = 6,
-    /// The meta page, stored blobly
     BlobMeta = 7,
-    /// A consolidated page replacement, stored inline
     InlineNode = 8,
-    /// A consolidated page replacement, stored blobly
     BlobNode = 9,
-    /// A partial page update, stored inline
     InlineLink = 10,
-    /// A partial page update, stored blobly
     BlobLink = 11,
 }
 
@@ -162,19 +130,12 @@ impl From<u8> for MessageKind {
     }
 }
 
-/// The high-level types of stored information
-/// about pages and their mutations
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogKind {
-    /// Persisted data containing a page replacement
     Replace,
-    /// Persisted immutable update
     Link,
-    /// Freeing of a page
     Free,
-    /// Some state indicating this should be skipped
     Skip,
-    /// Unexpected corruption
     Corrupted,
 }
 
@@ -216,7 +177,6 @@ where
     usize::try_from(from).expect("lost data cast while converting to usize")
 }
 
-// TODO remove this when atomic fetch_max stabilizes in #48655
 fn bump_atomic_lsn(atomic_lsn: &AtomicLsn, to: Lsn) {
     let mut current = atomic_lsn.load(Acquire);
     loop {
@@ -225,7 +185,6 @@ fn bump_atomic_lsn(atomic_lsn: &AtomicLsn, to: Lsn) {
         }
         let last = atomic_lsn.compare_and_swap(current, to, SeqCst);
         if last == current {
-            // we succeeded.
             return;
         }
         current = last;
@@ -348,8 +307,6 @@ impl quickcheck::Arbitrary for CacheInfo {
     }
 }
 
-/// Update<PageLinkment> denotes a state or a change in a sequence of updates
-/// of which a page consists.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Update {
     Link(Link),
@@ -406,26 +363,12 @@ impl Update {
     }
 }
 
-/// Ensures that any operations that are written to disk between the
-/// creation of this guard and its destruction will be recovered
-/// atomically. When this guard is dropped, it marks in an earlier
-/// reservation where the stable tip must be in order to perform
-/// recovery. If this is beyond where the system successfully
-/// wrote before crashing, then the recovery will stop immediately
-/// before any of the atomic batch can be partially recovered.
-///
-/// Must call `seal_batch` to complete the atomic batch operation.
-///
-/// If this is dropped without calling `seal_batch`, the complete
-/// recovery effect will not occur.
 #[derive(Debug)]
 pub struct RecoveryGuard<'a> {
     batch_res: Reservation<'a>,
 }
 
 impl<'a> RecoveryGuard<'a> {
-    /// Writes the last LSN for a batch into an earlier
-    /// reservation, releasing it.
     pub(crate) fn seal_batch(self) -> Result<()> {
         let max_reserved =
             self.batch_res.log.iobufs.max_reserved_lsn.load(Acquire);
@@ -433,8 +376,6 @@ impl<'a> RecoveryGuard<'a> {
     }
 }
 
-/// A page consists of a sequence of state transformations
-/// with associated storage parameters like disk pos, lsn, time.
 #[derive(Debug, Clone)]
 pub struct Page {
     pub(crate) update: Option<Box<Update>>,
@@ -503,8 +444,6 @@ impl Page {
     }
 }
 
-/// A lock-free pagecache which supports linkmented pages
-/// for dramatically improving write throughput.
 pub struct PageCache {
     pub(crate) config: RunningConfig,
     inner: PageTable,
@@ -543,8 +482,6 @@ impl Drop for PageCache {
 
         trace!("dropping pagecache");
 
-        // we can't as easily assert recovery
-        // invariants across failpoints for now
         if self.log.iobufs.config.global_error().is_ok() {
             let mut pages_before_restart = HashMap::new();
 
@@ -576,22 +513,15 @@ impl Drop for PageCache {
 }
 
 impl PageCache {
-    /// Instantiate a new `PageCache`.
     pub(crate) fn start(config: RunningConfig) -> Result<Self> {
         trace!("starting pagecache");
 
         config.reset_global_error();
 
-        // try to pull any existing snapshot off disk, and
-        // apply any new data to it to "catch-up" the
-        // snapshot before loading it.
         let snapshot = read_snapshot_or_default(&config)?;
 
         #[cfg(feature = "testing")]
         {
-            // these checks are in place to catch non-idempotent
-            // recovery which could trigger feedback loops and
-            // emergent behavior.
             trace!(
                 "\n\n~~~~ regenerating snapshot for idempotency test ~~~~\n"
             );
@@ -659,15 +589,12 @@ impl PageCache {
             was_recovered: false,
         };
 
-        // now we read it back in
         pc.load_snapshot(&snapshot)?;
 
         #[cfg(feature = "testing")]
         {
             use std::collections::HashMap;
 
-            // NB this must be before idgen/meta are initialized
-            // because they may cas_page on initial page-in.
             let guard = pin();
 
             let mut pages_after_restart = HashMap::new();
@@ -689,12 +616,10 @@ impl PageCache {
         let mut was_recovered = true;
 
         {
-            // subscope required because pc.begin() borrows pc
 
             let guard = pin();
 
             if let Err(Error::ReportableBug(..)) = pc.get_meta(&guard) {
-                // set up meta
                 was_recovered = false;
 
                 let meta_update = Update::Meta(Meta::default());
@@ -709,7 +634,6 @@ impl PageCache {
             }
 
             if let Err(Error::ReportableBug(..)) = pc.get_idgen(&guard) {
-                // set up idgen
                 was_recovered = false;
 
                 let counter_update = Update::Counter(0);
@@ -756,16 +680,10 @@ impl PageCache {
         Ok(pc)
     }
 
-    /// Flushes any pending IO buffers to disk to ensure durability.
-    /// Returns the number of bytes written during this call.
     pub(crate) fn flush(&self) -> Result<usize> {
         self.log.flush()
     }
 
-    /// Create a new page, trying to reuse old freed pages if possible
-    /// to maximize underlying `PageTable` pointer density. Returns
-    /// the page ID and its pointer for use in future atomic `replace`
-    /// and `link` operations.
     pub(crate) fn allocate<'g>(
         &self,
         new: Node,
@@ -803,17 +721,6 @@ impl PageCache {
             );
             (pid, page_view)
         } else {
-            // we need to hold the allocation mutex because
-            // we have to maintain the invariant that our
-            // recoverable allocated pages will be contiguous.
-            // If we did not hold this mutex, it would be
-            // possible (especially under high thread counts)
-            // to persist pages non-monotonically to disk,
-            // which would break our recovery invariants.
-            // While we could just remove that invariant,
-            // because it is overly-strict, it allows us
-            // to flag corruption and bugs during testing
-            // much more easily.
             allocation_serializer = self.next_pid_to_allocate.lock();
             let pid = *allocation_serializer;
             *allocation_serializer += 1;
@@ -841,12 +748,6 @@ impl PageCache {
         Ok((pid, new_pointer))
     }
 
-    /// Attempt to opportunistically rewrite data from a Draining
-    /// segment of the file to help with space amplification.
-    /// Returns Ok(true) if we had the opportunity to attempt to
-    /// move a page. Returns Ok(false) if there were no pages
-    /// to GC. Returns an Err if we encountered an IO problem
-    /// while performing this GC.
     #[cfg(all(
         not(miri),
         any(
@@ -874,27 +775,7 @@ impl PageCache {
         ret
     }
 
-    /// Initiate an atomic sequence of writes to the
-    /// underlying log. Returns a `RecoveryGuard` which,
-    /// when dropped, will record the current max reserved
-    /// LSN into an earlier log reservation. During recovery,
-    /// when we hit this early atomic LSN marker, if the
-    /// specified LSN is beyond the contiguous tip of the log,
-    /// we immediately halt recovery, preventing the recovery
-    /// of partial transactions or write batches. This is
-    /// a relatively low-level primitive that can be used
-    /// to facilitate transactions and write batches when
-    /// combined with a concurrency control system in another
-    /// component.
     pub(crate) fn pin_log(&self, guard: &Guard) -> Result<RecoveryGuard<'_>> {
-        // HACK: we are rolling the io buffer before AND
-        // after taking out the reservation pin to avoid
-        // a deadlock where the batch reservation causes
-        // writes to fail to flush to disk. in the future,
-        // this may be addressed in a nicer way by representing
-        // transactions with a begin and end message, rather
-        // than a single beginning message that needs to
-        // be held until we know the final batch LSN.
         self.log.roll_iobuf()?;
 
         let batch_res = self.log.reserve(
@@ -932,19 +813,14 @@ impl PageCache {
         if let Error::FailPoint = e {
             self.config.set_global_error(e);
 
-            // wake up any waiting threads
-            // so they don't stall forever
             let intervals = self.log.iobufs.intervals.lock();
 
-            // having held the mutex makes this linearized
-            // with the notify below.
             drop(intervals);
 
             let _notified = self.log.iobufs.interval_updated.notify_all();
         }
     }
 
-    /// Free a particular page.
     pub(crate) fn free<'g>(
         &self,
         pid: PageId,
@@ -969,7 +845,6 @@ impl PageCache {
             let free = self.free.clone();
             guard.defer(move || {
                 let mut free = free.lock();
-                // panic if we double-freed a page
                 if free.iter().any(|e| e == &pid) {
                     panic!("pid {} was double-freed", pid);
                 }
@@ -981,10 +856,6 @@ impl PageCache {
         Ok(new_pointer.map_err(|o| o.map(|(pointer, _)| (pointer, ()))))
     }
 
-    /// Try to atomically add a `PageLink` to the page.
-    /// Returns `Ok(new_key)` if the operation was successful. Returns
-    /// `Err(None)` if the page no longer exists. Returns
-    /// `Err(Some(actual_key))` if the atomic link fails.
     pub(crate) fn link<'g>(
         &'g self,
         pid: PageId,
@@ -996,8 +867,6 @@ impl PageCache {
 
         trace!("linking pid {} with {:?}", pid, new);
 
-        // A failure injector that fails links randomly
-        // during test to ensure interleaving coverage.
         #[cfg(any(test, feature = "lock_free_delays"))]
         {
             use std::cell::RefCell;
@@ -1035,7 +904,6 @@ impl PageCache {
         let mut node: Node = old.as_node().clone();
         node.apply(&new);
 
-        // see if we should short-circuit replace
         if old.cache_infos.len() >= PAGE_CONSOLIDATION_THRESHOLD {
             let short_circuit = self.replace(pid, old, node, guard)?;
             return Ok(short_circuit.map_err(|a| a.map(|b| (b.0, new))));
@@ -1047,27 +915,12 @@ impl PageCache {
         }));
 
         loop {
-            // TODO handle replacement on threshold here instead
 
             let log_reservation =
                 self.log.reserve(LogKind::Link, pid, &new, guard)?;
             let lsn = log_reservation.lsn();
             let pointer = log_reservation.pointer();
 
-            // NB the setting of the timestamp is quite
-            // correctness-critical! We use the ts to
-            // ensure that fundamentally new data causes
-            // high-level link and replace operations
-            // to fail when the data in the pagecache
-            // actually changes. When we just rewrite
-            // the page for the purposes of moving it
-            // to a new location on disk, however, we
-            // don't want to cause threads that are
-            // basing the correctness of their new
-            // writes on the unchanged state to fail.
-            // Here, we bump it by 1, to signal that
-            // the underlying state is fundamentally
-            // changing.
             let ts = old.ts() + 1;
 
             let cache_info = CacheInfo {
@@ -1101,14 +954,8 @@ impl PageCache {
 
                     self.log.iobufs.sa_mark_link(pid, cache_info, guard);
 
-                    // NB complete must happen AFTER calls to SA, because
-                    // when the iobuf's n_writers hits 0, we may transition
-                    // the segment to inactive, resulting in a race otherwise.
-                    // FIXME can result in deadlock if a node that holds SA
-                    // is waiting to acquire a new reservation blocked by this?
                     log_reservation.complete()?;
 
-                    // possibly evict an item now that our cache has grown
                     let total_page_size =
                         unsafe { new_shared.deref().log_size() };
                     let to_evict =
@@ -1149,10 +996,6 @@ impl PageCache {
         }
     }
 
-    /// Node an existing page with a different set of `PageLink`s.
-    /// Returns `Ok(new_key)` if the operation was successful. Returns
-    /// `Err(None)` if the page no longer exists. Returns
-    /// `Err(Some(actual_key))` if the atomic swap fails.
     pub(crate) fn replace<'g>(
         &self,
         pid: PageId,
@@ -1164,8 +1007,6 @@ impl PageCache {
 
         trace!("replacing pid {} with {:?}", pid, new);
 
-        // A failure injector that fails replace calls randomly
-        // during test to ensure interleaving coverage.
         #[cfg(any(test, feature = "lock_free_delays"))]
         {
             use std::cell::RefCell;
@@ -1219,10 +1060,6 @@ impl PageCache {
         }))
     }
 
-    // rewrite a page so we can reuse the segment that it is
-    // (at least partially) located in. This happens when a
-    // segment has had enough resident page replacements moved
-    // away to trigger the `segment_cleanup_threshold`.
     fn rewrite_page(
         &self,
         pid: PageId,
@@ -1255,7 +1092,6 @@ impl PageCache {
                 return Ok(());
             }
 
-            // if the page is just a single blob pointer, rewrite it.
             if let Some(disk_pointer) = page_view.lone_blob() {
                 trace!("rewriting blob with pid {}", pid);
                 let blob_pointer = disk_pointer.blob().1;
@@ -1299,12 +1135,8 @@ impl PageCache {
                         guard,
                     )?;
 
-                    // NB complete must happen AFTER calls to SA, because
-                    // when the iobuf's n_writers hits 0, we may transition
-                    // the segment to inactive, resulting in a race otherwise.
                     let _pointer = log_reservation.complete()?;
 
-                    // possibly evict an item now that our cache has grown
                     let total_page_size =
                         unsafe { new_shared.deref().log_size() };
                     let to_evict =
@@ -1329,7 +1161,6 @@ impl PageCache {
             } else {
                 trace!("rewriting page with pid {}", pid);
 
-                // page-in whole page with a get
                 let (key, update): (_, Update) = if pid == META_PID {
                     let meta_view = self.get_meta(guard)?;
                     (meta_view.0, Update::Meta(meta_view.deref().clone()))
@@ -1378,10 +1209,6 @@ impl PageCache {
         }
     }
 
-    /// Traverses all files and calculates their total physical
-    /// size, then traverses all pages and calculates their
-    /// total logical size, then divides the physical size
-    /// by the logical size.
     #[allow(clippy::cast_precision_loss)]
     #[allow(clippy::float_arithmetic)]
     #[doc(hidden)]
@@ -1410,14 +1237,11 @@ impl PageCache {
                 continue;
             };
 
-            // it's possible the blob file was removed lazily
-            // in the background and no longer exists
             #[cfg(not(miri))]
             {
                 size += blob_file.metadata().map(|m| m.len()).unwrap_or(0);
             }
 
-            // workaround to avoid missing `dirfd` shim
             #[cfg(miri)]
             {
                 size += crate::fs::metadata(blob_file.path())
@@ -1488,23 +1312,6 @@ impl PageCache {
             let lsn = log_reservation.lsn();
             let new_pointer = log_reservation.pointer();
 
-            // NB the setting of the timestamp is quite
-            // correctness-critical! We use the ts to
-            // ensure that fundamentally new data causes
-            // high-level link and replace operations
-            // to fail when the data in the pagecache
-            // actually changes. When we just rewrite
-            // the page for the purposes of moving it
-            // to a new location on disk, however, we
-            // don't want to cause threads that are
-            // basing the correctness of their new
-            // writes on the unchanged state to fail.
-            // Here, we only bump it up by 1 if the
-            // update represents a fundamental change
-            // that SHOULD cause CAS failures.
-            // Here, we only bump it up by 1 if the
-            // update represents a fundamental change
-            // that SHOULD cause CAS failures.
             let ts = if is_rewrite { old.ts() } else { old.ts() + 1 };
 
             let cache_info = CacheInfo {
@@ -1536,12 +1343,8 @@ impl PageCache {
                         guard,
                     )?;
 
-                    // NB complete must happen AFTER calls to SA, because
-                    // when the iobuf's n_writers hits 0, we may transition
-                    // the segment to inactive, resulting in a race otherwise.
                     let _pointer = log_reservation.complete()?;
 
-                    // possibly evict an item now that our cache has grown
                     let total_page_size =
                         unsafe { new_shared.deref().log_size() };
                     let to_evict =
@@ -1583,11 +1386,10 @@ impl PageCache {
                     old.read = current;
                     new_page = Some(returned_update);
                 }
-            } // match cas result
-        } // loop
+            }
+        }
     }
 
-    /// Retrieve the current meta page
     pub(crate) fn get_meta<'g>(
         &self,
         guard: &'g Guard,
@@ -1616,7 +1418,6 @@ impl PageCache {
         }
     }
 
-    /// Retrieve the current persisted IDGEN value
     pub(crate) fn get_idgen<'g>(
         &self,
         guard: &'g Guard,
@@ -1646,7 +1447,6 @@ impl PageCache {
         }
     }
 
-    /// Try to retrieve a page by its logical ID.
     pub(crate) fn get<'g>(
         &self,
         pid: PageId,
@@ -1670,9 +1470,6 @@ impl PageCache {
         let mut page_view;
 
         let mut updates: Vec<Update> = loop {
-            // we loop here because if the page we want to
-            // pull is moved, we want to retry. but if we
-            // get a corruption and then
             page_view = match self.inner.get(pid, guard) {
                 None => return Ok(None),
                 Some(p) => p,
@@ -1683,7 +1480,6 @@ impl PageCache {
             }
 
             if page_view.update.is_some() {
-                // possibly evict an item now that our cache has grown
                 let total_page_size = page_view.log_size();
                 let to_evict = self.lru.accessed(pid, total_page_size, guard);
                 trace!(
@@ -1712,7 +1508,6 @@ impl PageCache {
                     page_view.cache_infos.first().copied();
             }
 
-            // need to page-in
             let updates_result: Result<Vec<Update>> = page_view
                 .cache_infos
                 .iter()
@@ -1758,7 +1553,6 @@ impl PageCache {
                 guard.defer_destroy(page_view.read);
             }
 
-            // possibly evict an item now that our cache has grown
             let total_page_size = unsafe { new_shared.deref().log_size() };
             let to_evict = self.lru.accessed(pid, total_page_size, guard);
             trace!("accessed pid {} -> paging out pids {:?}", pid, to_evict);
@@ -1777,28 +1571,10 @@ impl PageCache {
         }
     }
 
-    /// Returns `true` if the database was
-    /// recovered from a previous process.
-    /// Note that database state is only
-    /// guaranteed to be present up to the
-    /// last call to `flush`! Otherwise state
-    /// is synced to disk periodically if the
-    /// `sync_every_ms` configuration option
-    /// is set to `Some(number_of_ms_between_syncs)`
-    /// or if the IO buffer gets filled to
-    /// capacity before being rotated.
     pub const fn was_recovered(&self) -> bool {
         self.was_recovered
     }
 
-    /// Generate a monotonic ID. Not guaranteed to be
-    /// contiguous. Written to disk every `idgen_persist_interval`
-    /// operations, followed by a blocking flush. During recovery, we
-    /// take the last recovered generated ID and add 2x
-    /// the `idgen_persist_interval` to it. While persisting, if the
-    /// previous persisted counter wasn't synced to disk yet, we will do
-    /// a blocking flush to fsync the latest counter, ensuring
-    /// that we will never give out the same counter twice.
     pub(crate) fn generate_id_inner(&self) -> Result<u64> {
         let ret = self.idgen.fetch_add(1, Release);
 
@@ -1812,7 +1588,6 @@ impl PageCache {
             let _mu = self.idgen_persist_mu.lock();
             persisted = self.idgen_persists.load(Acquire);
             if persisted < necessary_persists {
-                // it's our responsibility to persist up to our ID
                 trace!(
                     "persisting ID gen, as persist count {} \
                     is below necessary persists {}",
@@ -1833,18 +1608,9 @@ impl PageCache {
                     .cas_page(COUNTER_PID, key, counter_update, false, &guard)?
                     .is_err()
                 {
-                    // CAS failed
                     continue;
                 }
 
-                // during recovery we add 2x the interval. we only
-                // need to block if the last one wasn't stable yet.
-                // we only call make_durable instead of make_stable
-                // because we took out the initial reservation
-                // outside of a writebatch (guaranteed by using the reader
-                // concurrency control) and it's possible we
-                // could cyclically wait if the reservation for
-                // a replacement happened inside a writebatch.
                 iobuf::make_durable(&self.log.iobufs, key.last_lsn())?;
             }
         }
@@ -1852,13 +1618,6 @@ impl PageCache {
         Ok(ret)
     }
 
-    /// Look up a `PageId` for a given identifier in the `Meta`
-    /// mapping. This is pretty cheap, but in some cases
-    /// you may prefer to maintain your own atomic references
-    /// to collection roots instead of relying on this. See
-    /// sled's `Tree` root tracking for an example of
-    /// avoiding this in a lock-free way that handles
-    /// various race conditions.
     pub(crate) fn meta_pid_for_name(
         &self,
         name: &[u8],
@@ -1872,8 +1631,6 @@ impl PageCache {
         }
     }
 
-    /// Compare-and-swap the `Meta` mapping for a given
-    /// identifier.
     pub(crate) fn cas_root_in_meta<'g>(
         &self,
         name: &[u8],
@@ -1927,13 +1684,11 @@ impl PageCache {
                 || pid == META_PID
                 || pid == BATCH_MANIFEST_PID
             {
-                // should not page these suckas out
                 continue;
             }
             loop {
                 if let Some(page_view) = self.inner.get(pid, guard) {
                     if page_view.is_free() {
-                        // don't page-out Freed suckas
                         break;
                     }
                     let new_page = Owned::new(Page {
@@ -1958,7 +1713,6 @@ impl PageCache {
 
                         break;
                     }
-                    // keep looping until we page this sucka out
                 }
             }
         }
@@ -2018,9 +1772,6 @@ impl PageCache {
             }
         }?;
 
-        // We create this &mut &[u8] to assist the `Serializer`
-        // implementation that incrementally consumes bytes
-        // without taking ownership of them.
         let buf = &mut bytes.as_slice();
 
         let update_res = {
@@ -2046,7 +1797,6 @@ impl PageCache {
 
         let update = update_res.expect("failed to deserialize data");
 
-        // TODO this feels racy, test it better?
         if let Update::Free = update {
             Err(Error::ReportableBug(format!(
                 "non-link/replace found in pull of pid {}",
@@ -2101,7 +1851,6 @@ impl PageCache {
                     }
                 }
                 PageState::Free(lsn, pointer) => {
-                    // blow away any existing state
                     trace!("load_snapshot freeing pid {}", pid);
                     let cache_info = CacheInfo {
                         lsn,
@@ -2115,7 +1864,6 @@ impl PageCache {
                 _ => panic!("tried to load a {:?}", state),
             }
 
-            // Set up new page
             trace!("installing page for pid {}", pid);
 
             let update = if pid == META_PID || pid == COUNTER_PID {
@@ -2135,18 +1883,10 @@ impl PageCache {
         Ok(())
     }
 
-    /// A snapshot is to recover the pageTable at a point in time.
-    ///
-    /// This is called fuzzy snapshot because while
-    /// we are taking a snapshot, the ongoing inserts
-    /// into the database will keep bumping up the Lsn.
-    /// Therefore, the `stable_lsn` gives us the state
-    /// of the world, when the snapshot was taken.
     #[allow(unused)]
     fn take_fuzzy_snapshot(self) -> Snapshot {
         let stable_lsn_now: Lsn = self.log.stable_offset();
 
-        // This is how we determine the number of the pages we will snapshot.
         let pid_bound = *self.next_pid_to_allocate.lock();
 
         let pid_bound_usize = assert_usize(pid_bound);
@@ -2157,11 +1897,6 @@ impl PageCache {
             'inner: loop {
                 if let Some(pg_view) = self.inner.get(pid, &guard) {
                     if pg_view.cache_infos.is_empty() {
-                        // there is a benign race with the thread
-                        // that is allocating this page. the allocating
-                        // thread has not yet written the new page to disk,
-                        // and it does not yet have any storage tracking
-                        // information.
                         std::thread::yield_now();
                     } else {
                         let page_state = pg_view.to_page_state();
@@ -2169,10 +1904,6 @@ impl PageCache {
                         break 'inner;
                     }
                 } else {
-                    // there is a benign race with the thread
-                    // that bumped the next_pid_to_allocate
-                    // atomic counter above. it has not yet
-                    // installed the page that it is allocating.
                     std::thread::yield_now();
                 }
             }

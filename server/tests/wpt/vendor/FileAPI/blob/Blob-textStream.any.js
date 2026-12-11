@@ -1,6 +1,3 @@
-// META: title=Blob textStream
-// META: global=window,worker
-// META: script=../support/Blob.js
 'use strict';
 
 async function readAllChunks(stream) {
@@ -50,7 +47,7 @@ promise_test(async () => {
 }, "Blob.textStream() with multi-part blob");
 
 promise_test(async () => {
-  const buffer = new Uint8Array([0x68, 0x00, 0x65, 0x00, 0x6c, 0x00, 0x6c, 0x00, 0x6f, 0x00]); // "hello" in UTF-16LE
+  const buffer = new Uint8Array([0x68, 0x00, 0x65, 0x00, 0x6c, 0x00, 0x6c, 0x00, 0x6f, 0x00]);
   const blob = new Blob([buffer], {
     type: "text/plain; charset=utf-16le"
   });

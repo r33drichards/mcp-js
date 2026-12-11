@@ -1,5 +1,3 @@
-// META: title=AddEventListenerOptions.passive
-
 test(function() {
   var supportsPassive = false;
   var query_options = {
@@ -120,15 +118,12 @@ function testOptionEquivalence(optionValue1, optionValue2, expectedEquality) {
 }
 
 test(function() {
-  // Sanity check options that should be treated as distinct handlers
   testOptionEquivalence({capture:true}, {capture:false, passive:false}, false);
   testOptionEquivalence({capture:true}, {passive:true}, false);
 
-  // Option values that should be treated as equivalent
   testOptionEquivalence({}, {passive:false}, true);
   testOptionEquivalence({passive:true}, {passive:false}, true);
   testOptionEquivalence(undefined, {passive:true}, true);
   testOptionEquivalence({capture: true, passive: false}, {capture: true, passive: true}, true);
 
 }, "Equivalence of option values");
-

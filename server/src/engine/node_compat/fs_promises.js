@@ -1,9 +1,3 @@
-// node:fs/promises — node:fs's promises namespace under its own module
-// name. Same posture as node:fs: import-compatible rejecting stubs (the
-// sandbox's real filesystem surface is the policy-gated `fs` capability,
-// globalThis.fs), served so `import { readFile } from 'node:fs/promises'`
-// links and unused code paths load.
-
 import { promises } from 'node:fs';
 
 export default promises;

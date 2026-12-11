@@ -37,7 +37,6 @@ jobs:
       LABEL: ${{ matrix.topology }}-${{ matrix.mode }}
 
     steps:
-      # ── Setup ────────────────────────────────────────────────────────
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -56,7 +55,6 @@ jobs:
           fi
           k6 version
 
-      # ── Build ───────────────────────────────────────────────────────
       - name: Build MCP-V8 binary
         run: nix develop --command bash -c "cargo build --release -p server"
 
@@ -64,7 +62,6 @@ jobs:
         run: |
           ls -lh target/release/server
 
-      # ── Prepare data directories ────────────────────────────────────
       - name: Create data directories
         run: |
           rm -rf /tmp/loadtest /tmp/mcp-v8-sessions /tmp/mcp-v8-executions*
@@ -79,13 +76,11 @@ jobs:
           echo "::add-mask::$token"
           echo "MCP_V8_CLUSTER_TOKEN=$token" >> "$GITHUB_ENV"
 
-      # ── Start server(s) ─────────────────────────────────────────────
       - name: Start ${{ env.LABEL }} server(s)
         run: |
           BINARY="$(pwd)/target/release/server"
 
           if [ "${{ matrix.topology }}" = "single" ]; then
-            # ── Single node ─────────────────────────────────
             if [ "${{ matrix.mode }}" = "stateful" ]; then
               ARGS="--http-port=3001 --heap-store=dir --heap-dir=/tmp/loadtest/node1/heaps --session-db-path=/tmp/loadtest/node1/sessions"
             else
@@ -100,13 +95,11 @@ jobs:
             echo "TARGET_URLS=http://127.0.0.1:3001" >> "$GITHUB_ENV"
 
           else
-            # ── 3-node cluster ──────────────────────────────
             for i in 1 2 3; do
               HTTP_PORT=$((3000 + i))
               CLUSTER_PORT=$((4000 + i))
               NODE_ID="node${i}"
 
-              # Build peer list (all nodes except self)
               PEERS=""
               for j in 1 2 3; do
                 if [ "$j" -ne "$i" ]; then
@@ -138,7 +131,6 @@ jobs:
             echo "TARGET_URLS=http://127.0.0.1:3001,http://127.0.0.1:3002,http://127.0.0.1:3003" >> "$GITHUB_ENV"
           fi
 
-      # ── Health check ────────────────────────────────────────────────
       - name: Wait for services to be healthy
         run: |
           echo "Waiting for server(s) to accept connections..."
@@ -148,8 +140,6 @@ jobs:
           for URL in "${URLS[@]}"; do
             echo "Checking ${URL}..."
             for i in $(seq 1 60); do
-              # The exec endpoint now returns 202 Accepted (async).
-              # Use -w to check the HTTP status code.
               HTTP_CODE=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
                 -X POST "${URL}/api/exec" \
                 -H 'Content-Type: application/json' \
@@ -168,7 +158,6 @@ jobs:
             done
           done
 
-          # For cluster topology, wait for Raft leader election
           if [ "${{ matrix.topology }}" = "cluster" ]; then
             echo "Waiting for Raft leader election..."
             for i in $(seq 1 30); do
@@ -183,7 +172,6 @@ jobs:
             done
           fi
 
-      # ── Smoke test ──────────────────────────────────────────────────
       - name: Smoke test — POST /api/exec
         run: |
           IFS=',' read -ra URLS <<< "$TARGET_URLS"
@@ -201,8 +189,6 @@ jobs:
             exit 1
           fi
 
-          # The exec endpoint now returns 202 with an execution_id.
-          # Poll the execution status until it completes.
           EXEC_ID=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('execution_id',''))" 2>/dev/null || true)
           if [ -z "$EXEC_ID" ]; then
             echo "ERROR: No execution_id in response"
@@ -211,13 +197,11 @@ jobs:
           fi
           echo "Execution ID: $EXEC_ID"
 
-          # Poll for completion (up to 30 seconds)
           for i in $(seq 1 30); do
             STATUS_RESP=$(curl -s --max-time 10 "${URL}/api/executions/${EXEC_ID}" 2>/dev/null)
             STATUS=$(echo "$STATUS_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || true)
             if [ "$STATUS" = "Completed" ] || [ "$STATUS" = "completed" ]; then
               echo "Execution completed"
-              # Validate console output contains "2"
               OUTPUT_RESP=$(curl -s --max-time 10 "${URL}/api/executions/${EXEC_ID}/output" 2>/dev/null)
               OUTPUT=$(echo "$OUTPUT_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('data','').strip())" 2>/dev/null || true)
               echo "Console output: $OUTPUT"
@@ -240,7 +224,6 @@ jobs:
           cat /tmp/loadtest/*.log || true
           exit 1
 
-      # ── Load tests at each rate ─────────────────────────────────────
       - name: Run load tests
         run: |
           mkdir -p results
@@ -266,9 +249,8 @@ jobs:
               -e DURATION="${DURATION}" \
               -e TOPOLOGY="${LABEL}" \
               loadtest/k6-load-test.js \
-              || true  # Don't fail the job if thresholds aren't met
+              || true
 
-            # k6 handleSummary writes the result file in CWD
             if [ -f "results-${LABEL}-${RATE}rps.json" ]; then
               mv "results-${LABEL}-${RATE}rps.json" results/
             fi
@@ -278,14 +260,12 @@ jobs:
             sleep 10
           done
 
-      # ── Collect server logs ─────────────────────────────────────────
       - name: Collect server logs
         if: always()
         run: |
           mkdir -p results
           cp /tmp/loadtest/*.log results/ 2>/dev/null || true
 
-      # ── Tear down ───────────────────────────────────────────────────
       - name: Stop server(s)
         if: always()
         run: |
@@ -305,14 +285,12 @@ jobs:
           done
           rm -rf /tmp/loadtest
 
-      # ── Generate report ─────────────────────────────────────────────
       - name: Generate benchmark report
         if: always()
         run: |
           chmod +x loadtest/generate-report.sh
           loadtest/generate-report.sh results || true
 
-      # ── Upload artifacts ────────────────────────────────────────────
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
@@ -321,7 +299,6 @@ jobs:
           path: results/
           if-no-files-found: ignore
 
-  # ── Comparison report (runs after all benchmarks complete) ──────────
   report:
     name: Generate Comparison Report
     runs-on: [self-hosted, railway]

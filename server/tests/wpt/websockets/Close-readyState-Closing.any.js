@@ -1,8 +1,3 @@
-// META: script=constants.sub.js
-// META: variant=?default
-// META: variant=?wss
-// META: variant=?wpt_flags=h2
-
 var test = async_test("Create WebSocket - Close the Connection - readyState should be in CLOSING state just before onclose is called");
 
 var wsocket = CreateWebSocket(false, false);

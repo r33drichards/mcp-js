@@ -1,4 +1,3 @@
-// META: global=window,worker
 'use strict';
 
 const sinkMethods = {
@@ -23,8 +22,6 @@ const sinkMethods = {
 for (const method in sinkMethods) {
   const { length, trigger } = sinkMethods[method];
 
-  // Some semantic tests of how sink methods are called can be found in general.js, as well as in the test files
-  // specific to each method.
   promise_test(() => {
     let argCount;
     const ws = new WritableStream({

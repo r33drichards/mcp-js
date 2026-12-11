@@ -1,11 +1,6 @@
-//! Simulation-style deterministic tests for session log, following sled's
-//! simulation testing philosophy. Tests crash/recovery semantics and
-//! concurrent workload correctness.
-
 use server::engine::session_log::{SessionLog, SessionLogEntry};
 use std::sync::Arc;
 
-/// Serialize typed snapshot views to JSON for shape-based assertions.
 fn to_values(
     entries: Vec<server::engine::session_log::SessionSnapshotView>,
 ) -> Vec<serde_json::Value> {
@@ -21,11 +16,10 @@ fn make_entry(input: Option<&str>, output: &str, code: &str) -> SessionLogEntry 
         output_heap: output.to_string(),
         output_fs: None,
         code: code.to_string(),
-        timestamp: "2026-01-01T00:00:00Z".to_string(), // deterministic timestamp
+        timestamp: "2026-01-01T00:00:00Z".to_string(),
     }
 }
 
-/// Simulate a workload: append N entries to a session, then verify.
 async fn run_workload(log: &SessionLog, session: &str, count: usize) -> Vec<u64> {
     let mut seqs = Vec::new();
     let mut prev_hash: Option<String> = None;
@@ -41,7 +35,6 @@ async fn run_workload(log: &SessionLog, session: &str, count: usize) -> Vec<u64>
     seqs
 }
 
-/// Verify that a session contains the expected chain of entries.
 async fn verify_chain(log: &SessionLog, session: &str, expected_count: usize) {
     let entries = to_values(log.list_entries(session).await.unwrap());
     assert_eq!(
@@ -85,25 +78,20 @@ async fn verify_chain(log: &SessionLog, session: &str, expected_count: usize) {
 
 #[tokio::test]
 async fn test_flush_and_recovery() {
-    // Use a real (non-temporary) path so we can reopen after drop.
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("session_db");
     let db_path_str = db_path.to_str().unwrap();
 
-    // Phase 1: write entries and flush
     {
         let log = SessionLog::new(db_path_str).unwrap();
         run_workload(&log, "recovery-session", 10).await;
         log.flush().unwrap();
-        // Drop triggers close
     }
 
-    // Phase 2: reopen and verify all flushed entries survived
     {
         let log = SessionLog::new(db_path_str).unwrap();
         verify_chain(&log, "recovery-session", 10).await;
 
-        // Sessions list should include our session
         let sessions = log.list_sessions().await.unwrap();
         assert!(sessions.contains(&"recovery-session".to_string()));
     }
@@ -111,10 +99,6 @@ async fn test_flush_and_recovery() {
 
 #[tokio::test]
 async fn test_crash_recovery_partial_flush() {
-    // Simulate: write some entries, flush, write more (unflushed), drop (crash), reopen.
-    // Flushed entries must survive. Unflushed entries may or may not survive (sled
-    // makes no guarantee for unflushed data on crash), but whatever is present
-    // must be valid (no partial/corrupted entries).
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("session_db");
     let db_path_str = db_path.to_str().unwrap();
@@ -122,15 +106,12 @@ async fn test_crash_recovery_partial_flush() {
     let flushed_count = 5;
     let unflushed_count = 5;
 
-    // Phase 1: write and partially flush
     {
         let log = SessionLog::new(db_path_str).unwrap();
 
-        // Write and flush first batch
         run_workload(&log, "partial-session", flushed_count).await;
         log.flush().unwrap();
 
-        // Write more without flushing (simulating crash before flush)
         let mut prev = format!("hash_{}", flushed_count - 1);
         for i in flushed_count..(flushed_count + unflushed_count) {
             let output = format!("hash_{}", i);
@@ -142,15 +123,12 @@ async fn test_crash_recovery_partial_flush() {
             .unwrap();
             prev = output;
         }
-        // Drop without flush — simulates crash
     }
 
-    // Phase 2: reopen and verify
     {
         let log = SessionLog::new(db_path_str).unwrap();
         let entries = to_values(log.list_entries("partial-session").await.unwrap());
 
-        // At least the flushed entries must survive
         assert!(
             entries.len() >= flushed_count,
             "expected at least {} flushed entries, got {}",
@@ -158,7 +136,6 @@ async fn test_crash_recovery_partial_flush() {
             entries.len()
         );
 
-        // All surviving entries must be valid (deserializable, complete)
         for entry in &entries {
             let obj = entry.as_object().unwrap();
             assert!(obj.contains_key("index"));
@@ -174,8 +151,6 @@ async fn test_crash_recovery_partial_flush() {
 
 #[tokio::test]
 async fn test_repeated_open_close_cycles() {
-    // Open, write, close, reopen, write more — multiple cycles.
-    // Verify cumulative state is correct after each reopen.
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("session_db");
     let db_path_str = db_path.to_str().unwrap();
@@ -207,7 +182,6 @@ async fn test_repeated_open_close_cycles() {
 
         log.flush().unwrap();
 
-        // Verify total entries so far
         let entries = to_values(log.list_entries("cycle-session").await.unwrap());
         assert_eq!(
             entries.len(),
@@ -221,8 +195,6 @@ async fn test_repeated_open_close_cycles() {
 
 #[tokio::test]
 async fn test_concurrent_session_writers_no_duplicates() {
-    // Two "nodes" (tasks) writing to the same session concurrently.
-    // Assert no duplicate sequence numbers and all entries are present.
     let log = Arc::new(
         SessionLog::from_config(sled::Config::new().temporary(true))
             .expect("failed to open temp sled"),
@@ -265,7 +237,6 @@ async fn test_concurrent_session_writers_no_duplicates() {
     let seqs1 = writer1.await.unwrap();
     let seqs2 = writer2.await.unwrap();
 
-    // All sequence numbers should be globally unique
     let mut all_seqs: Vec<u64> = seqs1.into_iter().chain(seqs2).collect();
     let total = all_seqs.len();
     all_seqs.sort();
@@ -276,11 +247,9 @@ async fn test_concurrent_session_writers_no_duplicates() {
         "duplicate sequence numbers detected"
     );
 
-    // Total entries should be 2 * num_per_writer
     let entries = to_values(log.list_entries("shared-session").await.unwrap());
     assert_eq!(entries.len(), num_per_writer * 2);
 
-    // All entries should be valid
     for entry in &entries {
         let obj = entry.as_object().unwrap();
         let output = obj["output_heap"].as_str().unwrap();
@@ -294,9 +263,6 @@ async fn test_concurrent_session_writers_no_duplicates() {
 
 #[tokio::test]
 async fn test_deterministic_workload_replay() {
-    // Run the exact same workload twice on two separate DBs.
-    // The resulting entries should be identical (excluding sequence numbers,
-    // which depend on global sled state).
     let log1 =
         SessionLog::from_config(sled::Config::new().temporary(true)).expect("open temp sled");
     let log2 =
@@ -312,7 +278,6 @@ async fn test_deterministic_workload_replay() {
     assert_eq!(entries1.len(), entries2.len());
 
     for (e1, e2) in entries1.iter().zip(entries2.iter()) {
-        // Content should be identical (ignoring index which may differ)
         assert_eq!(e1["input_heap"], e2["input_heap"]);
         assert_eq!(e1["output_heap"], e2["output_heap"]);
         assert_eq!(e1["code"], e2["code"]);
@@ -322,12 +287,9 @@ async fn test_deterministic_workload_replay() {
 
 #[tokio::test]
 async fn test_linearizable_session_operations() {
-    // Simulate a sequence of operations and verify the observed results
-    // are consistent with a serial execution.
     let log =
         SessionLog::from_config(sled::Config::new().temporary(true)).expect("open temp sled");
 
-    // Operation sequence: append, append, list, append, get_latest, list
     log.append("linear", make_entry(None, "h0", "c0")).await.unwrap();
     log.append("linear", make_entry(Some("h0"), "h1", "c1"))
         .await
@@ -346,7 +308,6 @@ async fn test_linearizable_session_operations() {
     let entries = to_values(log.list_entries("linear").await.unwrap());
     assert_eq!(entries.len(), 3);
 
-    // Verify full chain manually (uses h0/h1/h2 naming, not hash_N)
     assert!(entries[0]["input_heap"].is_null());
     assert_eq!(entries[0]["output_heap"], "h0");
     assert_eq!(entries[1]["input_heap"], "h0");

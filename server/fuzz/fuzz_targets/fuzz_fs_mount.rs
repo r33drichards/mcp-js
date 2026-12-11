@@ -1,13 +1,4 @@
 #![no_main]
-//! Model-based fuzzing of the overlay mount (`fs_mount` + `fs_store` + `fs_tree`).
-//!
-//! An arbitrary sequence of filesystem operations is applied both to a real
-//! `SessionMount` (over an in-memory blob store) and to a trivial reference
-//! model (a `BTreeMap` of normalized path -> file). After every operation the
-//! outcomes must agree; on `push` the produced snapshot is flattened and
-//! compared against the model file-for-file, then the session continues on a
-//! fresh mount pulled from that snapshot — so base-tree resolution, whiteouts,
-//! structural sharing, and the upper layer are all exercised against each other.
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
@@ -17,15 +8,11 @@ use server::engine::fs_tree::{components_of, path_of};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Small name pool so independently generated paths frequently collide,
-/// which is what makes rename/copy/remove/readdir interactions interesting.
 const NAMES: &[&str] = &["a", "b", "c", "dir", "sub", "file.txt", "x"];
 
 #[derive(Arbitrary, Debug, Clone)]
 enum Seg {
-    /// Pick from the shared pool (collisions).
     Fixed(u8),
-    /// Arbitrary component: may be empty, ".", "..", contain '/', unicode…
     Raw(String),
 }
 
@@ -62,8 +49,6 @@ enum Op {
     Stat { path: PathSpec },
     Exists { path: PathSpec },
     Readdir { path: PathSpec },
-    /// Fold the upper layer into a snapshot, verify it against the model,
-    /// and continue on a fresh mount pulled from that snapshot.
     PushAndRemount,
 }
 
@@ -75,12 +60,10 @@ struct ModelFile {
 
 type Model = BTreeMap<PathBuf, ModelFile>;
 
-/// Normalize a raw path string exactly the way the mount does.
 fn norm(raw: &str) -> PathBuf {
     path_of(&components_of(Path::new(raw)))
 }
 
-/// Whether `path` lives strictly under directory `dir` (empty `dir` = root).
 fn strictly_under(dir: &Path, path: &Path) -> bool {
     if dir.as_os_str().is_empty() {
         return !path.as_os_str().is_empty();
@@ -99,8 +82,6 @@ fn descendants(model: &Model, dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Cycle the data past the inline threshold so writes exercise the
-/// chunked (blob-backed) storage path, not just inline entries.
 fn inflate(data: &[u8]) -> Vec<u8> {
     let pattern: &[u8] = if data.is_empty() { b"\x42\x99" } else { data };
     pattern.iter().copied().cycle().take(80_000).collect()
@@ -137,7 +118,7 @@ fuzz_target!(|ops: Vec<Op>| {
                     let raw = path.render();
                     let key = norm(&raw);
                     if key.as_os_str().is_empty() {
-                        continue; // a file at the root path is not representable
+                        continue;
                     }
                     let bytes = if big {
                         inflate(&data)
@@ -183,7 +164,6 @@ fuzz_target!(|ops: Vec<Op>| {
                             .await
                             .expect("same-path rename is a no-op");
                     } else if model.contains_key(&from_key) {
-                        // Plain file move.
                         if to_key.as_os_str().is_empty() {
                             continue;
                         }
@@ -196,9 +176,6 @@ fuzz_target!(|ops: Vec<Op>| {
                     } else if strictly_under(&from_key, &to_key)
                         || strictly_under(&to_key, &from_key)
                     {
-                        // Directory renames with overlapping subtrees are
-                        // rejected: into its own subtree (EINVAL) and onto its
-                        // own ancestor (ENOTEMPTY).
                         assert!(mount
                             .rename(Path::new(&from_raw), Path::new(&to_raw))
                             .await
@@ -249,7 +226,6 @@ fuzz_target!(|ops: Vec<Op>| {
                     }
                 }
                 Op::Mkdir { path } => {
-                    // Directories are implicit; mkdir always succeeds.
                     mount.mkdir(Path::new(&path.render())).await.expect("mkdir");
                 }
                 Op::Symlink { target, link } => {
@@ -258,9 +234,6 @@ fuzz_target!(|ops: Vec<Op>| {
                     if link_key.as_os_str().is_empty() {
                         continue;
                     }
-                    // Like POSIX `symlink(2)`, the mount fails with EEXIST when
-                    // the link path already exists — as a file, or as a
-                    // (non-empty, i.e. implicitly materialized) directory.
                     let link_exists = model.contains_key(&link_key)
                         || !descendants(&model, &link_key).is_empty();
                     let res = mount
@@ -350,7 +323,6 @@ fuzz_target!(|ops: Vec<Op>| {
                     let root = mount.push().await.expect("push");
                     verify_snapshot(&store, root, &model).await;
                     mount = SessionMount::pull(store.clone(), root).await.expect("pull");
-                    // Pushing an untouched mount must reproduce the same root.
                     assert_eq!(
                         mount.push().await.expect("re-push"),
                         root,
@@ -360,7 +332,6 @@ fuzz_target!(|ops: Vec<Op>| {
             }
         }
 
-        // Final fold: whatever state we ended in must snapshot correctly.
         let root = mount.push().await.expect("final push");
         verify_snapshot(&store, root, &model).await;
     });

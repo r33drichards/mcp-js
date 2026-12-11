@@ -1,14 +1,3 @@
-/// Regression tests for binary body handling in `Blob`, `fetch().blob()` and
-/// `FormData`.
-///
-/// The payload is every byte value `0x00..=0xFF` exactly once. Most of those
-/// are not valid UTF-8 on their own, so a body that round-trips through
-/// `TextDecoder` comes back as 158 bytes instead of 256 — this runtime's
-/// decoder is lenient and swallows stray continuation bytes, where a spec
-/// decoder would inflate them to U+FFFD instead. Either way the length moves,
-/// which makes the corruption deterministic and detectable without a network
-/// call or a real binary asset.
-
 use std::sync::{Arc, Once};
 
 use axum::{
@@ -31,12 +20,10 @@ fn ensure_v8() {
     });
 }
 
-/// Every byte value once, in order.
 fn all_bytes() -> Vec<u8> {
     (0u8..=255u8).collect()
 }
 
-// ── Test server ─────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
 struct BinaryServer {
@@ -62,8 +49,6 @@ impl BinaryServer {
     }
 }
 
-/// A body that is valid UTF-8 and uses multi-byte sequences, so `text()`
-/// regressions show up as mojibake rather than as an unchanged ASCII string.
 const UTF8_BODY: &str = "héllo → 世界 🌍";
 
 async fn start_binary_server() -> BinaryServer {
@@ -116,11 +101,8 @@ async fn start_binary_server() -> BinaryServer {
     }
 }
 
-// ── Engine harness ──────────────────────────────────────────────────────────
 
 fn allow_all_chain() -> Arc<PolicyChain> {
-    // `from_file` reads the policy into memory up front, so the temp dir can be
-    // dropped as soon as the evaluator is built.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("allow_all.rego");
     std::fs::write(&path, "package mcp.fetch\ndefault allow = true\n").unwrap();
@@ -150,7 +132,6 @@ fn build_engine() -> Engine {
         .with_execution_registry(Arc::new(registry))
 }
 
-/// Run JS through the shared dispatcher, which reports console output.
 async fn run_js(engine: &Engine, code: String) -> serde_json::Value {
     let mut args = serde_json::Map::new();
     args.insert("code".into(), serde_json::Value::String(code));
@@ -158,8 +139,6 @@ async fn run_js(engine: &Engine, code: String) -> serde_json::Value {
     server::mcp_dispatch::run_js_blocking(engine, None, &serde_json::Value::Object(args)).await.json
 }
 
-/// Run an async JS expression and return what it resolved to, by logging the
-/// value and reading it back out of the captured console output.
 async fn eval(engine: &Engine, code: String) -> String {
     let wrapped = format!("Promise.resolve({code}).then(function(v) {{ console.log(v); }});");
     let resp = run_js(engine, wrapped).await;
@@ -170,7 +149,6 @@ async fn eval(engine: &Engine, code: String) -> String {
         .to_string()
 }
 
-// ── fetch().blob() ──────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn blob_preserves_binary_body_length() {
@@ -206,7 +184,6 @@ async fn blob_preserves_binary_body_contents() {
     let server = start_binary_server().await;
     let engine = build_engine();
 
-    // Length alone can be preserved by accident; compare byte for byte.
     let out = eval(
         &engine,
         format!(
@@ -258,8 +235,6 @@ async fn blob_type_comes_from_content_type() {
     );
 }
 
-/// `arrayBuffer()` and `bytes()` were already lossless — pin them so they
-/// cannot regress alongside a future change to `blob()`.
 #[tokio::test]
 async fn array_buffer_and_bytes_preserve_binary_body() {
     ensure_v8();
@@ -290,7 +265,6 @@ async fn array_buffer_and_bytes_preserve_binary_body() {
     assert!(out.contains("IDENTICAL"), "binary accessor regressed: {out}");
 }
 
-/// The binary fix must not disturb the text path.
 #[tokio::test]
 async fn text_and_blob_text_still_round_trip_utf8() {
     ensure_v8();
@@ -319,10 +293,7 @@ async fn text_and_blob_text_still_round_trip_utf8() {
     assert!(out.contains("UTF8_OK"), "UTF-8 text round-trip broke: {out}");
 }
 
-// ── Blob constructor ────────────────────────────────────────────────────────
 
-/// `new Blob([bytes])` used to fall through to `String(part)` and yield the
-/// literal ASCII `"[object Uint8Array]"`, whatever the input was.
 #[tokio::test]
 async fn blob_constructor_accepts_buffer_source() {
     ensure_v8();
@@ -368,7 +339,6 @@ async fn blob_string_parts_are_utf8_encoded() {
     ensure_v8();
     let engine = build_engine();
 
-    // "é" is one UTF-16 code unit but two UTF-8 bytes; Blob measures bytes.
     let out = eval(
         &engine,
         r#"
@@ -399,8 +369,6 @@ async fn blob_slice_and_bytes_operate_on_bytes() {
         (async () => {
             const bytes = new Uint8Array(256);
             for (let i = 0; i < 256; i++) bytes[i] = i;
-            // Per the File API spec, slice() without a contentType argument
-            // produces a blob with the empty type; pass it explicitly.
             const sliced = new Blob([bytes], { type: 'application/octet-stream' })
                 .slice(250, 256, 'application/octet-stream');
             if (sliced.size !== 6) return "size " + sliced.size;
@@ -419,10 +387,7 @@ async fn blob_slice_and_bytes_operate_on_bytes() {
     assert!(out.contains("SLICE_OK"), "Blob.slice regressed: {out}");
 }
 
-// ── FormData ────────────────────────────────────────────────────────────────
 
-/// `FormData._serialize` splices file parts in from `Blob._data`, so a binary
-/// upload is corrupted by any UTF-8 encode on the way to the wire.
 #[tokio::test]
 async fn formdata_uploads_binary_file_part_intact() {
     ensure_v8();
@@ -472,10 +437,6 @@ async fn formdata_uploads_binary_file_part_intact() {
 }
 
 
-/// An unpaired surrogate has no UTF-8 encoding. The spec converts the
-/// constructor argument to a USVString first, so it must land as U+FFFD
-/// (`EF BF BD`) rather than as the non-conforming 3-byte encoding of the
-/// surrogate code point itself.
 #[tokio::test]
 async fn blob_replaces_lone_surrogates() {
     ensure_v8();
@@ -489,7 +450,7 @@ async fn blob_replaces_lone_surrogates() {
                 loneHigh: '\uD800',
                 loneLow: '\uDC00',
                 highThenAscii: '\uD800a',
-                validPair: '🌍',   // U+1F30D, must survive intact
+                validPair: '🌍',
             };
             const hex = function(bytes) {
                 return Array.from(bytes).map(function(b) {

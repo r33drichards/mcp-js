@@ -1,24 +1,3 @@
-//! OPA-gated subprocess execution for the JavaScript runtime.
-//!
-//! Provides two subprocess APIs, both policy-gated via OPA:
-//!
-//! **Deno.Command** (Deno subprocess API):
-//! ```js
-//! const cmd = new Deno.Command("echo", { args: ["hello"] });
-//! const { code, stdout, stderr } = await cmd.output();
-//! console.log(new TextDecoder().decode(stdout));
-//! ```
-//!
-//! **child_process.exec** (Node.js-compatible):
-//! ```js
-//! const { stdout, stderr } = await child_process.exec("echo hello");
-//! const result = await child_process.exec("ls -la", { cwd: "/tmp" });
-//! ```
-//!
-//! Every subprocess invocation is evaluated against an OPA policy chain
-//! before execution. The policy input includes the command, arguments,
-//! working directory, and environment variables.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::process::{ExitStatus, Stdio};
@@ -34,11 +13,9 @@ use super::hooks::{HookChain, PostOutcome, PreOutcome};
 use super::native_io::{MAX_SUBPROCESS_STREAM_BYTES, NativeIoBudget, run_native_io_task};
 use super::opa::PolicyChain;
 
-// ── Configuration ────────────────────────────────────────────────────────
 
 const DEFAULT_SUBPROCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Configuration for subprocess execution. Stored in deno_core's `OpState`.
 #[derive(Clone, Debug)]
 pub struct SubprocessConfig {
     pub hooks: Arc<HookChain>,
@@ -46,7 +23,6 @@ pub struct SubprocessConfig {
 }
 
 impl SubprocessConfig {
-    /// Create from a full [`HookChain`] (used with `--policies-json`).
     pub fn new_with_hooks(hooks: Arc<HookChain>) -> Self {
         Self {
             hooks,
@@ -54,7 +30,6 @@ impl SubprocessConfig {
         }
     }
 
-    /// Create from a bare [`PolicyChain`], wrapped as the sole pre hook.
     pub fn new(chain: Arc<PolicyChain>) -> Self {
         Self::new_with_hooks(Arc::new(HookChain::from_policy("subprocess", chain)))
     }
@@ -83,30 +58,20 @@ async fn await_with_timeout<T>(
     })?
 }
 
-// ── Policy input ─────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
 struct SubprocessPolicyInput {
-    /// The type of operation: "command_output", "command_spawn", or "exec".
     operation: String,
-    /// The command to execute.
     command: String,
-    /// Arguments to the command.
     args: Vec<String>,
-    /// Working directory (if specified).
     #[serde(skip_serializing_if = "Option::is_none")]
     cwd: Option<String>,
-    /// Environment variables (if specified).
     #[serde(skip_serializing_if = "Option::is_none")]
     env: Option<HashMap<String, String>>,
     stdin: Option<Vec<u8>>,
 }
 
-// ── Async deno_core ops ──────────────────────────────────────────────────
 
-/// Async op: Run a command to completion (Deno.Command.output() equivalent).
-/// Called from JS via `Deno.core.ops.op_subprocess_output(command, args_json, options_json)`.
-/// Returns a JSON string with {code, stdout, stderr}.
 #[op2]
 #[string]
 async fn op_subprocess_output(
@@ -142,7 +107,6 @@ async fn op_subprocess_output(
     .map_err(|e: String| JsErrorBox::generic(e))
 }
 
-/// Sync op: Run a command to completion (Deno.Command.outputSync() equivalent).
 #[op2]
 #[string]
 fn op_subprocess_output_sync(
@@ -193,9 +157,6 @@ fn op_subprocess_output_sync(
     .map_err(JsErrorBox::generic)
 }
 
-/// Async op: Execute a shell command (Node.js child_process.exec equivalent).
-/// Called from JS via `Deno.core.ops.op_subprocess_exec(command, options_json)`.
-/// Returns a JSON string with {code, stdout, stderr}.
 #[op2]
 #[string]
 async fn op_subprocess_exec(
@@ -214,8 +175,6 @@ async fn op_subprocess_exec(
                 .reserve_operation("subprocess.exec")
                 .await?;
 
-            // For exec(), the command is run via shell. We pass it as a single
-            // string to the shell, so args in the policy input is the full command.
             let shell = if cfg!(target_os = "windows") {
                 "cmd"
             } else {
@@ -249,8 +208,6 @@ async fn op_subprocess_exec(
             let encoding = options.encoding.as_deref().unwrap_or("utf8").to_string();
             let result = execute_subprocess_effective(eff_input.clone(), Some(&encoding)).await?;
 
-            // Post-hook messages name what actually ran: the effective shell
-            // command a pre hook may have rewritten, not the original string.
             let effective_display = eff
                 .args
                 .get(1)
@@ -265,7 +222,6 @@ async fn op_subprocess_exec(
     .map_err(|e: String| JsErrorBox::generic(e))
 }
 
-// ── Extension registration ──────────────────────────────────────────────
 
 deno_core::extension!(
     subprocess_ext,
@@ -280,7 +236,6 @@ pub fn create_extension() -> deno_core::Extension {
     subprocess_ext::init()
 }
 
-// ── Inject subprocess JS wrappers into the global scope ─────────────────
 
 pub fn inject_subprocess(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
@@ -289,14 +244,11 @@ pub fn inject_subprocess(runtime: &mut JsRuntime) -> Result<(), String> {
     Ok(())
 }
 
-/// JavaScript wrapper providing both Deno.Command and child_process.exec APIs.
 const SUBPROCESS_JS_WRAPPER: &str = r#"
 (function() {
-    // ── Base64 decode helper (for binary output from Deno.Command) ──────
     function base64ToUint8Array(base64) {
         var raw = '';
         var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-        // Remove padding
         var stripped = base64.replace(/=+$/, '');
         for (var i = 0; i < stripped.length; i += 4) {
             var a = chars.indexOf(stripped[i]);
@@ -315,15 +267,6 @@ const SUBPROCESS_JS_WRAPPER: &str = r#"
         return bytes;
     }
 
-    // ── Deno.Command API ────────────────────────────────────────────────
-    // https://docs.deno.com/api/deno/subprocess
-    //
-    // Usage:
-    //   const cmd = new Deno.Command("echo", { args: ["hello"] });
-    //   const { code, stdout, stderr, success } = await cmd.output();
-    //
-    //   // stdout/stderr are Uint8Array by default
-    //   console.log(new TextDecoder().decode(stdout));
 
     function DenoCommand(command, options) {
         if (typeof command !== 'string') {
@@ -387,22 +330,11 @@ const SUBPROCESS_JS_WRAPPER: &str = r#"
         throw new Error('Deno.Command.spawn() is not yet supported; use output() instead');
     };
 
-    // Attach to Deno namespace (create if needed)
     if (typeof globalThis.Deno === 'undefined') {
         globalThis.Deno = {};
     }
     globalThis.Deno.Command = DenoCommand;
 
-    // ── child_process.exec API ──────────────────────────────────────────
-    // https://docs.deno.com/api/node/child_process/~/exec
-    //
-    // Usage:
-    //   const { stdout, stderr } = await child_process.exec("echo hello");
-    //   const result = await child_process.exec("ls -la", { cwd: "/tmp" });
-    //
-    // Returns a Promise that resolves to { code, stdout, stderr, success }.
-    // Encoding defaults to "utf8" (returns strings).
-    // Set encoding to "buffer" to get base64-encoded binary output.
 
     globalThis.child_process = {
         exec: async function(command, options) {
@@ -438,7 +370,6 @@ const SUBPROCESS_JS_WRAPPER: &str = r#"
 })();
 "#;
 
-// ── Helpers ──────────────────────────────────────────────────────────────
 
 #[derive(Clone, serde::Deserialize)]
 struct SubprocessOptions {
@@ -473,8 +404,6 @@ fn extract_runtime_config(
     ))
 }
 
-/// The execution fields a pre hook may have mutated, extracted back out of
-/// the effective hook-chain input.
 #[derive(serde::Deserialize)]
 struct EffectiveSubprocess {
     #[serde(default)]
@@ -574,18 +503,12 @@ async fn collect_output_limited(
             stderr,
         }),
         Err(error) => {
-            // An oversized or failed pipe must not leave a producer running.
-            // kill() also waits for termination, so the child is reaped here.
             let _ = child.kill().await;
             Err(error)
         }
     }
 }
 
-/// The real subprocess executor: run the effective command and produce the
-/// result document `{code, stdout, stderr, success}` (stdout/stderr base64).
-/// In layered-stack mode this is the innermost layer and may run more than
-/// once (a layer may retry).
 async fn execute_subprocess_effective(
     effective: serde_json::Value,
     encoding: Option<&str>,
@@ -596,8 +519,6 @@ async fn execute_subprocess_effective(
     let mut cmd = tokio::process::Command::new(&eff.command);
     cmd.args(&eff.args);
     cmd.kill_on_drop(true);
-    // `eff.env` is the complete child environment. Do not inherit ambient
-    // server variables that the policy could not inspect.
     cmd.env_clear();
     if let Some(ref cwd) = eff.cwd {
         cmd.current_dir(cwd);
@@ -609,7 +530,6 @@ async fn execute_subprocess_effective(
     let output = collect_output_limited(cmd, eff.stdin, &eff.command).await?;
 
     let mut result = match encoding {
-        // exec: honor the caller's encoding and echo it for the JS wrapper.
         Some(enc) => {
             let (stdout, stderr) = if enc == "buffer" {
                 (base64_encode(&output.stdout), base64_encode(&output.stderr))
@@ -621,7 +541,6 @@ async fn execute_subprocess_effective(
             };
             serde_json::json!({ "stdout": stdout, "stderr": stderr, "encoding": enc })
         }
-        // command_output: always base64 (the JS side decodes to Uint8Array).
         None => serde_json::json!({
             "stdout": base64_encode(&output.stdout),
             "stderr": base64_encode(&output.stderr),
@@ -632,9 +551,6 @@ async fn execute_subprocess_effective(
     Ok(result)
 }
 
-/// Layered-stack mode: the executor is the innermost layer; layers may
-/// rewrite the command, short-circuit with a synthetic result, retry, or
-/// transform the result document.
 async fn run_stack_mode(
     hooks: &HookChain,
     operation: &str,
@@ -652,7 +568,6 @@ async fn run_stack_mode(
     };
     let input_value = serde_json::to_value(&input)
         .map_err(|e| format!("subprocess.{}: failed to serialize input: {}", operation, e))?;
-    // exec honors the caller's encoding; command_output is always base64.
     let encoding: Option<String> = if operation == "exec" {
         Some(
             options
@@ -674,9 +589,6 @@ async fn run_stack_mode(
     Ok(output.to_string())
 }
 
-/// Run pre hooks + policy over the subprocess input. Returns the effective
-/// (possibly hook-mutated) execution parameters and the effective input
-/// document (for post hooks).
 async fn run_pre_hooks(
     hooks: &HookChain,
     operation: &str,
@@ -726,8 +638,6 @@ async fn run_pre_hooks(
     Ok((eff, effective))
 }
 
-/// Run post hooks over the result JSON ({code, stdout, stderr, success, ...};
-/// stdout/stderr encoding matches what JS receives — base64 for buffers).
 async fn run_post_hooks(
     hooks: &HookChain,
     operation: &str,

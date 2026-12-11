@@ -32,7 +32,6 @@ macro_rules! iter_try {
     };
 }
 
-/// An iterator over keys and values in a `Tree`.
 pub struct Iter {
     pub(super) tree: Tree,
     pub(super) hi: Bound<IVec>,
@@ -42,14 +41,12 @@ pub struct Iter {
 }
 
 impl Iter {
-    /// Iterate over the keys of this Tree
     pub fn keys(
         self,
     ) -> impl DoubleEndedIterator<Item = Result<IVec>> + Send + Sync {
         self.map(|r| r.map(|(k, _v)| k))
     }
 
-    /// Iterate over the values of this Tree
     pub fn values(
         self,
     ) -> impl DoubleEndedIterator<Item = Result<IVec>> + Send + Sync {
@@ -101,7 +98,6 @@ impl Iter {
             }
 
             if !node.contains_upper_bound(&self.lo) {
-                // node too low (maybe merged, maybe exhausted?)
                 let view =
                     iter_try!(self.tree.view_for_key(self.low_key(), &guard));
 
@@ -109,7 +105,6 @@ impl Iter {
                 node = view.deref().clone();
                 continue;
             } else if !node.contains_lower_bound(&self.lo, true) {
-                // node too high (maybe split, maybe exhausted?)
                 let seek_key = possible_predecessor(&node.lo)?;
                 let view = iter_try!(self.tree.view_for_key(seek_key, &guard));
                 pid = view.pid;
@@ -183,7 +178,6 @@ impl DoubleEndedIterator for Iter {
             }
 
             if !node.contains_upper_bound(&self.hi) {
-                // node too low (maybe merged, maybe exhausted?)
                 let view =
                     iter_try!(self.tree.view_for_key(self.high_key(), &guard));
 
@@ -191,7 +185,6 @@ impl DoubleEndedIterator for Iter {
                 node = view.deref().clone();
                 continue;
             } else if !node.contains_lower_bound(&self.hi, false) {
-                // node too high (maybe split, maybe exhausted?)
                 let seek_key = possible_predecessor(&node.lo)?;
                 let view = iter_try!(self.tree.view_for_key(seek_key, &guard));
                 pid = view.pid;

@@ -1,4 +1,3 @@
-//! Deterministic metadata/publication tests against the real consensus handlers.
 use crate::{cluster::*, raft_metadata::RaftMetadataStore};
 use mcp_metadata_store::{
     MetadataStore, Write,
@@ -349,7 +348,6 @@ async fn raft_metadata_scan_applies_direction_and_limits_before_decoding_values(
         .unwrap();
     let key = node.state.read().await.log[0].key.clone();
     let prefix = key.rsplit_once(":k:").unwrap().0;
-    // A malformed middle value must not affect an intact bounded window.
     node.db
         .open_tree("data")
         .unwrap()

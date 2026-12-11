@@ -1,4 +1,3 @@
-// META: title=Blob constructor: endings option
 [
   'transparent',
   'native'

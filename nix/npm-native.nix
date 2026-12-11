@@ -25,7 +25,6 @@ pkgs.buildNpmPackage {
   installPhase = ''
     runHook preInstall
     mkdir -p "$out"
-    # Validate this exact tarball outside Nix before release.
     npm pack --ignore-scripts --pack-destination "$out"
     runHook postInstall
   '';

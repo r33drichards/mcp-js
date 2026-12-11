@@ -17,8 +17,6 @@ for(const scheme of ["https", "wpt++"]) {
   for(let i = 0; i < 0x20; i++) {
     const stripped = i === 0x09 || i === 0x0A || i === 0x0D;
 
-    // It turns out that user agents are surprisingly similar for these ranges so generate fewer
-    // tests. If this is changed also change the logic for host below.
     if (i !== 0 && i !== 0x1F && !stripped) {
       continue;
     }
@@ -42,9 +40,7 @@ for(const scheme of ["https", "wpt++"]) {
       assert_equals(url.href, urlString({ scheme: expected }), "href");
     }, `Setting protocol with ${cpReference} before inserted colon (${scheme}:)`);
 
-    // Cannot test protocol with trailing as the algorithm inserts a colon before proceeding
 
-    // These do no stripping
     for (const property of ["username", "password"]) {
       for (const [type, expected, input] of [
         ["leading", encodeURIComponent(cpString) + "test", String.fromCodePoint(i) + "test"],

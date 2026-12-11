@@ -1,8 +1,3 @@
-//! Tests for the keyed artifact store: the `artifact(key, mime, bytes)` JS
-//! global, per-execution artifact metadata, the `get_artifact`/`list_artifacts`
-//! dispatch tools (image/* rendered as MCP image content), and the raw-bytes
-//! REST endpoints.
-
 use std::sync::{Arc, Once};
 
 use base64::Engine as _;
@@ -33,7 +28,6 @@ fn rand_id() -> u64 {
         .as_nanos() as u64
 }
 
-/// Create a stateless engine with an execution registry.
 fn create_test_engine() -> Engine {
     let tmp = std::env::temp_dir().join(format!(
         "mcp-artifacts-test-{}-{}",
@@ -45,22 +39,16 @@ fn create_test_engine() -> Engine {
     Engine::new_stateless(8 * 1024 * 1024, 30, 4).with_execution_registry(Arc::new(registry))
 }
 
-/// Run stateless run_js via the shared dispatcher, returning the full
-/// `ToolResponse` (JSON body + rendered artifact content blocks).
 async fn run_js(engine: &Engine, code: &str) -> server::mcp_dispatch::ToolResponse {
     let args = json!({ "code": code, "execution_timeout_secs": 30 });
     server::mcp_dispatch::run_js_blocking(engine, None, &args).await
 }
 
-/// PNG magic prefix plus a few extra bytes — deliberately not valid UTF-8.
 const PNG_BYTES: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02];
 const PNG_BYTES_JS: &str =
     "new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02])";
 
-// ── Dispatch-level tests ─────────────────────────────────────────────────
 
-/// An image artifact emitted by stateless run_js is attached inline as an
-/// Image content block (base64 data + mime type) with metadata in the JSON.
 #[tokio::test]
 async fn test_image_artifact_inline_on_stateless_run_js() {
     ensure_v8();
@@ -94,8 +82,6 @@ async fn test_image_artifact_inline_on_stateless_run_js() {
     }
 }
 
-/// get_artifact returns image/* as an Image block, UTF-8 as Text, other
-/// binary as Base64 — with metadata (including encoding) in the JSON body.
 #[tokio::test]
 async fn test_get_artifact_rendering_by_mime() {
     ensure_v8();
@@ -135,7 +121,6 @@ async fn test_get_artifact_rendering_by_mime() {
     }
 }
 
-/// Unknown keys produce a JSON error and no content blocks.
 #[tokio::test]
 async fn test_get_artifact_unknown_key() {
     ensure_v8();
@@ -145,8 +130,6 @@ async fn test_get_artifact_unknown_key() {
     assert!(resp.artifacts.is_empty());
 }
 
-/// The same key overwrites; artifacts persist across executions and
-/// list_artifacts reflects the latest state.
 #[tokio::test]
 async fn test_artifact_overwrite_and_persistence_across_executions() {
     ensure_v8();
@@ -181,7 +164,6 @@ async fn test_artifact_overwrite_and_persistence_across_executions() {
     assert_eq!(artifacts[0]["key"], "report");
 }
 
-/// String payloads are UTF-8 encoded; ArrayBuffer payloads are accepted.
 #[tokio::test]
 async fn test_artifact_input_types() {
     ensure_v8();
@@ -205,7 +187,6 @@ async fn test_artifact_input_types() {
     assert_eq!(b.json["size_bytes"], 3);
 }
 
-/// Invalid arguments throw a catchable JS error and store nothing.
 #[tokio::test]
 async fn test_artifact_validation_errors_in_js() {
     ensure_v8();
@@ -236,7 +217,6 @@ async fn test_artifact_validation_errors_in_js() {
     assert!(listed["artifacts"].as_array().unwrap().is_empty());
 }
 
-/// Artifacts written before a script failure are still recorded and fetchable.
 #[tokio::test]
 async fn test_artifacts_recorded_on_failed_execution() {
     ensure_v8();
@@ -262,9 +242,7 @@ async fn test_artifacts_recorded_on_failed_execution() {
     }
 }
 
-// ── Stateful (heap snapshot) path ────────────────────────────────────────
 
-/// Poll an execution to a terminal state and return its info.
 async fn wait_for_execution(engine: &Engine, id: &str) -> server::engine::execution::ExecutionInfo {
     for _ in 0..600 {
         sleep(Duration::from_millis(50)).await;
@@ -277,9 +255,6 @@ async fn wait_for_execution(engine: &Engine, id: &str) -> server::engine::execut
     panic!("Execution {} did not finish", id);
 }
 
-/// `artifact()` works on a fresh stateful runtime AND on a restored heap
-/// snapshot — the restore path skips JS injection (the global is baked into
-/// the snapshot) while the op is re-registered per runtime.
 #[tokio::test]
 async fn test_artifact_on_fresh_and_restored_heap_snapshot() {
     ensure_v8();
@@ -300,7 +275,6 @@ async fn test_artifact_on_fresh_and_restored_heap_snapshot() {
     let engine = Engine::new_stateful(heap_storage, None, None, 64 * 1024 * 1024, 30, 4)
         .with_execution_registry(Arc::new(registry));
 
-    // Fresh runtime: the artifact wrapper is injected and snapshotted.
     let exec1 = engine
         .run_js(r#"artifact("stateful-1", "text/plain", "first");"#)
         .execute()
@@ -312,8 +286,6 @@ async fn test_artifact_on_fresh_and_restored_heap_snapshot() {
     assert_eq!(info1.artifacts[0].key, "stateful-1");
     let heap = info1.heap.expect("stateful run should produce a heap hash");
 
-    // Restored runtime: injection is skipped; the global comes from the
-    // snapshot and must still reach the freshly registered op.
     let exec2 = engine
         .run_js(r#"artifact("stateful-2", "image/png", new Uint8Array([0x89, 0x50]));"#)
         .heap(&heap)
@@ -337,7 +309,6 @@ async fn test_artifact_on_fresh_and_restored_heap_snapshot() {
     assert!(matches!(two.content(), ArtifactContent::Image { .. }));
 }
 
-// ── REST e2e ─────────────────────────────────────────────────────────────
 
 struct HttpServer {
     child: Option<tokio::process::Child>,
@@ -398,8 +369,6 @@ impl Drop for HttpServer {
     }
 }
 
-/// Full REST round trip: run_js emits an image artifact; the execution lists
-/// it; `/api/artifacts/{key}` serves the raw bytes with the stored mime type.
 #[tokio::test]
 async fn test_artifact_rest_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
@@ -414,7 +383,6 @@ async fn test_artifact_rest_roundtrip() -> Result<(), Box<dyn std::error::Error>
     let body: Value = resp.json().await?;
     let id = body["execution_id"].as_str().unwrap().to_string();
 
-    // Poll to terminal status and check the artifacts metadata on the record.
     let exec = timeout(Duration::from_secs(10), async {
         loop {
             let body: Value = client
@@ -436,7 +404,6 @@ async fn test_artifact_rest_roundtrip() -> Result<(), Box<dyn std::error::Error>
     assert_eq!(exec["artifacts"][0]["key"], "rest-img");
     assert_eq!(exec["artifacts"][0]["mime_type"], "image/png");
 
-    // Raw bytes with the stored mime type as Content-Type.
     let resp = client
         .get(format!("{}/api/artifacts/rest-img", server.base_url))
         .send()
@@ -448,7 +415,6 @@ async fn test_artifact_rest_roundtrip() -> Result<(), Box<dyn std::error::Error>
     );
     assert_eq!(resp.bytes().await?.as_ref(), PNG_BYTES);
 
-    // Metadata list.
     let listed: Value = client
         .get(format!("{}/api/artifacts", server.base_url))
         .send()
@@ -463,7 +429,6 @@ async fn test_artifact_rest_roundtrip() -> Result<(), Box<dyn std::error::Error>
         .collect();
     assert!(keys.contains(&"rest-img"));
 
-    // Unknown key → 404 JSON error.
     let resp = client
         .get(format!("{}/api/artifacts/no-such-key", server.base_url))
         .send()
@@ -474,8 +439,6 @@ async fn test_artifact_rest_roundtrip() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// The canonical invocation path used by both MCP transports must retain media,
-/// while the string-returning UniFFI API retains its JSON metadata contract.
 #[tokio::test]
 async fn test_canonical_invocation_preserves_artifact_content() {
     use server::engine::ToolCallRequest;
@@ -527,11 +490,7 @@ async fn test_canonical_invocation_preserves_artifact_content() {
     );
 }
 
-// ── Uploads and JS read-back ─────────────────────────────────────────────
 
-/// `PUT /api/artifacts/{key}` stores the raw body with the request's
-/// Content-Type (parameters dropped); a script then reads it with
-/// artifact.get and GET serves the same bytes back.
 #[tokio::test]
 async fn test_artifact_rest_upload() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
@@ -558,7 +517,6 @@ async fn test_artifact_rest_upload() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert_eq!(resp.bytes().await?.as_ref(), PNG_BYTES);
 
-    // A script sees the upload.
     let resp = client
         .post(format!("{}/api/exec", server.base_url))
         .json(&json!({ "code": r#"console.log(artifact.get("rest-upload").bytes.length);"# }))
@@ -596,7 +554,6 @@ async fn test_artifact_rest_upload() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
     assert_eq!(output["data"].as_str().unwrap().trim(), PNG_BYTES.len().to_string());
 
-    // No Content-Type → application/octet-stream; over the cap → rejected.
     let resp = client.put(&url).body(vec![1u8, 2, 3]).send().await?;
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.json::<Value>().await?["mime_type"], "application/octet-stream");
@@ -612,9 +569,7 @@ async fn test_artifact_rest_upload() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// ── One-time upload URLs ─────────────────────────────────────────────────
 
-/// Serve only the upload router for `engine` on an ephemeral port.
 async fn serve_upload_router(engine: Arc<Engine>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -623,8 +578,6 @@ async fn serve_upload_router(engine: Arc<Engine>) -> String {
     base
 }
 
-/// get_artifact_upload_url hands out a URL; PUTting raw bytes to it stores
-/// the artifact for scripts to read, and the URL then stops working.
 #[tokio::test]
 async fn test_upload_url_roundtrip_is_single_use() {
     ensure_v8();
@@ -640,12 +593,10 @@ async fn test_upload_url_roundtrip_is_single_use() {
     assert_eq!(issued["method"], "PUT");
     assert_eq!(issued["key"], "form.pdf");
     assert_eq!(issued["max_bytes"], 16 * 1024 * 1024);
-    // No --public-url on this engine: path only, with a note.
     assert!(issued["url"].is_null());
     assert!(issued["note"].is_string());
     let url = format!("{}{}", base, issued["path"].as_str().unwrap());
 
-    // The issue-time mime type wins over the request's Content-Type.
     let resp = client
         .put(&url)
         .header("content-type", "text/plain")
@@ -671,7 +622,6 @@ async fn test_upload_url_roundtrip_is_single_use() {
     )
     .await;
     assert!(resp.json["error"].is_null(), "run failed: {:?}", resp.json);
-    // Reading an upload doesn't make it an artifact this execution emitted.
     assert!(resp.json["artifacts"].is_null());
     let expected = format!(
         "application/pdf {}",
@@ -679,16 +629,11 @@ async fn test_upload_url_roundtrip_is_single_use() {
     );
     assert_eq!(resp.json["output"].as_str().unwrap().trim(), expected);
 
-    // Second use of the same URL is refused and changes nothing.
     let resp = client.put(&url).body(vec![9u8]).send().await.unwrap();
     assert_eq!(resp.status(), 404);
     assert_eq!(engine.get_artifact("form.pdf").unwrap().bytes, PNG_BYTES);
 }
 
-/// Without an issue-time mime type the upload's Content-Type is used; bogus
-/// tokens are 404; an oversized or invalid upload is rejected and leaves the
-/// URL usable; and a
-/// configured public URL yields an absolute `url`.
 #[tokio::test]
 async fn test_upload_url_mime_fallback_limits_and_public_url() {
     ensure_v8();
@@ -721,8 +666,6 @@ async fn test_upload_url_mime_fallback_limits_and_public_url() {
     assert_eq!(resp.status(), 413);
     assert!(engine.get_artifact("data.csv").is_err());
 
-    // A rejected upload (here: a Content-Type that isn't a mime type) is the
-    // client's error and, like the 413 above, doesn't burn the URL.
     let resp = client
         .put(&url)
         .header("content-type", "nope")
@@ -743,7 +686,6 @@ async fn test_upload_url_mime_fallback_limits_and_public_url() {
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.json::<Value>().await.unwrap()["mime_type"], "text/csv");
 
-    // Invalid requests fail at issue time, before anything is uploaded.
     let bad = server::mcp_dispatch::get_artifact_upload_url(&engine, &json!({ "key": "" }));
     assert!(bad["error"].is_string());
     let bad = server::mcp_dispatch::get_artifact_upload_url(

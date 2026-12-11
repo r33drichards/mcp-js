@@ -735,9 +735,6 @@ async fn lagging_follower_catches_up_in_bounded_authenticated_batches() {
         if after == 100 { break; }
     }
     assert_eq!(nodes[1].state.read().await.log.len(), 100);
-    // The response for the final catch-up batch gives the leader the second
-    // voter receipt needed to build the commit certificate. Send one more
-    // heartbeat to transfer that newly formed certificate to the follower.
     leader
         .send_append_entries_to_peer(&addresses[1].to_string())
         .await;
@@ -745,9 +742,6 @@ async fn lagging_follower_catches_up_in_bounded_authenticated_batches() {
     nodes[1].shutdown(); server.abort();
 }
 
-// Use the production authenticated RPC handler, but optionally hold a response
-// longer than the election timeout. A reachable but stalled voter differs from
-// an immediately refused connection: it must not gate the healthy majority.
 struct DelayedRpcServer {
     requests: Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
@@ -835,7 +829,6 @@ async fn delayed_voter_cluster_with_gate(delay: Duration, gate: Option<Arc<RpcRe
         }, sled::Config::new().temporary(true).open().unwrap(), "slow-voter-test-only".into(),
         identities.remove(&node_id).unwrap()).unwrap()
     }).collect();
-    // Put the stalled voter first to also expose ordered JoinHandle awaiting.
     nodes[0].state.write().await.peers = vec![addresses[2].clone(), addresses[1].clone()];
     let servers = listeners.into_iter().enumerate().map(|(i, listener)| {
         DelayedRpcServer::start(listener, nodes[i].clone(), if i == 2 { delay } else { Duration::ZERO },
@@ -880,8 +873,6 @@ async fn healthy_majority_keeps_heartbeats_and_commits_with_stalled_voter() {
             }
             sleep(Duration::from_millis(10)).await;
         }
-        // More than two maximum election timeouts: the healthy follower must
-        // keep receiving heartbeats, not merely the first replication RPC.
         sleep(Duration::from_millis(1100)).await;
         assert_eq!(nodes[1].state.read().await.current_term, 1);
         assert_eq!(nodes[1].state.read().await.role, Role::Follower);
@@ -930,7 +921,6 @@ async fn delayed_voter_still_catches_up_without_restarting_its_rpc_every_tick() 
     assert_eq!(leader.state.read().await.match_index[peer], 1);
     assert!(servers[2].requests.load(Ordering::SeqCst) >= 2);
 
-    // A later higher-term reply still makes the healthy leader step down.
     {
         let mut state = nodes[2].state.write().await;
         state.current_term = 7;
@@ -1023,7 +1013,6 @@ async fn new_leadership_term_cancels_old_in_flight_replication_slots() {
             sleep(Duration::from_millis(10)).await;
         }
     }).await.unwrap();
-    // Model winning a later term while the old term's slow RPC is outstanding.
     let election_proof = test_election_proof(&nodes, 0, 2).await;
     {
         let mut state = leader.state.write().await;
@@ -1061,9 +1050,6 @@ async fn replication_reply_and_heartbeat_tick_do_not_deadlock_on_state_lock() {
     tokio::time::timeout(Duration::from_millis(750), gate.arrived.notified()).await.unwrap();
     let state = leader.state.write().await;
     gate.release.notify_one();
-    // Both the returned RPC and periodic heartbeat contend on the held state
-    // lock. An RPC polled inside the heartbeat loop can own the first queued
-    // lock permit while that loop waits for the second, deadlocking forever.
     sleep(Duration::from_millis(150)).await;
     drop(state);
     tokio::time::timeout(Duration::from_millis(750), async {
@@ -1078,8 +1064,6 @@ async fn replication_reply_and_heartbeat_tick_do_not_deadlock_on_state_lock() {
         .expect("lock contention must not strand heartbeat shutdown").unwrap();
 }
 
-// Exercise the production transport against real HTTP responses: even a body
-// that deserializes successfully must not turn an HTTP failure into an RPC ack.
 async fn http_peer_rpc_results(status: u16, body: &'static str) -> [bool; 6] {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer = listener.local_addr().unwrap().to_string();
@@ -1216,7 +1200,6 @@ async fn http_peer_rpc_accepts_200_and_rejects_malformed_json() {
     assert_eq!(http_peer_rpc_results(200, "not JSON").await, [false; 6]);
 }
 
-/// Raft Figure 8 / section 5.4.2: replica counts alone cannot commit old terms.
 #[tokio::test]
 async fn majority_of_old_term_entry_waits_for_current_term_commit() {
     let n = ClusterNode::new(
@@ -1227,8 +1210,6 @@ async fn majority_of_old_term_entry_waits_for_current_term_commit() {
         sled::Config::new().temporary(true).open().unwrap(),
     );
     assert!(n.handle_append_entries(append(1, 0, 0, vec![entry(1, 1, "old")], 0)).await.success);
-    // Install the result of a new election; isolate commit-index calculation
-    // from election timing. All log writes still use production paths.
     {
         let mut state = n.state.write().await;
         state.role = Role::Leader;

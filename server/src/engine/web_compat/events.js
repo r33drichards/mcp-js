@@ -1,8 +1,3 @@
-// Event / EventTarget / DOMException / AbortController / AbortSignal /
-// reportError — the DOM plumbing layer of the Minimum Common Web Platform
-// API. Pure JS so it lives entirely in the V8 heap and survives heap
-// snapshot persistence. Guarded so re-injection into a restored heap that
-// already has these globals is a no-op.
 (function () {
     'use strict';
     if (typeof globalThis.EventTarget === 'function' &&
@@ -14,7 +9,6 @@
         Object.defineProperty(fn, 'name', { value: name, configurable: true });
     }
 
-    // ── DOMException ────────────────────────────────────────────────────
     var LEGACY_CODES = {
         IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
         InvalidCharacterError: 5, NoModificationAllowedError: 7,
@@ -68,8 +62,6 @@
     Object.defineProperty(DOMException.prototype, Symbol.toStringTag, {
         value: 'DOMException', configurable: true,
     });
-    // WebIDL attributes are enumerable accessors on the prototype; branding
-    // checks in the getters are observable through record conversions.
     ['name', 'message', 'code'].forEach(function (attr) {
         var desc = Object.getOwnPropertyDescriptor(DOMException.prototype, attr);
         desc.enumerable = true;
@@ -82,8 +74,6 @@
     }
     globalThis.DOMException = DOMException;
 
-    // QuotaExceededError graduated from a DOMException name to its own
-    // interface (with quota/requested members) in the 2025 spec.
     var quotaData = new WeakMap();
     class QuotaExceededError extends DOMException {
         constructor(message, options) {
@@ -131,8 +121,6 @@
     });
     globalThis.QuotaExceededError = QuotaExceededError;
 
-    // ── Event ───────────────────────────────────────────────────────────
-    // Internal state lives in a WeakMap keyed by the event object.
     var eventData = new WeakMap();
     var timeOrigin = Date.now();
 
@@ -185,9 +173,6 @@
             }
             var init = convertDict(eventInitDict, 'Event');
             initEventData(this, type, init.bubbles, init.cancelable, init.composed);
-            // isTrusted is [LegacyUnforgeable]: an own, non-configurable
-            // accessor on every instance — with ONE shared getter function
-            // across all events (observable via getOwnPropertyDescriptor).
             if (!Object.prototype.hasOwnProperty.call(this, 'isTrusted')) {
                 Object.defineProperty(this, 'isTrusted', {
                     get: sharedIsTrustedGetter,
@@ -245,7 +230,6 @@
     });
     globalThis.Event = Event;
 
-    // ── Event subclasses ────────────────────────────────────────────────
     function subclassData(map) {
         return function (ev) {
             var d = map.get(ev);
@@ -387,9 +371,6 @@
     });
     globalThis.CloseEvent = CloseEvent;
 
-    // ── EventTarget ─────────────────────────────────────────────────────
-    // Listener lists are stored in a WeakMap keyed by the receiver, so the
-    // prototype methods also work when borrowed by globalThis below.
     var targetData = new WeakMap();
 
     function listeners(target) {
@@ -415,9 +396,6 @@
         };
     }
 
-    // removeEventListener only understands capture (the spec's
-    // EventListenerOptions dictionary) — reading `passive` here would be
-    // observable through getters.
     function normalizeRemoveOptions(options) {
         if (typeof options === 'boolean') return { capture: options };
         if (options === undefined || options === null) return { capture: false };
@@ -439,8 +417,6 @@
         if (callback === null || callback === undefined) return;
         if (typeof callback !== 'function' &&
             (typeof callback !== 'object' || typeof callback.handleEvent === 'undefined')) {
-            // Accept objects (handleEvent looked up at dispatch time) and
-            // functions; primitives throw per WebIDL.
             if (typeof callback !== 'object') {
                 throw new TypeError(
                     "Failed to execute 'addEventListener': parameter 2 is not of type 'EventListener'.");
@@ -508,14 +484,12 @@
         return dispatchInternal(target, event);
     }
 
-    // Used both by dispatchEvent (isTrusted forced false above) and by
-    // runtime-generated events (isTrusted preset by the caller).
     function dispatchInternal(target, event) {
         var d = eventData.get(event);
         d.dispatching = true;
         d.target = target;
         d.currentTarget = target;
-        d.eventPhase = 2; // AT_TARGET
+        d.eventPhase = 2;
         var list = listeners(target).get(d.type);
         if (list) {
             var snapshot = list.slice();
@@ -539,7 +513,7 @@
                 if (d.stopImmediatePropagation) break;
             }
         }
-        d.eventPhase = 0; // NONE
+        d.eventPhase = 0;
         d.currentTarget = null;
         d.dispatching = false;
         d.stopPropagation = false;
@@ -578,9 +552,6 @@
     Object.defineProperty(EventTarget.prototype, Symbol.toStringTag, {
         value: 'EventTarget', configurable: true,
     });
-    // Non-standard helper mirroring Node: events.listenerCount(target, type)
-    // defers to a listenerCount method when the emitter has one, which is
-    // how counting works on EventTargets (AbortSignal in particular).
     Object.defineProperty(EventTarget.prototype, 'listenerCount', {
         value: function listenerCount(type) {
             var d = targetData.get(this);
@@ -591,8 +562,6 @@
     });
     globalThis.EventTarget = EventTarget;
 
-    // Event handler IDL attributes (onabort, onmessage, ...) — shared with
-    // the other web_compat files via __webCompatInternal below.
     var handlerData = new WeakMap();
     function defineEventHandler(proto, name) {
         var type = name.slice(2);
@@ -628,7 +597,6 @@
         });
     }
 
-    // ── AbortSignal / AbortController ───────────────────────────────────
     var signalData = new WeakMap();
     var allowConstruct = false;
 
@@ -654,9 +622,6 @@
         d.reason = reason !== undefined
             ? reason
             : new DOMException('signal is aborted without reason', 'AbortError');
-        // Per spec, every dependent signal's state flips before any abort
-        // event fires; events then fire source-first, dependents in
-        // registration order.
         var toFire = [signal];
         var dependents = d.dependents;
         void 0;
@@ -731,8 +696,6 @@
                     return result;
                 }
             }
-            // Flatten: a dependent signal contributes its source signals, so
-            // dependents always hang off originating (non-composite) signals.
             for (var k = 0; k < list.length; k++) {
                 var sd = sdata(list[k]);
                 var sources = sd.dependent ? sd.sources : [list[k]];
@@ -779,9 +742,6 @@
     });
     globalThis.AbortController = AbortController;
 
-    // ── reportError + a global event target ─────────────────────────────
-    // globalThis borrows the EventTarget machinery (listener storage is
-    // WeakMap-keyed, so any receiver works).
     globalThis.addEventListener = EventTarget.prototype.addEventListener.bind(globalThis);
     globalThis.removeEventListener = EventTarget.prototype.removeEventListener.bind(globalThis);
     globalThis.dispatchEvent = EventTarget.prototype.dispatchEvent.bind(globalThis);
@@ -793,7 +753,7 @@
         var message = 'Uncaught';
         try {
             message = 'Uncaught ' + (err instanceof Error ? (err.name + ': ' + err.message) : String(err));
-        } catch (_) { /* String() itself can throw */ }
+        } catch (_) {   }
         var ev = new ErrorEvent('error', {
             message: message,
             error: err,
@@ -802,7 +762,7 @@
         var ok = false;
         try {
             ok = !dispatchInternal(globalThis, ev);
-        } catch (_) { /* never let error reporting throw */ }
+        } catch (_) {   }
         if (!ok && typeof console !== 'undefined' && console.error) {
             console.error(message);
         }
@@ -816,8 +776,6 @@
         reportThrown(e);
     };
 
-    // Internal hooks for the other web_compat files (deleted by the last
-    // file in the injection sequence).
     globalThis.__webCompatInternal = {
         dispatchInternal: dispatchInternal,
         defineEventHandler: defineEventHandler,

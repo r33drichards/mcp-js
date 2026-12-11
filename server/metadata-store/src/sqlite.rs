@@ -1,4 +1,3 @@
-//! Embedded SQLite metadata. Consensus remains the responsibility of the caller.
 use crate::{MetadataStore, Result, Row, Write};
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -15,8 +14,6 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// Open a local database file. Its parent directory must already exist.
-    /// Namespaces isolate sessions, tags, labels and runtime records in one file.
     pub fn open(path: impl AsRef<Path>, namespace: &str) -> Result<Self> {
         let connection = Connection::open(path).map_err(|e| e.to_string())?;
         connection
@@ -42,7 +39,6 @@ impl SqliteStore {
         })
     }
 
-    // SQLite may wait on a writer or fsync. Keep that work off Tokio's executor.
     async fn run<T, F>(&self, operation: F) -> Result<T>
     where
         T: Send + 'static,
@@ -109,8 +105,6 @@ impl MetadataStore for SqliteStore {
     ) -> Result<Vec<Row>> {
         let (tree, prefix) = (tree.to_owned(), prefix.to_vec());
         self.run(move |connection, namespace| {
-            // A prefix is a byte range. There is no finite upper bound for an
-            // empty or all-0xff prefix; the lower bound suffices in those cases.
             let mut upper = prefix.clone();
             while upper.last() == Some(&255) {
                 upper.pop();
@@ -155,8 +149,6 @@ impl MetadataStore for SqliteStore {
             return Err("duplicate transaction key".into());
         }
         self.run(move |connection, namespace| {
-            // Acquire the write reservation before reading, including across
-            // independent connections/processes. A comparison miss writes nothing.
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let actual: Option<Vec<u8>> = transaction
@@ -204,8 +196,6 @@ impl MetadataStore for SqliteStore {
     }
 
     fn flush(&self) -> Result<()> {
-        // Every successful write already committed with synchronous=FULL.
-        // WAL checkpointing is not required for durability.
         Ok(())
     }
 }

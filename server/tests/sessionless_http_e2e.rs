@@ -1,16 +1,3 @@
-//! End-to-end tests for session-less, per-request-negotiated MCP over the
-//! Streamable HTTP transport (protocol `2026-07-28`, SEP-2567/SEP-2575).
-//!
-//! rmcp serves these POSTs directly alongside legacy stateful sessions on the
-//! same `/mcp` endpoint (`legacy_session_mode` default). Each request carries
-//! its own negotiation metadata (`_meta.io.modelcontextprotocol/*`) and the
-//! SEP-2243 standard headers (`MCP-Protocol-Version`, `Mcp-Method`,
-//! `Mcp-Name`); no `initialize` handshake and no `Mcp-Session-Id` are used.
-//!
-//! This is the wire shape session-less clients (e.g. ChatGPT connectors on
-//! the 2026-07-28 revision) speak, so these tests pin the dual-mode endpoint
-//! behavior the Streamable HTTP transport is configured for.
-
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::process::Stdio;
@@ -20,7 +7,6 @@ use tokio::time::{Duration, sleep};
 const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
 const PROTOCOL_VERSION: &str = "2026-07-28";
 
-// ── Server harness ─────────────────────────────────────────────────────────
 
 struct HttpServer {
     child: Option<tokio::process::Child>,
@@ -86,7 +72,6 @@ fn find_available_port() -> u16 {
         .port()
 }
 
-// ── Session-less request helpers ───────────────────────────────────────────
 
 const ACCEPT: &str = "application/json, text/event-stream";
 
@@ -97,8 +82,6 @@ fn client() -> Client {
         .expect("client")
 }
 
-/// Extract the JSON-RPC object from a Streamable HTTP POST response body,
-/// which may be SSE-framed (`data:` lines) or a single JSON object.
 fn parse_rpc(body: &str) -> Value {
     if body.contains("data:") {
         let mut data = String::new();
@@ -113,7 +96,6 @@ fn parse_rpc(body: &str) -> Value {
     }
 }
 
-/// The SEP-2575 per-request client context every session-less request carries.
 fn request_meta(tasks: bool) -> Value {
     let capabilities = if tasks {
         json!({ "extensions": { TASKS_EXTENSION_ID: {} } })
@@ -127,9 +109,6 @@ fn request_meta(tasks: bool) -> Value {
     })
 }
 
-/// POST one self-contained session-less JSON-RPC request: no session header,
-/// SEP-2243 standard headers (`Mcp-Method`, and `Mcp-Name` naming the tool or
-/// task), per-request `_meta` negotiation.
 async fn sessionless_rpc(
     client: &Client,
     url: &str,
@@ -156,10 +135,7 @@ async fn sessionless_rpc(
     parse_rpc(&body)
 }
 
-// ── Tests ──────────────────────────────────────────────────────────────────
 
-/// A single session-less POST (no initialize, no session id) negotiates
-/// per-request and returns the tool result synchronously.
 #[tokio::test]
 async fn sessionless_tool_call_returns_result() {
     let mut server = HttpServer::start().await.expect("server start");
@@ -198,15 +174,12 @@ async fn sessionless_tool_call_returns_result() {
     server.stop().await;
 }
 
-/// Session-less and legacy stateful clients are served by the same `/mcp`
-/// endpoint concurrently.
 #[tokio::test]
 async fn sessionless_and_legacy_share_one_endpoint() {
     let mut server = HttpServer::start().await.expect("server start");
     let c = client();
     let url = server.mcp_url();
 
-    // Legacy stateful client: initialize handshake issues a session id.
     let init = c
         .post(&url)
         .header("Accept", ACCEPT)
@@ -244,7 +217,6 @@ async fn sessionless_and_legacy_share_one_endpoint() {
         .await
         .expect("initialized notification");
 
-    // Session-less client on the same endpoint, between legacy requests.
     let sessionless = sessionless_rpc(
         &c,
         &url,
@@ -269,7 +241,6 @@ async fn sessionless_and_legacy_share_one_endpoint() {
         "sessionless call should succeed on the shared endpoint: {sessionless}"
     );
 
-    // The legacy session still works after the session-less request.
     let legacy = c
         .post(&url)
         .header("Accept", ACCEPT)
@@ -295,8 +266,6 @@ async fn sessionless_and_legacy_share_one_endpoint() {
     server.stop().await;
 }
 
-/// A task created by one session-less POST is observable from later
-/// session-less POSTs (the task store outlives the per-request service).
 #[tokio::test]
 async fn sessionless_task_spans_requests() {
     let mut server = HttpServer::start().await.expect("server start");
@@ -329,7 +298,6 @@ async fn sessionless_task_spans_requests() {
         .expect("taskId")
         .to_string();
 
-    // Poll from fresh session-less requests until terminal.
     for _ in 0..200 {
         let got = sessionless_rpc(
             &c,

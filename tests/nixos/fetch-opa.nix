@@ -1,10 +1,6 @@
 { pkgs, mcp-js, ... }:
 
 let
-  # ── Rego policy ──────────────────────────────────────────────────────
-  #
-  # Allow only GET requests to localhost:8080 under /allowed/.
-  # Everything else is denied.
 
   regoPolicy = pkgs.writeText "policy.rego" ''
     package mcp.fetch
@@ -19,7 +15,6 @@ let
     }
   '';
 
-  # ── Static JSON served by nginx ──────────────────────────────────────
 
   staticFiles = pkgs.runCommand "test-static" {} ''
     mkdir -p $out/allowed $out/denied
@@ -35,7 +30,6 @@ in
     machine = { ... }: {
       imports = [ ../../nix/module.nix ];
 
-      # ── mcp-js server (stateless, with OPA) ──────────────────────────
       services.mcp-js = {
         enable = true;
         package = mcp-js;
@@ -53,7 +47,6 @@ in
         };
       };
 
-      # ── OPA server ───────────────────────────────────────────────────
       systemd.services.opa = {
         description = "Open Policy Agent";
         after = [ "network.target" ];
@@ -65,7 +58,6 @@ in
         };
       };
 
-      # ── nginx target server (port 8080) ──────────────────────────────
       services.nginx = {
         enable = true;
         virtualHosts.target = {
@@ -90,7 +82,6 @@ in
     machine.wait_for_unit("nginx.service")
     machine.wait_for_unit("mcp-js.service")
 
-    # Wait for mcp-js HTTP server to be ready
     machine.wait_for_open_port(3000)
     machine.wait_for_open_port(8080)
     machine.wait_for_open_port(8181)
@@ -113,7 +104,6 @@ in
         submit_resp = json.loads(raw)
         exec_id = submit_resp["execution_id"]
 
-        # Poll until execution completes (up to 30s)
         for _ in range(60):
             status_raw = machine.succeed(
                 "curl -s http://localhost:3000/api/executions/" + exec_id
@@ -121,7 +111,6 @@ in
             status_resp = json.loads(status_raw)
             status = status_resp.get("status", "")
             if status in ("Completed", "completed"):
-                # Read console output (module results are always "undefined")
                 output_raw = machine.succeed(
                     "curl -s http://localhost:3000/api/executions/" + exec_id + "/output"
                 )
@@ -134,7 +123,6 @@ in
 
         raise Exception("Execution " + exec_id + " did not complete within 30s")
 
-    # ── Test 1: Allowed fetch (GET to /allowed/) ────────────────────────
 
     with subtest("should allow GET fetch to permitted path"):
         result = exec_js("""
@@ -146,7 +134,6 @@ in
         body = json.loads(result["output"])
         assert body["message"] == "hello from allowed endpoint", "Unexpected body: " + str(body)
 
-    # ── Test 2: Denied fetch (wrong path prefix) ────────────────────────
 
     with subtest("should deny fetch to non-allowed path"):
         result = exec_js("""
@@ -157,7 +144,6 @@ in
         assert "denied by policy" in result["output"], \
             "Expected denied by policy error, got: " + str(result)
 
-    # ── Test 3: Denied fetch (wrong method) ─────────────────────────────
 
     with subtest("should deny POST fetch even to allowed path"):
         result = exec_js("""
@@ -168,7 +154,6 @@ in
         assert "denied by policy" in result["output"], \
             "Expected denied by policy error, got: " + str(result)
 
-    # ── Test 4: Denied fetch (wrong host) ───────────────────────────────
 
     with subtest("should deny fetch to non-allowed host"):
         result = exec_js("""
@@ -176,18 +161,15 @@ in
             catch(e) { console.log(e.message); }
         """)
         print("Denied-by-host result: " + str(result))
-        # Could be "denied by policy" or a connection error — either is acceptable.
         assert "no error" not in result["output"], \
             "Expected an error for non-allowed host, got: " + str(result)
 
-    # ── Test 5: Verify fetch is available (typeof check) ────────────────
 
     with subtest("should have fetch available when OPA is configured"):
         result = exec_js("console.log(typeof fetch)")
         print("typeof fetch: " + str(result))
         assert result["output"] == "function", "Expected function, got: " + str(result)
 
-    # ── Test 6: Fetch with async/await syntax ─────────────────────────
 
     with subtest("should work with async/await syntax"):
         result = exec_js("""
@@ -199,7 +181,6 @@ in
         assert body["message"] == "hello from allowed endpoint", \
             "Unexpected async/await body: " + str(result)
 
-    # ── Test 7: Fetch with Promise .then() callback syntax ────────────
 
     with subtest("should work with Promise.then callback syntax"):
         result = exec_js("""
@@ -212,7 +193,6 @@ in
         assert body["message"] == "hello from allowed endpoint", \
             "Unexpected Promise.then body: " + str(result)
 
-    # ── Test 8: Nested async fetch calls ──────────────────────────────
 
     with subtest("should work with nested async fetch calls"):
         result = exec_js("""

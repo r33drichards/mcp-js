@@ -1,5 +1,3 @@
-// node:util/types — the same predicate object exposed as util.types.
-
 import { types } from 'node:util';
 
 export const {

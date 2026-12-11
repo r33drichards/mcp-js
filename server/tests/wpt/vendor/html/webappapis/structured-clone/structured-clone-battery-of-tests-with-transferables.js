@@ -99,9 +99,7 @@ structuredCloneBatteryOfTests.push({
 structuredCloneBatteryOfTests.push({
   description: 'A subclass instance will be received as its closest transferable superclass',
   async f(runner) {
-    // MessagePort doesn't have a constructor, so we must use something else.
 
-    // Make sure that ReadableStream is transferable before we test its subclasses.
     try {
       const stream = new ReadableStream();
       await runner.structuredClone(stream, [stream]);

@@ -1,10 +1,3 @@
-//! Generates the exhaustive configuration-file reference
-//! (site-docs/reference/config-file.md) from the same sources the `--config`
-//! loader runs on: the Clap `Cli` definition plus `config::SECTIONS` and
-//! `config::REJECTED_KEYS`. The enumeration is cross-checked against
-//! `config::accepted_keys` (the loader's own key vocabulary), so this page
-//! cannot document a key the loader rejects or omit one it accepts.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use clap::ArgAction;
@@ -38,8 +31,6 @@ fn help_text(arg: &clap::Arg) -> String {
 }
 
 fn render_default(arg: &clap::Arg, key: &str) -> Option<String> {
-    // Some Clap defaults are computed at runtime from the host environment.
-    // Omitting those values keeps the generated reference deterministic.
     if key == "max_concurrent_executions" {
         return None;
     }
@@ -53,7 +44,6 @@ fn render_default(arg: &clap::Arg, key: &str) -> Option<String> {
     (!defaults.is_empty()).then(|| format!("- Default: `{}`", defaults.join("`, `")))
 }
 
-/// One `### key` block for a regular (non-section) config key.
 fn key_block(arg: &clap::Arg, key: &str) -> String {
     let mut block = Vec::new();
     block.push(format!("### `{key}`"));
@@ -101,8 +91,6 @@ fn main() {
         .map(|arg| (arg.get_id().as_str(), arg))
         .collect();
 
-    // heading -> rendered key blocks, plus the flat key list for the
-    // consistency check against the loader's own vocabulary.
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut documented: BTreeSet<String> = BTreeSet::new();
 
@@ -119,7 +107,6 @@ fn main() {
         documented.insert(id.to_string());
     }
 
-    // The generated page must cover exactly the loader's key vocabulary.
     let mut expected: BTreeSet<String> = accepted_keys(&command).into_iter().collect();
     for section in SECTIONS {
         expected.remove(section.key);

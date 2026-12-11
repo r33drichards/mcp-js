@@ -1,6 +1,3 @@
-/// Tests for stateless shell mode — verifies that `StatelessMcpService::run_js`
-/// executes code and returns console output directly (no execution IDs exposed).
-
 use std::sync::{Arc, Once};
 use server::engine::{initialize_v8, Engine};
 use server::engine::execution::ExecutionRegistry;
@@ -19,7 +16,6 @@ fn rand_id() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() as u64
 }
 
-/// Create a stateless engine with an execution registry for async tests.
 fn create_test_engine() -> Engine {
     let tmp = std::env::temp_dir().join(format!("mcp-stateless-shell-test-{}-{}", std::process::id(), rand_id()));
     let registry = ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
@@ -27,14 +23,10 @@ fn create_test_engine() -> Engine {
         .with_execution_registry(Arc::new(registry))
 }
 
-/// Like `create_test_engine`, but with `run_js` file-path reads allowed for
-/// any path (`--allow-run-js-file` equivalent).
 fn create_test_engine_allow_file() -> Engine {
     create_test_engine().with_run_js_file_policy(RunJsFilePolicy::AllowAll)
 }
 
-/// Run stateless run_js via the shared dispatcher and return its JSON body
-/// (`{output, error?}`), matching the old `StatelessMcpService::run_js` shape.
 async fn run_js(
     engine: &Engine,
     code: Option<String>,
@@ -158,7 +150,6 @@ async fn test_stateless_shell_top_level_await_async_chain() {
     assert!(output.contains("30"), "Output should contain '30', got: {}", output);
 }
 
-// ── run_js `file` parameter (server-side file-path execution) ────────────
 
 #[tokio::test]
 async fn test_run_js_file_allow_all_reads_and_runs() {
@@ -169,7 +160,6 @@ async fn test_run_js_file_allow_all_reads_and_runs() {
 
     let engine = Engine::from_engine(create_test_engine_allow_file());
 
-    // code omitted; file provided.
     let resp = run_js(&engine, None, Some(script.to_str().unwrap().to_string()), None, None).await;
     let value = parse_response(resp);
 
@@ -185,7 +175,6 @@ async fn test_run_js_file_disabled_by_default_errors() {
     let script = dir.path().join("script.js");
     std::fs::write(&script, "console.log('nope');").unwrap();
 
-    // Default engine has no run_js_file policy → file reads are disabled.
     let engine = Engine::from_engine(create_test_engine());
 
     let resp = run_js(&engine, None, Some(script.to_str().unwrap().to_string()), None, None).await;
@@ -204,7 +193,6 @@ async fn test_run_js_file_and_code_conflict_errors() {
 
     let engine = Engine::from_engine(create_test_engine_allow_file());
 
-    // Both code and file supplied → error.
     let resp = run_js(
         &engine,
         Some("console.log('inline')".to_string()),

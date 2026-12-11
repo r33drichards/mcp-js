@@ -1,6 +1,3 @@
-// META: global=window,worker
-// META: script=resources/decompression-input.js
-
 'use strict';
 
 async function decompressArrayBuffer(input, format, chunkSize) {

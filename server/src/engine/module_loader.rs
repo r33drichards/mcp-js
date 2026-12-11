@@ -24,15 +24,8 @@ use serde::Serialize;
 use super::hooks::{HookChain, PreOutcome};
 use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, NativeIoPermit, read_response_limited};
 
-/// Per-request timeout for module fetches. Limits how long a single HTTP
-/// request (DNS + connect + transfer) can take. Prevents hanging on
-/// unreachable hosts or slow networks.
 const MODULE_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
-/// Connect-phase timeout. Fails fast when the remote host is unreachable
-/// (e.g. non-existent domain) without waiting for the full request timeout.
 const MODULE_FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Match reqwest's former default while keeping every destination above the
-/// module-policy boundary.
 const MAX_MODULE_REDIRECTS: usize = 10;
 const FILE_ROOT_PREFIX: &str = "mcp-v8:file-root:";
 const FILE_MAP_PREFIX: &str = "mcp-v8:file-map:";
@@ -138,18 +131,12 @@ fn decode_data_url(module_specifier: &ModuleSpecifier) -> Result<(String, Vec<u8
     Ok((mime, body))
 }
 
-/// Configuration for the module loader controlling external module access.
 #[derive(Clone, Debug)]
 pub struct ModuleLoaderConfig {
-    /// When false, all external module imports (npm:, jsr:, URL) are rejected.
     pub allow_external: bool,
-    /// Optional gate-only hook chain for module auditing (from `--policies-json`).
     pub hooks: Option<Arc<HookChain>>,
-    /// Explicit in-memory ES modules used by internal harnesses.
     pub virtual_modules: Option<Arc<HashMap<String, String>>>,
-    /// Raw CommonJS modules available to `createRequire()` in virtual packages.
     pub virtual_commonjs_modules: Option<Arc<HashMap<String, String>>>,
-    /// File URLs available to Node-compatible resolution without loading them.
     pub virtual_files: Option<Arc<HashSet<String>>>,
 }
 
@@ -192,17 +179,11 @@ fn allowed_file_path(config: &ModuleLoaderConfig, specifier: &ModuleSpecifier) -
     None
 }
 
-/// Input sent to OPA for module import auditing.
 #[derive(Serialize)]
 struct ModulePolicyInput {
-    /// The normalized URL currently being authorized. On redirects this is
-    /// the new destination, not the initial module URL.
     specifier: String,
-    /// The type of specifier: "npm", "jsr", "url", or "relative".
     specifier_type: String,
-    /// The resolved URL that will be fetched (e.g. "https://esm.sh/lodash-es@4.17.21").
     resolved_url: String,
-    /// Parsed components of the resolved URL.
     url_parsed: ModuleUrlParsed,
 }
 
@@ -300,10 +281,7 @@ async fn fetch_module_response(
     let deadline = tokio::time::Instant::now() + MODULE_FETCH_TIMEOUT;
 
     loop {
-        // Authorize the normalized destination immediately before every send.
         authorize_module_url(hooks, &current_url).await?;
-        // A policy hook may need native I/O of its own. Reserve only for this
-        // authorized hop and keep the final permit through body consumption.
         let permit = budget.reserve_operation("module loader").await.map_err(JsErrorBox::generic)?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -345,13 +323,6 @@ async fn fetch_module_response(
     }
 }
 
-/// Module loader that resolves `npm:`, `jsr:`, and URL imports by fetching
-/// them from the network. NPM and JSR specifiers are rewritten to esm.sh
-/// URLs so that packages are served as standard ES modules.
-///
-/// When `allow_external` is false, all external module imports are rejected
-/// at resolution time. When a policy chain is configured, each module
-/// is audited against the policy before being fetched from the network.
 pub struct NetworkModuleLoader {
     client: reqwest::Client,
     config: ModuleLoaderConfig,
@@ -933,7 +904,6 @@ impl NetworkModuleLoader {
         reqwest::Client::builder()
             .connect_timeout(MODULE_FETCH_CONNECT_TIMEOUT)
             .timeout(MODULE_FETCH_TIMEOUT)
-            // Redirects must stay visible so policy can authorize every hop.
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build reqwest client")
@@ -994,8 +964,6 @@ impl ModuleLoader for NetworkModuleLoader {
             });
         }
 
-        // node:path → served from the embedded Node compat registry.
-        // Bare builtin names (e.g. "path") also resolve here, matching Node.
         let node_name = specifier.strip_prefix("node:").unwrap_or(specifier);
         let internal_allowed =
             !node_name.starts_with("internal/") || self.config.virtual_files.is_some();
@@ -1031,7 +999,6 @@ impl ModuleLoader for NetworkModuleLoader {
             }
         }
 
-        // npm:cowsay@1.6.0 → https://esm.sh/cowsay@1.6.0
         if let Some(rest) = specifier.strip_prefix("npm:") {
             if !self.config.allow_external {
                 return Err(JsErrorBox::generic(format!(
@@ -1046,7 +1013,6 @@ impl ModuleLoader for NetworkModuleLoader {
             });
         }
 
-        // jsr:@luca/cases@1.0.0 → https://esm.sh/jsr/@luca/cases@1.0.0
         if let Some(rest) = specifier.strip_prefix("jsr:") {
             if !self.config.allow_external {
                 return Err(JsErrorBox::generic(format!(
@@ -1061,10 +1027,6 @@ impl ModuleLoader for NetworkModuleLoader {
             });
         }
 
-        // Absolute URLs pass through directly.
-        // Check for "https:" / "http:" (not just "https://" / "http://") so that
-        // malformed specifiers like "https:1/es" are caught here rather than
-        // falling through to resolve_import which would parse them as valid URLs.
         if specifier.starts_with("https:") || specifier.starts_with("http:") {
             if !self.config.allow_external {
                 return Err(JsErrorBox::generic(format!(
@@ -1077,7 +1039,6 @@ impl ModuleLoader for NetworkModuleLoader {
                 .map_err(|e| JsErrorBox::generic(format!("Bad URL '{}': {}", specifier, e)));
         }
 
-        // Relative specifiers (./foo, ../bar) resolve against the referrer.
         resolve_import(specifier, referrer).map_err(JsErrorBox::from_err)
     }
 
@@ -1343,7 +1304,6 @@ impl ModuleLoader for NetworkModuleLoader {
             ))));
         }
 
-        // Defense-in-depth: block network requests even if resolve() let something through.
         if !self.config.allow_external {
             return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
                 "External module imports are disabled. Cannot import URL module '{}'. \
@@ -1363,10 +1323,6 @@ impl ModuleLoader for NetworkModuleLoader {
         let native_io_budget = self.native_io_budget.clone();
 
         let fut = async move {
-            // esm.sh rewrites Node builtins to browser shim URLs. Those shims
-            // are often stubs (and stream's default export is not a constructor).
-            // Serve our embedded builtins instead, after the same module policy
-            // check as any other external URL. Keep the URL as module identity.
             if specifier.scheme() == "https"
                 && specifier.host_str() == Some("esm.sh")
                 && specifier.port().is_none()
@@ -1418,7 +1374,6 @@ impl ModuleLoader for NetworkModuleLoader {
                 Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
             };
 
-            // Strip TypeScript types for .ts/.tsx URLs.
             let url_path = final_url.path();
             let code = if url_path.ends_with(".ts") || url_path.ends_with(".tsx") {
                 crate::engine::strip_typescript_types(&text).map_err(|e| {
@@ -1428,9 +1383,6 @@ impl ModuleLoader for NetworkModuleLoader {
                 text
             };
 
-            // If the server redirected (e.g. esm.sh version resolution), record
-            // the final URL so that relative imports within the module resolve
-            // against the correct base.
             let source = if final_url.as_str() != specifier.as_str() {
                 ModuleSource::new_with_redirect(
                     ModuleType::JavaScript,

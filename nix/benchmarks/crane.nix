@@ -1,4 +1,3 @@
-# Experimental only: production packages/default dev shell remain unchanged.
 { rustToolchain, rustyV8Archive, system, sourceInputs }:
 let
   platform = builtins.getFlake "github:anthropics/cargo-nix-plugin/00f311abab999b4ad4c7f3fa3d85bb17beb91aee";
@@ -25,13 +24,10 @@ let
     LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
     nativeBuildInputs = with pkgs; [ clang git llvmPackages.bintools pkg-config cmake perl python3 ];
     buildInputs = with pkgs; [ openssl ];
-    # The root manifest remains authoritative: [profile.dev] debug=line-tables-only.
     doStrip = false;
   };
   dummySrc = craneLib.mkDummySrc {
     inherit src;
-    # URL is a patched local dependency of registry crates, so an empty dummy
-    # API cannot satisfy e.g. reqwest. Preserve only that actual local subtree.
     extraDummyScript = ''
       rm -rf "$out/server/vendor/url"
       mkdir -p "$out/server/vendor"
@@ -40,9 +36,6 @@ let
   };
   vendor = craneLib.vendorCargoDeps {
     src = dummySrc;
-    # Crane packages every crate in each Git workspace, including unused dcore.
-    # That upstream manifest declares a missing README; supply existing root docs
-    # before cargo package enumerates files. No compiled dependency code changes.
     overrideVendorGitCheckout = packages: drv:
       if pkgs.lib.any (package: pkgs.lib.hasInfix "r33drichards/deno_core" package.source) packages
       then drv.overrideAttrs (old: {
@@ -53,7 +46,6 @@ let
   };
   deps = craneLib.buildDepsOnly (common // {
     inherit dummySrc;
-    # No running tests: include dev dependency compilation only.
     cargoTestExtraArgs = "--no-run";
   });
   tests = craneLib.mkCargoDerivation (common // {
@@ -70,7 +62,6 @@ let
       mkdir -p "$out/share"
       cargo tree --locked -p server --edges normal,build,dev --prefix none --format '{p}|{f}' > "$out/share/cargo-features.txt"
       cargo test --locked -p server --no-run --message-format=json > cargo-artifacts.jsonl
-      # Record the doctest command without running/caching its verdict.
       RUSTDOC=${rustdocWrapper} cargo test --locked -p server --doc
       test -s "$out/doctests.jsonl"
     '';

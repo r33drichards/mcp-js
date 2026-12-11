@@ -1,14 +1,3 @@
-/// End-to-end integration tests for the async execution model with console.log
-/// capture and streaming output via sled.
-///
-/// These tests start the actual server in stateless mode with an HTTP port,
-/// then exercise the REST API:
-///   POST /api/exec           → submit code, get execution_id
-///   GET  /api/executions/:id → poll status/result
-///   GET  /api/executions/:id/output → retrieve console output
-///   GET  /api/executions     → list executions
-///   POST /api/executions/:id/cancel → cancel a running execution
-
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -17,7 +6,6 @@ use tokio::time::{sleep, timeout, Duration};
 
 mod common;
 
-// ── Server helper ────────────────────────────────────────────────────────
 
 struct HttpServer {
     child: Option<tokio::process::Child>,
@@ -25,7 +13,6 @@ struct HttpServer {
 }
 
 impl HttpServer {
-    /// Start the server in stateless mode on a random port with the REST API.
     async fn start() -> Result<Self, Box<dyn std::error::Error>> {
         let port = find_available_port();
 
@@ -38,7 +25,6 @@ impl HttpServer {
 
         let base_url = format!("http://127.0.0.1:{}", port);
 
-        // Poll until the server is ready (up to 15s).
         let client = Client::new();
         let health_url = format!("{}/api/executions", base_url);
         for _ in 0..150 {
@@ -85,9 +71,7 @@ fn find_available_port() -> u16 {
         .port()
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────
 
-/// Submit code for execution and return the execution_id.
 async fn submit_code(client: &Client, base_url: &str, code: &str) -> String {
     let resp = client
         .post(format!("{}/api/exec", base_url))
@@ -103,8 +87,6 @@ async fn submit_code(client: &Client, base_url: &str, code: &str) -> String {
         .to_string()
 }
 
-/// Poll until an execution reaches a terminal state (completed/failed/timed_out/cancelled).
-/// Returns the final JSON body from GET /api/executions/:id.
 async fn poll_until_done(client: &Client, base_url: &str, id: &str) -> Value {
     let url = format!("{}/api/executions/{}", base_url, id);
     for _ in 0..100 {
@@ -123,7 +105,6 @@ async fn poll_until_done(client: &Client, base_url: &str, id: &str) -> Value {
     panic!("Execution {} did not finish within 5s", id);
 }
 
-/// Fetch console output for an execution (line-offset mode by default).
 async fn get_output(
     client: &Client,
     base_url: &str,
@@ -135,9 +116,7 @@ async fn get_output(
     resp.json().await.expect("Invalid JSON from output endpoint")
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────
 
-/// Test that console.log output is captured and retrievable.
 #[tokio::test]
 async fn test_console_log_basic() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
@@ -154,7 +133,6 @@ async fn test_console_log_basic() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(result["status"], "completed", "Execution should complete");
     assert_eq!(result["result"], "");
 
-    // Fetch console output
     let output = get_output(&client, &server.base_url, &id, "").await;
     let data = output["data"].as_str().expect("output.data should be a string");
     assert!(
@@ -168,7 +146,6 @@ async fn test_console_log_basic() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Test all console methods: log, info, warn, error, debug, trace.
 #[tokio::test]
 async fn test_console_methods() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
@@ -191,17 +168,11 @@ async fn test_console_methods() -> Result<(), Box<dyn std::error::Error>> {
     let output = get_output(&client, &server.base_url, &id, "").await;
     let data = output["data"].as_str().unwrap();
 
-    // console.log → plain text
     assert!(data.contains("LOG line"), "Should contain LOG line");
-    // console.info → [INFO] prefix
     assert!(data.contains("[INFO] INFO line"), "Should contain [INFO] prefix");
-    // console.warn → [WARN] prefix
     assert!(data.contains("[WARN] WARN line"), "Should contain [WARN] prefix");
-    // console.error → [ERROR] prefix
     assert!(data.contains("[ERROR] ERROR line"), "Should contain [ERROR] prefix");
-    // console.debug → plain text (same as log)
     assert!(data.contains("DEBUG line"), "Should contain DEBUG line");
-    // console.trace → plain text (same as log)
     assert!(data.contains("TRACE line"), "Should contain TRACE line");
 
     assert_eq!(output["total_lines"], 6, "Should have 6 lines of output");
@@ -210,7 +181,6 @@ async fn test_console_methods() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Test console.log with multiple arguments and object formatting.
 #[tokio::test]
 async fn test_console_log_formatting() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
@@ -240,13 +210,11 @@ async fn test_console_log_formatting() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// Test the async execution lifecycle: submit → running → completed.
 #[tokio::test]
 async fn test_execution_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
     let client = Client::new();
 
-    // Submit code — response should be 202 with an execution_id
     let resp = client
         .post(format!("{}/api/exec", server.base_url))
         .json(&json!({ "code": "1 + 1" }))
@@ -257,7 +225,6 @@ async fn test_execution_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     let id = body["execution_id"].as_str().expect("Should have execution_id");
     assert!(!id.is_empty());
 
-    // Poll until done
     let result = timeout(Duration::from_secs(10), poll_until_done(&client, &server.base_url, id)).await?;
     assert_eq!(result["status"], "completed");
     assert_eq!(result["result"], "");
@@ -268,21 +235,17 @@ async fn test_execution_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Test listing executions.
 #[tokio::test]
 async fn test_list_executions() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
     let client = Client::new();
 
-    // Submit two executions
     let id1 = submit_code(&client, &server.base_url, "1").await;
     let id2 = submit_code(&client, &server.base_url, "2").await;
 
-    // Wait for both to complete
     timeout(Duration::from_secs(10), poll_until_done(&client, &server.base_url, &id1)).await?;
     timeout(Duration::from_secs(10), poll_until_done(&client, &server.base_url, &id2)).await?;
 
-    // List executions
     let resp = client
         .get(format!("{}/api/executions", server.base_url))
         .send()
@@ -296,7 +259,6 @@ async fn test_list_executions() -> Result<(), Box<dyn std::error::Error>> {
         executions.len()
     );
 
-    // Both IDs should appear
     let ids: Vec<&str> = executions
         .iter()
         .filter_map(|e| e["execution_id"].as_str())
@@ -308,13 +270,11 @@ async fn test_list_executions() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Test console output pagination (line-offset mode).
 #[tokio::test]
 async fn test_console_output_line_pagination() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
     let client = Client::new();
 
-    // Generate 10 lines of output
     let code = r#"
         for (let i = 1; i <= 10; i++) {
             console.log("line " + i);
@@ -325,7 +285,6 @@ async fn test_console_output_line_pagination() -> Result<(), Box<dyn std::error:
     let id = submit_code(&client, &server.base_url, code).await;
     timeout(Duration::from_secs(10), poll_until_done(&client, &server.base_url, &id)).await?;
 
-    // Fetch first 3 lines
     let page1 = get_output(&client, &server.base_url, &id, "line_offset=1&line_limit=3").await;
     assert_eq!(page1["total_lines"], 10, "Should have 10 total lines");
     assert_eq!(page1["start_line"], 1);
@@ -336,7 +295,6 @@ async fn test_console_output_line_pagination() -> Result<(), Box<dyn std::error:
     assert!(data1.contains("line 3"), "First page should include line 3");
     assert!(!data1.contains("line 4"), "First page should not include line 4");
 
-    // Fetch next page using next_line_offset
     let next_offset = page1["next_line_offset"].as_u64().unwrap();
     let page2 = get_output(
         &client,
@@ -353,7 +311,6 @@ async fn test_console_output_line_pagination() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// Test console output byte-offset pagination.
 #[tokio::test]
 async fn test_console_output_byte_pagination() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
@@ -368,12 +325,10 @@ async fn test_console_output_byte_pagination() -> Result<(), Box<dyn std::error:
     let id = submit_code(&client, &server.base_url, code).await;
     timeout(Duration::from_secs(10), poll_until_done(&client, &server.base_url, &id)).await?;
 
-    // Fetch all output first to know total bytes
     let full = get_output(&client, &server.base_url, &id, "").await;
     let total_bytes = full["total_bytes"].as_u64().unwrap();
     assert!(total_bytes > 0, "Should have some bytes of output");
 
-    // Fetch first 5 bytes via byte-offset mode
     let page = get_output(&client, &server.base_url, &id, "byte_offset=0&byte_limit=5").await;
     assert_eq!(page["start_byte"], 0);
     assert_eq!(page["end_byte"], 5);
@@ -385,7 +340,6 @@ async fn test_console_output_byte_pagination() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// Test that a failed execution reports the error correctly.
 #[tokio::test]
 async fn test_execution_failure() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
@@ -411,7 +365,6 @@ async fn test_execution_failure() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Test console output interleaved with computation and a return value.
 #[tokio::test]
 async fn test_console_log_with_return_value() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
@@ -439,7 +392,6 @@ async fn test_console_log_with_return_value() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Test that console output for an execution with no console calls returns empty data.
 #[tokio::test]
 async fn test_no_console_output() -> Result<(), Box<dyn std::error::Error>> {
     let mut server = HttpServer::start().await?;
