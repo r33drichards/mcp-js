@@ -5,9 +5,7 @@ on:
     branches: [ main ]
     # The job exercises the server package, its in-tree tests, and the
     # workspace/dev-shell definitions. Pushes that touch none of those
-    # cannot change the outcome. The filter is deliberately NOT applied
-    # to pull_request: the run must still be created on PRs so the
-    # required check below reports (as skipped) for branch protection.
+    # cannot change the outcome. Every main-target PR runs the required check.
     paths:
       - 'server/**'
       - 'nix/**'
@@ -45,10 +43,6 @@ concurrency:
 jobs:
   mcp-tool-calling-e2e:
     name: MCP Tool Calling E2E
-    # Main branch protection expects this check name on pull requests.
-    # The job still skips on PRs (so the check reports as skipped), and
-    # runs on pushes, the weekly schedule, and manual dispatch.
-    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -82,8 +76,9 @@ jobs:
           # The MCP server is another mcp-js instance running in stateless
           # stdio MCP mode (the default: no heap/fs persistence), providing
           # the "run_js" tool.
-          $SERVER_BIN --http-port 8080 \
-            --mcp-server "tools=stdio:${SERVER_BIN}" &
+          policy=$(jq -cn --arg url "file://$PWD/server/tests/fixtures/mcp_e2e.rego" '{mcp_tools:{policies:[{url:$url}]}}')
+          $SERVER_BIN --http-port 8080 --policies-json "$policy" \
+            --mcp-server "tools=stdio:bash:$PWD/server/tests/fixtures/stdio_upstream.sh:${SERVER_BIN}" &
           SERVER_PID=$!
 
           cleanup() { kill $SERVER_PID 2>/dev/null || true; }

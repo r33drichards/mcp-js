@@ -85,8 +85,9 @@ has neither Nix nor `/dev/kvm`; VM results must be verified in remote CI.
 The #284 fixes at `ffe1195` are now integrated through #287, #293, #295, and
 #299. Fixed-voter Raft authentication, checkpoint bounds, and attested recovery
 for unresolved `Cancelling` come from that runtime hardening, not the management
-adapters. Runner configurations now require `cluster_bearer_env` even for a
-single voter. The management listener remains loopback-only; operator/recovery
+adapters. Runner configurations now require `cluster_bearer_env`,
+`cluster_signing_key_env`, and `cluster_public_key_envs` even for a single voter.
+The management listener remains loopback-only; operator/recovery
 credentials must differ from worker, admission, and cluster credentials.
 
 Fresh combined-stack validation is separate from the historical counts above.

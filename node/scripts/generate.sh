@@ -21,6 +21,6 @@ cp "$root/node/src/engine-dispose.ts" "$root/node/src/tool-runtime.ts" "$root/no
 cat >> "$root/node/generated/index.ts" <<'TS'
 
 import "./engine-dispose.js";
-export { createToolRuntime } from "./tool-runtime.js";
+export { ToolRuntimeBuilder, createToolRuntime } from "./tool-runtime.js";
 export type { HostTool, ToolRuntimeConfig, ToolRuntimeResult } from "./tool-runtime.js";
 TS

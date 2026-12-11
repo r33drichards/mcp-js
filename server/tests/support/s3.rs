@@ -19,6 +19,7 @@ use std::{
 pub struct Objects {
     pub values: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub fail_put: Arc<AtomicBool>,
+    pub hide_missing_owner: Arc<AtomicBool>,
     pub hold_put: Arc<AtomicBool>,
     pub put_started: Arc<AtomicUsize>,
 }
@@ -53,12 +54,28 @@ impl S3 {
             {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
+            if let Some(expected) = headers.get("if-match") {
+                let tag = values
+                    .get(uri.path())
+                    .map(|bytes| format!("\"{}\"", blake3::hash(bytes)));
+                if expected.to_str().ok() != tag.as_deref() {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+            }
             values.insert(uri.path().into(), body.to_vec());
             (StatusCode::OK, [("etag", "\"test\"")]).into_response()
         }
         async fn fetch(State(objects): State<Objects>, OriginalUri(uri): OriginalUri) -> Response {
             match objects.values.lock().unwrap().get(uri.path()).cloned() {
-                Some(value) => (StatusCode::OK, value).into_response(),
+                Some(value) => {
+                    let tag = format!("\"{}\"", blake3::hash(&value));
+                    (StatusCode::OK, [("etag", tag)], value).into_response()
+                }
+                None if objects.hide_missing_owner.load(Ordering::SeqCst)
+                    && uri.path().ends_with("/.mcp-js-owner-v1") =>
+                {
+                    StatusCode::FORBIDDEN.into_response()
+                }
                 None => StatusCode::NOT_FOUND.into_response(),
             }
         }

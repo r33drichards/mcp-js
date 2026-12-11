@@ -88,6 +88,18 @@ impl MetadataStore for SqliteStore {
             .await
     }
 
+    async fn delete(&self, tree: &str, key: &[u8]) -> Result<()> {
+        let (tree, key) = (tree.to_owned(), key.to_vec());
+        self.run(move |connection, namespace| {
+            connection.execute(
+                "DELETE FROM metadata WHERE namespace=?1 AND tree=?2 AND key=?3",
+                params![namespace, tree, key],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn scan(
         &self,
         tree: &str,

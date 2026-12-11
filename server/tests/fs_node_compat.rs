@@ -18,7 +18,7 @@ use std::sync::Once;
 use server::engine::fs::{FsConfig, FsMountHandle};
 use server::engine::fs_mount::SessionMount;
 use server::engine::fs_store::FsStore;
-use server::engine::opa::{EvalMode, PolicyChain};
+use server::engine::opa::PolicyChain;
 use server::engine::{initialize_v8, ExecutionConfig, HardeningConfig};
 
 static INIT: Once = Once::new();
@@ -30,7 +30,7 @@ fn ensure_v8() {
 /// An fs config whose policy chain allows every operation (empty chain in
 /// `All` mode is vacuously true).
 fn allow_all_fs() -> FsConfig {
-    FsConfig::new(std::sync::Arc::new(PolicyChain::new(vec![], EvalMode::All)))
+    FsConfig::new(std::sync::Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy")
 }
 
 /// A fresh temp directory that exists on disk; returned as a string path.

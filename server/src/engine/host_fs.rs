@@ -14,14 +14,17 @@ use std::io;
 mod imp {
     use super::*;
     use std::ffi::{CStr, CString, OsStr, OsString};
-    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "macos")]
+    use std::os::unix::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
 
     fn invalid_path(message: impl Into<String>) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidInput, message.into())
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn unsupported_platform() -> io::Error {
         io::Error::new(
             io::ErrorKind::Unsupported,
@@ -187,15 +190,13 @@ mod imp {
         }
     }
 
-    fn open_raw(path: &Path, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+    fn open_raw(path: &Path, flags: libc::c_int) -> io::Result<File> {
         let path = c_path(path)?;
-        // SAFETY: `path` is NUL-terminated and flags/mode are passed directly
-        // to the platform open syscall.
+        // SAFETY: the path is NUL-terminated and callers only open existing files.
         let fd = unsafe {
             libc::open(
                 path.as_ptr(),
                 flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                mode,
             )
         };
         if fd == -1 {
@@ -206,7 +207,7 @@ mod imp {
     }
 
     fn open_verified(path: &Path, flags: libc::c_int) -> io::Result<File> {
-        let file = open_raw(path, flags, 0)?;
+        let file = open_raw(path, flags)?;
         verify_descriptor(&file, path)?;
         Ok(file)
     }
@@ -266,7 +267,7 @@ mod imp {
         parent: &File,
         name: &CStr,
         flags: libc::c_int,
-        mode: libc::mode_t,
+        mode: libc::c_int,
     ) -> io::Result<File> {
         // SAFETY: `parent` and `name` remain valid for the call; O_NOFOLLOW
         // prevents a raced final symlink from redirecting the operation.
@@ -292,19 +293,20 @@ mod imp {
     pub fn open_write(path: &str, append: bool) -> io::Result<File> {
         let path = Path::new(path);
         let flags = libc::O_WRONLY | if append { libc::O_APPEND } else { 0 };
-        match open_verified(path, flags) {
-            Ok(file) => {
-                if !append {
-                    file.set_len(0)?;
-                }
-                Ok(file)
-            }
+        let file = match open_verified(path, flags) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let (parent, name) = open_parent(path)?;
-                openat_file(&parent, &name, flags | libc::O_CREAT | libc::O_TRUNC, 0o666)
+                let file = openat_file(&parent, &name, flags | libc::O_CREAT, 0o666)?;
+                verify_descriptor(&file, path)?;
+                file
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        if !append {
+            file.set_len(0)?;
         }
+        Ok(file)
     }
 
     pub fn metadata(path: &str, follow: bool) -> io::Result<Metadata> {
@@ -457,7 +459,9 @@ mod imp {
                     if error.kind() == io::ErrorKind::NotFound
                         || error.kind() == io::ErrorKind::NotADirectory =>
                 {
-                    let name = probe.file_name().ok_or(error)?;
+                    let Some(name) = probe.file_name() else {
+                        return Err(error);
+                    };
                     suffix.push(c_name(name)?);
                     if !probe.pop() {
                         return Err(error);
@@ -750,10 +754,13 @@ mod tests {
         let mut created = open_write(&normalized, false).unwrap();
         created.write_all(b"hello").unwrap();
         drop(created);
+        open_write(&normalized, true).unwrap().write_all(b"!").unwrap();
 
         let mut opened = open_read(&normalized).unwrap();
         let mut contents = String::new();
         opened.read_to_string(&mut contents).unwrap();
-        assert_eq!(contents, "hello");
+        assert_eq!(contents, "hello!");
+        open_write(&normalized, false).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     }
 }

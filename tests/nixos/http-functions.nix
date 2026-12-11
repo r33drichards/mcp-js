@@ -47,13 +47,16 @@ in {
         execution_timeout = 3;
         session_db_path = "/var/lib/mcp-js/sessions";
         jwks_url = "http://127.0.0.1:8081/jwks.json";
+        allow_insecure_loopback_jwks = true;
         jwks_issuer = "https://issuer.nixos.test/";
         jwks_audience = "mcp-v8";
         jwks_subject = "nixos-test";
         jwks_algorithm = "HS256";
         policies.fetch.policies = [{ url = "file://${fetchPolicy}"; }];
         fetch_headers = [{
+          scheme = "http";
           host = "127.0.0.1";
+          port = 8081;
           headers."X-Upstream-Token" = "server-injected-test-value";
         }];
       };

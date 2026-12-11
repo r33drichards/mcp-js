@@ -105,6 +105,19 @@ async fn contract(store: Arc<dyn MetadataStore>) {
             .unwrap()
             .is_empty()
     );
+    store
+        .put(Write::new("deletion", b"retired", b"payload"))
+        .await
+        .unwrap();
+    store.delete("deletion", b"retired").await.unwrap();
+    assert!(store.get("deletion", b"retired").await.unwrap().is_none());
+    assert!(
+        store
+            .scan("deletion", b"", false, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let a = store.generate_id().await.unwrap();
     let b = store.generate_id().await.unwrap();
     assert!(b > a);

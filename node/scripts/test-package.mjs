@@ -30,7 +30,14 @@ try {
   if (readFileSync(join(installed, 'LICENSE'), 'utf8') !== readFileSync(join(root, '../LICENSE'), 'utf8')) throw new Error('Installed license differs from repository license');
   checkDependencies(run('readelf', ['-d', installedLibrary]), run('ldd', [installedLibrary]), expectedLibc[0]);
   cpSync(join(root, 'tests/consumer.mjs'), join(temp, 'consumer.mjs'));
-  writeFileSync(join(temp, 'consumer.ts'), 'import { Engine } from "@wholelottahoopla/mcp-js-node";\nconst engine = Engine.createStateless(64n, 1n);\nengine.callTool("run_js", "{}", undefined, undefined);\nengine.dispose();\n');
+  writeFileSync(join(temp, 'consumer.ts'), `
+import { Engine, ToolRuntimeBuilder } from "@wholelottahoopla/mcp-js-node";
+const engine = Engine.createStateless(64n, 1n);
+engine.callTool("run_js", "{}", undefined, undefined);
+const runtime = new ToolRuntimeBuilder(engine).server("host").build();
+await runtime.runJs("console.log(42)");
+engine.dispose();
+`);
   run(process.execPath, [join(root, 'node_modules/typescript/bin/tsc'), '--noEmit', '--strict', '--skipLibCheck', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', 'consumer.ts']);
   // Hide source outputs: loading must use only the installed tarball, not the checkout.
   const hidden = [];

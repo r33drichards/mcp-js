@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::cluster::ClusterNode;
+use crate::owner_storage::ClusterStorage;
 use mcp_metadata_store::{MetadataStore, SledStore, Write};
 
 pub type CaId = [u8; 32];
@@ -88,7 +89,7 @@ pub struct LabelStore {
     db: Arc<dyn MetadataStore>,
     /// When set, label pointer moves are coordinated through the Raft leader so
     /// CAS is linearizable cluster-wide; otherwise they are single-node.
-    cluster_node: Option<Arc<ClusterNode>>,
+    cluster_node: Option<ClusterStorage>,
 }
 
 impl LabelStore {
@@ -122,8 +123,12 @@ impl LabelStore {
         Self { db, cluster_node: None }
     }
 
-    pub fn with_cluster(mut self, node: Arc<ClusterNode>) -> Self {
-        self.cluster_node = Some(node);
+    pub fn with_cluster(self, node: Arc<ClusterNode>) -> Self {
+        self.with_cluster_storage(node.into())
+    }
+
+    pub(crate) fn with_cluster_storage(mut self, storage: ClusterStorage) -> Self {
+        self.cluster_node = Some(storage);
         self
     }
 

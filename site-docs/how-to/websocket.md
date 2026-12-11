@@ -86,19 +86,21 @@ Two runtime-specific notes:
 
 Fetch header-injection rules (`--fetch-header` /
 `--fetch-header-config`) also apply to WebSocket handshakes for matching
-hosts:
+origins:
 
 ```bash
 mcp-v8 --http-port=8080 \
   --policies-json=/path/to/policies.json \
-  --fetch-header "host=stream.example.com,header=Authorization,value=Bearer my-token"
+  --fetch-header "scheme=wss,host=stream.example.com,header=Authorization,value=Bearer my-token"
 ```
 
 The browser WebSocket API has no way to set *or read* handshake headers, so
 the injected credential is structurally invisible to JS: sandboxed code can
 use the authenticated connection but can never observe the token. Rules are
-host-scoped, so the credential is only ever attached to handshakes with the
-configured host. (Method matchers treat the handshake as `GET`.)
+origin-scoped, so the credential is only ever attached to handshakes with the
+configured scheme, host, and effective port. Plaintext `ws` or a non-default
+port must be configured explicitly. (Method matchers treat the handshake as
+`GET`.)
 
 ## Conformance
 

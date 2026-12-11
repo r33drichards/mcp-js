@@ -1,0 +1,33 @@
+name: Filesystem policy VM
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tests/nixos/fs-opa.nix'
+      - 'server/src/engine/fs.rs'
+      - 'server/src/engine/host_fs.rs'
+      - '.github/workflows/fs-policy-vm.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  filesystem-policy:
+    name: Filesystem policy VM (pull request)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - uses: ./.github/actions/use-nix-cache
+
+      - name: Run the filesystem policy fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          driver=$(nix build --no-link --print-out-paths '.#checks.x86_64-linux.fs-opa-test.driver')
+          mkdir -p "$RUNNER_TEMP/fs-policy-results"
+          cd "$RUNNER_TEMP"
+          "$driver/bin/nixos-test-driver" -o "$RUNNER_TEMP/fs-policy-results"

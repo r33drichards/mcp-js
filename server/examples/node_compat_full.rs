@@ -2326,7 +2326,8 @@ fn run_node_compat_cli_with_stdin(
         .transpose()?;
     let fs_config = fs_policy
         .as_ref()
-        .map(|(_, policy)| FsConfig::new(policy.clone()));
+        .map(|(_, policy)| FsConfig::new(policy.clone()))
+        .transpose()?;
     let process_exit_state = ProcessExitState::default();
     let module_loader = ModuleLoaderConfig {
         allow_external: true,
@@ -2552,7 +2553,10 @@ fn run(
             Ok(policy) => policy,
             Err(error) => return Outcome::Runtime(error),
         };
-    let fs_config = FsConfig::new(fs_policy);
+    let fs_config = match FsConfig::new(fs_policy) {
+        Ok(config) => config,
+        Err(error) => return Outcome::Runtime(error),
+    };
     // A child that never exits must not wedge the shard: the isolate's
     // watchdog cannot interrupt a synchronous outputSync wait, so the cap
     // kills the child instead.

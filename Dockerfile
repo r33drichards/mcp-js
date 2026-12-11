@@ -79,6 +79,7 @@ RUN useradd -m -u 1000 mcpuser
 
 # Install the release binary fetched above
 COPY --from=fetch --chown=mcpuser:mcpuser /mcp-v8 /usr/local/bin/mcp-v8
+COPY --chmod=0755 scripts/railway-entrypoint.sh /usr/local/bin/mcp-v8-entrypoint
 
 # Create default data directory for stateful mode (heaps, sessions, etc.)
 RUN mkdir -p /data && chown mcpuser:mcpuser /data
@@ -90,9 +91,9 @@ USER mcpuser
 EXPOSE 8080
 
 # Default the port the server listens on. mcp-v8 folds $PORT into --http-port,
-# so the container serves the Streamable HTTP MCP endpoint at POST /mcp — which
-# is what MCP clients and hosted-deployment health checks probe. The legacy SSE
-# transport (--sse-port) only serves /sse + /message and 404s on /mcp.
+# so the container serves the Streamable HTTP MCP endpoint at POST /mcp for MCP
+# clients, with health checks sharing the same port. The legacy SSE transport
+# (--sse-port) only serves /sse + /message and 404s on /mcp.
 #
 # Hosted platforms (Railway, Render, Heroku, Fly, Cloud Run, ...) inject their
 # own $PORT, which overrides this default and needs no argument changes. An
@@ -112,11 +113,13 @@ ENV PORT=8080
 # port is published to a developer machine rather than a deployment.
 ENV MCP_V8_ALLOWED_HOSTS=*
 
-# Use ENTRYPOINT for the binary so arguments can be appended directly.
+# Use ENTRYPOINT for the deployment guard so arguments can be appended directly.
 # This allows Docker MCP Registry and other orchestrators to override
 # just the arguments without repeating the binary name, e.g.:
 #   docker run <image> --http-port 8080 --fs-store dir --fs-dir /data/fs
-ENTRYPOINT ["mcp-v8"]
+# Railway services require JWKS authentication or the explicit acknowledgement
+# documented in RAILWAY.md. All other platforms run mcp-v8 directly.
+ENTRYPOINT ["mcp-v8-entrypoint"]
 
 # Clear the base image's inherited CMD ("bash"), which would otherwise be
 # appended to the ENTRYPOINT and rejected as an unexpected argument. The

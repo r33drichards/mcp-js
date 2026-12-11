@@ -12,6 +12,8 @@ let
         node_id = name;
         http_port = 3000;
         cluster_port = 4000;
+        cluster_bind_host = "0.0.0.0";
+        cluster_token = "vm-only-raft";
         advertise_addr = "${name}:4000";
         heap_store = "none";
         heap_memory_max = 64;

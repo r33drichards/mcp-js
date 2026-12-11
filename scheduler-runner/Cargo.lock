@@ -1085,6 +1085,7 @@ name = "mcp-js-scheduler-runner"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures",
  "http-body-util",
@@ -1093,6 +1094,7 @@ dependencies = [
  "mcp-js-scheduler-core",
  "rand 0.8.8",
  "reqwest",
+ "ring",
  "rmcp",
  "serde",
  "serde_json",
