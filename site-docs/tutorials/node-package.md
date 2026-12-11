@@ -87,30 +87,28 @@ import { Engine, createToolRuntime } from '@wholelottahoopla/mcp-js-node';
 const pages = [
   { page: 'Laser Cutter', url: 'https://wiki.example/Laser_Cutter' },
 ];
+const tools = {
+  wiki_search: {
+    description: 'Search the wiki by page title',
+    inputSchema: {
+      type: 'object',
+      properties: { query: { type: 'string', minLength: 1 } },
+      required: ['query'],
+    },
+    run({ query }, signal) {
+      signal.throwIfAborted();
+      if (typeof query !== 'string' || query.trim() === '') {
+        throw new Error('Expected a nonempty query');
+      }
+      const term = query.trim().toLowerCase();
+      return pages.find(({ page }) => page.toLowerCase().includes(term)) ?? null;
+    },
+  },
+};
 const engine = Engine.createStateless(64n, 5n);
 
 try {
-  const runtime = createToolRuntime(engine, {
-    server: 'noisy',
-    tools: {
-      wiki_search: {
-        description: 'Search the wiki by page title',
-        inputSchema: {
-          type: 'object',
-          properties: { query: { type: 'string', minLength: 1 } },
-          required: ['query'],
-        },
-        run({ query }, signal) {
-          signal.throwIfAborted();
-          if (typeof query !== 'string' || query.trim() === '') {
-            throw new Error('Expected a nonempty query');
-          }
-          const term = query.trim().toLowerCase();
-          return pages.find(({ page }) => page.toLowerCase().includes(term)) ?? null;
-        },
-      },
-    },
-  });
+  const runtime = createToolRuntime(engine, { server: 'noisy', tools });
 
   const [stub] = runtime.listTools();
   console.log(stub.name);
@@ -142,6 +140,17 @@ Laser Cutter
 `runtime.runJs` returns a parsed execution result. Inside the guest code,
 `mcp.callTool` returns an MCP result whose first text block contains the
 handler's JSON response. Try changing `laser` to `missing` to see `No match`.
+
+The pinned v0.23.2 package uses the deprecated `createToolRuntime` factory.
+With a package that exports `ToolRuntimeBuilder`, import it in place of
+`createToolRuntime` and use this builder chain for the same registry.
+
+```js
+const runtime = new ToolRuntimeBuilder(engine)
+  .server('noisy')
+  .tools(tools)
+  .build();
+```
 
 ## 4. Connect the runtime to an agent
 

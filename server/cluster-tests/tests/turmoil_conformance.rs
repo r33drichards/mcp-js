@@ -101,6 +101,7 @@ fn vote(term: u64, candidate: &str, index: u64, log_term: u64) -> RequestVoteReq
         candidate_id: candidate.into(),
         last_log_index: index,
         last_log_term: log_term,
+        signature: None,
     }
 }
 
@@ -139,6 +140,9 @@ async fn append(
             leader_commit: commit,
             peer_addrs: None,
             learner_addrs: None,
+            election_proof: vec![],
+            commit_proof: vec![],
+            signature: None,
         },
     )
     .await

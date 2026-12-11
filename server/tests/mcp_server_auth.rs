@@ -25,6 +25,7 @@ fn deserializes_minimal_http_oauth_browser_config() {
             scope: None,
             client_id: None,
             client_secret: None,
+            authorization_server: None,
             redirect_port: None,
             token_cache: None,
         })
@@ -43,6 +44,7 @@ fn deserializes_fully_specified_http_oauth_browser_config() {
                 "scope": ["calendar.read", "calendar.write"],
                 "client_id": "calendar-cli",
                 "client_secret": "secret",
+                "authorization_server": "https://login.example.com",
                 "redirect_port": 8080,
                 "token_cache": "/tmp/calendar-tokens.json"
             }
@@ -50,17 +52,23 @@ fn deserializes_fully_specified_http_oauth_browser_config() {
     )
     .expect("fully specified HTTP OAuth browser configuration should deserialize");
 
+    config
+        .validate_for_connection()
+        .expect("a confidential client with an authorization-server pin should be accepted");
+
     assert!(matches!(
         config.auth,
         Some(McpServerAuth::OauthBrowser {
             scope: Some(ref scope),
             client_id: Some(ref client_id),
             client_secret: Some(ref client_secret),
+            authorization_server: Some(ref authorization_server),
             redirect_port: Some(8080),
             token_cache: Some(ref token_cache),
         }) if scope == &["calendar.read", "calendar.write"]
             && client_id == "calendar-cli"
             && client_secret == "secret"
+            && authorization_server == "https://login.example.com"
             && token_cache == "/tmp/calendar-tokens.json"
     ));
 }
@@ -162,7 +170,8 @@ fn debug_output_redacts_oauth_client_secrets() {
             "auth": {
                 "type": "oauth_browser",
                 "client_id": "calendar-cli",
-                "client_secret": "client-secret"
+                "client_secret": "client-secret",
+                "authorization_server": "https://login.example.com"
             }
         }"#,
     )
@@ -193,4 +202,27 @@ fn rejects_client_secret_without_client_id() {
         .expect_err("client_secret without client_id must fail closed");
     assert!(error.contains("client_secret"));
     assert!(error.contains("client_id"));
+}
+
+#[test]
+fn rejects_client_secret_without_authorization_server_pin() {
+    let config: McpServerConfig = serde_json::from_str(
+        r#"{
+            "name": "calendar",
+            "transport": "http",
+            "url": "https://calendar.example.com/mcp",
+            "auth": {
+                "type": "oauth_browser",
+                "client_id": "calendar-cli",
+                "client_secret": "client-secret"
+            }
+        }"#,
+    )
+    .expect("configuration should deserialize before connection validation");
+
+    let error = config
+        .validate_for_connection()
+        .expect_err("client_secret without authorization_server must fail closed");
+    assert!(error.contains("client_secret"));
+    assert!(error.contains("authorization_server"));
 }

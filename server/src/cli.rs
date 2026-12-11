@@ -64,7 +64,9 @@ pub struct Cli {
     #[arg(long, help_heading = "Core")]
     pub print_openapi: bool,
 
-    /// JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL).
+    /// HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC
+    /// certs URL). Plain HTTP is rejected unless the endpoint is a literal
+    /// loopback IP and --allow-insecure-loopback-jwks is explicitly enabled.
     /// When set, the HTTP transports ENFORCE auth: every request to /mcp and the
     /// HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or
     /// `agent-session` header) verified against this JWKS, else it is rejected
@@ -73,6 +75,18 @@ pub struct Cli {
     /// response before authentication.
     #[arg(long, env = "JWKS_URL", help_heading = "Core")]
     pub jwks_url: Option<String>,
+
+    /// Permit a plain-HTTP JWKS URL for local development only. The URL must
+    /// use a literal loopback IP address (127.0.0.0/8 or ::1); remote HTTP and
+    /// hostnames such as localhost remain rejected. Requires --jwks-url.
+    #[arg(
+        long,
+        env = "MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS",
+        default_value = "false",
+        requires = "jwks_url",
+        help_heading = "Core"
+    )]
+    pub allow_insecure_loopback_jwks: bool,
 
     /// Fixed session id for this process, used when no X-MCP-Session-Id header
     /// is available (i.e. the stdio transport). Keys per-session heap+fs state
@@ -665,12 +679,13 @@ pub struct Cli {
 
     /// JSON array of header injection rules (a path to a JSON file, or inline
     /// JSON — also settable as the `fetch_headers` section of a --config file).
-    /// Each rule sets "host" (plus optional "methods") and exactly one of
+    /// Each rule sets "host", optional "scheme" (default "https"), optional
+    /// "port" (default for the scheme), optional "methods", and exactly one of
     /// "headers" or "auth". A "headers" rule may also set "override" (bool,
     /// default true): true overwrites a same-named header the sandbox already
     /// set, false only fills it when absent.
-    /// Static: [{"host": "api.github.com", "methods": ["GET","POST"], "headers": {"Authorization": "Bearer ..."}, "override": true}]
-    /// OAuth: [{"host": "api.example.com", "auth": {"type": "oauth_client_credentials", "header": "Authorization", "token_url": "https://issuer.example.com/token", "client_id": "abc", "client_secret": "xyz", "scope": "read:all", "refresh_buffer_secs": 30}}]
+    /// Static: [{"scheme": "https", "host": "api.github.com", "port": 443, "methods": ["GET","POST"], "headers": {"Authorization": "Bearer ..."}, "override": true}]
+    /// OAuth: [{"scheme": "https", "host": "api.example.com", "port": 443, "auth": {"type": "oauth_client_credentials", "header": "Authorization", "token_url": "https://issuer.example.com/token", "client_id": "abc", "client_secret": "xyz", "scope": "read:all", "refresh_buffer_secs": 30}}]
     #[arg(
         long = "fetch-header-config",
         env = "MCP_V8_FETCH_HEADER_CONFIG",
@@ -718,7 +733,7 @@ pub struct Cli {
     /// Hook sources: file://*.cedar (Cedar authorization gate), file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST).
     /// A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; an undefined result abstains.
     /// Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools.
-    /// Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last); JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed).
+    /// Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed).
     /// The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
     #[arg(
         long = "policies-json",
@@ -745,10 +760,13 @@ pub struct Cli {
     ///          {"name": "srv3", "transport": "http", "url": "https://...",
     ///           "auth": {"type": "oauth_browser", "scope": ["read"],
     ///                    "client_id": "...", "client_secret": "...",
+    ///                    "authorization_server": "https://issuer.example.com",
     ///                    "redirect_port": 48123, "token_cache": "/path/to/cache.json"}}]
     /// `oauth_browser` is supported for HTTP only through `--mcp-config` and
     /// structured JSON/TOML `mcp_servers` configuration; compact `--mcp-server`
     /// syntax does not support it.
+    /// A static client_secret requires authorization_server; discovery must
+    /// return that issuer and a same-origin token endpoint.
     /// Protected-resource and discovered OAuth endpoints require HTTPS unless
     /// loopback. It prints an authorization URL only when no cached credential
     /// can provide a token; cached refresh tokens renew access on connection or
@@ -861,6 +879,8 @@ macro_rules! fetch_header_keys {
 
 fetch_header_keys! {
     Host = "host": "host pattern the request URL must match (required)",
+    Scheme = "scheme": "URL scheme to match; defaults to https (optional)",
+    Port = "port": "effective destination port; defaults to the scheme's standard port (optional)",
     Methods = "methods": "semicolon-separated HTTP methods to match, e.g. GET;POST (optional)",
     Header = "header": "name of the header to inject (required)",
     Value = "value": "static header value (static form)",
@@ -910,7 +930,7 @@ impl Grammar {
 
 fn fetch_header_grammar() -> Grammar {
     Grammar {
-        summary: "Inject a header into fetch requests that match host/method rules. Each \
+        summary: "Inject a header into fetch requests that match origin/method rules. Each \
                   rule is a comma-separated list of key=value pairs and must use either the \
                   static value form or the OAuth client-credentials form (mutually \
                   exclusive). Can be specified multiple times.",
@@ -1305,5 +1325,24 @@ mod dynamodb_cli_tests {
         assert_eq!(cli.dynamodb_table.as_deref(), Some("metadata"));
         assert_eq!(cli.dynamodb_namespace, "pi");
         assert!(Cli::try_parse_from(["server", "--dynamodb-table", "metadata", "--cluster-port", "4000"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod jwks_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn insecure_loopback_jwks_requires_an_endpoint() {
+        assert!(Cli::try_parse_from(["server", "--allow-insecure-loopback-jwks"]).is_err());
+        let cli = Cli::try_parse_from([
+            "server",
+            "--jwks-url",
+            "http://127.0.0.1:8080/jwks.json",
+            "--allow-insecure-loopback-jwks",
+        ])
+        .unwrap();
+        assert!(cli.allow_insecure_loopback_jwks);
     }
 }
