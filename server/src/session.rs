@@ -1,5 +1,5 @@
-use jsonwebtoken::{decode, decode_header, DecodingKey, Validation};
 use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +24,56 @@ struct ReqwestJwksKeyLoader {
     client: reqwest::Client,
 }
 
-/// Marker for a successful JWT verification.
+/// JWT signature algorithm selected by the operator for JWKS authentication.
+/// The token header cannot select a different algorithm at verification time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub enum JwtAlgorithm {
+    #[value(name = "HS256")]
+    Hs256,
+    #[value(name = "HS384")]
+    Hs384,
+    #[value(name = "HS512")]
+    Hs512,
+    #[value(name = "ES256")]
+    Es256,
+    #[value(name = "ES384")]
+    Es384,
+    #[value(name = "RS256")]
+    Rs256,
+    #[value(name = "RS384")]
+    Rs384,
+    #[value(name = "RS512")]
+    Rs512,
+    #[value(name = "PS256")]
+    Ps256,
+    #[value(name = "PS384")]
+    Ps384,
+    #[value(name = "PS512")]
+    Ps512,
+    #[value(name = "EdDSA")]
+    EdDsa,
+}
+
+impl JwtAlgorithm {
+    fn jsonwebtoken(self) -> Algorithm {
+        match self {
+            Self::Hs256 => Algorithm::HS256,
+            Self::Hs384 => Algorithm::HS384,
+            Self::Hs512 => Algorithm::HS512,
+            Self::Es256 => Algorithm::ES256,
+            Self::Es384 => Algorithm::ES384,
+            Self::Rs256 => Algorithm::RS256,
+            Self::Rs384 => Algorithm::RS384,
+            Self::Rs512 => Algorithm::RS512,
+            Self::Ps256 => Algorithm::PS256,
+            Self::Ps384 => Algorithm::PS384,
+            Self::Ps512 => Algorithm::PS512,
+            Self::EdDsa => Algorithm::EdDSA,
+        }
+    }
+}
+
+const JWT_CLOCK_SKEW_SECS: u64 = 60;
 
 /// Cached JWKS key store that fetches public keys from a JWKS endpoint.
 pub struct JwksKeyStore {
@@ -228,33 +277,68 @@ fn validate_jwks_url(
     )
 }
 
-/// Verifies JWTs against a JWKS endpoint. All token claims are returned so
-/// downstream policies (e.g. OPA filesystem policy) can enforce arbitrary
-/// claim-based rules. Session identity is determined by the X-MCP-Session-Id
-/// header, not by JWT claims.
+/// Verifies JWTs against a JWKS endpoint and an operator-configured trust
+/// domain. Session identity is determined by the X-MCP-Session-Id header, not
+/// by JWT claims.
 pub struct SessionVerifier {
     key_store: Arc<JwksKeyStore>,
+    expected_issuer: String,
+    expected_audience: String,
+    algorithm: Algorithm,
 }
 
 impl SessionVerifier {
-    pub fn new(key_store: Arc<JwksKeyStore>) -> Self {
-        Self { key_store }
+    pub fn new(
+        key_store: Arc<JwksKeyStore>,
+        expected_issuer: String,
+        expected_audience: String,
+        algorithm: JwtAlgorithm,
+    ) -> Self {
+        Self {
+            key_store,
+            expected_issuer,
+            expected_audience,
+            algorithm: algorithm.jsonwebtoken(),
+        }
     }
 
-    /// Verify a JWT signature via JWKS. Returns true if the token is valid.
+    /// Verify a JWT signature and its trust-domain claims via JWKS. Returns
+    /// true only for a current token issued to this service.
     pub async fn verify(&self, token: &str) -> bool {
         let Some(header) = decode_header(token).ok() else { return false };
         let Some(kid) = header.kid.as_deref() else { return false };
+        if header.alg != self.algorithm {
+            return false;
+        }
         let Some(dk) = self.key_store.get_key(kid).await else { return false };
 
-        let alg = header.alg;
-        let mut validation = Validation::new(alg);
-        // Keycloak client_credentials tokens may omit exp; be permissive.
-        validation.required_spec_claims = Default::default();
-        // Don't validate audience — Keycloak may not set aud for service accounts.
-        validation.validate_aud = false;
+        let mut validation = Validation::new(self.algorithm);
+        validation.set_issuer(&[self.expected_issuer.as_str()]);
+        validation.set_audience(&[self.expected_audience.as_str()]);
+        validation.required_spec_claims.insert("exp".to_string());
+        validation.required_spec_claims.insert("iss".to_string());
+        validation.required_spec_claims.insert("aud".to_string());
+        validation.validate_exp = true;
+        validation.validate_aud = true;
+        validation.validate_nbf = true;
+        validation.leeway = JWT_CLOCK_SKEW_SECS;
 
-        decode::<serde_json::Value>(token, &dk, &validation).is_ok()
+        let Ok(token_data) = decode::<serde_json::Value>(token, &dk, &validation) else {
+            return false;
+        };
+        let Some(issued_at) = token_data.claims.get("iat").and_then(serde_json::Value::as_u64)
+        else {
+            return false;
+        };
+        let Some(now) = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs())
+        else {
+            return false;
+        };
+
+        issued_at <= now.saturating_add(JWT_CLOCK_SKEW_SECS)
     }
 }
 

@@ -130,7 +130,7 @@ Print the OpenAPI JSON specification to stdout and exit. Use this to regenerate 
 
 ### `--jwks-url`
 
-HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). Plain HTTP is rejected unless the endpoint is a literal loopback IP and --allow-insecure-loopback-jwks is explicitly enabled. When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route is exempt; valid CORS preflights receive a non-routing response before authentication
+HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). Plain HTTP is rejected unless the endpoint is a literal loopback IP and --allow-insecure-loopback-jwks is explicitly enabled. When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route is exempt; valid CORS preflights receive a non-routing response before authentication. Requires --jwks-issuer, --jwks-audience, and --jwks-algorithm so tokens are bound to this service rather than merely signed by a shared IdP
 
 - Environment: `JWKS_URL`
 - Value: `JWKS_URL`
@@ -141,6 +141,27 @@ Permit a plain-HTTP JWKS URL for local development only. The URL must use a lite
 
 - Environment: `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS`
 - Default: `false`
+
+### `--jwks-issuer`
+
+Exact `iss` claim required on every JWT accepted through --jwks-url
+
+- Environment: `JWKS_ISSUER`
+- Value: `JWKS_ISSUER`
+
+### `--jwks-audience`
+
+Audience value that every JWT accepted through --jwks-url must contain
+
+- Environment: `JWKS_AUDIENCE`
+- Value: `JWKS_AUDIENCE`
+
+### `--jwks-algorithm`
+
+Only JWT signature algorithm accepted through --jwks-url. The token's `alg` header must match this operator-selected value
+
+- Environment: `JWKS_ALGORITHM`
+- Value: `JWKS_ALGORITHM`
 
 ### `--session-id`
 

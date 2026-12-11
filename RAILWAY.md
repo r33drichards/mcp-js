@@ -121,6 +121,9 @@ enforces that ordering at startup.
 | `MCP_V8_SANDBOX_MANIFEST` | `{"version":"0.1.0","network":{"mode":"unrestricted"}}` | Confines the whole server process with the kernel-enforced [OS sandbox](https://r33drichards.github.io/mcp-js/how-to/os-sandbox/) (Landlock): filesystem access is limited to the server's own storage/config paths — the `/data` directories are granted automatically — while networking stays open so features that dial out (`JWKS_URL`, `fetch()` policies, S3 stores) keep working. |
 | `JWKS_URL` | *(no default)* | Required for Railway service startup. Set it to an OIDC JWKS endpoint (for example, a Keycloak certs URL) so `/mcp` and `/api/*` require a valid bearer token. |
 | `MCP_V8_RAILWAY_ALLOW_UNAUTHENTICATED` | *(no default)* | Emergency acknowledgement for a disposable public experiment. The only accepted value is `I_ACKNOWLEDGE_THIS_PUBLIC_SERVICE_RUNS_UNTRUSTED_CODE`; never set it on a reusable template. |
+| `JWKS_ISSUER` | *(required with `JWKS_URL`)* | Exact `iss` claim expected from the identity provider. |
+| `JWKS_AUDIENCE` | *(required with `JWKS_URL`)* | Service audience required in each token's `aud` claim. |
+| `JWKS_ALGORITHM` | *(required with `JWKS_URL`)* | Allowed JWT signature algorithm, such as `RS256`. |
 
 Notes:
 
@@ -145,7 +148,7 @@ Notes:
   isolate-level sandboxing. For further in-process lockdown, the optional
   `MCP_V8_HARDEN_*` [hardening flags](https://r33drichards.github.io/mcp-js/reference/cli-flags/)
   are also available.
-- **Authenticated startup.** Railway deployments require `JWKS_URL` before
+- **Authenticated startup.** Railway deployments require `JWKS_URL`, `JWKS_ISSUER`, `JWKS_AUDIENCE` and `JWKS_ALGORITHM` before
   listening, including private services that may gain a public route later. A disposable public experiment can use
   the exact acknowledgement value in the table, but this deliberately cannot
   be enabled by an empty or truthy default. Prefer [private
@@ -173,7 +176,7 @@ Ready-to-paste overview for the publish form, following Railway's
 > `/data` for heap snapshots, the persistent `/work` filesystem, and the
 > session database, and health-checks the public OpenAPI route. Railway injects
 > `PORT` automatically; host-header protection is scoped to the service's
-> Railway domains. Railway deployments require a configured JWKS endpoint from
+> Railway domains. Railway deployments require an HTTPS JWKS endpoint, exact issuer, audience and algorithm from
 > the first startup. The template deploys
 > sandboxed by default: a kernel-enforced (Landlock) OS sandbox restricts the
 > process's filesystem access to its own storage paths. JWT auth protects every

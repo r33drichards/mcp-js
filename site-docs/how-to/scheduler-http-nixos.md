@@ -20,6 +20,9 @@ Import the flake module and choose its server package:
       bind_host = "127.0.0.1";
       heap_store = "none";
       jwks_url = "https://identity.example.com/.well-known/jwks.json";
+      jwks_issuer = "https://identity.example.com/";
+      jwks_audience = "mcp-v8";
+      jwks_algorithm = "RS256";
     };
   };
   systemd.services.mcp-js.environment.MCP_V8_HTTP_FUNCTIONS_DIR =
@@ -27,7 +30,8 @@ Import the flake module and choose its server package:
 }
 ```
 
-Replace the JWKS URL with your existing issuer and use your existing TLS ingress.
+Replace the JWKS URL, issuer, audience, and algorithm with the values for your
+identity-provider application, and use your existing TLS ingress.
 The module creates `/var/lib/mcp-js` through `StateDirectory` and runs as a dynamic
 user. Its generated `settings` are server config keys. HTTP function enablement is
 an environment variable, not an invented Nix module option. Definitions persist

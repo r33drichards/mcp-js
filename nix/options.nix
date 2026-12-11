@@ -190,10 +190,25 @@
     default = null;
     description = "Join as a non-voting learner: the node replicates the log but is excluded from election and commit quorums and never starts elections. Use for ephemeral nodes whose churn must not affect availability. Config-file key for the `--join-as-learner` flag. Environment variable: `MCP_V8_JOIN_AS_LEARNER`.";
   };
+  jwks_algorithm = lib.mkOption {
+    type = lib.types.nullOr (lib.types.enum [ "HS256" "HS384" "HS512" "ES256" "ES384" "RS256" "RS384" "RS512" "PS256" "PS384" "PS512" "EdDSA" ]);
+    default = null;
+    description = "Only JWT signature algorithm accepted through --jwks-url. The token's `alg` header must match this operator-selected value. Config-file key for the `--jwks-algorithm` flag. Environment variable: `JWKS_ALGORITHM`.";
+  };
+  jwks_audience = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    description = "Audience value that every JWT accepted through --jwks-url must contain. Config-file key for the `--jwks-audience` flag. Environment variable: `JWKS_AUDIENCE`.";
+  };
+  jwks_issuer = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    description = "Exact `iss` claim required on every JWT accepted through --jwks-url. Config-file key for the `--jwks-issuer` flag. Environment variable: `JWKS_ISSUER`.";
+  };
   jwks_url = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
     default = null;
-    description = "HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). Plain HTTP is rejected unless the endpoint is a literal loopback IP and --allow-insecure-loopback-jwks is explicitly enabled. When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route is exempt; valid CORS preflights receive a non-routing response before authentication. Config-file key for the `--jwks-url` flag. Environment variable: `JWKS_URL`.";
+    description = "HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). Plain HTTP is rejected unless the endpoint is a literal loopback IP and --allow-insecure-loopback-jwks is explicitly enabled. When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route is exempt; valid CORS preflights receive a non-routing response before authentication. Requires --jwks-issuer, --jwks-audience, and --jwks-algorithm so tokens are bound to this service rather than merely signed by a shared IdP. Config-file key for the `--jwks-url` flag. Environment variable: `JWKS_URL`.";
   };
   max_concurrent_executions = lib.mkOption {
     type = lib.types.nullOr lib.types.ints.unsigned;

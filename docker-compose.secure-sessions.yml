@@ -3,6 +3,7 @@ services:
     image: quay.io/keycloak/keycloak:26.0
     command: ["start-dev", "--features=scripts", "--import-realm"]
     environment:
+      KC_HOSTNAME: http://localhost:8080
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?set KC_BOOTSTRAP_ADMIN_PASSWORD}
       MCP_CLIENT_SECRET: ${MCP_CLIENT_SECRET:?set MCP_CLIENT_SECRET}
@@ -33,6 +34,9 @@ services:
     environment:
       - JWKS_URL=http://127.0.0.1:8080/realms/mcp/protocol/openid-connect/certs
       - MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true
+      - JWKS_ISSUER=http://localhost:8080/realms/mcp
+      - JWKS_AUDIENCE=mcp-client
+      - JWKS_ALGORITHM=RS256
     network_mode: "service:keycloak"
     command:
       - --http-port=3000

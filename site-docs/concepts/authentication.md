@@ -35,6 +35,7 @@ sequenceDiagram
 
     C->>S: POST /mcp or /api/* <br/>(Authorization: Bearer <jwt>)
     S->>S: decode JWT header → alg, kid
+    S->>S: require configured alg
     alt kid in cache
         S->>S: verify signature with cached key
     else kid not in cache
@@ -42,6 +43,7 @@ sequenceDiagram
         K-->>S: updated JWK Set
         S->>S: verify signature with new key
     end
+    S->>S: validate iss, aud, exp, iat, and optional nbf
     alt token valid
         S-->>C: request proceeds to handler
     else missing or invalid
@@ -55,19 +57,20 @@ sequenceDiagram
 
 1. **Decode the JWT header** — the token must be parseable as a JWT structure.
 2. **Require a `kid`** — tokens without a `kid` field in the header are rejected immediately.
-3. **Look up the key by `kid`** — if not cached, re-fetch the JWKS endpoint.
-4. **Verify the signature** — uses the algorithm (`alg`) declared in the JWT header itself and the corresponding public key.
+3. **Pin the algorithm** — `alg` must equal the operator-selected `--jwks-algorithm`; the token cannot choose another algorithm.
+4. **Look up the key by `kid`** — if not cached, re-fetch the JWKS endpoint.
+5. **Verify the signature** — uses the configured algorithm and corresponding public key.
+6. **Bind the trust domain** — `iss` must exactly match `--jwks-issuer`, and `aud` must contain `--jwks-audience`.
+7. **Validate token time** — `exp` and `iat` are required, future `iat` values are rejected, and `nbf` is validated when present. Time checks allow 60 seconds of clock skew.
 
-The following are **not** checked:
+Other claims remain application metadata:
 
 | Claim / field | Status |
 |---|---|
-| `aud` (audience) | Not validated (`validate_aud = false`) |
-| `exp` (expiration) | Not required to be present (`required_spec_claims` is empty); if present, expiration is evaluated by the underlying library |
-| `iss` (issuer) | Not required and not validated |
-| `sub`, `azp`, custom claims | Not inspected |
+| `sub`, `azp`, custom claims | Not used for authorization |
 
-The token payload is decoded as an opaque JSON value; no application-level claims are read or enforced.
+The service does not currently implement role- or subject-based authorization;
+all accepted principals receive the same protected API capabilities.
 
 ## Enforcement behavior
 
@@ -77,8 +80,8 @@ and rejects it with `401 Unauthorized` (and a `WWW-Authenticate: Bearer` header)
 unless it carries a token that verifies against the JWKS:
 
 - A request with **no token** is rejected.
-- A token with an **invalid or unverifiable signature** is rejected.
-- A **valid** token is admitted and the request proceeds.
+- A token with an **invalid signature, issuer, audience, time claim, or algorithm** is rejected.
+- A **valid token intended for this service** is admitted and the request proceeds.
 
 This covers both `/mcp` (the MCP transport) and the plain HTTP API (`/api/*`),
 since both run arbitrary JavaScript. Two things are intentionally exempt: the
@@ -108,10 +111,10 @@ The `--fetch-header` / `--fetch-header-config` mechanism is entirely separate. I
 
 When `--jwks-url` is configured:
 
-- mcp-v8 trusts any token whose signature can be verified by a key at that JWKS endpoint.
+- `--jwks-issuer`, `--jwks-audience`, and `--jwks-algorithm` are mandatory; authenticated mode fails startup without them.
+- mcp-v8 trusts only current, correctly signed tokens whose issuer and audience match that configuration.
 - The JWKS endpoint must use HTTPS. Plain HTTP is rejected unless `--allow-insecure-loopback-jwks` is set and the URL uses a literal loopback IP, which is intended only for local development.
 - JWKS redirects are not followed, non-success responses are rejected, and response bodies are limited to 1 MiB before parsing.
-- There is no issuer pinning: tokens issued by any party whose keys appear at that URL will pass signature verification.
 - Verification is an access-control gate: a request without a valid token is rejected with `401` (see [Enforcement behavior](#enforcement-behavior)).
 
 ## See also

@@ -21,6 +21,8 @@ use tokio::time::{Duration, sleep};
 const PROTOCOL_VERSION: &str = "2026-07-28";
 const HMAC_SECRET: &[u8] = b"jwks-auth-e2e-shared-secret-0123456789abcdef";
 const KEY_ID: &str = "jwks-auth-e2e-key";
+const EXPECTED_ISSUER: &str = "https://issuer.example/";
+const EXPECTED_AUDIENCE: &str = "mcp-v8";
 
 // ── Minimal JWKS endpoint ──────────────────────────────────────────────────
 //
@@ -71,17 +73,38 @@ async fn start_jwks_server() -> (String, tokio::task::JoinHandle<()>) {
     (url, task)
 }
 
-/// Mint an HS256 token the JWKS above verifies.
-fn valid_token() -> String {
-    let mut header = Header::new(jsonwebtoken::Algorithm::HS256);
+fn token(
+    issuer: &str,
+    audience: &str,
+    include_expiration: bool,
+    algorithm: jsonwebtoken::Algorithm,
+) -> String {
+    let mut header = Header::new(algorithm);
     header.kid = Some(KEY_ID.to_string());
-    let exp = std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_secs()
-        + 3600;
-    let claims = json!({ "sub": "jwks-auth-e2e", "exp": exp });
+        .as_secs();
+    let mut claims = json!({
+        "sub": "jwks-auth-e2e",
+        "iss": issuer,
+        "aud": audience,
+        "iat": now,
+    });
+    if include_expiration {
+        claims["exp"] = json!(now + 3600);
+    }
     encode(&header, &claims, &EncodingKey::from_secret(HMAC_SECRET)).expect("encode jwt")
+}
+
+/// Mint an HS256 token bound to this test service's issuer and audience.
+fn valid_token() -> String {
+    token(
+        EXPECTED_ISSUER,
+        EXPECTED_AUDIENCE,
+        true,
+        jsonwebtoken::Algorithm::HS256,
+    )
 }
 
 // ── Server harness ─────────────────────────────────────────────────────────
@@ -111,6 +134,12 @@ impl HttpServer {
                 "--jwks-url",
                 jwks_url,
                 "--allow-insecure-loopback-jwks",
+                "--jwks-issuer",
+                EXPECTED_ISSUER,
+                "--jwks-audience",
+                EXPECTED_AUDIENCE,
+                "--jwks-algorithm",
+                "HS256",
                 "--allowed-origins",
                 "https://client.example",
             ])
@@ -271,7 +300,47 @@ async fn sessionless_requests_fail_closed_without_valid_token() {
         "unverifiable token must be rejected"
     );
 
-    // Valid HS256 token (verified via the JWKS endpoint) → executes.
+    // Tokens signed by the same JWKS key but intended for another application
+    // or trust domain must not cross the authentication boundary.
+    for token in [
+        token(
+            EXPECTED_ISSUER,
+            "other-application",
+            true,
+            jsonwebtoken::Algorithm::HS256,
+        ),
+        token(
+            "https://other-issuer.example/",
+            EXPECTED_AUDIENCE,
+            true,
+            jsonwebtoken::Algorithm::HS256,
+        ),
+        token(
+            EXPECTED_ISSUER,
+            EXPECTED_AUDIENCE,
+            false,
+            jsonwebtoken::Algorithm::HS256,
+        ),
+        token(
+            EXPECTED_ISSUER,
+            EXPECTED_AUDIENCE,
+            true,
+            jsonwebtoken::Algorithm::HS384,
+        ),
+    ] {
+        let resp = sessionless_request(&client, &url, Some(&token))
+            .send()
+            .await
+            .expect("request with mismatched token");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "mismatched trust-domain token must be rejected"
+        );
+    }
+
+    // A current token with the configured issuer, audience, and algorithm
+    // remains authorized and reaches the ordinary execution path.
     let resp = sessionless_request(&client, &url, Some(&valid_token()))
         .send()
         .await

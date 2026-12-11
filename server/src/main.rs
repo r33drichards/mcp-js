@@ -592,6 +592,25 @@ async fn async_main(
 
     // ── Build session verifier (if --jwks-url) ─────────────────────────
     let session_verifier: Option<Arc<SessionVerifier>> = if let Some(ref jwks_url) = cli.jwks_url {
+        // Validate here as well as in Clap: config-file values are installed as
+        // defaults, and Clap does not apply cross-argument requirements to
+        // defaults. Authenticated mode must never start without recipient
+        // binding and an operator-selected algorithm.
+        let expected_issuer = cli
+            .jwks_issuer
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires a non-empty --jwks-issuer"))?;
+        let expected_audience = cli
+            .jwks_audience
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires a non-empty --jwks-audience"))?;
+        let algorithm = cli
+            .jwks_algorithm
+            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires --jwks-algorithm"))?;
         tracing::info!("Fetching JWKS keys from {}", jwks_url);
         let key_store = if cli.allow_insecure_loopback_jwks {
             JwksKeyStore::new_for_loopback_development(jwks_url.clone()).await
@@ -599,7 +618,12 @@ async fn async_main(
             JwksKeyStore::new(jwks_url.clone()).await
         }
         .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
-        Some(Arc::new(SessionVerifier::new(Arc::new(key_store))))
+        Some(Arc::new(SessionVerifier::new(
+            Arc::new(key_store),
+            expected_issuer.to_string(),
+            expected_audience.to_string(),
+            algorithm,
+        )))
     } else {
         None
     };

@@ -7,7 +7,8 @@ import shlex
 import time
 import zlib
 
-TEST_SECRET = b"nixos-http-functions-test-key-0123456789abcdef"
+# Public deterministic fixture material; this is not a deployment credential.
+TEST_KEY = hashlib.sha256(b"mcp-js NixOS JWT fixture").digest()
 
 
 def bearer_token():
@@ -16,10 +17,16 @@ def bearer_token():
 
     signing_input = b".".join([
         encode({"alg": "HS256", "kid": "nixos-test"}),
-        encode({"sub": "nixos-test", "exp": 4102444800}),
+        encode({
+            "sub": "nixos-test",
+            "iss": "https://issuer.nixos.test/",
+            "aud": "mcp-v8",
+            "iat": 1735689600,
+            "exp": 4102444800,
+        }),
     ])
     signature = base64.urlsafe_b64encode(
-        hmac.new(TEST_SECRET, signing_input, hashlib.sha256).digest()
+        hmac.new(TEST_KEY, signing_input, hashlib.sha256).digest()
     ).rstrip(b"=")
     return (signing_input + b"." + signature).decode()
 

@@ -71,6 +71,9 @@ The repo already includes a ready-made secure-session compose stack in [docker-c
 
 - `JWKS_URL=http://127.0.0.1:8080/realms/mcp/protocol/openid-connect/certs`
 - `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true`, with the mcp-v8 container sharing Keycloak's network namespace so plaintext JWKS remains loopback-only
+- `JWKS_ISSUER=http://localhost:8080/realms/mcp`
+- `JWKS_AUDIENCE=mcp-client`
+- `JWKS_ALGORITHM=RS256`
 - the same OPA-backed fetch and filesystem policy chain used by the secure-session setup
 - a dynamic fetch rule targeting `host.docker.internal`
 - host gateway mapping so the container can call a mock upstream running on your machine
