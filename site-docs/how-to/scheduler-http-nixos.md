@@ -22,6 +22,7 @@ Import the flake module and choose its server package:
       jwks_url = "https://identity.example.com/.well-known/jwks.json";
       jwks_issuer = "https://identity.example.com/";
       jwks_audience = "mcp-v8";
+      jwks_subject = "service-account-scheduler";
       jwks_algorithm = "RS256";
     };
   };

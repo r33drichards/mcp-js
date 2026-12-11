@@ -73,6 +73,7 @@ The repo already includes a ready-made secure-session compose stack in [docker-c
 - `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true`, with the mcp-v8 container sharing Keycloak's network namespace so plaintext JWKS remains loopback-only
 - `JWKS_ISSUER=http://localhost:8080/realms/mcp`
 - `JWKS_AUDIENCE=mcp-client`
+- `JWKS_SUBJECT=b58a0271-1732-43b4-a640-1227a1b205a1`
 - `JWKS_ALGORITHM=RS256`
 - the same OPA-backed fetch and filesystem policy chain used by the secure-session setup
 - a dynamic fetch rule targeting `host.docker.internal`

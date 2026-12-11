@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use crate::cluster::ClusterNode;
+use crate::owner_storage::ClusterStorage;
 use mcp_metadata_store::{MetadataStore, Row, SledStore, Write};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,7 +140,7 @@ pub struct SessionLog {
     db: Arc<dyn MetadataStore>,
     /// When set, writes are routed through Raft consensus and reads come
     /// from the cluster's replicated data tree.
-    cluster_node: Option<Arc<ClusterNode>>,
+    cluster_node: Option<ClusterStorage>,
     limits: SessionRetentionLimits,
 }
 
@@ -171,8 +172,12 @@ impl SessionLog {
         }
     }
 
-    pub fn with_cluster(mut self, node: Arc<ClusterNode>) -> Self {
-        self.cluster_node = Some(node);
+    pub fn with_cluster(self, node: Arc<ClusterNode>) -> Self {
+        self.with_cluster_storage(node.into())
+    }
+
+    pub(crate) fn with_cluster_storage(mut self, storage: ClusterStorage) -> Self {
+        self.cluster_node = Some(storage);
         self
     }
 
@@ -198,7 +203,7 @@ impl SessionLog {
         format!("{}{}:", SL_ENTRY_PREFIX, session)
     }
 
-    fn cluster_session_rows(cluster: &ClusterNode, session: &str) -> Result<Vec<(String, String)>, String> {
+    fn cluster_session_rows(cluster: &ClusterStorage, session: &str) -> Result<Vec<(String, String)>, String> {
         let prefix = Self::entry_prefix_for_session(session);
         let mut rows = cluster.scan_prefix(&prefix)?;
         // Session names can contain colons. The suffix for an entry owned by
@@ -281,7 +286,7 @@ impl SessionLog {
         })
     }
 
-    fn existing_cluster_retention(cluster: &ClusterNode, session: &str) -> Result<SessionRetention, String> {
+    fn existing_cluster_retention(cluster: &ClusterStorage, session: &str) -> Result<SessionRetention, String> {
         let prefix = Self::entry_prefix_for_session(session);
         let rows = Self::cluster_session_rows(cluster, session)?;
         let mut bytes = 0u64;
@@ -362,7 +367,7 @@ impl SessionLog {
 
     async fn append_cluster(
         &self,
-        cluster: &ClusterNode,
+        cluster: &ClusterStorage,
         session: &str,
         value: &str,
     ) -> Result<Option<u64>, String> {
@@ -588,7 +593,7 @@ mod fork_tests {
         }
         let (log, _d) = log();
         let cluster = ClusterNode::new(Default::default(), db);
-        assert_eq!(SessionLog::existing_cluster_retention(&cluster, "team").unwrap().entries, 1);
+        assert_eq!(SessionLog::existing_cluster_retention(&cluster.clone().into(), "team").unwrap().entries, 1);
         let log = log.with_cluster(cluster);
         assert_eq!(log.list_entries("team").await.unwrap().len(), 1);
         assert_eq!(log.get_latest("team").await.unwrap().unwrap().output_heap, "team");

@@ -50,6 +50,7 @@ in {
         allow_insecure_loopback_jwks = true;
         jwks_issuer = "https://issuer.nixos.test/";
         jwks_audience = "mcp-v8";
+        jwks_subject = "nixos-test";
         jwks_algorithm = "HS256";
         policies.fetch.policies = [{ url = "file://${fetchPolicy}"; }];
         fetch_headers = [{

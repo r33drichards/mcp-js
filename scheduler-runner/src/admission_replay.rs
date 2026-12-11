@@ -44,6 +44,22 @@ fn worker_config(path: &std::path::Path) -> Config {
     }
 }
 
+#[test]
+fn reopening_a_worker_requires_its_original_storage_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = worker_config(dir.path());
+    drop(Worker::new_for_owner(config.clone(), Some("first-owner")).unwrap());
+    for other in [Some("second-owner"), None] {
+        assert!(Worker::new_for_owner(config.clone(), other).is_err());
+    }
+    drop(Worker::new_for_owner(config, Some("first-owner")).unwrap());
+    let legacy = tempfile::tempdir().unwrap();
+    let config = worker_config(legacy.path());
+    drop(Worker::new(config.clone()).unwrap());
+    assert!(Worker::new_for_owner(config.clone(), Some("first-owner")).is_err());
+    assert!(Worker::new(config).is_ok());
+}
+
 #[tokio::test]
 async fn cancellation_fences_late_launch_and_keeps_ambiguous_consumption_unknown() {
     for boundary in ["before_reserve", "reserved", "consumed"] {

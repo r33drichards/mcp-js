@@ -154,7 +154,11 @@ console.log("Token claims (subset):", {
 });
 console.log();
 
-report("token has sub claim", typeof claims.sub === "string" && (claims.sub as string).length > 0);
+const realm = JSON.parse(await Deno.readTextFile(new URL("../keycloak/mcp-realm.json", import.meta.url)));
+const serviceAccount = realm.users.find((user: { serviceAccountClientId?: string }) =>
+  user.serviceAccountClientId === CLIENT_ID
+);
+report("token identifies the configured service account", typeof serviceAccount?.id === "string" && claims.sub === serviceAccount.id);
 report("token has azp claim", claims.azp === CLIENT_ID);
 report("session_id NOT in JWT (comes from X-MCP-Session-Id header instead)", claims.session_id === undefined);
 console.log();

@@ -205,10 +205,15 @@
     default = null;
     description = "Exact `iss` claim required on every JWT accepted through --jwks-url. Config-file key for the `--jwks-issuer` flag. Environment variable: `JWKS_ISSUER`.";
   };
+  jwks_subject = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    description = "Exact `sub` claim required on every JWT accepted through --jwks-url. This makes authenticated mode single-principal: all protected sessions, executions, artifacts, and stored state belong to this configured owner. Config-file key for the `--jwks-subject` flag. Environment variable: `JWKS_SUBJECT`.";
+  };
   jwks_url = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
     default = null;
-    description = "HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). Plain HTTP is rejected unless the endpoint is a literal loopback IP and --allow-insecure-loopback-jwks is explicitly enabled. When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route is exempt; valid CORS preflights receive a non-routing response before authentication. Requires --jwks-issuer, --jwks-audience, and --jwks-algorithm so tokens are bound to this service rather than merely signed by a shared IdP. Config-file key for the `--jwks-url` flag. Environment variable: `JWKS_URL`.";
+    description = "HTTPS JWKS endpoint URL for fetching public keys (e.g., Keycloak OIDC certs URL). Plain HTTP is rejected unless the endpoint is a literal loopback IP and --allow-insecure-loopback-jwks is explicitly enabled. When set, the HTTP transports ENFORCE auth: every request to /mcp and the HTTP API (/api/*) must carry a valid `Authorization: Bearer <jwt>` (or `agent-session` header) verified against this JWKS, else it is rejected with 401. Leaving it unset keeps the server open (no auth). The openapi spec route is exempt; valid CORS preflights receive a non-routing response before authentication. Requires --jwks-issuer, --jwks-audience, --jwks-subject, and --jwks-algorithm so tokens are bound to one principal at this service rather than merely signed by a shared IdP. Config-file key for the `--jwks-url` flag. Environment variable: `JWKS_URL`.";
   };
   max_concurrent_executions = lib.mkOption {
     type = lib.types.nullOr lib.types.ints.unsigned;

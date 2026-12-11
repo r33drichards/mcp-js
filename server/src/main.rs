@@ -43,6 +43,7 @@ fn main() -> Result<()> {
         .init();
 
     let mut cli = cli::parse();
+    let owner = server::owner_storage::OwnerStorage::from_cli(&cli).map_err(anyhow::Error::msg)?;
     if cli.allow_insecure_loopback_jwks && cli.jwks_url.is_none() {
         anyhow::bail!("--allow-insecure-loopback-jwks requires --jwks-url");
     }
@@ -75,6 +76,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if !worker_mode && !cli.metadata_only {
+        // Check every existing root before claiming any fresh directories.
+        let roots = owner.local_roots(&cli);
+        for root in &roots {
+            owner.check_local_root(root)?;
+        }
+    }
+
     // The OS sandbox must be installed before Tokio or V8 spawn threads.
     if !worker_mode && cli.sandbox_manifest.is_some() {
         sandbox::apply(&cli)?;
@@ -86,6 +95,7 @@ fn main() -> Result<()> {
         .expect("build tokio runtime")
         .block_on(async_main(
             cli,
+            owner,
             worker_mode,
             worker_headers,
             worker_fs_label,
@@ -162,6 +172,7 @@ fn startup_log_summary(cli: &Cli) -> StartupLogSummary {
 
 async fn async_main(
     cli: Cli,
+    owner: server::owner_storage::OwnerStorage,
     execution_worker: bool,
     worker_headers: Option<McpRequestHeaders>,
     worker_fs_label: Option<(String, String)>,
@@ -392,9 +403,61 @@ async fn async_main(
             .exit();
     }
 
+    // ── Build session verifier (if --jwks-url) ─────────────────────────
+    let session_verifier: Option<Arc<SessionVerifier>> = if let Some(ref jwks_url) = cli.jwks_url {
+        // Validate here as well as in Clap: config-file values are installed as
+        // defaults, and Clap does not apply cross-argument requirements to
+        // defaults. Authenticated mode must never start without recipient
+        // binding, a single owner, and an operator-selected algorithm.
+        let expected_issuer = cli
+            .jwks_issuer
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires a non-empty --jwks-issuer"))?;
+        let expected_audience = cli
+            .jwks_audience
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires a non-empty --jwks-audience"))?;
+        let expected_subject = cli
+            .jwks_subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires a non-empty --jwks-subject"))?;
+        let algorithm = cli
+            .jwks_algorithm
+            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires --jwks-algorithm"))?;
+        tracing::info!("Fetching JWKS keys from {}", jwks_url);
+        let key_store = if cli.allow_insecure_loopback_jwks {
+            JwksKeyStore::new_for_loopback_development(jwks_url.clone()).await
+        } else {
+            JwksKeyStore::new(jwks_url.clone()).await
+        }
+        .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
+        Some(Arc::new(SessionVerifier::new(
+            Arc::new(key_store),
+            expected_issuer.to_string(),
+            expected_audience.to_string(),
+            expected_subject.to_string(),
+            algorithm,
+        )))
+    } else {
+        None
+    };
+
+    if !execution_worker {
+        owner.bind_shared_stores(&cli, cluster_node.as_deref()).await?;
+        for root in owner.local_roots(&cli) {
+            owner.bind_local_root(&root)?;
+        }
+    }
+
     // Storage, session replication/forking, heap tags, filesystem snapshots,
     // and the execution registry are constructed by the canonical library.
-    let runtime_builder = bootstrap::build_storage_engine(
+    let runtime_builder = bootstrap::build_storage_engine_for_owner(
         bootstrap::StorageBootstrapConfig {
             heap_store: cli.heap_store,
             heap_dir: cli.heap_dir.clone(),
@@ -416,6 +479,7 @@ async fn async_main(
             session_fork_from: cli.session_fork_from.clone(),
         },
         cluster_node.clone(),
+        owner.clone(),
     )
     .await?;
 
@@ -586,46 +650,8 @@ async fn async_main(
         runtime_builder.with_execution_worker(ExecutionWorkerConfig::new(
             command,
             args,
-            sandbox::execution_worker_dir(&cli),
+            sandbox::worker_dir_for_session(&owner.directory(std::path::Path::new(&cli.session_db_path))),
         ))
-    };
-
-    // ── Build session verifier (if --jwks-url) ─────────────────────────
-    let session_verifier: Option<Arc<SessionVerifier>> = if let Some(ref jwks_url) = cli.jwks_url {
-        // Validate here as well as in Clap: config-file values are installed as
-        // defaults, and Clap does not apply cross-argument requirements to
-        // defaults. Authenticated mode must never start without recipient
-        // binding and an operator-selected algorithm.
-        let expected_issuer = cli
-            .jwks_issuer
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires a non-empty --jwks-issuer"))?;
-        let expected_audience = cli
-            .jwks_audience
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires a non-empty --jwks-audience"))?;
-        let algorithm = cli
-            .jwks_algorithm
-            .ok_or_else(|| anyhow::anyhow!("--jwks-url requires --jwks-algorithm"))?;
-        tracing::info!("Fetching JWKS keys from {}", jwks_url);
-        let key_store = if cli.allow_insecure_loopback_jwks {
-            JwksKeyStore::new_for_loopback_development(jwks_url.clone()).await
-        } else {
-            JwksKeyStore::new(jwks_url.clone()).await
-        }
-        .map_err(|e| anyhow::anyhow!("Failed to initialize JWKS key store: {}", e))?;
-        Some(Arc::new(SessionVerifier::new(
-            Arc::new(key_store),
-            expected_issuer.to_string(),
-            expected_audience.to_string(),
-            algorithm,
-        )))
-    } else {
-        None
     };
 
     let runtime = runtime_builder.build();

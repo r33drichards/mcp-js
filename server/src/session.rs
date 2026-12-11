@@ -277,13 +277,32 @@ fn validate_jwks_url(
     )
 }
 
+/// The only principal admitted by a configured verifier. Keeping the issuer
+/// and subject together prevents callers from accidentally treating a bare,
+/// IdP-local subject as a globally unique identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthenticatedPrincipal {
+    issuer: Arc<str>,
+    subject: Arc<str>,
+}
+
+impl AuthenticatedPrincipal {
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+}
+
 /// Verifies JWTs against a JWKS endpoint and an operator-configured trust
-/// domain. Session identity is determined by the X-MCP-Session-Id header, not
-/// by JWT claims.
+/// domain. Authenticated mode admits exactly one issuer/subject owner; session
+/// IDs select that owner's state and are not themselves authorization tokens.
 pub struct SessionVerifier {
     key_store: Arc<JwksKeyStore>,
-    expected_issuer: String,
     expected_audience: String,
+    principal: AuthenticatedPrincipal,
     algorithm: Algorithm,
 }
 
@@ -292,53 +311,64 @@ impl SessionVerifier {
         key_store: Arc<JwksKeyStore>,
         expected_issuer: String,
         expected_audience: String,
+        expected_subject: String,
         algorithm: JwtAlgorithm,
     ) -> Self {
+        let principal = AuthenticatedPrincipal {
+            issuer: Arc::from(expected_issuer.as_str()),
+            subject: Arc::from(expected_subject.as_str()),
+        };
         Self {
             key_store,
-            expected_issuer,
             expected_audience,
+            principal,
             algorithm: algorithm.jsonwebtoken(),
         }
     }
 
-    /// Verify a JWT signature and its trust-domain claims via JWKS. Returns
-    /// true only for a current token issued to this service.
-    pub async fn verify(&self, token: &str) -> bool {
-        let Some(header) = decode_header(token).ok() else { return false };
-        let Some(kid) = header.kid.as_deref() else { return false };
+    /// Verify a JWT signature and its trust-domain and ownership claims. The
+    /// returned type proves that the request belongs to the configured owner.
+    pub async fn verify(&self, token: &str) -> Option<AuthenticatedPrincipal> {
+        let header = decode_header(token).ok()?;
+        let kid = header.kid.as_deref()?;
         if header.alg != self.algorithm {
-            return false;
+            return None;
         }
-        let Some(dk) = self.key_store.get_key(kid).await else { return false };
+        let dk = self.key_store.get_key(kid).await?;
 
         let mut validation = Validation::new(self.algorithm);
-        validation.set_issuer(&[self.expected_issuer.as_str()]);
+        validation.set_issuer(&[self.principal.issuer()]);
         validation.set_audience(&[self.expected_audience.as_str()]);
         validation.required_spec_claims.insert("exp".to_string());
         validation.required_spec_claims.insert("iss".to_string());
         validation.required_spec_claims.insert("aud".to_string());
+        validation.required_spec_claims.insert("sub".to_string());
         validation.validate_exp = true;
         validation.validate_aud = true;
         validation.validate_nbf = true;
         validation.leeway = JWT_CLOCK_SKEW_SECS;
 
         let Ok(token_data) = decode::<serde_json::Value>(token, &dk, &validation) else {
-            return false;
+            return None;
         };
+        if token_data.claims.get("sub").and_then(serde_json::Value::as_str)
+            != Some(self.principal.subject())
+        {
+            return None;
+        }
         let Some(issued_at) = token_data.claims.get("iat").and_then(serde_json::Value::as_u64)
         else {
-            return false;
+            return None;
         };
         let Some(now) = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .map(|duration| duration.as_secs())
         else {
-            return false;
+            return None;
         };
 
-        issued_at <= now.saturating_add(JWT_CLOCK_SKEW_SECS)
+        (issued_at <= now.saturating_add(JWT_CLOCK_SKEW_SECS)).then(|| self.principal.clone())
     }
 }
 
@@ -454,7 +484,7 @@ fn cors_preflight_response(
 async fn enforce_bearer_auth_inner(
     verifier: &SessionVerifier,
     allowed_origins: &[String],
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -463,12 +493,13 @@ async fn enforce_bearer_auth_inner(
         return response;
     }
 
-    let authorized = match extract_session_token(request.headers()) {
+    let principal = match extract_session_token(request.headers()) {
         Some(token) => verifier.verify(&token).await,
-        None => false,
+        None => None,
     };
 
-    if authorized {
+    if let Some(principal) = principal {
+        request.extensions_mut().insert(principal);
         next.run(request).await
     } else {
         tracing::warn!(

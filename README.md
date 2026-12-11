@@ -140,7 +140,7 @@ Precedence is CLI flag > `MCP_V8_*` env var > config file > default. See the
 - **Customizable surface** — override the server `instructions` and the `run_js` description (`--instructions`, `--run-js-description`).
 - **Pre-run scripts** — an operator init script that runs once per heap lineage (`--init-script`, marker-gated and baked into the snapshot) and/or a script that runs before every execution (`--pre-run-script`); inline JS/TS or `@file`.
 - **Single-file configuration** — one TOML/JSON `--config` file can set every flag (precedence: CLI flag > env var > config file > default).
-- **Auth & clustering** — JWKS-based JWT verification, and optional Raft clustering with replicated session metadata and horizontal scaling.
+- **Auth & clustering** — single-principal JWKS authentication with pinned issuer, audience, subject, and algorithm, and optional Raft clustering with replicated session metadata and horizontal scaling.
 - **Multiple transports** — stdio, Streamable HTTP (MCP 2025-03-26+), and a legacy HTTP+SSE transport (`--sse-port`, served by a vendored rmcp 0.1.5), with a REST sidecar and OpenAPI spec.
 - **Tasks** — the native MCP tasks extension (`io.modelcontextprotocol/tasks`, [SEP-2663](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2663)) over Streamable HTTP / stdio: clients that declare the extension run `run_js` as a task (`tasks/get`, `tasks/cancel`), ideal for long-running calls. (The legacy SSE transport does not offer tasks.)
 

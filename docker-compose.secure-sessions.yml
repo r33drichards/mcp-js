@@ -20,10 +20,10 @@ services:
       retries: 15
 
   opa:
-    image: openpolicyagent/opa:latest
+    image: openpolicyagent/opa:1.23.0@sha256:e9feba5a5a7c563f8f2f99a14561f0eb828a49b952ef1f4be1a7a8260c7341c0
     command: ["run", "--server", "--addr", "0.0.0.0:8181", "/policies"]
     ports:
-      - "8181:8181"
+      - "127.0.0.1:8181:8181"
     volumes:
       - ./policies:/policies:ro
 
@@ -40,6 +40,7 @@ services:
     network_mode: "service:keycloak"
     command:
       - --http-port=3000
+      - --jwks-subject=b58a0271-1732-43b4-a640-1227a1b205a1
       - --heap-store=dir
       - --heap-dir=/data/heaps
       - --session-db-path=/data/sessions

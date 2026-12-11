@@ -1,7 +1,9 @@
 //! Dynamic HTTP dispatch through the ordinary Engine, never the scheduler worker.
 //! Authentication is applied by the transport, exactly as for /api/exec.
+#[cfg(test)]
+use crate::cluster::ClusterNode;
 use crate::{
-    cluster::ClusterNode,
+    owner_storage::ClusterStorage,
     engine::{Engine, ExecutionRequest},
 };
 use axum::{
@@ -61,7 +63,7 @@ struct Entry {
 type Records = BTreeMap<String, Entry>;
 enum Backend {
     Local(sled::Tree),
-    Cluster(Arc<ClusterNode>),
+    Cluster(ClusterStorage),
 }
 struct Registry {
     backend: Backend,
@@ -552,9 +554,9 @@ pub fn configured_router(engine: Arc<Engine>) -> Result<Router, String> {
         return Err("HTTP functions forbidden on scheduled-only workers".into());
     }
     let backend = match engine.http_functions_cluster() {
-        Some(node) => Backend::Cluster(node),
+        Some(node) => Backend::Cluster(ClusterStorage::new(node, engine.storage_owner.clone())),
         None => Backend::Local(
-            sled::open(dir)
+            sled::open(engine.storage_owner.directory(std::path::Path::new(&dir)))
                 .and_then(|db| db.open_tree("http-functions-v1"))
                 .map_err(|e| e.to_string())?,
         ),
@@ -946,7 +948,7 @@ mod tests {
             }
         });
         let registry = Registry {
-            backend: Backend::Cluster(leader.clone()),
+            backend: Backend::Cluster(leader.clone().into()),
             lock: Mutex::new(()),
         };
         let mut headers = HeaderMap::new();
@@ -984,7 +986,7 @@ mod tests {
                 .success
         );
         let next = Registry {
-            backend: Backend::Cluster(follower.clone()),
+            backend: Backend::Cluster(follower.clone().into()),
             lock: Mutex::new(()),
         };
         assert_eq!(
@@ -1058,7 +1060,7 @@ mod tests {
         let restarted = ClusterNode::new(ClusterConfig::default(), follower.db.clone());
         assert_eq!(restarted.get(KEY).await.unwrap(), committed);
         let restored = Registry {
-            backend: Backend::Cluster(restarted.clone()),
+            backend: Backend::Cluster(restarted.clone().into()),
             lock: Mutex::new(()),
         };
         assert_eq!(
