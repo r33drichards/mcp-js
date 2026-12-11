@@ -123,6 +123,24 @@ async fn console_reads_cap_caller_selected_byte_and_line_limits() {
 }
 
 #[test]
+fn pagination_over_legacy_pages_preserves_totals_and_offsets() {
+    let db = sled::Config::new().temporary(true).open().unwrap();
+    let raw = db.open_tree("ex:legacy-pages").unwrap();
+    for index in 0..350u64 {
+        raw.insert(index.to_be_bytes(), format!("row {index:03}\n").as_bytes()).unwrap();
+    }
+    let registry = ExecutionRegistry::from_db(db).unwrap();
+    let page = registry.get_console_output("legacy-pages", Some(256), Some(3), None, None).unwrap();
+    assert_eq!(page.data, "row 255\nrow 256\nrow 257");
+    assert_eq!((page.total_lines, page.total_bytes), (350, 2800));
+    assert_eq!((page.start_byte, page.next_byte_offset), (2040, 2064));
+    assert!(page.has_more);
+    let tail = registry.get_console_output("legacy-pages", None, None, Some(2792), Some(8)).unwrap();
+    assert_eq!(tail.data, "row 349\n");
+    assert!(!tail.has_more);
+}
+
+#[test]
 fn host_owned_quota_keeps_existing_raw_console_pages_readable() {
     let db = sled::Config::new().temporary(true).open().unwrap();
     db.open_tree("ex:legacy")
@@ -396,6 +414,12 @@ fn local_collection_reclaims_overwrites_but_respects_readers_and_age() {
     );
     assert_eq!(tree.get_object(old.clone()).unwrap(), b"old");
     drop(lease);
+    let old_file = std::fs::File::open(root.path().join(old.key())).unwrap();
+    let now = std::time::SystemTime::now();
+    old_file.set_modified(now + Duration::from_secs(3600)).unwrap();
+    assert!(RuntimeStore::collect_runtime_objects(&[store.clone()], Duration::ZERO)
+        .unwrap_err().contains("dated in the future"));
+    old_file.set_modified(now).unwrap();
     assert_eq!(
         RuntimeStore::collect_runtime_objects(&[store.clone()], Duration::from_secs(3600)).unwrap(),
         0

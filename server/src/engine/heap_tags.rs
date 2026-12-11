@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::cluster::ClusterNode;
+use crate::owner_storage::ClusterStorage;
 use mcp_metadata_store::{MetadataStore, SledStore, Write};
 
 const HT_PREFIX: &str = "ht:";
@@ -16,7 +17,7 @@ pub struct HeapTagEntry {
 #[derive(Clone)]
 pub struct HeapTagStore {
     db: Arc<dyn MetadataStore>,
-    cluster_node: Option<Arc<ClusterNode>>,
+    cluster_node: Option<ClusterStorage>,
 }
 
 impl HeapTagStore {
@@ -42,8 +43,12 @@ impl HeapTagStore {
         Self { db, cluster_node: None }
     }
 
-    pub fn with_cluster(mut self, node: Arc<ClusterNode>) -> Self {
-        self.cluster_node = Some(node);
+    pub fn with_cluster(self, node: Arc<ClusterNode>) -> Self {
+        self.with_cluster_storage(node.into())
+    }
+
+    pub(crate) fn with_cluster_storage(mut self, storage: ClusterStorage) -> Self {
+        self.cluster_node = Some(storage);
         self
     }
 

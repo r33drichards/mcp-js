@@ -1,6 +1,5 @@
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
-use futures::TryStreamExt;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -14,7 +13,10 @@ use std::sync::{Arc, Mutex};
 pub use mcp_metadata_store::blob::BlobStorage as HeapStorage;
 
 fn validate_blob_key(name: &str) -> Result<(), String> {
-    if name.is_empty()
+    // Blob keys use slash separators on every backend. Path::components alone
+    // normalizes repeated separators, embedded dots, and trailing separators.
+    if name.contains('\\')
+        || name.split('/').any(|part| matches!(part, "" | "." | ".."))
         || Path::new(name)
             .components()
             .any(|component| !matches!(component, Component::Normal(_)))
@@ -749,6 +751,9 @@ impl HeapStorage for FileHeapStorage {
                     .and_then(|m| m.modified())
                     .map_err(|e| e.to_string())?
                     .elapsed();
+                if minimum_age.is_zero() && age.is_err() {
+                    return Err("runtime object is dated in the future; collection is incomplete".into());
+                }
                 if age.is_ok_and(|age| age >= minimum_age) {
                     std::fs::remove_file(&path).map_err(|e| e.to_string())?;
                     Self::sync_directory(path.parent().ok_or("invalid runtime object parent")?)?;
@@ -848,6 +853,7 @@ impl HeapStorage for FileHeapStorage {
 #[derive(Clone)]
 pub struct S3HeapStorage {
     bucket: String,
+    owner: crate::owner_storage::OwnerStorage,
     client: Arc<S3Client>,
     // The runtime the S3 client (and its hyper connection pool / IO reactor)
     // was created on. S3 calls are dispatched here even when invoked from
@@ -855,6 +861,13 @@ pub struct S3HeapStorage {
     // fs-snapshot blob fetch. Awaiting the aws future directly on a different
     // runtime hangs because the connection's IO reactor lives on this one.
     runtime: tokio::runtime::Handle,
+}
+
+pub(crate) enum S3DeploymentMarker {
+    Absent,
+    // S3 can return 403 for a missing key when ListBucket is not granted.
+    Forbidden,
+    Stored { bytes: Vec<u8>, etag: Option<String> },
 }
 
 impl S3HeapStorage {
@@ -890,9 +903,79 @@ impl S3HeapStorage {
     pub fn from_client(bucket: impl Into<String>, client: S3Client) -> Self {
         Self {
             bucket: bucket.into(),
+            owner: Default::default(),
             client: Arc::new(client),
             runtime: tokio::runtime::Handle::current(),
         }
+    }
+
+    pub(crate) async fn read_deployment_marker(
+        &self,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<S3DeploymentMarker, String> {
+        match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(output) => {
+                let etag = output.e_tag().map(str::to_owned);
+                let length = output.content_length();
+                let bytes = collect_s3_body(key, output.body, length, Some(max_bytes)).await?;
+                Ok(S3DeploymentMarker::Stored { bytes, etag })
+            }
+            Err(error) => match error.raw_response().map(|r| r.status().as_u16()) {
+                Some(404) => Ok(S3DeploymentMarker::Absent),
+                Some(403) => Ok(S3DeploymentMarker::Forbidden),
+                _ => Err(format!("read S3 deployment binding: {error}")),
+            },
+        }
+    }
+
+    pub(crate) async fn claim_deployment_marker(
+        &self,
+        key: &str,
+        value: &[u8],
+        unbound_etag: Option<String>,
+    ) -> Result<(), String> {
+        let put = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(ByteStream::from(value.to_vec()));
+        let conditional = match unbound_etag {
+            Some(tag) => put.if_match(tag),
+            None => put.if_none_match("*"),
+        };
+        match conditional.send().await {
+            Ok(_) => Ok(()),
+            // Compare the winning value on readback.
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|r| r.status().as_u16() == 412) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(format!("claim S3 deployment binding: {error}")),
+        }
+    }
+
+    fn with_owner(mut self, owner: &crate::owner_storage::OwnerStorage) -> Self {
+        self.owner = owner.clone();
+        self
+    }
+
+    fn object_key(&self, logical: &str) -> Result<String, String> {
+        if self.owner.is_authenticated() {
+            validate_blob_key(logical)?;
+        }
+        Ok(self.owner.key(logical))
     }
 
     async fn on_runtime<T: Send + 'static>(
@@ -913,7 +996,7 @@ impl S3HeapStorage {
     async fn put_blocking(&self, name: &str, data: &[u8]) -> Result<(), String> {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
-        let name = name.to_string();
+        let key = self.object_key(name)?;
         let data = data.to_vec();
         // Run on the S3 client's own runtime (see `runtime` field), awaiting the
         // JoinHandle — which is safe to poll from any runtime.
@@ -921,7 +1004,7 @@ impl S3HeapStorage {
             client
                 .put_object()
                 .bucket(bucket)
-                .key(name)
+                .key(key)
                 .body(ByteStream::from(data))
                 .send()
                 .await
@@ -934,12 +1017,13 @@ impl S3HeapStorage {
     async fn get_blocking(&self, name: &str, max_bytes: Option<usize>) -> Result<Vec<u8>, String> {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
+        let key = self.object_key(name)?;
         let name = name.to_string();
         self.on_runtime(async move {
             let output = client
                 .get_object()
                 .bucket(bucket)
-                .key(&name)
+                .key(&key)
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -955,13 +1039,14 @@ impl HeapStorage for S3HeapStorage {
     async fn put_immutable(&self, name: &str, data: &[u8]) -> Result<(), String> {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
+        let key = self.object_key(name)?;
         let name = name.to_owned();
         let data = data.to_vec();
         self.on_runtime(async move {
             match client
                 .put_object()
                 .bucket(&bucket)
-                .key(&name)
+                .key(&key)
                 .if_none_match("*")
                 .body(ByteStream::from(data.clone()))
                 .send()
@@ -976,7 +1061,7 @@ impl HeapStorage for S3HeapStorage {
                     let existing = client
                         .get_object()
                         .bucket(&bucket)
-                        .key(&name)
+                        .key(&key)
                         .send()
                         .await
                         .map_err(|e| format!("immutable object verification: {e}"))?;
@@ -1404,19 +1489,23 @@ pub enum BlobBackendConfig {
 }
 impl BlobBackendConfig {
     pub async fn build(self) -> AnyHeapStorage {
+        self.build_for_owner(&crate::owner_storage::OwnerStorage::default()).await
+    }
+
+    pub(crate) async fn build_for_owner(self, owner: &crate::owner_storage::OwnerStorage) -> AnyHeapStorage {
         match self {
             Self::Directory { path } => AnyHeapStorage::File(FileHeapStorage::new(path)),
             Self::S3 {
                 bucket,
                 cache_dir: Some(path),
             } => AnyHeapStorage::S3WithFsCache(WriteThroughCacheHeapStorage::new(
-                S3HeapStorage::new(bucket).await,
+                S3HeapStorage::new(bucket).await.with_owner(owner),
                 path,
             )),
             Self::S3 {
                 bucket,
                 cache_dir: None,
-            } => AnyHeapStorage::S3(S3HeapStorage::new(bucket).await),
+            } => AnyHeapStorage::S3(S3HeapStorage::new(bucket).await.with_owner(owner)),
         }
     }
 }
@@ -1432,7 +1521,8 @@ mod prefetch_cache_tests {
         storage.put("nested/object", b"inside").await.unwrap();
         assert_eq!(storage.get("nested/object").await.unwrap(), b"inside");
 
-        for invalid in ["", "../outside", "/tmp/outside", "nested/../../outside"] {
+        for invalid in ["", "../outside", "/tmp/outside", "nested/../../outside",
+            "nested/./object", "nested//object", "nested/object/", r"nested\object"] {
             assert!(storage.put(invalid, b"data").await.is_err());
             assert!(storage.get(invalid).await.is_err());
             assert!(storage.get_bounded(invalid, 4).await.is_err());
@@ -1447,7 +1537,8 @@ mod prefetch_cache_tests {
         let root = tempfile::tempdir().unwrap();
         let cache =
             WriteThroughCacheHeapStorage::new(MemoryHeapStorage::new(), root.path().join("cache"));
-        for invalid in ["../outside", "/tmp/outside", "nested/../../outside"] {
+        for invalid in ["../outside", "/tmp/outside", "nested/../../outside",
+            "nested/./object", "nested//object", "nested/object/", r"nested\object"] {
             assert!(cache.put(invalid, b"data").await.is_err());
             assert!(cache.get(invalid).await.is_err());
             assert!(cache.get_bounded(invalid, 4).await.is_err());

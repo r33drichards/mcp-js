@@ -56,7 +56,13 @@ pub const DEFAULT_HEAP_DIR: &str = "/tmp/mcp-v8-heaps";
 /// sled directory so aborted children cannot leave unknown entries in a live
 /// database directory.
 pub fn execution_worker_dir(cli: &Cli) -> PathBuf {
-    PathBuf::from(format!("{}-execution-workers", cli.session_db_path))
+    worker_dir_for_session(Path::new(&cli.session_db_path))
+}
+
+pub fn worker_dir_for_session(path: &Path) -> PathBuf {
+    let mut directory = path.as_os_str().to_os_string();
+    directory.push("-execution-workers");
+    PathBuf::from(directory)
 }
 
 /// The server-baseline layer: everything the process needs to function,
@@ -402,7 +408,23 @@ pub fn apply(cli: &Cli) -> Result<()> {
 
     // Layer 2: the server baseline. Grants are additive and deduplicated by
     // nono, so composing on top of the manifest cannot narrow it.
-    let plan = SandboxPlan::from_cli(cli);
+    let owner = crate::owner_storage::OwnerStorage::from_cli(cli).map_err(anyhow::Error::msg)?;
+    let mut scoped_cli = cli.clone();
+    owner.apply_sandbox_paths(&mut scoped_cli);
+    let mut plan = SandboxPlan::from_cli(&scoped_cli);
+    if owner.is_authenticated() && !cli.metadata_only {
+        // Keep the write-once marker separate from legacy application data.
+        for root in owner.local_roots(cli) {
+            plan.write_dirs.insert(crate::owner_binding::prepare_marker_dir(&root)?);
+        }
+    }
+
+    if cli.cluster_port.is_some() {
+        // Raft terms, membership and voter state belong to the physical node.
+        plan.write_dirs.insert(Path::new(&cli.session_db_path).join(format!("cluster-{}", cli.node_id)));
+    } else if let Some(path) = std::env::var_os("MCP_V8_HTTP_FUNCTIONS_DIR") {
+        plan.write_dirs.insert(owner.directory(Path::new(&path)));
+    }
 
     // Every guest execution re-execs this binary as a disposable worker after
     // confinement. Grant only the current executable, not its containing

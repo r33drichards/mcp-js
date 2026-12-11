@@ -134,6 +134,18 @@ class Cluster:
                         MCP_SCHEDULER_OPERATOR_TOKEN="vm-only-operator",
                         MCP_SCHEDULER_RECOVERY_TOKEN="vm-only-recovery",
                         MCP_SCHEDULER_CLUSTER_TOKEN="vm-only-cluster")
+        private_keys = [
+            "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g",
+            "MC4CAQAwBQYDK2VwBCIEIEzNCJso/5banbbDRuwRTg9bijGfNaumJNqM9u1PuKb7",
+            "MC4CAQAwBQYDK2VwBCIEIMWqjfQ/n4N77bdELzHct7Fm04U1B28JS4XOOi4LRFj3",
+        ]
+        public_keys = [
+            "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+            "PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw",
+            "/FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU",
+        ]
+        for i, public_key in enumerate(public_keys, 1):
+            self.env[f"MCP_SCHEDULER_R{i}_PUBLIC_KEY"] = public_key
         expires = (datetime.datetime.now(datetime.timezone.utc) +
                    datetime.timedelta(days=1)).isoformat()
         worker = {
@@ -179,6 +191,10 @@ allow if {
                     "recovery_bearer_env": "MCP_SCHEDULER_RECOVERY_TOKEN",
                 },
                 "cluster_bearer_env": "MCP_SCHEDULER_CLUSTER_TOKEN",
+                "cluster_signing_key_env": f"MCP_SCHEDULER_R{i}_SIGNING_KEY",
+                "cluster_public_key_envs": {
+                    f"r{j}": f"MCP_SCHEDULER_R{j}_PUBLIC_KEY" for j in range(1, 4)
+                },
                 "schedules": [],
                 "remote": {
                     "url": "http://127.0.0.1:8080", "namespace": "nixos-integration",
@@ -188,7 +204,11 @@ allow if {
                 },
             }
             path = self.write(f"r{i}.json", config)
-            runner = Runner(args.runner, path, self.env, self.root, i)
+            runner_env = dict(
+                self.env,
+                **{f"MCP_SCHEDULER_R{i}_SIGNING_KEY": private_keys[i - 1]},
+            )
+            runner = Runner(args.runner, path, runner_env, self.root, i)
             self.runners.append(runner)
             self.processes.append(runner.process)
         self.owner = eventually(self.find_owner)

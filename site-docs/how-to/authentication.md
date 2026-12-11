@@ -8,6 +8,7 @@ JWKS verification is optional. It activates only when `--jwks-url` is supplied
 (or the `JWKS_URL` environment variable is set). Enabling it also requires the
 exact token issuer, service audience, owner subject, and accepted signature
 algorithm. The server refuses to start if any of these settings is missing.
+Use HTTPS for the JWKS endpoint. The local example below opts into HTTP on a literal loopback address.
 
 **CLI flag:**
 
@@ -38,6 +39,8 @@ Accepted tokens must carry the configured `iss`, `aud`, and exact `sub`, include
 `nbf` is validated when present, with 60 seconds of clock skew. This is a
 single-principal model: all admitted sessions, executions, artifacts, and
 stored state belong to that configured issuer/subject pair.
+
+For local development, plain HTTP can be enabled with `--allow-insecure-loopback-jwks` (or `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true`). This exception accepts only literal loopback IPs such as `http://127.0.0.1:8080/...` and `http://[::1]:8080/...`; remote addresses and hostnames remain rejected.
 
 ## Pass a token via Authorization: Bearer
 
@@ -85,29 +88,30 @@ If both `Authorization: Bearer` and `agent-session` are present, `Authorization:
 
 ## Use Keycloak as the JWKS issuer
 
-The repository ships a pre-built Keycloak realm at `keycloak/mcp-realm.json`. The realm is named `mcp` and contains a confidential client `mcp-client`.
+The repository ships a pre-built Keycloak realm at
+`keycloak/mcp-realm.json`. The realm is named `mcp` and contains a confidential
+client `mcp-client`. Set a unique client secret and a separate administrator password before the first realm import. Keep these values in your shell for the commands below.
 
 **Start the stack:**
 
 ```bash
+export MCP_CLIENT_SECRET="$(openssl rand -hex 32)"
+export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
 docker compose -f docker-compose.secure-sessions.yml up --build -d
 ```
 
 **Configure mcp-v8 to trust Keycloak's keys:**
 
 ```bash
-JWKS_URL=http://keycloak:8080/realms/mcp/protocol/openid-connect/certs
+JWKS_URL=http://127.0.0.1:8080/realms/mcp/protocol/openid-connect/certs
+MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true
 JWKS_ISSUER=http://localhost:8080/realms/mcp
 JWKS_AUDIENCE=mcp-client
-JWKS_SUBJECT=service-account-mcp-client
+JWKS_SUBJECT=b58a0271-1732-43b4-a640-1227a1b205a1
 JWKS_ALGORITHM=RS256
 ```
 
-Add these values to the mcp-v8 service environment. In Keycloak, add an
-`oidc-audience-mapper` for `mcp-client` so access tokens contain
-`aud: mcp-client`; tokens acquired through the host URL use the configured
-`localhost` issuer and the client-credentials service account has subject
-`service-account-mcp-client`.
+The Compose example sets these values and shares Keycloak's network namespace for loopback access. Its realm mapper adds `mcp-client` to the access token's audience, and Keycloak advertises the configured `localhost` issuer. The demo pins the service account's imported user ID as the JWT subject.
 
 **Acquire a client-credentials token:**
 
@@ -119,7 +123,7 @@ TOKEN=$(curl -s \
   -X POST http://localhost:8080/realms/mcp/protocol/openid-connect/token \
   -d grant_type=client_credentials \
   -d client_id=mcp-client \
-  -d client_secret="$MCP_CLIENT_SECRET" \
+  --data-urlencode "client_secret=${MCP_CLIENT_SECRET}" \
   | jq -r .access_token)
 ```
 
@@ -133,7 +137,7 @@ import { ClientCredentialsProvider } from "./scripts/oauth-client-credentials-pr
 const provider = new ClientCredentialsProvider({
   tokenUrl: "http://localhost:8080/realms/mcp/protocol/openid-connect/token",
   clientId: "mcp-client",
-  clientSecret: process.env.MCP_CLIENT_SECRET!,
+  clientSecret: Deno.env.get("MCP_CLIENT_SECRET")!,
 });
 
 const transport = new StreamableHTTPClientTransport(

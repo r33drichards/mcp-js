@@ -209,7 +209,13 @@ fn build_engine(header_rules: Vec<HeaderRule>) -> Engine {
         .with_execution_registry(Arc::new(registry))
 }
 
-fn oauth_rule_for_host(host: &str, methods: &[&str], token_url: String) -> HeaderRule {
+fn oauth_rule_for_host(
+    host: &str,
+    methods: &[&str],
+    token_url: String,
+    origin_url: &str,
+) -> HeaderRule {
+    let parsed = url::Url::parse(origin_url).expect("test origin should parse");
     HeaderRule::oauth_client_credentials(
         host.to_string(),
         methods.iter().map(|method| method.to_string()).collect(),
@@ -223,6 +229,8 @@ fn oauth_rule_for_host(host: &str, methods: &[&str], token_url: String) -> Heade
         },
     )
     .expect("rule should be valid")
+    .with_origin(parsed.scheme().to_string(), parsed.port())
+    .expect("test origin should be valid")
 }
 
 fn static_rule_for_host(
@@ -230,7 +238,9 @@ fn static_rule_for_host(
     methods: &[&str],
     header_name: &str,
     header_value: &str,
+    origin_url: &str,
 ) -> HeaderRule {
+    let parsed = url::Url::parse(origin_url).expect("test origin should parse");
     HeaderRule::static_header(
         host.to_string(),
         methods.iter().map(|method| method.to_string()).collect(),
@@ -238,6 +248,8 @@ fn static_rule_for_host(
         header_value.to_string(),
     )
     .expect("static rule should be valid")
+    .with_origin(parsed.scheme().to_string(), parsed.port())
+    .expect("test origin should be valid")
 }
 
 async fn run_js(engine: &Engine, code: String) -> Result<String, String> {
@@ -311,6 +323,7 @@ async fn matching_request_receives_injected_bearer_token_from_mock_token_server(
         "127.0.0.1",
         &[],
         token_server.token_url(),
+        &echo_server.url,
     )]));
 
     run_fetch(&engine, &echo_server.url, "GET", None)
@@ -343,6 +356,7 @@ async fn matching_request_receives_static_authorization_header() {
         &[],
         "Authorization",
         "Bearer static-token",
+        &echo_server.url,
     )]));
 
     run_fetch(&engine, &echo_server.url, "GET", None)
@@ -359,6 +373,49 @@ async fn matching_request_receives_static_authorization_header() {
 }
 
 #[tokio::test]
+async fn default_https_rule_does_not_inject_into_plaintext_same_host() {
+    ensure_v8();
+
+    let echo_server = start_echo_server().await;
+    let rule = HeaderRule::static_header(
+        "127.0.0.1".to_string(),
+        vec![],
+        "Authorization".to_string(),
+        "Bearer static-token".to_string(),
+    )
+    .expect("rule should be valid");
+    let engine = Engine::from_engine(build_engine(vec![rule]));
+
+    run_fetch(&engine, &echo_server.url, "GET", None)
+        .await
+        .expect("plaintext fetch should succeed without injection");
+
+    assert_eq!(echo_server.requests().await[0].authorization, None);
+}
+
+#[tokio::test]
+async fn explicit_origin_rule_does_not_inject_into_alternate_port() {
+    ensure_v8();
+
+    let allowed_server = start_echo_server().await;
+    let alternate_server = start_echo_server().await;
+    let rule = static_rule_for_host(
+        "127.0.0.1",
+        &[],
+        "Authorization",
+        "Bearer static-token",
+        &allowed_server.url,
+    );
+    let engine = Engine::from_engine(build_engine(vec![rule]));
+
+    run_fetch(&engine, &alternate_server.url, "GET", None)
+        .await
+        .expect("alternate-port fetch should succeed without injection");
+
+    assert_eq!(alternate_server.requests().await[0].authorization, None);
+}
+
+#[tokio::test]
 async fn static_injection_overwrites_caller_header_by_default() {
     ensure_v8();
 
@@ -368,6 +425,7 @@ async fn static_injection_overwrites_caller_header_by_default() {
         &[],
         "Authorization",
         "Bearer static-token",
+        &echo_server.url,
     )]));
 
     // The sandbox pre-sets Authorization with a placeholder; the injected
@@ -400,6 +458,7 @@ async fn static_injection_preserves_caller_header_when_override_disabled() {
         &[],
         "Authorization",
         "Bearer static-token",
+        &echo_server.url,
     )
     .with_override_existing(false)]);
 
@@ -431,12 +490,14 @@ async fn static_injection_skips_non_matching_host_and_method() {
         &[],
         "Authorization",
         "Bearer static-token",
+        &echo_server.url,
     )]));
     let method_engine = Engine::from_engine(build_engine(vec![static_rule_for_host(
         "127.0.0.1",
         &["POST"],
         "Authorization",
         "Bearer static-token",
+        &echo_server.url,
     )]));
 
     run_fetch(&host_engine, &echo_server.url, "GET", None)
@@ -476,6 +537,7 @@ async fn repeated_requests_reuse_cached_token() {
         "127.0.0.1",
         &[],
         token_server.token_url(),
+        &echo_server.url,
     )]));
 
     run_fetch(&engine, &echo_server.url, "GET", None)
@@ -531,6 +593,7 @@ async fn post_expiry_request_uses_refresh_token_grant_when_available() {
         "127.0.0.1",
         &[],
         token_server.token_url(),
+        &echo_server.url,
     )]));
 
     run_fetch(&engine, &echo_server.url, "GET", None)
@@ -590,6 +653,7 @@ async fn post_expiry_request_reacquires_with_client_credentials_without_refresh_
         "127.0.0.1",
         &[],
         token_server.token_url(),
+        &echo_server.url,
     )]));
 
     run_fetch(&engine, &echo_server.url, "GET", None)
@@ -637,6 +701,7 @@ async fn user_provided_authorization_overrides_dynamic_injection() {
         "127.0.0.1",
         &[],
         token_server.token_url(),
+        &echo_server.url,
     )]));
 
     run_fetch(
@@ -668,6 +733,7 @@ async fn non_matching_host_performs_no_token_lookup() {
         "other.example.com",
         &[],
         token_server.token_url(),
+        &echo_server.url,
     )]));
 
     run_fetch(&engine, &echo_server.url, "GET", None)
@@ -694,6 +760,7 @@ async fn non_matching_method_performs_no_token_lookup() {
         "127.0.0.1",
         &["POST"],
         token_server.token_url(),
+        &echo_server.url,
     )]));
 
     run_fetch(&engine, &echo_server.url, "GET", None)
