@@ -203,7 +203,7 @@ CLI flag > env var > default), e.g. `MCP_V8_FS_STORE=dir`, `MCP_V8_S3_BUCKET=...
 
 ### Execution Limits
 
-- `--heap-memory-max <megabytes>`: Maximum V8 heap memory per isolate in megabytes (default: 8, minimum: 1).
+- `--heap-memory-max <megabytes>`: V8 heap ceiling per isolate in MiB. The flag defaults to 8 and accepts positive integers. V8 has a 16 MiB minimum, so the effective default is 16 MiB. Per-call requests are clamped to the effective ceiling.
 - `--execution-timeout <seconds>`: Maximum execution timeout in seconds (1–300, default: 30).
 - `--max-concurrent-executions <n>`: Maximum number of concurrent V8 executions (default: CPU core count). Controls how many JavaScript executions can run in parallel.
 
