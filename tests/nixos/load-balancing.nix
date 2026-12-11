@@ -27,6 +27,8 @@ let
           node_id = nodeId;
           http_port = 3000;
           cluster_port = 4000;
+          cluster_bind_host = "0.0.0.0";
+          cluster_token = "vm-only-raft";
           heap_store = "dir";
           heap_dir = "/var/lib/mcp-js";
           session_db_path = "/var/lib/mcp-js/sessions";
@@ -102,7 +104,7 @@ in
 
     def get_status(node):
         """Query the Raft status endpoint on a node."""
-        raw = node.succeed("curl -sf http://localhost:4000/raft/status")
+        raw = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/raft/status")
         return json.loads(raw)
 
     def find_leader(nodes):
@@ -146,14 +148,14 @@ in
 
     with subtest("should replicate data through Raft"):
         leader.succeed(
-            "curl -sf -X POST http://localhost:4000/data/put "
+            "curl -sf -H 'Authorization: Bearer vm-only-raft' -X POST http://localhost:4000/data/put "
             "-H 'Content-Type: application/json' "
             "-d '{\"key\":\"lb-test\",\"value\":\"hello-cluster\"}'"
         )
         time.sleep(3)
 
         for i, node in enumerate(all_nodes):
-            result = node.succeed("curl -sf http://localhost:4000/data/get/lb-test")
+            result = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/lb-test")
             data = json.loads(result)
             assert data["value"] == "hello-cluster", \
                 f"{node_names[i]}: expected 'hello-cluster', got {data}"
@@ -171,14 +173,14 @@ in
 
         # Write through the follower's data API – this should forward to leader
         follower.succeed(
-            "curl -sf -X POST http://localhost:4000/data/put "
+            "curl -sf -H 'Authorization: Bearer vm-only-raft' -X POST http://localhost:4000/data/put "
             "-H 'Content-Type: application/json' "
             "-d '{\"key\":\"forwarded\",\"value\":\"from-follower\"}'"
         )
         time.sleep(3)
 
         for i, node in enumerate(all_nodes):
-            result = node.succeed("curl -sf http://localhost:4000/data/get/forwarded")
+            result = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/forwarded")
             data = json.loads(result)
             assert data["value"] == "from-follower", \
                 f"{node_names[i]}: forwarded write not replicated: {data}"
@@ -187,7 +189,7 @@ in
 
     with subtest("should route requests through load balancer"):
         # Health check through LB
-        result = lb.succeed("curl -sf http://localhost:80/health")
+        result = lb.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:80/health")
         data = json.loads(result)
         assert "node_id" in data, f"Health check failed: {data}"
         print(f"LB health check: routed to {data['node_id']}")
@@ -221,14 +223,14 @@ in
 
         # Write through the new leader
         new_leader.succeed(
-            "curl -sf -X POST http://localhost:4000/data/put "
+            "curl -sf -H 'Authorization: Bearer vm-only-raft' -X POST http://localhost:4000/data/put "
             "-H 'Content-Type: application/json' "
             "-d '{\"key\":\"after-leader-crash\",\"value\":\"still-alive\"}'"
         )
         time.sleep(2)
 
         for i, node in enumerate(surviving):
-            result = node.succeed("curl -sf http://localhost:4000/data/get/after-leader-crash")
+            result = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/after-leader-crash")
             data = json.loads(result)
             assert data["value"] == "still-alive", \
                 f"{surviving_names[i]}: post-crash write not replicated: {data}"
@@ -240,7 +242,7 @@ in
 
         # Verify all data is consistent
         for i, node in enumerate(all_nodes):
-            result = node.succeed("curl -sf http://localhost:4000/data/get/lb-test")
+            result = node.succeed("curl -sf -H 'Authorization: Bearer vm-only-raft' http://localhost:4000/data/get/lb-test")
             data = json.loads(result)
             assert data["value"] == "hello-cluster", \
                 f"{node_names[i]}: data inconsistent after rejoin: {data}"

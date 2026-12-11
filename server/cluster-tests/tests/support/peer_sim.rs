@@ -17,6 +17,7 @@ use tokio::{
 use turmoil::net::{TcpListener, TcpStream};
 
 pub(crate) const PORT: u16 = 4000;
+pub(crate) const CLUSTER_TOKEN: &str = "cluster-test-only";
 type RpcFuture<'a, T> = Pin<Box<dyn Future<Output = Option<T>> + Send + 'a>>;
 
 struct SimRpc;
@@ -60,7 +61,7 @@ pub(crate) async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
         let mut stream = TcpStream::connect((name, port)).await.ok()?;
         let body = serde_json::to_vec(req).ok()?;
         let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {name}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()
+            "POST {path} HTTP/1.1\r\nHost: {name}\r\nAuthorization: Bearer {CLUSTER_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()
         );
         stream.write_all(head.as_bytes()).await.ok()?;
         stream.write_all(&body).await.ok()?;
@@ -176,8 +177,13 @@ where
                             }
                         }
                     };
-                    let node =
-                        ClusterNode::new(config.clone(), db).with_peer_rpc(Arc::new(SimRpc));
+                    let node = ClusterNode::new_authenticated(
+                        config.clone(),
+                        db,
+                        CLUSTER_TOKEN.into(),
+                    )
+                    .unwrap()
+                    .with_peer_rpc(Arc::new(SimRpc));
                     let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
                     shared
                         .borrow_mut()

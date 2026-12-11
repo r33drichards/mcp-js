@@ -6,11 +6,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use turmoil::net::{TcpListener, TcpStream};
 
 const PORT: u16 = 4000;
+const CLUSTER_TOKEN: &str = "cluster-test-only";
 
 async fn status() -> Result<Value, Box<dyn Error>> {
     let mut stream = TcpStream::connect(("node", PORT)).await?;
     stream
-        .write_all(b"GET /raft/status HTTP/1.1\r\nHost: node\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /raft/status HTTP/1.1\r\nHost: node\r\nAuthorization: Bearer cluster-test-only\r\nConnection: close\r\n\r\n")
         .await?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await?;
@@ -26,13 +27,15 @@ fn cluster_status_recovers_after_network_partition() {
         .simulation_duration(Duration::from_secs(5))
         .build();
     sim.host("node", || async {
-        let node = ClusterNode::new(
+        let node = ClusterNode::new_authenticated(
             ClusterConfig {
                 node_id: "node".into(),
                 ..ClusterConfig::default()
             },
             sled::Config::new().temporary(true).open()?,
-        );
+            CLUSTER_TOKEN.into(),
+        )
+        .unwrap();
         let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
         loop {
             let (stream, _) = listener.accept().await?;

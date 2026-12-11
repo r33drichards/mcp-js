@@ -27,10 +27,25 @@ using the same help headings exposed by the CLI itself.
 
 ### `--cluster-port`
 
-Port for the Raft cluster HTTP server. Enables cluster mode when set
+Port for the Raft cluster HTTP server. Enables cluster mode when set and requires a shared cluster credential
 
 - Environment: `MCP_V8_CLUSTER_PORT`
 - Value: `CLUSTER_PORT`
+
+### `--cluster-token`
+
+Shared bearer credential for Raft, membership, and replicated data requests. Every node in a cluster must use the same non-empty value
+
+- Environment: `MCP_V8_CLUSTER_TOKEN`
+- Value: `TOKEN`
+
+### `--cluster-bind-host`
+
+IP address for the cluster listener. Defaults to IPv4 loopback; set an explicit private interface address when peers run on other hosts
+
+- Environment: `MCP_V8_CLUSTER_BIND_HOST`
+- Default: `127.0.0.1`
+- Value: `IP`
 
 ### `--metadata-only`
 
@@ -261,7 +276,7 @@ Inject a header into fetch requests that match origin/method rules. Each rule is
 
 ### `--fs-store`
 
-Content-addressed `/work` filesystem backend. `none` (default) = no fs persistence. `dir` = node-local blob store (`--fs-dir`). `s3` = shared `--s3-bucket`. `dir` and `s3` require a validated nonempty `filesystem` policy. When enabled, the `fs` parameter of run_js can mount a snapshot (by label or CA id) and the `fs_*` tools / `/api/fs/...` endpoints become functional. Executions without a snapshot handle get a fresh empty isolated overlay, so snapshot storage never falls through to host files. Works with any isolate (compatible with `--wasm-module`). In cluster mode labels replicate cluster-wide, but blobs/manifests are only shared when stored on shared storage — so `--fs-store s3` is required when running fs persistence in a cluster.
+Content-addressed `/work` filesystem backend. `none` (default) = no fs persistence. `dir` = node-local blob store (`--fs-dir`). `s3` = shared `--s3-bucket`. When enabled, the `fs` parameter of run_js can mount a snapshot (by label or CA id) and the `fs_*` tools / `/api/fs/...` endpoints become functional. Requires a non-empty `filesystem` policy; executions without a snapshot handle get a fresh empty isolated overlay, so snapshot storage never falls through to host files. Works with any isolate (compatible with `--wasm-module`). In cluster mode labels replicate cluster-wide, but blobs/manifests are only shared when stored on shared storage — so `--fs-store s3` is required when running fs persistence in a cluster.
 
 - Environment: `MCP_V8_FS_STORE`
 - Default: `none`
@@ -358,7 +373,7 @@ Confine the whole server process with an OS-enforced sandbox (nono: Landlock on 
 
 ### `--policies-json`
 
-JSON policy and hook configuration (inline JSON or path to a JSON file). Enables per-operation gating (fetch, modules, filesystem, …) via local Rego files and/or remote OPA servers, plus composable pre/post hooks that can deny or mutate operation inputs and outputs. Policies run as the final pre hook, so they always evaluate the effective (post-mutation) input. Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}' Schema per operation: { "mode": "all"|"any", "policies": [{"url": "...", "policy_path": "...", "rule": "..."}], "pre": [{"url": "...", ...}], "post": [{"url": "...", ...}] }. Hook sources: file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST). A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; an undefined result abstains. Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools. Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed). The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
+JSON policy and hook configuration (inline JSON or path to a JSON file). Enables per-operation gating (fetch, modules, filesystem, …) via local Rego files and/or remote OPA servers, plus composable pre/post hooks that can deny or mutate operation inputs and outputs. Policies run as the final pre hook, so they always evaluate the effective (post-mutation) input. Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}' Schema per operation: { "mode": "all"|"any", "policies": [{"url": "...", "policy_path": "...", "rule": "..."}], "pre": [{"url": "...", ...}], "post": [{"url": "...", ...}] }. Hook sources: file://*.cedar (Cedar authorization gate), file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST). A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; an undefined result abstains. Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools. Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed). The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
 
 - Environment: `MCP_V8_POLICIES_JSON`
 - Value: `JSON_OR_PATH`

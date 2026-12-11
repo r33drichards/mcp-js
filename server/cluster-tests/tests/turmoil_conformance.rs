@@ -4,7 +4,7 @@
 #[path = "support/peer_sim.rs"]
 mod peer_sim;
 
-use peer_sim::{PORT, exchange};
+use peer_sim::{CLUSTER_TOKEN, PORT, exchange};
 use scheduler_raft_audit::cluster::*;
 use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
@@ -40,7 +40,12 @@ where
         let mut receiver = receiver.clone();
         async move {
             loop {
-                let node = ClusterNode::new(ClusterConfig::default(), sled::open(&db_path)?);
+                let node = ClusterNode::new_authenticated(
+                    ClusterConfig::default(),
+                    sled::open(&db_path)?,
+                    CLUSTER_TOKEN.into(),
+                )
+                .unwrap();
                 let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
                 *registry.borrow_mut() = Some(node.clone());
                 let mut connections = JoinSet::new();

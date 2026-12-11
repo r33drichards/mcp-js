@@ -28,6 +28,7 @@ use turmoil::{
 };
 
 const PORT: u16 = 4000;
+const CLUSTER_TOKEN: &str = "cluster-test-only";
 type RpcFuture<'a, T> = Pin<Box<dyn Future<Output = Option<T>> + Send + 'a>>;
 
 struct SimRpc;
@@ -64,7 +65,7 @@ async fn http<R: DeserializeOwned>(peer: &str, method: &str, path: &str, body: &
     tokio::time::timeout(Duration::from_millis(350), async {
         let (name, port) = peer.rsplit_once(':')?;
         let mut stream = TcpStream::connect((name, port.parse::<u16>().ok()?)).await.ok()?;
-        let head = format!("{method} {path} HTTP/1.1\r\nHost: {name}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: {name}\r\nAuthorization: Bearer {CLUSTER_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
         stream.write_all(head.as_bytes()).await.ok()?;
         stream.write_all(body).await.ok()?;
         let mut raw = Vec::new();
@@ -162,7 +163,9 @@ fn run(seed: u64) -> turmoil::Result<Vec<String>> {
             async move {
                 let db = sled::Config::new().path("/raft").flush_every_ms(None)
                     .segment_size(4096).cache_capacity(1024 * 1024).open()?;
-                let node = ClusterNode::new(cfg, db).with_peer_rpc(Arc::new(SimRpc));
+                let node = ClusterNode::new_authenticated(cfg, db, CLUSTER_TOKEN.into())
+                    .unwrap()
+                    .with_peer_rpc(Arc::new(SimRpc));
                 if name == "n0" && phase.load(Ordering::SeqCst) > 0 {
                     let second = phase.load(Ordering::SeqCst) == 2;
                     let expected = if second { "value-2" } else { "value-1" };

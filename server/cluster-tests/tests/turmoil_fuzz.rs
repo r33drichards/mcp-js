@@ -11,6 +11,7 @@ use tokio::{
 use turmoil::net::{TcpListener, TcpStream};
 
 const PORT: u16 = 4000;
+const CLUSTER_TOKEN: &str = "cluster-test-only";
 const RECEIPT: &str = "fuzz/committed-receipt";
 const STABLE_VALUE: &str = "committed-once";
 const STEPS: usize = 24;
@@ -28,7 +29,7 @@ async fn request(method: &str, path: &str, body: &[u8]) -> Option<(u16, String)>
     let exchange = async {
         let mut stream = TcpStream::connect(("node", PORT)).await?;
         let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: node\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: node\r\nAuthorization: Bearer {CLUSTER_TOKEN}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
             body.len()
         );
         stream.write_all(head.as_bytes()).await?;
@@ -111,10 +112,12 @@ fn run_seed(seed: u64) {
     sim.host("node", move || {
         let shared = server_shared.clone();
         async move {
-            let node = ClusterNode::new(
+            let node = ClusterNode::new_authenticated(
                 ClusterConfig { node_id: "node".into(), ..ClusterConfig::default() },
                 sled::Config::new().temporary(true).open()?,
-            );
+                CLUSTER_TOKEN.into(),
+            )
+            .unwrap();
             // Establish a committed prefix that arbitrary later RPCs may not rewrite.
             let boot = AppendEntriesRequest {
                 term: 1, leader_id: "bootstrap".into(), prev_log_index: 0, prev_log_term: 0,

@@ -72,6 +72,13 @@ jobs:
           mkdir -p /tmp/loadtest/node2/heaps /tmp/loadtest/node2/sessions
           mkdir -p /tmp/loadtest/node3/heaps /tmp/loadtest/node3/sessions
 
+      - name: Create a credential for this test cluster
+        if: matrix.topology == 'cluster'
+        run: |
+          token="$(openssl rand -hex 32)"
+          echo "::add-mask::$token"
+          echo "MCP_V8_CLUSTER_TOKEN=$token" >> "$GITHUB_ENV"
+
       # ── Start server(s) ─────────────────────────────────────────────
       - name: Start ${{ env.LABEL }} server(s)
         run: |
@@ -165,7 +172,7 @@ jobs:
           if [ "${{ matrix.topology }}" = "cluster" ]; then
             echo "Waiting for Raft leader election..."
             for i in $(seq 1 30); do
-              ROLE=$(curl -sf http://127.0.0.1:4001/raft/status 2>/dev/null \
+              ROLE=$(curl -sf -H "Authorization: Bearer ${MCP_V8_CLUSTER_TOKEN}" http://127.0.0.1:4001/raft/status 2>/dev/null \
                 | python3 -c "import sys,json; print(json.load(sys.stdin).get('role',''))" 2>/dev/null || true)
               if [ "$ROLE" = "Leader" ] || [ "$ROLE" = "Follower" ]; then
                 echo "Raft cluster is operational (node1 role: ${ROLE})"

@@ -214,8 +214,13 @@ CLI flag > env var > default), e.g. `MCP_V8_FS_STORE=dir`, `MCP_V8_S3_BUCKET=...
 ### Cluster Options
 
 These options enable Raft-based clustering for distributed coordination and replicated session logging.
+Every Raft, membership, status, and replicated-data request uses the same
+cluster bearer credential. Supply it consistently on every node, preferably
+through `MCP_V8_CLUSTER_TOKEN` rather than a command-line argument.
 
-- `--cluster-port <port>`: Port for the Raft cluster HTTP server. Enables cluster mode when set. (Requires `--http-port` or `--sse-port`)
+- `--cluster-port <port>`: Port for the Raft cluster HTTP server. Enables cluster mode when set and requires `--cluster-token` / `MCP_V8_CLUSTER_TOKEN`.
+- `--cluster-token <token>`: Shared, non-empty bearer credential for all cluster HTTP traffic.
+- `--cluster-bind-host <ip>`: Local IP address for the cluster listener (default: `127.0.0.1`). Set an explicit private interface address for multi-host clusters.
 - `--node-id <id>`: Unique node identifier within the cluster (default: `node1`).
 - `--peers <peers>`: Comma-separated list of seed peer addresses. Format: `id@host:port` or `host:port`. Peers can also join dynamically via `POST /raft/join`.
 - `--join <address>`: Join an existing cluster by contacting this seed address (`host:port`). The node registers itself with the cluster leader.

@@ -4,7 +4,15 @@ This guide covers the common tasks for running mcp-v8 in a multi-node Raft clust
 
 ## Configure a node with cluster flags
 
-Cluster mode activates when `--cluster-port` is provided. You must also supply `--http-port` or `--sse-port` (stdio transport is not supported in cluster mode) — unless the node runs with [`--metadata-only`](#run-a-metadata-only-node), which has no MCP transport at all.
+Every node needs the same `MCP_V8_CLUSTER_TOKEN`. Generate it once with
+`openssl rand -hex 32` and provision it through the environment on each node.
+Set `MCP_V8_CLUSTER_BIND_HOST` to the node's private interface address when
+peers run on different hosts. The listener defaults to loopback.
+Raft traffic carries the bearer credential over HTTP, so keep it on a
+trusted private network or an encrypted tunnel.
+
+Use `--cluster-port` to start Raft networking. A node can also serve MCP over
+HTTP, SSE or stdio. A metadata-only node serves only Raft.
 
 ```bash
 mcp-v8 --heap-store s3 --s3-bucket my-mcp-blobs \
@@ -151,7 +159,7 @@ Guidelines:
 Query the Raft status of any node directly on its cluster port:
 
 ```bash
-curl -s http://node1:4000/raft/status | jq '{role, leader_id, term, commit_index}'
+curl -fsS -H "Authorization: Bearer $MCP_V8_CLUSTER_TOKEN" http://node1:4000/raft/status | jq '{role, leader_id, term, commit_index}'
 ```
 
 A healthy cluster has exactly one node with `"role": "Leader"`. All nodes should converge on the same `commit_index` within a few heartbeat intervals.

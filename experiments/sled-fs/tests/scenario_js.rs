@@ -5,6 +5,8 @@ use engine_cluster_tests::scenario::{
     Assertion, CrashTarget, Fault, Op, Program, Recovery, Scenario, Step, Topology, Workload,
 };
 
+const CLUSTER_TOKEN: &str = "cluster-test-only";
+
 #[test]
 fn real_sled_reopens_after_crash_and_acknowledges_new_js_write() {
     let scenario = Scenario {
@@ -193,7 +195,7 @@ fn host_owned_engine_runs_js_on_patched_sled() {
                 .flush_every_ms(None)
                 .open()
                 .unwrap();
-            let node = ClusterNode::new(
+            let node = ClusterNode::new_authenticated(
                 ClusterConfig {
                     node_id: "n0".into(),
                     election_timeout_min: Duration::from_millis(50),
@@ -201,7 +203,9 @@ fn host_owned_engine_runs_js_on_patched_sled() {
                     ..ClusterConfig::default()
                 },
                 db.clone(),
-            );
+                CLUSTER_TOKEN.into(),
+            )
+            .unwrap();
             node.start_background_tasks().unwrap();
             tokio::time::sleep(Duration::from_millis(200)).await;
             let (engine, store, pump, console_pump, console_bridge) = engine_with_cluster_host(node, db);
@@ -274,7 +278,7 @@ fn observer_runs_js_and_publishes_label_on_host() {
             .flush_every_ms(None)
             .open()
             .unwrap();
-        let node = ClusterNode::new(
+        let node = ClusterNode::new_authenticated(
             ClusterConfig {
                 node_id: "n0".into(),
                 election_timeout_min: Duration::from_millis(50),
@@ -282,7 +286,9 @@ fn observer_runs_js_and_publishes_label_on_host() {
                 ..ClusterConfig::default()
             },
             db.clone(),
-        );
+            CLUSTER_TOKEN.into(),
+        )
+        .unwrap();
         node.start_background_tasks().unwrap();
         let host = ScenarioHost::new(node, db.clone());
         let listener = TcpListener::bind(("0.0.0.0", 4301)).await?;
@@ -361,12 +367,17 @@ fn owner_two_crashes_keep_distinct_acknowledged_js_snapshots() {
                 .open()
                 .unwrap();
             let incarnation = opened.fetch_add(1, Ordering::SeqCst) + 1;
-            let node = ClusterNode::new(ClusterConfig {
-                node_id: "n0".into(),
-                election_timeout_min: Duration::from_millis(50),
-                election_timeout_max: Duration::from_millis(50),
-                ..ClusterConfig::default()
-            }, db.clone());
+            let node = ClusterNode::new_authenticated(
+                ClusterConfig {
+                    node_id: "n0".into(),
+                    election_timeout_min: Duration::from_millis(50),
+                    election_timeout_max: Duration::from_millis(50),
+                    ..ClusterConfig::default()
+                },
+                db.clone(),
+                CLUSTER_TOKEN.into(),
+            )
+            .unwrap();
             node.start_background_tasks().unwrap();
             let host = ScenarioHost::new_with_generation(node, db, incarnation as u64);
             let listener = TcpListener::bind(("0.0.0.0", 4301)).await?;
@@ -796,12 +807,17 @@ fn stale_console_writer_is_fenced_after_fresh_reopen() {
         async move {
             let db = sled::Config::new().path("/stale-console").flush_every_ms(None).open().unwrap();
             let incarnation = opened.fetch_add(1, Ordering::SeqCst) + 1;
-            let node = ClusterNode::new(ClusterConfig {
-                node_id: "n0".into(),
-                election_timeout_min: Duration::from_millis(50),
-                election_timeout_max: Duration::from_millis(50),
-                ..ClusterConfig::default()
-            }, db.clone());
+            let node = ClusterNode::new_authenticated(
+                ClusterConfig {
+                    node_id: "n0".into(),
+                    election_timeout_min: Duration::from_millis(50),
+                    election_timeout_max: Duration::from_millis(50),
+                    ..ClusterConfig::default()
+                },
+                db.clone(),
+                CLUSTER_TOKEN.into(),
+            )
+            .unwrap();
             node.start_background_tasks().unwrap();
             let host = ScenarioHost::new_with_generation(node, db.clone(), incarnation as u64);
             if incarnation == 1 {

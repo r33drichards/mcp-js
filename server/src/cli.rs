@@ -467,9 +467,37 @@ pub struct Cli {
     )]
     pub pre_run_script: Option<String>,
 
-    /// Port for the Raft cluster HTTP server. Enables cluster mode when set.
-    #[arg(long, env = "MCP_V8_CLUSTER_PORT", help_heading = "Cluster")]
+    /// Port for the Raft cluster HTTP server. Enables cluster mode when set
+    /// and requires a shared cluster credential.
+    #[arg(
+        long,
+        env = "MCP_V8_CLUSTER_PORT",
+        requires = "cluster_token",
+        help_heading = "Cluster"
+    )]
     pub cluster_port: Option<u16>,
+
+    /// Shared bearer credential for Raft, membership, and replicated data
+    /// requests. Every node in a cluster must use the same non-empty value.
+    #[arg(
+        long,
+        env = "MCP_V8_CLUSTER_TOKEN",
+        value_name = "TOKEN",
+        hide_env_values = true,
+        help_heading = "Cluster"
+    )]
+    pub cluster_token: Option<String>,
+
+    /// IP address for the cluster listener. Defaults to IPv4 loopback; set an
+    /// explicit private interface address when peers run on other hosts.
+    #[arg(
+        long,
+        env = "MCP_V8_CLUSTER_BIND_HOST",
+        default_value = "127.0.0.1",
+        value_name = "IP",
+        help_heading = "Cluster"
+    )]
+    pub cluster_bind_host: std::net::IpAddr,
 
     /// Run as a metadata-only cluster node: serve Raft replication of session
     /// metadata (session log, heap tags, fs labels) and nothing else. No V8
@@ -1230,7 +1258,13 @@ mod port_env_tests {
 
     #[test]
     fn metadata_only_ignores_port_env() {
-        let mut cli = parse_argv(&["--metadata-only", "--cluster-port", "4000"]);
+        let mut cli = parse_argv(&[
+            "--metadata-only",
+            "--cluster-port",
+            "4000",
+            "--cluster-token",
+            "test-only",
+        ]);
         apply_port_env(&mut cli, Some("3000")).expect("valid PORT");
         assert_eq!(
             cli.http_port, None,
