@@ -3,6 +3,13 @@ on:
   push:
     branches: [main]
     paths: ['server/src/**', 'server/tests/jwks_auth_e2e.rs', 'server/tests/http_function_management_e2e.rs', '.github/actions/**', '.github/workflows/http-functions.yml']
+  pull_request:
+    branches: [main]
+    paths:
+      - 'server/src/http_functions.rs'
+      - 'server/tests/http_function_management_e2e.rs'
+      - 'server/tests/jwks_auth_e2e.rs'
+      - '.github/workflows/http-functions.yml'
 permissions:
   contents: read
 jobs:

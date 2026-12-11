@@ -18,6 +18,11 @@ use super::artifacts::ArtifactMeta;
 
 pub type ExecutionId = String;
 
+/// Maximum bytes assembled into one console-output response.
+pub const MAX_CONSOLE_OUTPUT_PAGE_BYTES: u64 = 1024 * 1024;
+/// Maximum logical lines selected by one console-output response.
+pub const MAX_CONSOLE_OUTPUT_PAGE_LINES: u64 = 10_000;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionStatus {
@@ -100,6 +105,7 @@ pub struct ExecutionRegistry {
     executions: Arc<DashMap<ExecutionId, ExecutionRecord>>,
     db: Option<sled::Db>,
     remote: Option<RuntimeStore>,
+    console_quota: Option<RuntimeStore>,
     payloads: Option<RuntimeStore>,
     artifact_payloads: Option<RuntimeStore>,
     persistence_errors: Arc<DashMap<String, String>>,
@@ -120,6 +126,7 @@ impl ExecutionRegistry {
             executions: Arc::new(DashMap::new()),
             db: Some(db),
             remote: None,
+            console_quota: None,
             payloads: Some(payloads),
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
@@ -133,11 +140,16 @@ impl ExecutionRegistry {
     pub fn from_db(db: sled::Db) -> Result<Self, String> {
         // Host-owned mode: no registry-level payload store. Blobs live in the
         // host-owned SledHeapStorage/FsStore; console pages stay inline in the
-        // ex:<id> trees.
+        // existing ex:<id> trees, while a RuntimeStore on the same database
+        // persists deployment-wide quota accounting without changing their
+        // legacy raw-page encoding.
+        let console_quota =
+            RuntimeStore::new(Arc::new(mcp_metadata_store::SledStore(db.clone())))?;
         Ok(Self {
             executions: Arc::new(DashMap::new()),
             db: Some(db),
             remote: None,
+            console_quota: Some(console_quota),
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
@@ -159,6 +171,7 @@ impl ExecutionRegistry {
             executions: Arc::new(DashMap::new()),
             db: None,
             remote: Some(RuntimeStore::new(store)?),
+            console_quota: None,
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
@@ -172,6 +185,7 @@ impl ExecutionRegistry {
             executions: Arc::new(DashMap::new()),
             db: None,
             remote: Some(remote),
+            console_quota: None,
             payloads: None,
             artifact_payloads: None,
             persistence_errors: Arc::new(DashMap::new()),
@@ -241,13 +255,15 @@ impl ExecutionRegistry {
         if let Some(store) = &self.remote {
             return Ok(store.tree(name));
         }
-        let tree = RuntimeTree::from(
-            self.db
-                .as_ref()
-                .ok_or("execution store unavailable")?
-                .open_tree(name)
-                .map_err(|e| e.to_string())?,
-        );
+        let tree = self.db
+            .as_ref()
+            .ok_or("execution store unavailable")?
+            .open_tree(name)
+            .map_err(|e| e.to_string())?;
+        if let Some(quota) = self.console_quota.as_ref().filter(|_| name.starts_with("ex:")) {
+            return Ok(RuntimeTree::LocalConsole { tree, quota: quota.clone() });
+        }
+        let tree = RuntimeTree::from(tree);
         Ok(match &self.payloads {
             Some(store) if name == "artifacts" || name.starts_with("ex:") => {
                 tree.with_payload_store(store.clone())
@@ -316,13 +332,7 @@ impl ExecutionRegistry {
     fn evict_execution(&self, id: &str) -> Result<(), String> {
         let tree_name = format!("ex:{id}");
         let tree = self.tree(&tree_name)?;
-        let keys = tree
-            .iter()
-            .map(|row| row.map(|(key, _)| key))
-            .collect::<Result<Vec<_>, _>>()?;
-        for key in keys {
-            tree.remove(key)?;
-        }
+        tree.evict_console_pages()?;
         if self.remote.is_some() {
             self.tree("execution_records")?.remove(id)?;
         }
@@ -652,31 +662,36 @@ impl ExecutionRegistry {
         byte_offset: Option<u64>,
         byte_limit: Option<u64>,
     ) -> Result<ConsoleOutputPage, String> {
+        let byte_limit = byte_limit.unwrap_or(4096).min(MAX_CONSOLE_OUTPUT_PAGE_BYTES);
+        let limit = line_limit.unwrap_or(100).min(MAX_CONSOLE_OUTPUT_PAGE_LINES);
         let tree_name = format!("ex:{}", id);
         let tree = self
             .tree(&tree_name)
             .map_err(|e| format!("Failed to open console tree: {}", e))?;
 
-        let pages = tree.pages()?;
-        let total_bytes = pages.iter().try_fold(0u64, |n, p| {
-            n.checked_add(p.length).ok_or("console length overflow")
-        })?;
-        let total_lines = pages.iter().try_fold(0u64, |n, p| {
-            n.checked_add(p.newlines)
-                .ok_or("console line count overflow")
-        })?;
+        let pages = tree.console_page_scan()?;
+        let mut total_bytes = 0u64;
+        let mut total_lines = 0u64;
+        let mut unterminated = false;
+        for page in pages.iter() {
+            let page = page?;
+            total_bytes = total_bytes.checked_add(page.length).ok_or("console length overflow")?;
+            total_lines = total_lines.checked_add(page.newlines).ok_or("console line count overflow")?;
+            if page.length > 0 {
+                unterminated = !page.ends_with_newline;
+            }
+        }
         if let Some(byte_offset) = byte_offset {
             let start = byte_offset.min(total_bytes);
-            let end = start
-                .saturating_add(byte_limit.unwrap_or(4096))
-                .min(total_bytes);
+            let end = start.saturating_add(byte_limit).min(total_bytes);
             let mut offset = 0u64;
             let mut previous_lines = 0u64;
-            let mut start_line = total_lines + 1;
+            let mut start_line = total_lines.checked_add(1).ok_or("console line count overflow")?;
             let mut end_line = start_line;
             let mut output = Vec::new();
             let mut found = false;
-            for page in &pages {
+            for page in pages.iter() {
+                let page = page?;
                 let page_end = offset + page.length;
                 if page_end <= start {
                     previous_lines += page.newlines;
@@ -720,13 +735,7 @@ impl ExecutionRegistry {
         }
         let line_offset = line_offset.unwrap_or(1);
         let skip = line_offset.saturating_sub(1);
-        let limit = line_limit.unwrap_or(100);
-        let unterminated = pages
-            .iter()
-            .rev()
-            .find(|p| p.length > 0)
-            .is_some_and(|p| !p.ends_with_newline);
-        let logical_lines = total_lines + u64::from(unterminated);
+        let logical_lines = total_lines.checked_add(u64::from(unterminated)).ok_or("console line count overflow")?;
         if skip >= logical_lines {
             return Ok(ConsoleOutputPage {
                 data: String::new(),
@@ -747,7 +756,9 @@ impl ExecutionRegistry {
         let mut end_byte = 0u64;
         let mut output = Vec::new();
         let mut selected_lines = 0u64;
-        for page in &pages {
+        let mut response_full = false;
+        for page in pages.iter() {
+            let page = page?;
             if start_byte.is_none()
                 && (remaining > page.newlines
                     || (remaining > 0 && remaining == page.newlines && page.ends_with_newline))
@@ -774,6 +785,10 @@ impl ExecutionRegistry {
                 break;
             }
             while local < bytes.len() {
+                if output.len() == MAX_CONSOLE_OUTPUT_PAGE_BYTES as usize {
+                    response_full = true;
+                    break;
+                }
                 let byte = bytes[local];
                 output.push(byte);
                 local += 1;
@@ -788,7 +803,25 @@ impl ExecutionRegistry {
             if selected_lines == limit {
                 break;
             }
+            if response_full
+                || (output.len() == MAX_CONSOLE_OUTPUT_PAGE_BYTES as usize
+                    && end_byte < total_bytes)
+            {
+                response_full = true;
+                break;
+            }
             offset += page.length;
+        }
+        if response_full && output.last() != Some(&b'\n') {
+            let Some(last_newline) = output.iter().rposition(|&byte| byte == b'\n') else {
+                return Err(format!(
+                    "console line exceeds the {} byte response limit; use byte_offset pagination",
+                    MAX_CONSOLE_OUTPUT_PAGE_BYTES
+                ));
+            };
+            output.truncate(last_newline + 1);
+            end_byte = start_byte.unwrap_or(total_bytes) + output.len() as u64;
+            selected_lines = output.iter().filter(|&&byte| byte == b'\n').count() as u64;
         }
         if !output.is_empty() && output.last() != Some(&b'\n') {
             selected_lines += 1;
@@ -875,6 +908,72 @@ mod tests {
         assert_eq!(registry.get_status("running").as_deref(), Some("running"));
         assert_eq!(registry.get_status("newest").as_deref(), Some("running"));
         assert_eq!(registry.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn eviction_makes_retained_console_capacity_available_again() {
+        use mcp_metadata_store::runtime_tree::{
+            MAX_RETAINED_CONSOLE_BYTES, RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR,
+        };
+        use std::sync::Arc;
+
+        for mode in [
+            "host-sled", "inline-metadata", "local-objects", "busy-local-objects", "external-objects",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (registry, db) = if matches!(mode, "local-objects" | "busy-local-objects") {
+                let registry = ExecutionRegistry::new(dir.path().to_str().unwrap()).unwrap();
+                let db = registry.db.as_ref().unwrap().clone();
+                (registry, db)
+            } else {
+                let db = sled::open(dir.path()).unwrap();
+                let mut registry = if mode == "host-sled" {
+                    ExecutionRegistry::from_db(db.clone()).unwrap()
+                } else {
+                    ExecutionRegistry::from_store(Arc::new(mcp_metadata_store::SledStore(db.clone())))
+                        .unwrap()
+                };
+                if mode == "external-objects" {
+                    registry = registry.with_blobs(Arc::new(crate::engine::heap_storage::MemoryHeapStorage::new()));
+                }
+                (registry, db)
+            };
+            let registry = registry.with_retention_limit(1);
+            let old = registry.register("old").unwrap();
+            old.insert(0u64.to_be_bytes(), b"old output").unwrap();
+            // Exercise a full deployment without allocating 256 MiB in the fixture.
+            db.open_tree("__runtime_console_quota:v1")
+                .unwrap()
+                .insert(b"retained_bytes", &MAX_RETAINED_CONSOLE_BYTES.to_be_bytes())
+                .unwrap();
+            assert_eq!(
+                old.insert(1u64.to_be_bytes(), b"full").unwrap_err(),
+                RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR,
+                "{mode}"
+            );
+            registry.complete("old", "done".into(), None);
+            registry.mark_stopped("old");
+            let lease = (mode == "busy-local-objects").then(|| old.read_lease().unwrap());
+            let next = registry.register("next").unwrap();
+            if mode == "external-objects" || lease.is_some() {
+                assert_eq!(
+                    next.insert(0u64.to_be_bytes(), b"new output").unwrap_err(),
+                    RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR,
+                    "{mode}"
+                );
+                if mode == "external-objects" {
+                    continue;
+                }
+                drop(lease);
+                ExecutionRegistry::collect_runtime_objects(&[&registry], std::time::Duration::ZERO)
+                    .unwrap();
+            }
+            next.insert(0u64.to_be_bytes(), b"new output")
+                .unwrap_or_else(|e| panic!("{mode}: {e}"));
+            assert_eq!(next.pages().unwrap()[0].read().unwrap(), b"new output");
+            assert!(db.open_tree("__runtime_console_reservations:v1").unwrap()
+                .iter().all(|row| !row.unwrap().0.windows(6).any(|key| key == b"ex:old")));
+        }
     }
 
     #[test]

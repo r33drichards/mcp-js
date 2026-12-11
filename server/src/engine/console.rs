@@ -23,6 +23,10 @@ use super::execution::ExecutionRegistry;
 /// this size, a full page is persisted. Remaining bytes are flushed on
 /// execution end.
 pub const BLOB_PAGE_SIZE: usize = 256 * 1024;
+/// Maximum console bytes accepted from one execution, including the
+/// truncation marker reserved below.
+pub const MAX_CONSOLE_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const CONSOLE_TRUNCATION_MARKER: &[u8] = b"\n[console output truncated at 16 MiB]\n";
 const INLINE_PAGE_SIZE: usize = 4096;
 // The V8 worker can be blocked inside a synchronous console op. Use wall-clock
 // time so a stalled owner cannot hold the worker even if simulated time stops.
@@ -61,6 +65,8 @@ pub struct ConsoleLogState {
     host_writer: Option<HostConsoleWriter>,
     page_size: usize,
     error: RefCell<Option<String>>,
+    accepted_bytes: AtomicU64,
+    truncated: AtomicBool,
     seq: AtomicU64,
     buffer: RefCell<Vec<u8>>,
     stderr_tree: Option<mcp_metadata_store::RuntimeTree>,
@@ -87,6 +93,8 @@ impl ConsoleLogState {
             host_writer: None,
             page_size,
             error: RefCell::new(None),
+            accepted_bytes: AtomicU64::new(0),
+            truncated: AtomicBool::new(false),
             seq: AtomicU64::new(0),
             buffer: RefCell::new(Vec::with_capacity(page_size)),
             stderr_tree: None,
@@ -112,6 +120,8 @@ impl ConsoleLogState {
             host_writer: Some(writer),
             page_size: INLINE_PAGE_SIZE,
             error: RefCell::new(None),
+            accepted_bytes: AtomicU64::new(0),
+            truncated: AtomicBool::new(false),
             seq: AtomicU64::new(0),
             buffer: RefCell::new(Vec::with_capacity(INLINE_PAGE_SIZE)),
             stderr_tree: None,
@@ -120,17 +130,14 @@ impl ConsoleLogState {
         }
     }
 
-    fn write_buffer(
+    fn append_buffer(
         &self,
         tree: Option<&mcp_metadata_store::RuntimeTree>,
         seq: &AtomicU64,
         buffer: &RefCell<Vec<u8>>,
         data: &[u8],
         error: &RefCell<Option<String>>,
-    ) {
-        if error.borrow().is_some() {
-            return;
-        }
+    ) -> bool {
         let mut buffer = buffer.borrow_mut();
         let mut remaining = data;
         while !remaining.is_empty() {
@@ -148,10 +155,45 @@ impl ConsoleLogState {
                     (None, None) => Err("no console sink for this execution".to_string()),
                 };
                 if let Err(e) = res {
-                    *error.borrow_mut() = Some(e);
-                    break;
+                    if e.contains(
+                        mcp_metadata_store::runtime_tree::RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR,
+                    ) {
+                        self.truncated.store(true, Ordering::Relaxed);
+                    } else {
+                        *error.borrow_mut() = Some(e);
+                    }
+                    return false;
                 }
             }
+        }
+        true
+    }
+
+    fn write_buffer(
+        &self,
+        tree: Option<&mcp_metadata_store::RuntimeTree>,
+        seq: &AtomicU64,
+        buffer: &RefCell<Vec<u8>>,
+        data: &[u8],
+        error: &RefCell<Option<String>>,
+    ) {
+        if error.borrow().is_some() || self.truncated.load(Ordering::Relaxed) {
+            return;
+        }
+        let data_budget = MAX_CONSOLE_OUTPUT_BYTES - CONSOLE_TRUNCATION_MARKER.len();
+        let accepted = self.accepted_bytes.load(Ordering::Relaxed) as usize;
+        let count = data.len().min(data_budget.saturating_sub(accepted));
+        if !self.append_buffer(tree, seq, buffer, &data[..count], error) {
+            return;
+        }
+        self.accepted_bytes
+            .fetch_add(count as u64, Ordering::Relaxed);
+        if count < data.len() {
+            if self.append_buffer(tree, seq, buffer, CONSOLE_TRUNCATION_MARKER, error) {
+                self.accepted_bytes
+                    .fetch_add(CONSOLE_TRUNCATION_MARKER.len() as u64, Ordering::Relaxed);
+            }
+            self.truncated.store(true, Ordering::Relaxed);
         }
     }
 
@@ -214,7 +256,13 @@ impl ConsoleLogState {
                 (None, None) => Err("no console sink for this execution".to_string()),
             };
             if let Err(e) = res {
-                *error.borrow_mut() = Some(e);
+                if e.contains(
+                    mcp_metadata_store::runtime_tree::RETAINED_CONSOLE_QUOTA_EXCEEDED_ERROR,
+                ) {
+                    self.truncated.store(true, Ordering::Relaxed);
+                } else {
+                    *error.borrow_mut() = Some(e);
+                }
             }
         }
     }
@@ -223,7 +271,12 @@ impl ConsoleLogState {
     pub fn flush(&self) -> Result<(), String> {
         self.flush_buffer(self.tree.as_ref(), &self.seq, &self.buffer, &self.error);
         if let Some(tree) = &self.stderr_tree {
-            self.flush_buffer(Some(tree), &self.stderr_seq, &self.stderr_buffer, &self.error);
+            self.flush_buffer(
+                Some(tree),
+                &self.stderr_seq,
+                &self.stderr_buffer,
+                &self.error,
+            );
         }
         match self.error.borrow().as_ref() {
             Some(e) => Err(format!("console persistence failed: {e}")),
@@ -254,10 +307,15 @@ pub struct HostConsoleBridge {
 }
 
 impl HostConsoleBridge {
-    pub fn new(registry: Arc<ExecutionRegistry>) -> (Arc<Self>, impl std::future::Future<Output = ()>) {
+    pub fn new(
+        registry: Arc<ExecutionRegistry>,
+    ) -> (Arc<Self>, impl std::future::Future<Output = ()>) {
         let (tx, mut rx) = mpsc::unbounded_channel::<ConsolePage>();
         let alive = Arc::new(AtomicBool::new(true));
-        let service = Arc::new(Self { tx, alive: alive.clone() });
+        let service = Arc::new(Self {
+            tx,
+            alive: alive.clone(),
+        });
         let pump = async move {
             while let Some(page) = rx.recv().await {
                 let result = if !alive.load(Ordering::SeqCst) {
@@ -282,7 +340,9 @@ impl HostConsoleBridge {
         }
     }
 
-    pub fn revoke(&self) { self.alive.store(false, Ordering::SeqCst); }
+    pub fn revoke(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+    }
 }
 
 impl HostConsoleWriter {

@@ -751,6 +751,9 @@ impl HeapStorage for FileHeapStorage {
                     .and_then(|m| m.modified())
                     .map_err(|e| e.to_string())?
                     .elapsed();
+                if minimum_age.is_zero() && age.is_err() {
+                    return Err("runtime object is dated in the future; collection is incomplete".into());
+                }
                 if age.is_ok_and(|age| age >= minimum_age) {
                     std::fs::remove_file(&path).map_err(|e| e.to_string())?;
                     Self::sync_directory(path.parent().ok_or("invalid runtime object parent")?)?;
