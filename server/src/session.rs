@@ -389,7 +389,6 @@ async fn enforce_bearer_auth_inner(
     } else {
         tracing::warn!(
             method = %request.method(),
-            uri = %request.uri(),
             "rejecting request without a valid JWT (JWKS enforcement enabled)"
         );
         (

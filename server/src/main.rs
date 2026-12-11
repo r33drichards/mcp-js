@@ -672,8 +672,28 @@ async fn async_main(
             "Starting legacy HTTP+SSE transport on port {} (no MCP tasks; use --http-port for tasks)",
             port
         );
+        let allowed_hosts = cli::resolve_allowed_hosts(&cli.allowed_hosts);
+        let allowed_origins = cli::normalize_allowlist(&cli.allowed_origins);
+        if allowed_hosts.is_empty() {
+            tracing::info!("Host header validation disabled: accepting any Host");
+        } else {
+            tracing::info!("Host header allowlist: {}", allowed_hosts.join(", "));
+        }
+        if allowed_origins.is_empty() {
+            tracing::info!("Origin header validation disabled: accepting any Origin");
+        } else {
+            tracing::info!("Origin header allowlist: {}", allowed_origins.join(", "));
+        }
         let verifier = session_verifier.clone();
-        start_sse_server(runtime.clone(), bind_host, port, verifier).await
+        start_sse_server(
+            runtime.clone(),
+            bind_host,
+            port,
+            allowed_hosts,
+            allowed_origins,
+            verifier,
+        )
+        .await
     } else {
         tracing::info!("Starting stdio transport");
         if runtime.session_capable() || execution_worker {
@@ -722,6 +742,397 @@ fn resolve_bind_addr(host: &str, port: u16) -> Result<std::net::SocketAddr> {
     Ok(std::net::SocketAddr::new(ip, port))
 }
 
+/// Host and browser-Origin policy shared by every route on an HTTP listener.
+/// Keeping this outside the transport-specific services prevents sibling REST,
+/// function, upload, and legacy SSE routes from bypassing the same boundary.
+#[derive(Clone)]
+struct RequestSecurityPolicy {
+    allowed_hosts: Arc<[String]>,
+    allowed_origins: Arc<[String]>,
+}
+
+impl RequestSecurityPolicy {
+    fn new(allowed_hosts: Vec<String>, allowed_origins: Vec<String>) -> Self {
+        Self {
+            allowed_hosts: allowed_hosts.into(),
+            allowed_origins: allowed_origins.into(),
+        }
+    }
+}
+
+fn host_and_port(authority: &axum::http::uri::Authority) -> Option<(&str, Option<u16>)> {
+    // HTTP Host and :authority contain only a host and an optional numeric port.
+    let host = authority.host();
+    let suffix = authority.as_str().strip_prefix(host)?;
+    if host.is_empty() {
+        return None;
+    }
+    let port = if suffix.is_empty() {
+        None
+    } else {
+        let raw = suffix.strip_prefix(':')?;
+        if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        Some(raw.parse().ok()?)
+    };
+    Some((host, port))
+}
+
+fn bracketed_ipv6(host: &str) -> Option<std::net::Ipv6Addr> {
+    host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
+}
+
+fn authority_matches_allowed_host(authority: &axum::http::uri::Authority, allowed: &str) -> bool {
+    let Some((host, port)) = host_and_port(authority) else {
+        return false;
+    };
+    // CLI defaults use a bare IPv6 address. HTTP brackets the same address.
+    if let Ok(address) = allowed.parse::<std::net::Ipv6Addr>() {
+        return bracketed_ipv6(host) == Some(address);
+    }
+    let Ok(rule) = allowed.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let Some((allowed_host, allowed_port)) = host_and_port(&rule) else {
+        return false;
+    };
+    let host_matches = host.eq_ignore_ascii_case(allowed_host)
+        || bracketed_ipv6(host).is_some_and(|address| bracketed_ipv6(allowed_host) == Some(address));
+    host_matches && allowed_port.is_none_or(|expected| port == Some(expected))
+}
+
+fn request_host_is_allowed(request: &axum::extract::Request, allowed_hosts: &[String]) -> bool {
+    if allowed_hosts.is_empty() {
+        return true;
+    }
+
+    // HTTP/1 carries the authority in Host, while HTTP/2 can carry it in the
+    // request URI. If both representations are present, both must be allowed.
+    let mut saw_authority = false;
+    let mut host_values = request.headers().get_all(axum::http::header::HOST).iter();
+    let host_header = host_values.next();
+    if host_values.next().is_some() {
+        return false;
+    }
+    if let Some(value) = host_header {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        let Ok(authority) = value.parse::<axum::http::uri::Authority>() else {
+            return false;
+        };
+        saw_authority = true;
+        if !allowed_hosts
+            .iter()
+            .any(|allowed| authority_matches_allowed_host(&authority, allowed))
+        {
+            return false;
+        }
+    }
+
+    if let Some(authority) = request.uri().authority() {
+        saw_authority = true;
+        if !allowed_hosts
+            .iter()
+            .any(|allowed| authority_matches_allowed_host(authority, allowed))
+        {
+            return false;
+        }
+    }
+
+    saw_authority
+}
+
+fn request_origin_is_allowed(request: &axum::extract::Request, allowed_origins: &[String]) -> bool {
+    if allowed_origins.is_empty() {
+        return true;
+    }
+
+    let mut values = request.headers().get_all(axum::http::header::ORIGIN).iter();
+    let Some(origin) = values.next() else {
+        // Non-browser clients generally omit Origin and retain their existing
+        // behavior when browser-Origin validation is configured.
+        return true;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    allowed_origins.iter().any(|allowed| allowed == origin)
+}
+
+fn forbidden_header(header: &'static str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": "forbidden",
+            "message": format!("{header} header is not allowed"),
+        })),
+    )
+        .into_response()
+}
+
+async fn enforce_request_security(
+    axum::extract::State(policy): axum::extract::State<RequestSecurityPolicy>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !request_host_is_allowed(&request, &policy.allowed_hosts) {
+        tracing::warn!(
+            method = %request.method(),
+            "rejecting request with an unlisted or invalid Host"
+        );
+        return forbidden_header("Host");
+    }
+    if !request_origin_is_allowed(&request, &policy.allowed_origins) {
+        tracing::warn!(
+            method = %request.method(),
+            "rejecting request with an unlisted or invalid Origin"
+        );
+        return forbidden_header("Origin");
+    }
+    next.run(request).await
+}
+
+fn apply_request_security(
+    router: axum::Router,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+) -> axum::Router {
+    if allowed_hosts.is_empty() && allowed_origins.is_empty() {
+        return router;
+    }
+    router.layer(axum::middleware::from_fn_with_state(
+        RequestSecurityPolicy::new(allowed_hosts, allowed_origins),
+        enforce_request_security,
+    ))
+}
+
+#[cfg(test)]
+mod request_security_tests {
+    use super::apply_request_security;
+    use axum::{
+        Router,
+        body::Body,
+        extract::State,
+        http::{Method, Request, StatusCode, header},
+        routing::any,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tower::ServiceExt;
+
+    const REQUEST_PATHS: [&str; 7] = [
+        "/api/exec",
+        "/functions/v1/run",
+        "/sse",
+        "/message",
+        "/mcp",
+        "/api-doc/openapi.json",
+        "/api/artifact-uploads/token",
+    ];
+
+    async fn counted_handler(State(calls): State<Arc<AtomicUsize>>) -> StatusCode {
+        calls.fetch_add(1, Ordering::SeqCst);
+        StatusCode::NO_CONTENT
+    }
+
+    fn guarded_app(allowed_hosts: &[&str], allowed_origins: &[&str]) -> (Router, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/api/exec", any(counted_handler))
+            .route("/functions/v1/{name}", any(counted_handler))
+            .route("/sse", any(counted_handler))
+            .route("/message", any(counted_handler))
+            .route("/mcp", any(counted_handler))
+            .route("/api-doc/openapi.json", any(counted_handler))
+            .route("/api/artifact-uploads/{token}", any(counted_handler))
+            .with_state(calls.clone());
+        (
+            apply_request_security(
+                app,
+                allowed_hosts
+                    .iter()
+                    .map(|value| (*value).to_string())
+                    .collect(),
+                allowed_origins
+                    .iter()
+                    .map(|value| (*value).to_string())
+                    .collect(),
+            ),
+            calls,
+        )
+    }
+
+    async fn send(app: &Router, uri: &str, host: Option<&str>, origin: Option<&str>) -> StatusCode {
+        let mut builder = Request::builder().method(Method::POST).uri(uri);
+        if let Some(host) = host {
+            builder = builder.header(header::HOST, host);
+        }
+        if let Some(origin) = origin {
+            builder = builder.header(header::ORIGIN, origin);
+        }
+        app.clone()
+            .oneshot(builder.body(Body::from("code")).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn unlisted_host_cannot_reach_any_merged_route() {
+        let (app, calls) = guarded_app(&["localhost"], &[]);
+        for path in REQUEST_PATHS {
+            assert_eq!(
+                send(&app, path, Some("attacker.example"), None).await,
+                StatusCode::FORBIDDEN,
+                "{path} must share the outer Host policy"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn allowed_host_preserves_every_merged_route() {
+        let (app, calls) = guarded_app(&["localhost"], &[]);
+        for path in REQUEST_PATHS {
+            assert_eq!(
+                send(&app, path, Some("localhost:7788"), None).await,
+                StatusCode::NO_CONTENT,
+                "a bare allowed hostname must accept any listener port on {path}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), REQUEST_PATHS.len());
+    }
+
+    #[tokio::test]
+    async fn configured_origin_policy_covers_browser_routes() {
+        let mutation_paths = [
+            "/api/exec",
+            "/functions/v1/run",
+            "/message",
+            "/mcp",
+            "/api/artifact-uploads/token",
+        ];
+        let (app, calls) = guarded_app(&["localhost"], &["https://trusted.example"]);
+        for path in mutation_paths {
+            assert_eq!(
+                send(
+                    &app,
+                    path,
+                    Some("localhost:7788"),
+                    Some("https://attacker.example"),
+                )
+                .await,
+                StatusCode::FORBIDDEN,
+                "{path} must reject an unlisted browser Origin"
+            );
+            assert_eq!(
+                send(
+                    &app,
+                    path,
+                    Some("localhost:7788"),
+                    Some("https://trusted.example"),
+                )
+                .await,
+                StatusCode::NO_CONTENT,
+                "{path} must accept the configured browser Origin"
+            );
+            assert_eq!(
+                send(&app, path, Some("localhost:7788"), None).await,
+                StatusCode::NO_CONTENT,
+                "{path} must continue accepting non-browser clients without Origin"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), mutation_paths.len() * 2);
+    }
+
+    #[tokio::test]
+    async fn host_authority_forms_keep_documented_semantics() {
+        let (port_app, calls) = guarded_app(&["localhost:7443"], &[]);
+        assert_eq!(
+            send(&port_app, "/api/exec", Some("localhost:7443"), None).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(&port_app, "/api/exec", Some("localhost:7444"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&port_app, "/api/exec", None, None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&port_app, "http://localhost:7443/api/exec", None, None).await,
+            StatusCode::NO_CONTENT,
+            "HTTP/2-style URI authority must be validated when Host is absent"
+        );
+        assert_eq!(
+            send(
+                &port_app,
+                "http://localhost:7443/api/exec",
+                Some("attacker.example"),
+                None,
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "an allowed URI authority must not hide an unlisted Host"
+        );
+        assert_eq!(
+            send(
+                &port_app,
+                "http://attacker.example/api/exec",
+                Some("localhost:7443"),
+                None,
+            )
+            .await,
+            StatusCode::FORBIDDEN,
+            "an allowed Host must not hide an unlisted URI authority"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let (ipv6_app, ipv6_calls) = guarded_app(&["::1"], &[]);
+        assert_eq!(
+            send(&ipv6_app, "/api/exec", Some("[::1]:7443"), None).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(ipv6_calls.load(Ordering::SeqCst), 1);
+
+        let (ipv6_port_app, _) = guarded_app(&["[::1]:7443"], &[]);
+        assert_eq!(
+            send(&ipv6_port_app, "/api/exec", Some("[0:0:0:0:0:0:0:1]:7443"), None).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(&ipv6_port_app, "/api/exec", Some("[::1]:7444"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        let (bare_host_app, _) = guarded_app(&["localhost"], &[]);
+        for invalid in ["user@localhost", "localhost:", "localhost:abc", "localhost:65536"] {
+            assert_eq!(send(&bare_host_app, "/api/exec", Some(invalid), None).await,
+                StatusCode::FORBIDDEN, "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_host_policy_preserves_explicit_opt_out() {
+        let (app, calls) = guarded_app(&[], &[]);
+        assert_eq!(
+            send(&app, "/api/exec", None, None).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+
 // ── Streamable HTTP transport (--http-port) ─────────────────────────────
 
 async fn start_streamable_http<S, F>(
@@ -754,8 +1165,8 @@ where
         move || Ok(make_service(factory_runtime.clone())),
         LocalSessionManager::default().into(),
         StreamableHttpServerConfig::default()
-            .with_allowed_hosts(allowed_hosts)
-            .with_allowed_origins(allowed_origins),
+            .with_allowed_hosts(allowed_hosts.clone())
+            .with_allowed_origins(allowed_origins.clone()),
     );
 
     // Serve OpenAPI JSON spec at /api-doc/openapi.json
@@ -793,6 +1204,9 @@ where
             .merge(openapi_route)
             .merge(api::artifact_upload_router(runtime.clone()))
     };
+    // Install this after every merge so no sibling route can bypass the
+    // listener-wide Host/Origin boundary or consume a rejected request body.
+    let app = apply_request_security(app, allowed_hosts, allowed_origins);
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("Streamable HTTP server listening on {}", bind);
@@ -820,6 +1234,8 @@ async fn start_sse_server(
     runtime: Arc<Engine>,
     host: String,
     port: u16,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
     verifier: Option<Arc<SessionVerifier>>,
 ) -> Result<()> {
     let addr = resolve_bind_addr(&host, port)?;
@@ -854,6 +1270,9 @@ async fn start_sse_server(
     let app = apply_auth_enforcement(protected, &verifier)
         .merge(openapi_route)
         .merge(api::artifact_upload_router(runtime.clone()));
+    // Legacy SSE shares the same outer boundary as Streamable HTTP, including
+    // /message and the REST/function routers merged beside it.
+    let app = apply_request_security(app, allowed_hosts, allowed_origins);
 
     let listener = tokio::net::TcpListener::bind(sse_server.config.bind).await?;
     tracing::info!("SSE server listening on {}", sse_server.config.bind);
