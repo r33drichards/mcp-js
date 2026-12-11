@@ -23,6 +23,11 @@ snapshot, so an agent can build up state across many turns. Host capabilities
 MCP servers) are all **off by default** and unlocked only by explicit
 [OPA/Rego policies](https://www.openpolicyagent.org/).
 
+> **See it boot Linux:** the [unkernel tutorial](https://r33drichards.github.io/mcp-js/tutorials/unkernel-docker-compose/)
+> preloads a WebAssembly Linux kernel, so the agent's JavaScript boots an Alpine
+> guest, snapshots the whole VM, and restores it in a later request — even after
+> the container is replaced.
+
 ## Why mcp-v8
 
 - **One tool, unbounded capability.** The agent runs a program, not a fixed menu of tools.
