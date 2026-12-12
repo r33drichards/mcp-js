@@ -159,13 +159,10 @@ authorization from the results of the pre-hooks in declaration order.
 | No return value or bare `true` | Abstain. Continue without granting permission. |
 | `{ allow: true }` | Approve the request as seen by this hook. Continue checking later hooks. |
 | `{ allow: false }` or bare `false` | Deny immediately. No other approval can override a veto. |
-| Valid rewrite | Apply the rewrite and clear prior approval. Require fresh approval. |
 | Malformed decision, exception or timeout | Stop and deny, even after approval. |
 
-For example, an audit hook can return nothing. If the destination check
-returns `{ allow: true }`, the request may proceed. If a later hook changes
-the destination, the new request needs its own approval. Reject a result
-that combines a rewrite with approval to keep the approved input unambiguous.
+Apply rewrites before the first approval. Once approved, the request is
+fixed. Reject any later rewrite or combined rewrite and approval.
 
 ### Enforce the decision at execution
 
@@ -174,8 +171,7 @@ that combines a rewrite with approval to keep the approved input unambiguous.
    A configured hook alone cannot establish approval.
 2. **Prepare.** Start each attempt without approval. Normalize the request
    before evaluation. Keep caller identity and origin under host control.
-   Any later change to the effective input, including runtime injection,
-   clears approval. Any nested I/O needs an independent decision.
+   Complete runtime injection before approval. Nested I/O needs its own decision.
 3. **Decide.** Require at least one explicit approval of the final input
    and no veto. Otherwise report the operation and reason, for example
    `websocket.send denied because no pre-hook approved the final request`.
@@ -237,9 +233,8 @@ in `pre` and add an explicit policy for each intended effect.
 - [ ] In both modes, empty chains, post-hooks alone and observers returning
       nothing or bare true cannot grant access. An explicit approval with
       observers before or after it succeeds. A veto wins in either order.
-- [ ] Approval followed by a rewrite fails without fresh approval. A rewrite
-      followed by explicit approval succeeds. Test mixed rewrite and approval
-      results, runtime input changes and both legacy policy combination modes.
+- [ ] A rewrite before approval succeeds. A rewrite after approval stops
+      execution. Test legacy policy chains in both combination modes.
 - [ ] For every operation in the nine guest and embedded categories, verify
       the order with recording hooks and a fake executor. An allowed call
       runs pre-hooks → approval check → executor → post-hooks. A policy-only allow
@@ -260,7 +255,7 @@ in `pre` and add an explicit policy for each intended effect.
       that runtime construction makes no file or network requests for hooks
       and guest reads of the CLI's hook files still require approval.
 - [ ] Exercise native and source hooks together. Verify ordering, abstention,
-      approval, veto, rewrite invalidation and callback errors.
+      approval, veto and callback errors.
 - [ ] Reject startup I/O from hook code, missing dependencies, guest changes
       to the registry and remote evaluation cycles. Verify a locally approved
       evaluator request can proceed.
