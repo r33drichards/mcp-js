@@ -15,7 +15,7 @@ const registry = process.env.TEST_SDK_REGISTRY;
 const run = (cmd, args, cwd = temp) => execFileSync(cmd, args, {
   cwd, encoding: 'utf8', timeout: 180000,
   env: {
-    ...process.env, NODE_PATH: '', NODE_OPTIONS: '', LD_LIBRARY_PATH: '', LD_PRELOAD: '',
+    ...process.env, MCP_JS_TRUSTED_IN_PROCESS: '1', NODE_PATH: '', NODE_OPTIONS: '', LD_LIBRARY_PATH: '', LD_PRELOAD: '',
     ...(registry && { npm_config_cache: join(temp, 'npm-cache'), BUN_INSTALL_CACHE_DIR: join(temp, 'bun-cache') }),
   },
 });

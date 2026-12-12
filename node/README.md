@@ -4,6 +4,17 @@ Native embedded mcp-js engine for Node.js 22+, using the pinned `@ubjs/node`
 Node-API runtime. This is an ESM package with JavaScript and TypeScript
 declarations, not an HTTP client, Python bridge, or runtime CLI wrapper.
 
+## JavaScript execution
+
+Set `MCP_JS_WORKER_BINARY` to the absolute path of a matching mcp-js server
+executable before creating an engine. Each script runs in its own process.
+Build the executable with `cargo build --release -p server --bin server`
+from the matching source checkout. It is distributed separately from npm.
+
+Host callbacks, preloaded WASM and embedded S3 stores require in-process
+execution. Only for scripts you trust, leave the worker path unset and set
+`MCP_JS_TRUSTED_IN_PROCESS=1`. A fatal V8 error can terminate Node in this mode.
+
 ## Supported target and release status
 
 Release packages target **Linux x64**. The glibc build requires glibc 2.39

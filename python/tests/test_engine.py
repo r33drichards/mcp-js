@@ -1,10 +1,13 @@
+import os
 import subprocess
 import unittest
 from unittest.mock import patch
 
 
 class EngineTests(unittest.TestCase):
+    @patch.dict(os.environ, {"MCP_JS_TRUSTED_IN_PROCESS": "1"})
     def test_execution_without_subprocesses(self):
+        os.environ.pop("MCP_JS_WORKER_BINARY", None)
         with patch.object(
             subprocess,
             "Popen",

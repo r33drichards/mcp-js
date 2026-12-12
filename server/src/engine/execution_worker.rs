@@ -141,6 +141,7 @@ impl CrashBudget {
 #[derive(Clone)]
 pub(super) enum ExecutionProcess {
     Embedded,
+    Unconfigured,
     Supervisor(ExecutionWorkerConfig),
     Worker,
 }
@@ -149,6 +150,7 @@ pub(super) enum ExecutionProcess {
 #[derive(Clone)]
 pub struct ExecutionWorkerConfig {
     command: String,
+    embedded_env: Option<HashMap<String, String>>,
     args: Arc<Vec<String>>,
     data_root: Arc<PathBuf>,
     crashes: Arc<Mutex<CrashBudget>>,
@@ -163,11 +165,17 @@ impl ExecutionWorkerConfig {
     ) -> Self {
         Self {
             command: command.into(),
+            embedded_env: None,
             args: Arc::new(args),
             data_root: Arc::new(data_root.into()),
             crashes: Arc::new(Mutex::new(CrashBudget::default())),
             io_pool: Arc::default(),
         }
+    }
+
+    pub(super) fn for_embedding(mut self, env: HashMap<String, String>) -> Self {
+        self.embedded_env = Some(env);
+        self
     }
 
     fn principal(session: Option<&str>, headers: Option<&Value>) -> String {
@@ -259,10 +267,14 @@ impl ExecutionWorkerConfig {
             );
         }
 
+        if let Some(settings) = &self.embedded_env {
+            env.extend(settings.clone());
+        }
         let client = EphemeralMcpClient::connect_stdio(
             self.command.clone(),
             self.args.as_ref().clone(),
             env,
+            self.embedded_env.is_some(),
         )
         .await?;
         let mut seeded_artifacts = seed_artifacts(&client, artifact_store.ok()).await?;

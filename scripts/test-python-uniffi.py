@@ -95,6 +95,8 @@ def main() -> int:
             shutil.copy2(library, Path(directory) / native_name)
             env = os.environ.copy()
             env["PYTHONPATH"] = directory
+            # The smoke fixture exercises host callbacks in the local engine.
+            env["MCP_JS_TRUSTED_IN_PROCESS"] = "1"
             subprocess.run(
                 [
                     sys.executable,

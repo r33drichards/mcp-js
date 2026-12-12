@@ -26,8 +26,18 @@ jobs:
       # cargo test builds the server binary and all test targets itself.
       # Cargo already prints captured output for failures; don't rerun the suite.
       - name: Run tests
+        # Local callback and WASM fixtures require the trusted embedding mode.
+        env:
+          MCP_JS_TRUSTED_IN_PROCESS: "1"
         shell: bash
         run: nix develop "$MCP_CI_NIX_PROFILE" --command cargo test --locked -p server -- --test-threads=1 2>&1 | tee test-results.log
+
+      - name: Verify isolated embedded execution
+        run: |
+          nix develop "$MCP_CI_NIX_PROFILE" --command bash -ec '
+            export MCP_JS_WORKER_BINARY="${CARGO_TARGET_DIR:-$PWD/target}/debug/server"
+            cargo test --locked -p server --lib -- synchronous_engine_executes_and_closes builder_config_persists_heaps_across_engines_in_a_data_dir
+          '
 
       - name: Preserve failure output
         if: failure()

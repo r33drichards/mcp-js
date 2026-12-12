@@ -152,7 +152,7 @@ jobs:
       - name: Typecheck the Node program
         run: npm run typecheck --prefix node
       - name: Run Node against the native engine (no server or Python)
-        run: timeout 90s npm test --prefix node
+        run: MCP_JS_TRUSTED_IN_PROCESS=1 timeout 90s npm test --prefix node
       - name: Compile relocatable npm package
         run: nix develop --command npm run build --prefix node
       - name: Install Bun for native consumer compatibility
