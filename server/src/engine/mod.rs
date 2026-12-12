@@ -3662,7 +3662,7 @@ impl Engine {
                 match v8_result {
                     Ok((output, startup_data, content_hash)) => {
                         if let Err(e) = storage
-                            .put_immutable(&content_hash, &startup_data)
+                            .publish_snapshot(&content_hash, &startup_data)
                             .await
                         {
                             registry.fail(&id, format!("Error saving heap: {}", e));

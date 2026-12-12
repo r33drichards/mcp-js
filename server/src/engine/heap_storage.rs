@@ -821,7 +821,7 @@ impl HeapStorage for FileHeapStorage {
             let entry = entry.map_err(|e| e.to_string())?;
             if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 if let Some(name) = entry.file_name().to_str() {
-                    if !matches!(name, ".runtime.lock" | ".runtime-unmanaged")
+                    if !matches!(name, ".runtime.lock" | ".runtime-unmanaged" | ".heap-quota.lock")
                         && !name.starts_with(".object-")
                     {
                         out.push(name.to_string());
@@ -1383,6 +1383,110 @@ pub enum AnyHeapStorage {
     S3WithFsCache(S3WithFsCacheHeapStorage),
 }
 
+// Snapshots use bare SHA-256 keys. Do not charge unrelated runtime or filesystem objects.
+const MAX_SNAPSHOTS: usize = 4096;
+const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+type SnapshotSizes = std::collections::BTreeMap<String, u64>;
+
+fn snapshot_key(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn reserve_snapshot(sizes: &mut SnapshotSizes, name: &str, size: u64) -> Result<(), String> {
+    if let Some(previous) = sizes.get(name) {
+        return if *previous == size { Ok(()) } else { Err("snapshot size conflict".into()) };
+    }
+    let total = sizes.values().copied().fold(size, u64::saturating_add);
+    if sizes.len() >= MAX_SNAPSHOTS || total > MAX_SNAPSHOT_BYTES {
+        return Err("heap snapshot quota exceeded".into());
+    }
+    sizes.insert(name.to_owned(), size);
+    Ok(())
+}
+
+impl S3HeapStorage {
+    // A conditional manifest update reserves space before publication across
+    // independent workers. Failed uploads retain their reservation for retries.
+    async fn reserve_heap(&self, name: &str, size: u64) -> Result<(), String> {
+        let key = self.owner.key(".heap-quota-v1");
+        for attempt in 0..=16 {
+            let (mut sizes, etag): (SnapshotSizes, _) =
+                match self.read_deployment_marker(&key, 512 * 1024).await? {
+                    S3DeploymentMarker::Stored { bytes, etag: Some(tag) } => {
+                        (serde_json::from_slice(&bytes).map_err(|e| e.to_string())?, Some(tag))
+                    }
+                    S3DeploymentMarker::Absent => {
+                        // Account for objects written before quotas were introduced.
+                        let prefix = self.owner.key("");
+                        let mut sizes = SnapshotSizes::new();
+                        let mut pages = self.client.list_objects_v2().bucket(&self.bucket)
+                            .prefix(&prefix).delimiter("/").into_paginator().send();
+                        while let Some(page) = pages.next().await {
+                            let page = page.map_err(|e| e.to_string())?;
+                            for object in page.contents() {
+                                let logical = object.key().and_then(|k| k.strip_prefix(&prefix))
+                                    .ok_or("invalid snapshot listing")?;
+                                if snapshot_key(logical) {
+                                    let bytes = object.size().and_then(|n| u64::try_from(n).ok())
+                                        .ok_or("invalid snapshot size")?;
+                                    reserve_snapshot(&mut sizes, logical, bytes)?;
+                                }
+                            }
+                        }
+                        (sizes, None)
+                    }
+                    _ => return Err("cannot verify heap quota".into()),
+                };
+            let reserved = sizes.contains_key(name);
+            reserve_snapshot(&mut sizes, name, size)?;
+            if reserved {
+                return Ok(());
+            }
+            // The final pass verifies the last conditional update.
+            if attempt == 16 {
+                break;
+            }
+            let bytes = serde_json::to_vec(&sizes).map_err(|e| e.to_string())?;
+            self.claim_deployment_marker(&key, &bytes, etag).await?;
+            // A conditional conflict also returns Ok. Verify our entry on reread.
+        }
+        Err("heap quota contention".into())
+    }
+}
+
+impl AnyHeapStorage {
+    pub(super) async fn publish_snapshot(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        if !snapshot_key(name) {
+            return Err("invalid heap digest".into());
+        }
+        let size = data.len() as u64;
+        match self {
+            Self::File(store) => {
+                FileHeapStorage::ensure_directory(&store.dir)?;
+                let lock = std::fs::OpenOptions::new().create(true).truncate(false)
+                    .write(true).open(store.dir.join(".heap-quota.lock")).map_err(|e| e.to_string())?;
+                lock.lock().map_err(|e| e.to_string())?;
+                let mut sizes = SnapshotSizes::new();
+                for entry in std::fs::read_dir(&store.dir).map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let key = entry.file_name().to_string_lossy().into_owned();
+                    if snapshot_key(&key) {
+                        sizes.insert(key, entry.metadata().map_err(|e| e.to_string())?.len());
+                        if sizes.len() > MAX_SNAPSHOTS {
+                            return Err("heap snapshot quota exceeded".into());
+                        }
+                    }
+                }
+                reserve_snapshot(&mut sizes, name, size)?;
+                return store.atomic_write(name, data, true);
+            }
+            Self::S3(store) => store.reserve_heap(name, size).await?,
+            Self::S3WithFsCache(cache) => cache.primary.reserve_heap(name, size).await?,
+        }
+        self.put_immutable(name, data).await
+    }
+}
+
 #[async_trait::async_trait]
 impl HeapStorage for AnyHeapStorage {
     fn prefetch_staging(&self) -> Option<Box<dyn BlobStaging + '_>> {
@@ -1571,4 +1675,14 @@ mod prefetch_cache_tests {
         assert!(cache.pins.is_empty());
         assert_eq!(cache.evictable.len(), 2);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn security_regression_snapshot_quota_is_idempotent() {
+    let mut sizes = SnapshotSizes::new();
+    reserve_snapshot(&mut sizes, "a", MAX_SNAPSHOT_BYTES).unwrap();
+    reserve_snapshot(&mut sizes, "a", MAX_SNAPSHOT_BYTES).unwrap();
+    assert!(reserve_snapshot(&mut sizes, "b", 1).is_err());
+    assert!(reserve_snapshot(&mut sizes, "a", 1).is_err());
 }
