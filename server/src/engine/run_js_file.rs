@@ -157,16 +157,23 @@ fn read_authorized_source(path: &str, expected: &std::fs::Metadata) -> std::io::
     if parts.next() != Some(Component::RootDir) {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
-    let mut file = std::fs::File::open("/")?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let dir_flags = libc::O_PATH | libc::O_DIRECTORY;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(dir_flags).open("/")?;
     while let Some(component) = parts.next() {
         let Component::Normal(name) = component else {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         };
         let name = std::ffi::CString::new(name.as_encoded_bytes())?;
-        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-        if parts.peek().is_some() {
-            flags |= libc::O_DIRECTORY;
-        }
+        let access = if parts.peek().is_some() {
+            dir_flags
+        } else {
+            libc::O_RDONLY | libc::O_NONBLOCK
+        };
+        let flags = access | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: the parent and NUL-terminated name live through openat.
         let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
@@ -207,6 +214,15 @@ mod tests {
         std::os::unix::fs::symlink("src/main.js", root.join("link")).unwrap();
         let expected = std::fs::metadata(root.join("src/main.js")).unwrap();
         let read = |name: &str| super::read_authorized_source(root.join(name).to_str().unwrap(), &expected);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let src = root.join("src");
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o111)).unwrap();
+            let result = read("src/main.js");
+            std::fs::set_permissions(src, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(result.unwrap(), "42");
+        }
         assert_eq!(read("src/main.js").unwrap(), "42");
         assert!(read("redirect/main.js").is_err());
         assert!(read("link").is_err());
