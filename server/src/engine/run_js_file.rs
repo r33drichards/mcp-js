@@ -61,8 +61,11 @@ impl RunJsFilePolicy {
         let canonical = tokio::fs::canonicalize(path)
             .await
             .map_err(|e| format!("run_js file '{}': {}", path, e))?;
-        let canonical_str = canonical.to_string_lossy().into_owned();
+        let canonical_str = canonical.into_os_string().into_string().map_err(|_| "non-UTF-8 source path")?;
 
+        let initial = tokio::fs::symlink_metadata(&canonical_str)
+            .await
+            .map_err(|e| format!("run_js file '{path}': {e}"))?;
         let mut effective_path = canonical_str.clone();
         if let RunJsFilePolicy::Policy(chain) = self {
             let input = serde_json::to_value(RunJsFilePolicyInput {
@@ -86,7 +89,7 @@ impl RunJsFilePolicy {
                     .to_string();
                 let canonical = std::fs::canonicalize(&path)
                     .map_err(|e| format!("run_js file '{}': {}", path, e))?;
-                input["path"] = serde_json::json!(canonical.to_string_lossy().into_owned());
+                input["path"] = serde_json::json!(canonical.into_os_string().into_string().map_err(|_| "non-UTF-8 source path")?);
                 Ok(())
             }
             if chain.has_stack() {
@@ -128,14 +131,106 @@ impl RunJsFilePolicy {
             }
         }
 
-        tokio::fs::read_to_string(&effective_path)
+        let expected = if effective_path == canonical_str {
+            initial
+        } else {
+            tokio::fs::symlink_metadata(&effective_path)
+                .await
+                .map_err(|e| format!("run_js file '{effective_path}': {e}"))?
+        };
+        tokio::task::spawn_blocking(move || read_authorized_source(&effective_path, &expected))
             .await
-            .map_err(|e| format!("run_js file '{}': {}", effective_path, e))
+            .map_err(|e| format!("run_js file task: {e}"))?
+            .map_err(|e| format!("run_js file '{}': {}", path, e))
     }
+}
+
+#[cfg(unix)]
+fn read_authorized_source(path: &str, expected: &std::fs::Metadata) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::path::{Component, Path};
+
+    // Keep each parent open while resolving its child. Never follow a link
+    // substituted after the policy authorized the canonical absolute path.
+    let mut parts = Path::new(path).components().peekable();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let dir_flags = libc::O_PATH | libc::O_DIRECTORY;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(dir_flags).open("/")?;
+    while let Some(component) = parts.next() {
+        let Component::Normal(name) = component else {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        };
+        let name = std::ffi::CString::new(name.as_encoded_bytes())?;
+        let access = if parts.peek().is_some() {
+            dir_flags
+        } else {
+            libc::O_RDONLY | libc::O_NONBLOCK
+        };
+        let flags = access | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: the parent and NUL-terminated name live through openat.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new descriptor, transferred exactly once.
+        file = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    use std::os::unix::fs::MetadataExt;
+    let actual = file.metadata()?;
+    if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    if !actual.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut source = String::new();
+    file.read_to_string(&mut source)?;
+    Ok(source)
+}
+
+#[cfg(not(unix))]
+fn read_authorized_source(_path: &str, _expected: &std::fs::Metadata) -> std::io::Result<String> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn security_regression_source_requires_link_free_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.js"), "42").unwrap();
+        std::os::unix::fs::symlink("src", root.join("redirect")).unwrap();
+        std::os::unix::fs::symlink("src/main.js", root.join("link")).unwrap();
+        let expected = std::fs::metadata(root.join("src/main.js")).unwrap();
+        let read = |name: &str| super::read_authorized_source(root.join(name).to_str().unwrap(), &expected);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let src = root.join("src");
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o111)).unwrap();
+            let result = read("src/main.js");
+            std::fs::set_permissions(src, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(result.unwrap(), "42");
+        }
+        assert_eq!(read("src/main.js").unwrap(), "42");
+        assert!(read("redirect/main.js").is_err());
+        assert!(read("link").is_err());
+        std::fs::rename(root.join("src/main.js"), root.join("previous")).unwrap();
+        std::fs::write(root.join("src/main.js"), "replacement").unwrap();
+        assert!(read("src/main.js").is_err());
+    }
+
     use super::*;
     use crate::engine::opa::{EvalMode, LocalPolicyEvaluator, PolicyChain, PolicyEvaluatorKind};
 
