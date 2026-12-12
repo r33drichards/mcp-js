@@ -25,6 +25,55 @@ heaps, MCP tools and host callbacks. Include I/O initiated by hooks, virtual
 executors, background jobs and the runtime itself. Treat unknown operation
 types as denied until classified.
 
+## I/O inventory
+
+Use this as the functional checklist for implementation. Each row groups
+operations by effect. These are proposed coverage requirements. The
+[current policy reference](../../site-docs/concepts/policies.md) lists six
+categories today (`fetch`, `filesystem`, `subprocess`, `modules`, `mcp_tools`
+and `run_js_file`). A row here does not imply a working configuration key.
+
+### Guest and embedded calls
+
+| Surface | Operations to cover |
+| --- | --- |
+| Files and directories | Read, write, append, copy, rename, remove, mkdir, list, check existence, stat, lstat, read links, create symlinks, open streamed writes, write chunks and close. Include sync and async calls, virtual files and host mounts. Check both endpoints of copies and moves. |
+| Code loading | Read the entry file for `run_js_file`, resolve and load static, dynamic and transitive imports, fetch packages, read and populate caches, load configured Wasm files. |
+| Fetch | Resolve DNS, connect, negotiate TLS, attach credentials, send requests, read responses, follow redirects and retry. |
+| TCP and UDP | Listen, accept, connect, bind, send, receive, read, write, shut down, reset and close sockets or listeners. |
+| HTTP/2 | Connect, ping, open requests, send data, receive responses, read, cancel or drop streams and close sessions. |
+| WebSocket | Connect, send, receive, close and drop connections. |
+| Processes | Launch commands, pass environment and working directory, supply stdin, collect stdout, stderr and exit status. Include synchronous and asynchronous APIs. |
+| MCP and host calls | List servers, discover tools, call tools, exchange results and dispatch embedded host callbacks. |
+| Output and artifacts | Emit console output, list artifacts, inspect metadata and read or write payloads. |
+
+### Service and runtime I/O
+
+| Surface | Operations to cover |
+| --- | --- |
+| Bootstrap and reload | Read configuration, environment, secrets, keys, certificates, hooks and policy files. Contact remote policy evaluators. |
+| Identity | Verify credentials against external services, retrieve keys, exchange or refresh OAuth tokens and access stored credentials. |
+| Server transports | Bind listeners, accept requests, read and write MCP stdio, SSE and streamable HTTP, serve HTTP APIs and functions, stream results and close connections. |
+| Sessions and heaps | Load and save session state, restore and persist heaps, manage tags, ownership, session logs, console payloads, retention and deletion. |
+| Filesystem snapshots | Mount overlays, read and write chunks and trees, push or reset labels, access reflogs, merge snapshots and collect unused data. |
+| Storage | Read, list, write and delete local files, caches and S3 blobs. Query and update sled, SQLite or DynamoDB metadata. |
+| Scheduling and clustering | Enqueue and claim work, exchange worker messages, persist job status and results, communicate with peers and replicate Raft logs and snapshots. |
+| Diagnostics | Write logs and audit records, export configured telemetry and serve status or metrics requests. |
+
+Apply these rows to ordinary calls, hooks, real and virtual executors,
+`next()`, retries and background jobs. For example, approving an MCP call
+does not implicitly approve a token refresh or audit write. Record who
+initiates each effect and which policy covers it. Keep resource cleanup
+possible after a denial without granting further data access.
+
+**Boundary cases to classify during implementation.** Review config and
+executable-path queries, exit requests, clocks, timers, random bytes and
+UUIDs. Distinguish cached or simulated values from actual host interaction.
+Require policy for host I/O, including OS entropy reads. In-memory parsing,
+encoding, compression, hashing and computation on supplied bytes are pure
+with respect to I/O. Track runtime-internal effects separately from guest
+permissions so a guest cannot grant itself access to backing stores.
+
 ## Proposed solution
 
 ### Use the existing policy step
@@ -84,6 +133,30 @@ remaining categories before declaring the requirement met. Document the
 breaking change for hook-only configurations. Keep observers and transformers
 in `pre` and add an explicit policy for each intended effect.
 
+### Update documentation with the implementation
+
+1. Revise [Hooks](../../site-docs/concepts/hooks.md) and
+   [Security policies](../../site-docs/concepts/policies.md) together.
+   Correct the hook-only example and flow diagram. Show an observer returning
+   true, a rewrite followed by the final policy decision and a denied request
+   that never reaches its executor.
+2. Publish the inventory in the policy reference. Map each operation to its
+   public API, effective input, policy key, caller, default outcome and test.
+   Identify host-only decisions and link the relevant capability guides.
+   Keep proposed behavior labeled until it ships.
+3. Update the [CLI](../../site-docs/reference/cli-flags.md),
+   [configuration](../../site-docs/reference/config-file.md) and
+   [embedded API](../../site-docs/reference/uniffi-bindings.md) references.
+   Explain startup policy injection, reload failures and denial errors.
+   Update the [project](../../README.md), [Node](../../node/README.md) and
+   [Python](../../python/README.md) quickstarts.
+4. Add a before-and-after migration to the
+   [policy guide](../../site-docs/how-to/policies.md) and
+   [upgrade notes](../../site-docs/reference/release-upgrade.md).
+   Show a hook-only setup, a policy-only setup and a hook with a separately
+   authorized audit write. Explain which enable flags still apply and how
+   to grant the minimum required access in server and embedded modes.
+
 ## Success criteria
 
 - [ ] Without policies, pure computation succeeds and all attempted I/O is denied.
@@ -99,6 +172,10 @@ in `pre` and add an explicit policy for each intended effect.
       and failed reloads. No startup path grants implicit permission.
 - [ ] Migration examples cover the server and embedded APIs, including
       policy-only configurations and hooks that perform their own I/O.
+- [ ] Every inventory row maps to documented decisions and tests. Reconcile
+      the list against registered operations and service entry points in CI.
+- [ ] Run the documented allow and deny examples for server and embedded
+      callers. The docs build and link checks pass.
 
 ## Next design decision
 
