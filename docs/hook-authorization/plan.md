@@ -16,7 +16,7 @@ author to remember to opt into authorization.
 ## Goal
 
 **No explicit approval, no I/O.** Every I/O attempt mediated by mcp-js
-requires an explicit allow decision on the final request. Pure computation
+requires an explicit allow decision for the operation. Pure computation
 can run without a policy. Apply the same rule in embedded and server modes.
 
 Cover reads as well as writes, including filesystem access, module loading,
@@ -40,7 +40,7 @@ and `run_js_file`). A row here does not imply a working configuration key.
 ### Guest and embedded calls
 
 **Every operation in all nine categories below must support configurable
-pre-hooks and post-hooks and require explicit approval of the final request.**
+pre-hooks and post-hooks and require explicit approval for each attempt.**
 A pre-hook can observe, rewrite, approve or veto. Run post-hooks after
 execution and before returning the result. They cannot authorize an effect.
 
@@ -157,12 +157,18 @@ authorization from the results of the pre-hooks in declaration order.
 | Pre-hook result | Meaning |
 | --- | --- |
 | No return value or bare `true` | Abstain. Continue without granting permission. |
-| `{ allow: true }` | Approve the request as seen by this hook. Continue checking later hooks. |
+| `{ allow: true }` | Record approval for this attempt and continue. |
 | `{ allow: false }` or bare `false` | Deny immediately. No other approval can override a veto. |
 | Malformed decision, exception or timeout | Stop and deny, even after approval. |
 
-Apply rewrites before the first approval. Once approved, the request is
-fixed. Reject any later rewrite or combined rewrite and approval.
+Run the chain once in declaration order. Each hook receives the current
+request and passes it along unchanged or rewritten. A rewrite can occur
+anywhere and has no effect on approval. Never sort or replay hooks.
+
+Approval covers the operation. A later hook can change a destination
+that an earlier hook checked. The host is responsible for the composition
+of trusted hooks. The runtime cannot guarantee that an approving hook
+saw the final arguments.
 
 ### Enforce the decision at execution
 
@@ -171,14 +177,14 @@ fixed. Reject any later rewrite or combined rewrite and approval.
    A configured hook alone cannot establish approval.
 2. **Prepare.** Start each attempt without approval. Normalize the request
    before evaluation. Keep caller identity and origin under host control.
-   Complete runtime injection before approval. Nested I/O needs its own decision.
-3. **Decide.** Require at least one explicit approval of the final input
+   Complete runtime injection before the chain. Nested I/O needs its own decision.
+3. **Decide.** Require at least one explicit approval for this attempt
    and no veto. Otherwise report the operation and reason, for example
-   `websocket.send denied because no pre-hook approved the final request`.
+   `websocket.send denied because no pre-hook approved the operation`.
    Treat an existing nonempty `policies` chain as a final pre-hook. Preserve
    its configured combination mode. Its aggregate allow counts as approval.
    Its denial, missing decision or evaluation failure blocks execution.
-4. **Execute.** Pass the approved input unchanged to the real or virtual
+4. **Execute.** Pass the chain output unchanged to the real or virtual
    executor. Recheck each retry, redirect and execution through `next()`.
    Post-hooks can filter a result but cannot authorize an earlier effect.
 
@@ -205,7 +211,7 @@ in `pre` and add an explicit policy for each intended effect.
    [Security policies](../../site-docs/concepts/policies.md) together.
    Explain the runtime default and show the error for missing approval.
    Correct the observer-only example and flow diagram. Show an observer returning
-   true, a rewrite followed by the final policy decision and a denied request
+   true, rewrites on either side of approval and a denied request
    that never reaches its executor.
 2. Publish the inventory in the policy reference. Map each operation to its
    public API, effective input, policy key, caller, default outcome and test.
@@ -233,8 +239,9 @@ in `pre` and add an explicit policy for each intended effect.
 - [ ] In both modes, empty chains, post-hooks alone and observers returning
       nothing or bare true cannot grant access. An explicit approval with
       observers before or after it succeeds. A veto wins in either order.
-- [ ] A rewrite before approval succeeds. A rewrite after approval stops
-      execution. Test legacy policy chains in both combination modes.
+- [ ] Test approval before and after a rewrite. Both execute with the
+      final output. Verify one pass in declaration order and deny a chain
+      of rewrites alone. Test legacy policy chains in both combination modes.
 - [ ] For every operation in the nine guest and embedded categories, verify
       the order with recording hooks and a fake executor. An allowed call
       runs pre-hooks → approval check → executor → post-hooks. A policy-only allow
@@ -247,9 +254,9 @@ in `pre` and add an explicit policy for each intended effect.
       deny tests. New unclassified operations fail closed.
 - [ ] An ordinary pre-hook returning true, an executor or a capability alone cannot
       enable I/O. An earlier veto still stops an otherwise allowed request.
-- [ ] Missing final approval, malformed results, timeouts and vetoes produce zero
+- [ ] Missing approval, malformed results, timeouts and vetoes produce zero
       calls to the corresponding executor, verified with a recording fake.
-- [ ] Each real or virtual execution uses the exact approved input. Retries,
+- [ ] Each real or virtual execution receives the chain output. Retries,
       redirects and nested hook I/O receive independent decisions.
 - [ ] Run equivalent CLI and embedded cases with preloaded source. Verify
       that runtime construction makes no file or network requests for hooks
