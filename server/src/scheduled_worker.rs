@@ -59,6 +59,7 @@ pub struct Worker {
     bearer: String,
     admission_bearer: String,
     client: reqwest::Client,
+    ledger_bytes: std::sync::Mutex<usize>,
     execution_gate: tokio::sync::Mutex<()>,
     /// Fault-injection hook for scheduler-runner admission replay: when set,
     /// worker flushes fail. Never set in production.
@@ -126,7 +127,13 @@ impl Worker {
             }
             _ => (),
         }
+        let mut used = 0usize;
+        for row in db.iter() {
+            let (key, value) = row.map_err(|e| e.to_string())?;
+            used = used.saturating_add(key.len() + value.len());
+        }
         Ok(Arc::new(Self {
+            ledger_bytes: std::sync::Mutex::new(used),
             execution_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_flush: std::sync::atomic::AtomicBool::new(false),
@@ -172,16 +179,25 @@ impl Worker {
         };
         let key = format!("invocation/{}", admission.dispatch.key());
         let bytes = serde_json::to_vec(&admission).unwrap();
-        self.db
-            .compare_and_swap(key, None as Option<&[u8]>, Some(bytes))
-            .map_err(|e| e.to_string())?
-            .map_err(|_| "invocation already reserved; no replay".to_string())?;
-        self.db
-            .insert(
-                format!("dispatch/{}", admission.dispatch.key()),
-                serde_json::to_vec(&admission.dispatch).unwrap(),
-            )
-            .map_err(|e| e.to_string())?;
+        let dispatch_key = format!("dispatch/{}", admission.dispatch.key());
+        let payload = serde_json::to_vec(&admission.dispatch).map_err(|e| e.to_string())?;
+        // Sled opens this directory exclusively. Serialize admission and publish
+        // both records atomically, including for attempts that never reach quorum.
+        let mut used = self.ledger_bytes.lock().map_err(|_| "worker ledger unavailable")?;
+        if self.db.contains_key(&key).map_err(|e| e.to_string())? {
+            return Err("invocation already reserved; no replay".into());
+        }
+        let charge = key.len() + bytes.len() + dispatch_key.len() + payload.len() + 512;
+        let next = used.saturating_add(charge);
+        if next > 256 * 1024 * 1024 {
+            return Err("worker replay ledger quota exceeded".into());
+        }
+        let mut batch = sled::Batch::default();
+        batch.insert(key.as_bytes(), bytes);
+        batch.insert(dispatch_key.as_bytes(), payload);
+        self.db.apply_batch(batch).map_err(|e| e.to_string())?;
+        *used = next;
+        drop(used);
         self.flush()?;
         Ok(admission)
     }
