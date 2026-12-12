@@ -1,143 +1,158 @@
 # Pi on Terminal-Bench 2.0 with mcp-js and unkernel
 
-Pi passed **46 of 75 graded tasks (61.3%)** using only `run_js`. This experiment
-covered 75 of the 89 tasks in [Terminal-Bench 2.0](https://www.tbench.ai/).
-The other 14 have no score. Changes to the environment, inputs and grading
-limit how well this local result compares with leaderboard scores.
+**Stock Pi passed 62/75 tasks (82.7%). Pi using only mcp-js
+in unkernel passed 46/75 (61.3%).** Stock Pi finished sooner on
+72 of the 75 paired tasks, including 42 of the 44 that both setups passed.
 
-| Which tasks | Passed | Graded | Pass rate |
-| --- | ---: | ---: | ---: |
-| Pilot selected for VM compatibility | 17 | 17 | 100% |
-| Remaining tasks with grades | 29 | 58 | 50.0% |
-| Combined | 46 | 75 | 61.3% |
+The largest difference came on tasks where the VM run reached its time
+limit. Those tasks account for **13 of stock Pi's 16 net additional passes**.
+On the other 59 tasks, the difference was 3 passes.
 
-The pilot originally passed **15/17** in the VM. Regrading the same saved
-files with two changes added two passes. Keeping the initial pilot grades
-gives **44/75 (58.7%)**. Both totals include the other changes described
-under [What was graded](#what-was-graded).
+Both setups used Pi SDK 1.10.0, `openai/gpt-6.2-sol`, medium reasoning,
+the same task instructions and the same per-task time limits. Stock Pi used
+its default `read`, `bash`, `edit` and `write` tools through a Docker adapter
+in x86-64 containers. The [tutorial setup](../../site-docs/tutorials/unkernel-docker-compose.md)
+gave Pi just `run_js` in an Alpine AArch64 guest running in WebAssembly.
 
-- For `cancel-async-tasks`, the grader scaled simulated work durations, interrupt
-  delays, minimum elapsed times and process timeouts by 10. Event counts stayed fixed.
-- For `circuit-fibsqrt`, the grader enabled Linux memory overcommit in the guest.
+We scored **75 of the 89 tasks** in [Terminal-Bench 2.0](https://www.tbench.ai/).
+Both setups skipped the same 14 tasks. Eight were security exclusions and
+three were biology exclusions. Two needed unavailable game assets and one
+required a video that could not be downloaded. The [task table](comparison.csv)
+includes all 89 IDs. Each scored task contributes one attempt per setup.
 
-## Comparison with Pi's default tools
+These local scores reflect the complete setups. Differences in system
+prompts, available packages, hardware, inputs and grading prevent us from
+attributing the gap to MCP alone or treating the results as leaderboard scores.
 
-**Stock Pi was faster on 15 of 17 tasks.** The one apparent difference in
-accuracy disappeared on repeat grading. The pilot was selected for VM
-compatibility, and the other 58 graded tasks have no stock baseline.
-This comparison cannot estimate the accuracy gap across all 75 tasks.
+## Where the results differed
 
-| Agent setup on the same 17 tasks | Passed on x86-64 | Median agent time |
+| Task set | Stock Pi | Pi with mcp-js |
 | --- | ---: | ---: |
-| Pi with only mcp-js in unkernel | 17/17 | 61.19 s |
-| Pi with default tools in Docker | 16/17 | 51.59 s |
+| Pilot selected for VM compatibility | 16/17 (94.1%) | 17/17 (100.0%) |
+| Remaining graded tasks | 46/58 (79.3%) | 29/58 (50.0%) |
+| **All paired tasks** | **62/75 (82.7%)** | **46/75 (61.3%)** |
 
-The x86-64 column compares the original VM submissions, regraded on x86-64,
-with fresh stock Pi attempts. Each setup contributed one scored attempt per
-task. The table retains the first valid x86-64 grade on each side.
-
-The only different result was `cancel-async-tasks`. Stock Pi passed 5/6
-checks initially, then 6/6 when the saved file was regraded with the MCP
-grader's Python version. In three further runs per saved file, both passed
-all six checks every time in fresh x86-64 containers using Python 3.13.18
-and the original timings. These rechecks do not establish which factor
-caused the first failure.
-
-### How closely does this match stock Pi?
-
-The baseline used Pi SDK 1.10.0's standard `read`, `bash`, `edit` and `write`
-tools. Before each run the harness checked the active tools, definitions
-and system prompt against a default SDK session. A Docker adapter handled
-file and shell operations, so this measures the default toolset with
-an isolation layer. No MCP tools or previous solutions were available.
-
-Both sides used the same model, reasoning level, task instructions and
-total time budgets. Stock Pi worked in offline x86-64 containers with one
-CPU and 2 GiB of memory, using the task images listed in [pilot.csv](pilot.csv).
-The runner imported flattened filesystems and staged Vim or Git where needed.
-The MCP side used the Alpine guest and a prompt explaining its interface.
-These differences prevent isolating the effect of the tools alone.
-
-Both x86-64 graders used each task's original Python test assertions with
-pytest 8.4.1 and offline dependencies. The MCP regrade applied the saved
-submission to a fresh task environment with Python 3.13.18. The stock grader
-ran in the task container after Pi exited. Its Python version varied by task
-and is recorded in the CSV. Times measure agent wall time in the original
-working environment, including model and tool latency. The two runs took place
-at different times and some tasks ran concurrently.
-
-Three stock trials needed a fresh session because the harness discarded
-the original containers after grader setup errors. One lacked a test
-fixture (`cancel-async-tasks`) and two lacked a working grader interpreter
-(`polyglot-c-py` and `regex-log`). Each replacement started from scratch with
-no feedback. The `stock_replacement` column flags these rows.
-Excluding those three pairs gives **14/14 for both setups**.
-
-Two stock runs encountered provider errors and recovered within their
-budgets. The timings include those retries. Excluding both affected pairs
-leaves median times of 44.17 s for stock Pi and 61.19 s for mcp-js.
-The `stock_error_turns` field counts model responses marked as errors.
-
-## How Pi ran
-
-This run used the [Docker Compose tutorial](../../site-docs/tutorials/unkernel-docker-compose.md)
-at [`3224036`](https://github.com/r33drichards/mcp-js/commit/3224036cbecb8e9fd001532b1253a228cc496d42).
-The server image was `mcp-js:0.23.3-rc.3`, with unkernel
-`0.3.0-261202-b033dc7` running an Alpine Linux AArch64 guest in WebAssembly.
-
-- Pi SDK 1.10.0 used `openai/gpt-6.2-sol` with medium reasoning. The harness
-  disabled Pi's built-in tools and supplied a guest-specific system prompt.
-  Pi ran commands and manipulated files through JavaScript in `run_js`.
-  The adapter automatically retrieved images emitted by that call.
-- Every task had a separate guest filesystem. Successful calls saved a
-  checkpoint. Seven tasks resumed after interruptions, with elapsed time
-  charged against the original budget. Some required replaying earlier actions.
-- The task's agent budget covered model and tool time. Setup and grading
-  were separate. Budgets ranged from 600 to 12,000 seconds, with 900 seconds
-  for 43 tasks. Individual `run_js` calls had a 120-second execution limit
-  in the pilot and 240 seconds thereafter.
-- Pi issued 1,019 calls. The harness recorded 23 tool timeouts.
-  **16 tasks reached their agent deadline**. Grading the saved files gave
-  1/16 passes there and 45/59 among the other tasks.
-
-## What was graded
-
-Pi worked inside unkernel for all 75 tasks. The grader ran after the agent
-stopped. Each task contributed one pass if all its checks passed.
-
-| Where the checks ran | Passed | Graded |
+| Paired outcomes | Stock passed | Stock failed |
 | --- | ---: | ---: |
-| Guest only | 41 | 64 |
-| Separate CPU environment only | 4 | 9 |
-| Both | 1 | 2 |
+| mcp-js passed | 44 | 2 |
+| mcp-js failed | 18 | 11 |
 
-The [task ledger](results.csv) identifies the grader for each task. CPU
-checks covered dependencies or workloads that the VM could not handle.
-Some graders also needed more time or memory. Guest memory ranged from
-224 to 1,280 MiB. The harness staged packages, data and source archives
-offline, with some version differences. Some dependencies and external
-services remained unavailable, so a failed task can reflect the environment.
+The pilot favored mcp-js by one task. Stock Pi passed 17 more tasks in
+the expansion, giving it an overall lead of **21.3 percentage points**.
+Keeping the two original VM pilot failures would put mcp-js at **44/75
+(58.7%)**. All 17 saved VM pilot submissions also passed separate x86-64
+checks. See the
+[grading notes](methods.md#why-there-are-two-vm-totals).
 
-Input changes included a smaller C4 sample for `reshard-c4-data` and the
-standard Alpine ISO in place of the extended edition for both QEMU tasks.
-The 14 unscored rows cover eight security and three biology exclusions,
-two tasks requiring unavailable game assets and one failed video download.
+| Task timing | Stock Pi | Pi with mcp-js |
+| --- | ---: | ---: |
+| VM reached the task deadline | 14/16 | 1/16 |
+| Both runs finished within budget | 48/59 | 45/59 |
 
-In `results.csv`, `agent_s` records elapsed agent time and `budget_s` records
-the task limit. A timeout can include a few seconds of shutdown overhead.
-The `timed_out` and `resumed` flags use 1 for yes and 0 for no. Calls count
-attempts, including interrupted requests. Blank measurements indicate
-unscored tasks.
+Stock Pi reached no task deadlines. The VM run reached 16. A deadline
+stops agent work, and the grader still checks the saved files.
+`largest-eigenval` passed all 27 cases that way. Per-call limits were
+separate. The server recorded 23 `run_js` timeouts across 1,019 calls.
+Grouping tasks by observed timeouts describes where the gap appeared.
+It cannot tell us how many extra passes a longer deadline would buy.
+
+### Examples from the same tasks
+
+| Task | Stock Pi | Pi with mcp-js | What happened |
+| --- | ---: | ---: | --- |
+| `compile-compcert` | 489 s | 2,400 s | Stock passed. The VM had no working compiler after 40 minutes. |
+| `build-cython-ext` | 387 s | 901 s | Stock passed all 11 checks. The VM package was unavailable for import at the deadline. |
+| `financial-document-processor` | 54 s | 708 s | Both passed 7/7. The VM server spent 650 s executing nine calls. |
+| `extract-elf` | 64 s | 158 s | The VM passed both checks. The stock output failed the value comparison. |
+| `query-optimize` | 352 s | 647 s | Each passed 5/6 checks and exceeded the query size limit. |
+
+The other task that only mcp-js passed was `cancel-async-tasks`. Stock
+Pi's saved file passed repeated checks after its initial failure. We kept
+the initial stock result. The [timing investigation](methods.md#invalid-launches-and-regrades)
+explains why this particular difference is uncertain.
+
+## How long the agent took
+
+| Metric | Stock Pi | Pi with mcp-js |
+| --- | ---: | ---: |
+| Median elapsed time, all pairs | 77.68 s | 449.72 s |
+| Median elapsed time, both passed | 61.11 s | 201.25 s |
+| Median tool calls per task | 8 | 9 |
+| Total tool calls | 953 | 1,019 |
+
+The clock covers model and tool time. It excludes setup and grading.
+On tasks both passed, stock Pi saved a median **111.01 seconds** per
+task. The median ratio of VM time to stock time was **3.28×**.
+Both statistics compare times within each pair. Removing the one shared
+pass that hit a deadline leaves a median ratio of 3.25×.
+
+For 33 expansion pairs with no resumes, we have timestamps for every
+tool call on both sides. The median share of agent time spent inside
+recorded calls was **60.0% for the VM server** and **10.5% for stock Pi's SDK
+tools**. The two clocks cover different operations. One JavaScript call can
+also do several shell or file operations. This breakdown points to time spent
+executing work in the guest as a useful place to investigate. It cannot
+separate emulation, filesystem, checkpoint and command costs.
+
+## How sensitive is the comparison?
+
+| Pairs retained | Stock Pi | Pi with mcp-js |
+| --- | ---: | ---: |
+| Exclude C4 and both QEMU tasks with different inputs | 59/72 | 45/72 |
+| Exclude stock replacements and grader repairs | 57/68 | 40/68 |
+| Exclude the stock run interrupted by a host restart | 61/74 | 46/74 |
+| Exclude resumes on either side | 57/68 | 44/68 |
+| Apply all of the above exclusions together | 51/60 | 38/60 |
+| VM graded entirely inside the guest | 56/64 | 41/64 |
+| VM submission graded in a separate CPU environment | 5/9 | 4/9 |
+| VM submission graded in both environments | 1/2 | 1/2 |
+
+All mcp-js agent work took place in the guest. The last three rows
+distinguish where the checks ran **after** the agent stopped. The groups
+differ in difficulty and software requirements. The 60 pairs above
+include `count-dataset-tokens`, where a host memory incident overlapped
+the VM deadline and Pi never resumed. Removing it too gives 50/59 for
+stock and 38/59 for mcp-js.
+
+Two stock runs had model errors and recovered within budget. Excluding
+just those two pairs gives median times of 71.62 s for stock and 449.72 s
+for mcp-js.
+
+### By difficulty and task category
+
+| Benchmark difficulty | Stock Pi | Pi with mcp-js |
+| --- | ---: | ---: |
+| Easy | 4/4 | 4/4 |
+| Medium | 43/50 | 28/50 |
+| Hard | 15/21 | 14/21 |
+
+Medium tasks accounted for 15 of the 16 net additional passes. The largest
+category in the table below, software engineering, differed by just one
+pass. System administration differed by five, including both QEMU tasks
+with different ISO images.
+
+The table covers categories with at least five pairs. The checker prints
+all categories. Small groups and single attempts make these counts descriptive.
+
+| Category | Stock Pi | Pi with mcp-js |
+| --- | ---: | ---: |
+| Software engineering | 21/23 | 20/23 |
+| System administration | 7/9 | 2/9 |
+| Data science | 5/8 | 2/8 |
+| Debugging | 5/5 | 4/5 |
+| Scientific computing | 5/5 | 2/5 |
 
 ## Check the numbers
 
-From the repository root, run the following with Python 3.9 or later.
-It validates the task IDs, scores, time budgets and pairings and prints
-the totals from both CSVs. It needs no network access or model credentials.
+The [methods](methods.md) cover offline setup, interruptions, grader changes
+and column definitions. [comparison.csv](comparison.csv) pairs the two
+setups. [results.csv](results.csv) gives the original VM measurements and
+[pilot.csv](pilot.csv) includes the pilot's separate x86-64 checks.
+
+Run both commands from the repository root with Python 3.9 or later.
+They validate the CSVs and recompute the summaries offline.
 
 ```sh
 python3 experiments/terminal-bench-pi/check.py
+python3 experiments/terminal-bench-pi/compare.py
 ```
-
-The CSVs contain measurements only. Repeating the agent runs would also
-require the task environments, adapters and model access.
