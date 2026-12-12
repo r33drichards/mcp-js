@@ -34,6 +34,22 @@ pub fn bearer_matches(header: Option<&str>, token: &str) -> bool {
         .is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())))
 }
 
+// Plain HTTP terminates on loopback only. Remote peers must expose a
+// certificate-verified HTTPS endpoint in front of their local listener.
+fn rpc_url(peer: &str, path: &str) -> Result<String, String> {
+    let authority = peer.parse::<hyper::http::uri::Authority>()
+        .map_err(|_| "invalid cluster authority")?;
+    if authority.port_u16().is_none() || peer.contains('@') {
+        return Err("expected cluster host:port".into());
+    }
+    let scheme = if peer.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback()) {
+        "http"
+    } else {
+        "https"
+    };
+    Ok(format!("{scheme}://{peer}{path}"))
+}
+
 fn rpc_client(token: Option<&str>) -> Result<reqwest::Client, String> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = token {
@@ -43,7 +59,20 @@ fn rpc_client(token: Option<&str>) -> Result<reqwest::Client, String> {
         value.set_sensitive(true);
         headers.insert(reqwest::header::AUTHORIZATION, value);
     }
-    reqwest::Client::builder().default_headers(headers)
+    let mut builder = reqwest::Client::builder().no_proxy().default_headers(headers);
+    if token.is_some() && let Some(path) = std::env::var_os("MCP_V8_CLUSTER_CA_FILE") {
+        let pem = std::fs::read(path).map_err(|e| format!("read cluster CA: {e}"))?;
+        let roots = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|e| format!("parse cluster CA: {e}"))?;
+        if roots.is_empty() {
+            return Err("empty cluster CA bundle".into());
+        }
+        builder = builder.tls_built_in_root_certs(false);
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
+    }
+    builder
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5)).connect_timeout(Duration::from_millis(500))
         .build().map_err(|e| e.to_string())
@@ -339,7 +368,7 @@ impl HttpPeerRpc {
         path: &str,
         req: &Req,
     ) -> Option<Resp> {
-        let response = self.client.post(format!("http://{peer}{path}"))
+        let response = self.client.post(rpc_url(peer, path).ok()?)
             .json(req)
             .send().await.ok()?;
         // Match the RPC handlers and simulated transport: only HTTP 200 is an
@@ -920,7 +949,7 @@ impl ClusterNode {
     pub async fn join_seed(&self, seed_addr: &str, req: JoinRequest) -> Result<(), String> {
         let response = self
             .http_client
-            .post(format!("http://{seed_addr}/raft/join"))
+            .post(rpc_url(seed_addr, "/raft/join")?)
             .json(&req)
             .send()
             .await
@@ -2749,14 +2778,15 @@ pub async fn start_cluster_server(
     node: Arc<ClusterNode>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     node.require_network_credentials()?;
-    let addr = if node.has_fixed_voters() {
-        node.config
-            .advertise_addr
-            .clone()
-            .unwrap_or_else(|| format!("127.0.0.1:{}", node.config.cluster_port))
+    let local = node.config.advertise_addr.as_deref()
+        .and_then(|value| value.parse::<std::net::SocketAddr>().ok())
+        .filter(|addr| node.has_fixed_voters() && addr.ip().is_loopback());
+    let bind = if node.bind_host.is_loopback() {
+        node.bind_host
     } else {
-        std::net::SocketAddr::new(node.bind_host, node.config.cluster_port).to_string()
+        std::net::Ipv4Addr::LOCALHOST.into()
     };
+    let addr = local.unwrap_or_else(|| std::net::SocketAddr::new(bind, node.config.cluster_port));
     let tcp_listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(
         "[{}] Cluster HTTP server listening on {}",
@@ -2789,3 +2819,11 @@ pub async fn start_cluster_server(
 #[cfg(test)]
 #[path = "cluster_regressions.rs"]
 mod regressions;
+
+#[cfg(test)]
+#[test]
+fn security_regression_cluster_transport() {
+    assert_eq!(rpc_url("127.0.0.1:9000", "/").unwrap(), "http://127.0.0.1:9000/");
+    assert_eq!(rpc_url("peer.example:9000", "/").unwrap(), "https://peer.example:9000/");
+    assert!(rpc_url("invalid/peer", "/").is_err());
+}

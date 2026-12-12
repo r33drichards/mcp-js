@@ -5,13 +5,16 @@ version: "3.8"
 #
 # Usage:
 #   export MCP_V8_CLUSTER_TOKEN="$(openssl rand -hex 32)"
+#   # See docs/cluster-transport.md for the CA and node certificates.
+#   export MCP_JS_RAFT_TLS_DIR=/absolute/path/outside/the/build/context
 #   docker compose -f docker-compose.cluster-stateless.yml up --build
 #
 # The load balancer is accessible at http://localhost:8080/mcp
 
 x-raft-environment: &raft-environment
   MCP_V8_CLUSTER_TOKEN: ${MCP_V8_CLUSTER_TOKEN:?Set one shared cluster token}
-  MCP_V8_CLUSTER_BIND_HOST: 0.0.0.0
+  MCP_V8_CLUSTER_BIND_HOST: 127.0.0.1
+  MCP_V8_CLUSTER_CA_FILE: /etc/raft/ca.crt
 
 services:
   # ── Nginx load balancer ──────────────────────────────────────────────
@@ -35,14 +38,17 @@ services:
     command:
       - --http-port=3000
       - --cluster-port=4000
+      - --advertise-addr=node1:4443
       - --node-id=node1
-      - --peers=node2@node2:4000,node3@node3:4000
+      - --peers=node2@node2:4443,node3@node3:4443
       - --heartbeat-interval=200
       - --election-timeout-min=1000
       - --election-timeout-max=2000
+    volumes:
+      - "${MCP_JS_RAFT_TLS_DIR:?Set the absolute cluster certificate directory}/ca.crt:/etc/raft/ca.crt:ro"
     expose:
       - "3000"
-      - "4000"
+      - "4443"
 
   node2:
     build:
@@ -52,14 +58,17 @@ services:
     command:
       - --http-port=3000
       - --cluster-port=4000
+      - --advertise-addr=node2:4443
       - --node-id=node2
-      - --peers=node1@node1:4000,node3@node3:4000
+      - --peers=node1@node1:4443,node3@node3:4443
       - --heartbeat-interval=200
       - --election-timeout-min=1000
       - --election-timeout-max=2000
+    volumes:
+      - "${MCP_JS_RAFT_TLS_DIR:?Set the absolute cluster certificate directory}/ca.crt:/etc/raft/ca.crt:ro"
     expose:
       - "3000"
-      - "4000"
+      - "4443"
 
   node3:
     build:
@@ -69,11 +78,41 @@ services:
     command:
       - --http-port=3000
       - --cluster-port=4000
+      - --advertise-addr=node3:4443
       - --node-id=node3
-      - --peers=node1@node1:4000,node2@node2:4000
+      - --peers=node1@node1:4443,node2@node2:4443
       - --heartbeat-interval=200
       - --election-timeout-min=1000
       - --election-timeout-max=2000
+    volumes:
+      - "${MCP_JS_RAFT_TLS_DIR:?Set the absolute cluster certificate directory}/ca.crt:/etc/raft/ca.crt:ro"
     expose:
       - "3000"
-      - "4000"
+      - "4443"
+
+  node1-tls:
+    image: nginx:alpine
+    network_mode: "service:node1"
+    depends_on: [node1]
+    volumes:
+      - ./nginx-raft.conf:/etc/nginx/conf.d/default.conf:ro
+      - "${MCP_JS_RAFT_TLS_DIR:?Set the absolute cluster certificate directory}/node1.crt:/etc/raft/tls.crt:ro"
+      - "${MCP_JS_RAFT_TLS_DIR:?Set the absolute cluster certificate directory}/node1.key:/etc/raft/tls.key:ro"
+
+  node2-tls:
+    image: nginx:alpine
+    network_mode: "service:node2"
+    depends_on: [node2]
+    volumes:
+      - ./nginx-raft.conf:/etc/nginx/conf.d/default.conf:ro
+      - "${MCP_JS_RAFT_TLS_DIR:?Set the absolute cluster certificate directory}/node2.crt:/etc/raft/tls.crt:ro"
+      - "${MCP_JS_RAFT_TLS_DIR:?Set the absolute cluster certificate directory}/node2.key:/etc/raft/tls.key:ro"
+
+  node3-tls:
+    image: nginx:alpine
+    network_mode: "service:node3"
+    depends_on: [node3]
+    volumes:
+      - ./nginx-raft.conf:/etc/nginx/conf.d/default.conf:ro
+      - "${MCP_JS_RAFT_TLS_DIR:?Set the absolute cluster certificate directory}/node3.crt:/etc/raft/tls.crt:ro"
+      - "${MCP_JS_RAFT_TLS_DIR:?Set the absolute cluster certificate directory}/node3.key:/etc/raft/tls.key:ro"
