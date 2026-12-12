@@ -1409,7 +1409,7 @@ impl S3HeapStorage {
     // independent workers. Failed uploads retain their reservation for retries.
     async fn reserve_heap(&self, name: &str, size: u64) -> Result<(), String> {
         let key = self.owner.key(".heap-quota-v1");
-        for _ in 0..16 {
+        for attempt in 0..=16 {
             let (mut sizes, etag): (SnapshotSizes, _) =
                 match self.read_deployment_marker(&key, 512 * 1024).await? {
                     S3DeploymentMarker::Stored { bytes, etag: Some(tag) } => {
@@ -1441,6 +1441,10 @@ impl S3HeapStorage {
             reserve_snapshot(&mut sizes, name, size)?;
             if reserved {
                 return Ok(());
+            }
+            // The final pass verifies the last conditional update.
+            if attempt == 16 {
+                break;
             }
             let bytes = serde_json::to_vec(&sizes).map_err(|e| e.to_string())?;
             self.claim_deployment_marker(&key, &bytes, etag).await?;
