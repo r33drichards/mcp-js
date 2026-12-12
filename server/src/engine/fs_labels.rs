@@ -168,21 +168,23 @@ impl LabelStore {
     async fn move_head(&self, label: &str, expected: Option<CaId>, target: CaId, op: RefOp, message: Option<String>) -> Result<bool, String> {
         let id = self.db.generate_id().await?;
         let entry = RefLogEntry { at: Self::now(), from: expected, to: target, op, message };
-        self.db.compare_and_swap(
-            Write::new(HEAD_TREE, label.as_bytes(), target.to_vec()),
-            expected.map(|v| v.to_vec()),
-            vec![Write::new(LOG_TREE, log_key(label, id), serde_json::to_vec(&entry).map_err(|e| e.to_string())?)],
-        ).await
+        let head = Write::new(HEAD_TREE, label.as_bytes(), target.to_vec());
+        let history = vec![Write::new(LOG_TREE, log_key(label, id),
+            serde_json::to_vec(&entry).map_err(|e| e.to_string())?)];
+        let expected = expected.map(|v| v.to_vec());
+        self.db.validate_transaction(&head, expected.as_deref(), &history)?;
+        if self.db.get(HEAD_TREE, label.as_bytes()).await? != expected {
+            return Ok(false);
+        }
+        super::index_quota::reserve(self.db.as_ref(), LOG_TREE, b"").await?;
+        self.db.compare_and_swap(head, expected, history).await
     }
 
-    async fn reserve_move(&self, label: &str) -> Result<(), String> {
+    fn check_label(label: &str) -> Result<(), String> {
         if label.len() > 1024 {
             return Err("filesystem label exceeds 1 KiB".into());
         }
-        // Every new head also appends a log row. Bound both with one reservation.
-        super::index_quota::reserve(
-            self.db.as_ref(), self.cluster_node.as_ref(), LOG_TREE, b"", CL_LOG_PREFIX,
-        ).await
+        Ok(())
     }
 
     fn now() -> i64 {
@@ -198,8 +200,7 @@ impl LabelStore {
         message: Option<String>,
     ) -> Result<(), String> {
         let message = check_message(message)?;
-        if self.resolve(label).await?.is_some() { return Err(format!("label already exists: {label}")); }
-        self.reserve_move(label).await?;
+        Self::check_label(label)?;
         if let Some(cluster) = &self.cluster_node {
             // CAS from "absent" (expected None) creates exclusively cluster-wide.
             // The reflog entry rides along as an atomic companion write so the
@@ -246,8 +247,7 @@ impl LabelStore {
         message: Option<String>,
     ) -> Result<bool, String> {
         let message = check_message(message)?;
-        if self.resolve(label).await? != expect { return Ok(false); }
-        self.reserve_move(label).await?;
+        Self::check_label(label)?;
         if let Some(cluster) = &self.cluster_node {
             // The reflog append is an atomic companion of the head CAS: it is
             // committed in the same replicated entry iff the compare matches.
@@ -276,7 +276,7 @@ impl LabelStore {
         message: Option<String>,
     ) -> Result<(), String> {
         let message = check_message(message)?;
-        self.reserve_move(label).await?;
+        Self::check_label(label)?;
         if let Some(cluster) = &self.cluster_node {
             let current = self.resolve(label).await?;
             // Unconditional move: a blind put forwarded to the leader, with the
