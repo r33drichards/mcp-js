@@ -52,6 +52,8 @@ pub fn secret(reference: &str) -> Result<String, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "credential reference unavailable".into())
 }
+const LEDGER_LIMIT: usize = 256 * 1024 * 1024;
+
 pub struct Worker {
     config: Config,
     db: sled::Db,
@@ -59,6 +61,7 @@ pub struct Worker {
     bearer: String,
     admission_bearer: String,
     client: reqwest::Client,
+    ledger_bytes: std::sync::Mutex<usize>,
     execution_gate: tokio::sync::Mutex<()>,
     /// Fault-injection hook for scheduler-runner admission replay: when set,
     /// worker flushes fail. Never set in production.
@@ -126,7 +129,13 @@ impl Worker {
             }
             _ => (),
         }
+        let mut used = 0usize;
+        for row in db.iter() {
+            let (key, value) = row.map_err(|e| e.to_string())?;
+            used = used.saturating_add(key.len() + value.len());
+        }
         Ok(Arc::new(Self {
+            ledger_bytes: std::sync::Mutex::new(used),
             execution_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_flush: std::sync::atomic::AtomicBool::new(false),
@@ -156,6 +165,32 @@ impl Worker {
         self.fail_flush
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    fn record_cancel(&self, key: &str, dispatch: &Dispatch) -> Result<(), String> {
+        let mut used = self.ledger_bytes.lock().map_err(|_| "worker ledger unavailable")?;
+        let bound = self.db.get(format!("dispatch/{key}")).map_err(|e| e.to_string())?;
+        if let Some(existing) = &bound
+            && existing.as_ref() != serde_json::to_vec(dispatch).map_err(|e| e.to_string())?
+        {
+            return Err("cancellation dispatch binding mismatch".into());
+        }
+        let marker = format!("cancel/{key}");
+        if self.db.contains_key(&marker).map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        // Reservations already budget their cancellation fence. Before
+        // reservation, charge the marker directly under the same lock.
+        let cost = marker.len() + b"cancelled".len();
+        let next = used.saturating_add(cost);
+        if bound.is_none() && next > LEDGER_LIMIT {
+            return Err("worker replay ledger quota exceeded".into());
+        }
+        self.db.insert(marker, b"cancelled").map_err(|e| e.to_string())?;
+        if bound.is_none() {
+            *used = next;
+        }
+        Ok(())
+    }
+
     /// Reserve before the network operation. Any uncertain/cancelled attempt remains
     /// consumed locally across restart, even if it never obtained quorum admission.
     pub fn reserve(&self, dispatch: Dispatch) -> Result<Admission, String> {
@@ -172,16 +207,25 @@ impl Worker {
         };
         let key = format!("invocation/{}", admission.dispatch.key());
         let bytes = serde_json::to_vec(&admission).unwrap();
-        self.db
-            .compare_and_swap(key, None as Option<&[u8]>, Some(bytes))
-            .map_err(|e| e.to_string())?
-            .map_err(|_| "invocation already reserved; no replay".to_string())?;
-        self.db
-            .insert(
-                format!("dispatch/{}", admission.dispatch.key()),
-                serde_json::to_vec(&admission.dispatch).unwrap(),
-            )
-            .map_err(|e| e.to_string())?;
+        let dispatch_key = format!("dispatch/{}", admission.dispatch.key());
+        let payload = serde_json::to_vec(&admission.dispatch).map_err(|e| e.to_string())?;
+        // Sled opens this directory exclusively. Serialize admission and publish
+        // both records atomically, including for attempts that never reach quorum.
+        let mut used = self.ledger_bytes.lock().map_err(|_| "worker ledger unavailable")?;
+        if self.db.contains_key(&key).map_err(|e| e.to_string())? {
+            return Err("invocation already reserved; no replay".into());
+        }
+        let charge = key.len() + bytes.len() + dispatch_key.len() + payload.len() + key.len() + 512;
+        let next = used.saturating_add(charge);
+        if next > LEDGER_LIMIT {
+            return Err("worker replay ledger quota exceeded".into());
+        }
+        let mut batch = sled::Batch::default();
+        batch.insert(key.as_bytes(), bytes);
+        batch.insert(dispatch_key.as_bytes(), payload);
+        self.db.apply_batch(batch).map_err(|e| e.to_string())?;
+        *used = next;
+        drop(used);
         self.flush()?;
         Ok(admission)
     }
@@ -341,19 +385,7 @@ async fn cancel(
         }
         let _gate = worker.execution_gate.lock().await;
         let key = dispatch.key();
-        if let Some(bound) = worker
-            .db
-            .get(format!("dispatch/{key}"))
-            .map_err(|e| e.to_string())?
-            && bound.as_ref() != serde_json::to_vec(&dispatch).unwrap()
-        {
-            return Err("cancellation dispatch binding mismatch".into());
-        }
-        // Durable intent is retained even if a runtime/status call fails.
-        worker
-            .db
-            .insert(format!("cancel/{key}"), b"cancelled")
-            .map_err(|e| e.to_string())?;
+        worker.record_cancel(&key, &dispatch)?;
         worker.flush()?;
         if let Some(receipt) = worker
             .db
