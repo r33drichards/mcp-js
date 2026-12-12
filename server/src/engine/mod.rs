@@ -20,6 +20,7 @@ pub mod fs_store;
 pub mod fs_tree;
 pub mod heap_storage;
 pub mod heap_tags;
+mod index_quota;
 mod host_fs;
 pub mod hooks;
 pub mod http2;

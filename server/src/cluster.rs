@@ -2092,6 +2092,48 @@ impl ClusterNode {
 
     // --- Client Data Operations ---------------------------------------------
 
+    // Called under the leader write lock, after any CAS comparison. Count
+    // pending entries too, including those carried across a leadership change.
+    fn check_index_capacity(&self, state: &RaftState, key: &str, extra: &[(String, String)]) -> Result<(), String> {
+        const LIMIT: usize = 4096;
+        let mut additions = HashMap::<&str, HashSet<&str>>::new();
+        for name in std::iter::once(key).chain(extra.iter().map(|(k, _)| k.as_str())) {
+            let logical = name.strip_prefix("owners/v1/")
+                .and_then(|tail| tail.split_once('/')).map_or(name, |(_, suffix)| suffix);
+            for prefix in ["ht:", "fl:head:", "fl:log:"] {
+                if logical.starts_with(prefix) {
+                    let namespace = &name[..name.len() - logical.len() + prefix.len()];
+                    additions.entry(namespace).or_default().insert(name);
+                }
+            }
+        }
+        if additions.is_empty() {
+            return Ok(());
+        }
+        let data = self.db.open_tree("data").map_err(|e| e.to_string())?;
+        for (prefix, mut keys) in additions {
+            for entry in state.log.iter().rev().take_while(|e| e.index > state.last_applied) {
+                for name in std::iter::once(entry.key.as_str())
+                    .chain(entry.extra.iter().map(|(k, _)| k.as_str())) {
+                    if name.starts_with(prefix) {
+                        keys.insert(name);
+                    }
+                }
+            }
+            let mut count = keys.len();
+            for row in data.scan_prefix(prefix.as_bytes()).take(LIMIT + 1) {
+                let (k, _) = row.map_err(|e| e.to_string())?;
+                if !keys.contains(std::str::from_utf8(&k).map_err(|_| "invalid index key")?) {
+                    count += 1;
+                }
+            }
+            if count > LIMIT {
+                return Err("replicated index row quota exceeded".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Write a key-value pair. Must be called on the leader.
     pub async fn put(&self, key: String, value: String) -> Result<(), String> {
         self.put_with(key, value, Vec::new()).await
@@ -2120,6 +2162,7 @@ impl ClusterNode {
                     state.leader_id
                 ));
             }
+            self.check_index_capacity(&state, &key, &extra)?;
             let entry = LogEntry {
                 term: state.current_term,
                 index: state.last_log_index() + 1,
@@ -2271,6 +2314,7 @@ impl ClusterNode {
                 eprintln!("DBG-CAS-CONFLICT node={} term={} log_tail={:?} applied={:?} expected={:?} log_len={}", self.config.node_id, state.current_term, current, self.read_applied(&key).ok().flatten(), expected, state.log.len());
                 return Ok(false);
             }
+            self.check_index_capacity(&state, &key, &extra)?;
             let entry = LogEntry {
                 term: state.current_term,
                 index: state.last_log_index() + 1,
