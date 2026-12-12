@@ -1957,7 +1957,20 @@ struct FsEffective {
     resolved_requested_destination: Option<String>,
 }
 
-fn leave_policy_paths_raw(_input: &mut serde_json::Value) -> Result<(), String> {
+fn validate_mount_paths(input: &mut serde_json::Value) -> Result<(), String> {
+    // Do this before authorization and after each rewrite, for both operands.
+    for field in ["path", "destination"] {
+        if let Some(path) = input.get(field).and_then(|v| v.as_str()) {
+            use std::path::{Component, Path};
+            if Path::new(path).components().any(|part| matches!(part, Component::ParentDir | Component::Prefix(_))) {
+                return Err(format!("parent traversal in mounted {field} is not allowed"));
+            }
+            let components = super::fs_tree::components_of(Path::new(path));
+            let prefix = if Path::new(path).has_root() { "/" } else { "" };
+            let normalized = format!("{prefix}{}", components.join("/"));
+            input[field] = serde_json::Value::String(normalized);
+        }
+    }
     Ok(())
 }
 
@@ -2050,7 +2063,7 @@ async fn check_policy(
         encoding,
         mcp_headers,
         false,
-        leave_policy_paths_raw,
+        validate_mount_paths,
     )
     .await
 }
@@ -2159,6 +2172,19 @@ async fn check_policy_with(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn security_regression_mounted_operands() {
+        for field in ["path", "destination"] {
+            let mut input = serde_json::json!({"path":"/work"});
+            input[field] = serde_json::json!("/work/../other");
+            assert!(super::validate_mount_paths(&mut input).is_err());
+        }
+        let mut input = serde_json::json!({"path":"/work/./a//b"});
+        super::validate_mount_paths(&mut input).unwrap();
+        assert_eq!(input["path"], "/work/a/b");
+    }
+
     use super::*;
 
     #[test]
