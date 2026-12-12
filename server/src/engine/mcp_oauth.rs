@@ -224,7 +224,7 @@ async fn discover_authorization(
             .filter_map(|value| value.to_str().ok())
             .find_map(|header| extract_resource_metadata_url(header, &base));
     } else if response.status().is_success() {
-        if let Ok(metadata) = response.json::<ResourceServerMetadata>().await {
+        if let Ok(metadata) = bounded_json::<ResourceServerMetadata>(response).await {
             if let Some(found) = discover_from_resource_metadata(metadata, client).await? {
                 return Ok(found);
             }
@@ -391,8 +391,7 @@ async fn refresh_cached_token(
     if response.status().is_redirection() || !response.status().is_success() {
         return Ok(None);
     }
-    let mut token_response = response
-        .json::<serde_json::Value>()
+    let mut token_response = bounded_json::<serde_json::Value>(response)
         .await
         .map_err(|_| AuthError::InternalError("invalid token response".to_string()))?;
     if token_response
@@ -501,8 +500,7 @@ async fn register_dynamic_client(
         if !response.status().is_success() {
             return Err("OAuth dynamic registration was rejected".to_string());
         }
-        let response = response
-            .json::<DynamicClientRegistrationResponse>()
+        let response = bounded_json::<DynamicClientRegistrationResponse>(response)
             .await
             .map_err(|_| "OAuth dynamic registration response is invalid".to_string())?;
         let client_secret = response.client_secret.filter(|secret| !secret.is_empty());
@@ -521,6 +519,14 @@ async fn register_dynamic_client(
     Err("OAuth registration exceeded redirect limit".to_string())
 }
 
+// Bound decoded bytes even for chunked responses without Content-Length.
+async fn bounded_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, String> {
+    let budget = super::native_io::NativeIoBudget::fallback();
+    let _permit = budget.reserve_operation("OAuth JSON").await?;
+    let bytes = super::native_io::read_response_limited(response, 1024 * 1024, "OAuth").await?;
+    serde_json::from_slice(&bytes).map_err(|_| "invalid OAuth JSON".into())
+}
+
 async fn fetch_json<T: DeserializeOwned>(
     client: &reqwest::Client,
     url: url::Url,
@@ -530,7 +536,7 @@ async fn fetch_json<T: DeserializeOwned>(
     if response.status() != reqwest::StatusCode::OK {
         return Ok(None);
     }
-    Ok(response.json::<T>().await.ok())
+    Ok(bounded_json::<T>(response).await.ok())
 }
 
 async fn safe_get(
@@ -1265,6 +1271,13 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
+
+    #[tokio::test]
+    async fn security_regression_oauth_json_limit() {
+        let body = format!("\"{}\"", "a".repeat(1024 * 1024));
+        let response = hyper::Response::new(reqwest::Body::from(body));
+        assert!(bounded_json::<String>(response.into()).await.is_err());
+    }
 
     #[derive(Clone, Copy)]
     enum TokenMode {
