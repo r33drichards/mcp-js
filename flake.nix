@@ -49,7 +49,7 @@
         # which fails inside the Nix sandbox and on network-restricted
         # CI runners.  Pre-fetching and setting RUSTY_V8_ARCHIVE avoids
         # any network access during build.
-        rustyV8Version = "152.2.0";
+        rustyV8Version = (builtins.fromJSON (builtins.readFile ./patches/v8-sandbox.json)).rusty_v8.version;
         rustyV8Target = {
           "x86_64-linux"   = "x86_64-unknown-linux-gnu";
           "aarch64-linux"  = "aarch64-unknown-linux-gnu";
@@ -140,6 +140,7 @@
           default = import ./shell.nix { inherit pkgs rustToolchain rustyV8Archive; };
           fuzz = import ./shell.nix { inherit pkgs rustyV8Archive; rustToolchain = rustNightly; };
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          v8-sandbox = import ./nix/v8-sandbox.nix { inherit pkgs rustToolchain; };
           musl-sdk = import ./nix/musl-sdk-shell.nix {
             inherit pkgs rustToolchain rustyV8Version;
           };

@@ -5714,6 +5714,7 @@ dependencies = [
  "urlpattern",
  "utoipa",
  "uuid",
+ "v8",
  "wasmparser 0.225.0",
  "webpki-roots 0.26.11",
  "zstd",

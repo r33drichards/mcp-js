@@ -1,0 +1,20 @@
+name: Build embedded library
+description: Build the ordinary UniFFI cdylib against the pinned shared-library-compatible V8 archive.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/git
+          ~/.cargo/registry
+          target/python-uniffi
+        key: uniffi-archive-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'flake.nix', 'flake.lock', 'shell.nix', 'patches/v8-sandbox.json', '.github/actions/build-embedded-library/action.yml') }}
+    - shell: bash
+      env:
+        CARGO_TARGET_DIR: ${{ github.workspace }}/target/python-uniffi
+      run: |
+        nix develop --command bash -euc '
+          test -s "$RUSTY_V8_ARCHIVE"
+          cargo build --locked --release -p mcp-v8-uniffi-python
+        '

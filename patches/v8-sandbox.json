@@ -1,0 +1,47 @@
+{
+  "rusty_v8": {
+    "version": "152.2.0",
+    "url": "https://static.crates.io/crates/v8/v8-152.2.0.crate",
+    "sha256": "a10fe1a92da5c32c7c7f838ce36c0ccfcfd5edf0865b58bdde820aa64cea9888",
+    "patches": [
+      {
+        "file": "0001-bounded-allocator.patch",
+        "sha256": "17d9427c7014c9226d1bae704508e519f6ff62720972d8f445e425ebb6de2a9d"
+      },
+      {
+        "file": "0002-match-libclang.patch",
+        "sha256": "9f23038b5a377e39f76a2f25377ebfb0ae8aa351c3a777855d9af39d1e5d407c"
+      }
+    ]
+  },
+  "deno_core": {
+    "git": "https://github.com/r33drichards/deno_core",
+    "rev": "986c8b20c87024cc335cf18f6d14d55c0719a394",
+    "url": "https://codeload.github.com/r33drichards/deno_core/tar.gz/986c8b20c87024cc335cf18f6d14d55c0719a394",
+    "sha256": "3ae783489034e3d869951ea30d8686cba5465c5f0897fb8a726100403124db7f",
+    "patches": [
+      {
+        "file": "0001-fallible-buffers.patch",
+        "sha256": "f5b71bda2833faf62bf21c0ac4f2e3c8e0290ddaafad7ebfb6ea9ceab3879250"
+      }
+    ]
+  },
+  "deno_core_icudata": {
+    "version": "0.78.0",
+    "url": "https://static.crates.io/crates/deno_core_icudata/deno_core_icudata-0.78.0.crate",
+    "sha256": "b963d2d79672b4c379e4511acccd27bb35b4c1b32a93f596d52ff14a064293bc"
+  },
+  "gn": {
+    "url": "https://chrome-infra-packages.appspot.com/dl/gn/gn/linux-amd64/+/git_revision:641ace93dd9560e75e7add0d08f77b446fbb3b78",
+    "sha256": "ee24f777de4474c752a58ad498cce3b28ea3f7672d0da32e524c9e769fc6c7f9"
+  },
+  "ninja": {
+    "url": "https://chrome-infra-packages.appspot.com/dl/infra/3pp/tools/ninja/linux-amd64/+/version:3@1.12.1.chromium.4",
+    "sha256": "3f1f1cc0f69a1bcfdf67fb6c2bc7419b1dd812bb8d0e79afa9bfa8a3553b5082"
+  },
+  "chromium_vendor": {
+    "rev": "afbc96607d0e659715d803cc099607dd1737fc41",
+    "url": "https://chromium.googlesource.com/chromium/src/third_party/rust/+archive/afbc96607d0e659715d803cc099607dd1737fc41/chromium_crates_io/vendor.tar.gz",
+    "normalized_sha256": "a4fa189bbafb2d375d5e79959ae6765cae8bfb53ad21a0d184eaf07dc025c8fb"
+  }
+}
