@@ -35,6 +35,24 @@ and `run_js_file`). A row here does not imply a working configuration key.
 
 ### Guest and embedded calls
 
+**Every operation in all nine categories below must support configurable
+pre-hooks and post-hooks and require an explicit permission policy.**
+Installing custom hooks is optional. The runtime must expose both hook
+points even when the caller configures only a policy.
+
+For each operation, run configured pre-hooks, evaluate the permission policy
+on the final request, execute only on allow, then run configured post-hooks
+on the result before returning it. A pre-hook can veto. Returning `true`
+only continues the chain. A post-hook cannot undo an effect.
+
+Apply this contract to each step, including operations on existing handles.
+For example, WebSocket connect, send, receive and close each have their own
+hook points and permission decision. A connect grant alone permits none of
+the other three. Treat guest-requested close separately from mandatory
+runtime cleanup. Use the same rules for direct calls and implicit work such
+as DNS resolution during fetch. Pass credential references and redacted
+metadata to hooks so observing an operation does not disclose secrets.
+
 | Surface | Operations to cover |
 | --- | --- |
 | Files and directories | Read, write, append, copy, rename, remove, mkdir, list, check existence, stat, lstat, read links, create symlinks, open streamed writes, write chunks and close. Include sync and async calls, virtual files and host mounts. Check both endpoints of copies and moves. |
@@ -142,6 +160,8 @@ in `pre` and add an explicit policy for each intended effect.
    that never reaches its executor.
 2. Publish the inventory in the policy reference. Map each operation to its
    public API, effective input, policy key, caller, default outcome and test.
+   Document the pre-hook input and post-hook result for every guest and
+   embedded operation, including which fields can be changed or are redacted.
    Identify host-only decisions and link the relevant capability guides.
    Keep proposed behavior labeled until it ships.
 3. Update the [CLI](../../site-docs/reference/cli-flags.md),
@@ -159,6 +179,13 @@ in `pre` and add an explicit policy for each intended effect.
 
 ## Success criteria
 
+- [ ] For every operation in the nine guest and embedded categories, verify
+      the order with recording hooks and a fake executor. An allowed call
+      runs pre-hook → policy → executor → post-hook. A policy-only allow
+      works. Hook-only and denied calls never reach the executor.
+- [ ] Test follow-up operations independently. With permission only to
+      connect a WebSocket, guest send, receive and close attempts each
+      require their own decision. Runtime cleanup still releases the socket.
 - [ ] Without policies, pure computation succeeds and all attempted I/O is denied.
 - [ ] Every registered I/O operation in both modes passes shared allow and
       deny tests. New unclassified operations fail closed.
