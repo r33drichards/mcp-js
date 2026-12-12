@@ -1,110 +1,107 @@
-# Explicit authorization in hook chains
+# Require an explicit policy for every I/O operation
 
-**Draft for discussion.** This proposal changes no runtime behavior.
+**Draft for discussion.** This plan changes no runtime behavior.
 
 ## Problem statement
 
-A pre-hook runs before an operation. It might log a request, normalize arguments,
-reject invalid input or decide whether the caller has permission. When a logger
-returns `true`, it means the chain can continue. It says nothing about whether
-the requested action is permitted.
+A pre-hook might log a request, normalize arguments or reject invalid input.
+A logger returning `true` means processing can continue. It grants no
+permission to read, write or call a host service.
 
-The [hooks framework](../../site-docs/concepts/hooks.md) already evaluates a
-configured policy chain as the final pre-hook. We need a way to identify which
-hooks have authority to grant permission and require a decision for each
-protected execution. The motivating cases are [subprocess execution](https://github.com/r33drichards/mcp-js/pull/442)
-and [run_js_file](https://github.com/r33drichards/mcp-js/pull/455).
+[Subprocess execution](https://github.com/r33drichards/mcp-js/pull/442) and
+[run_js_file](https://github.com/r33drichards/mcp-js/pull/455) motivate a
+shared rule across all I/O. Adding an operation should never require its
+author to remember to opt into authorization.
 
 ## Goal
 
-Keep authorization inside [HookChain](../../server/src/engine/hooks.rs).
-For operations that require authorization, only explicitly designated
-authorizers can grant permission. Ordinary hooks retain their ability to stop
-a request. Preserve existing operation-specific restrictions and leave unrelated
-operations unchanged.
+**No applicable policy, no I/O.** Every I/O attempt mediated by mcp-js
+requires an explicit allow decision on the final request. Pure computation
+can run without a policy. Apply the same rule in embedded and server modes.
+
+Cover reads as well as writes, including filesystem access, module loading,
+network traffic, process execution, standard streams, artifacts, persistent
+heaps, MCP tools and host callbacks. Include I/O initiated by hooks, virtual
+executors, background jobs and the runtime itself. Treat unknown operation
+types as denied until classified.
 
 ## Proposed solution
 
-### Separate timing from authority
+### Use the existing policy step
 
-Use the existing `policies` field for policy chains. Add an optional
-`authorize` list for custom decision hooks, using the existing hook source
-format. Both feed the same final authorization step. Keep `capabilities`
-for host APIs a hook may call. Only trusted configuration assigns authority.
+Keep the decision inside [HookChain](../../server/src/engine/hooks.rs).
+Use the existing `policies` configuration and final policy step described in
+the [hooks reference](../../site-docs/concepts/hooks.md). A separate
+`authorize` list is unnecessary. Ordinary pre-hooks may veto or transform a
+request. A hook capability makes an API available, but only the applicable
+policy can authorize its use.
 
-The following example illustrates the proposed schema.
+For example, the audit hook can observe a request. The policy decides
+whether the operation may proceed.
 
 ```json
 {
-  "subprocess": {
-    "pre": [
-      { "url": "file:///etc/hooks/audit.js" },
-      { "url": "file:///etc/hooks/normalize.js" }
-    ],
-    "authorize": [
-      { "url": "file:///etc/hooks/permissions.js", "rule": "decide" }
-    ]
+  "fetch": {
+    "pre": [{ "url": "file:///etc/hooks/audit.js" }],
+    "policies": [{ "url": "file:///etc/policies/fetch.rego" }]
   }
 }
 ```
 
-The audit hook may allow processing to continue. The normalizer may rewrite
-arguments where supported. Only the permission check can approve the resulting
-request. A refusal from any earlier hook still stops the chain.
+### Enforce the decision at execution
 
-### Validate configuration, then decide per execution
+1. **Configure.** Leave unconfigured I/O disabled. Reject attempts to enable
+   I/O with an empty, invalid or missing policy. Identify the operation in the
+   error and retain the last valid configuration on a failed reload.
+2. **Prepare.** Apply supported rewrites, normalization and injection. Keep
+   the caller identity and origin under host control. Any I/O needed during
+   preparation requires its own decision before it occurs.
+3. **Decide.** Evaluate the policy chain on the effective request. Proceed
+   only on an explicit allow. Denial, no matching rule, an absent or malformed
+   result, evaluation errors and timeouts all stop the operation.
+4. **Execute.** Pass the approved input unchanged to the real or virtual
+   executor. Recheck each retry, redirect and execution through `next()`.
+   Post-hooks can filter a result but cannot authorize an earlier effect.
 
-1. **Build the chain.** Each operation declares whether it requires authorization.
-   Reject a protected configuration without a valid policy or explicit authorizer.
-   An executor, post-hook or ordinary pre-hook cannot satisfy that requirement.
-   Report the operation and the missing configuration field.
-2. **Prepare the request.** Apply supported rewrites, normalization and any
-   required injection before evaluating the final input. Preserve the trusted
-   caller context separately from hook-provided fields.
-3. **Decide.** Preserve the existing policy chain's internal decision rules.
-   Require that chain, when present, and every custom authorizer to approve.
-   A custom authorizer must return `true` or an explicit `allow: true` decision.
-   Denial, abstention, missing decisions, invalid results, attempted rewrites,
-   timeouts and errors stop execution. Preserve ordinary hooks' existing
-   continuation semantics.
-4. **Execute once per approval.** Pass the approved input unchanged to the
-   executor. In a layered stack, reuse the final policy position and evaluate
-   each execution reached through `next()` independently, including retries.
-   Preserve gate mode's single terminal call. Post-hooks may filter results
-   but cannot grant permission retroactively.
+### Account for nested I/O and startup
 
-### Migrate without guessing intent
+A hook that writes an audit record needs its own write policy, even when
+the parent request has been approved. Evaluate nested effects through the
+policy step without re-entering the same user hooks. Deny evaluation cycles.
+A host callback requires approval at dispatch. The host remains responsible
+for effects it performs outside the runtime's control.
 
-Start with shared contract tests and a fake executor that records its calls.
-Integrate subprocess and `run_js_file` separately, using each operation's
-supported configuration forms. Publish migration examples before enforcing
-the new requirement. Leave loggers and transformations in `pre`. Move decision
-logic into `authorize` or `policies`. Split hooks that both rewrite and approve.
-Never silently promote an existing pre-hook. Keep the existing configuration
-active if validation of a replacement fails.
+Start from an explicit policy supplied in memory by the host or launcher.
+Use it to authorize bootstrap I/O such as loading a policy file or contacting
+a remote evaluator. A remote evaluator cannot authorize its own initial
+connection. If the required decision cannot be made locally, deny the I/O.
+
+### Roll out the contract
+
+Inventory I/O operations and record each operation's policy, caller context,
+executor and tests. Start with subprocess and `run_js_file`, then cover the
+remaining categories before declaring the requirement met. Document the
+breaking change for hook-only configurations. Keep observers and transformers
+in `pre` and add an explicit policy for each intended effect.
 
 ## Success criteria
 
-- [ ] A logger returning `true`, a validator, a rewrite, a post-hook or an
-      executor alone cannot enable a protected operation.
-- [ ] The authorizer sees the same effective input as the executor. An earlier
-      veto prevents execution even when a later policy would allow it.
-- [ ] A missing or invalid decision, timeout, error or denial produces zero
-      executor calls for that attempt. Tests cover mixed policy and custom decisions.
-- [ ] A retry with changed input gets a fresh decision. A denied retry leaves
-      the executor call count unchanged.
-- [ ] Existing policy-only configurations retain their decisions. Tests cover
-      both supported configuration styles and migration of pre-only setups.
-- [ ] Both initial integrations pass the shared contract tests. The hooks
-      reference documents the role, return values, ordering and migration.
+- [ ] Without policies, pure computation succeeds and all attempted I/O is denied.
+- [ ] Every registered I/O operation in both modes passes shared allow and
+      deny tests. New unclassified operations fail closed.
+- [ ] A pre-hook returning true, an executor or a capability alone cannot
+      enable I/O. An earlier veto still stops an otherwise allowed request.
+- [ ] Missing, invalid, undefined, timed-out and denied decisions produce zero
+      calls to the corresponding executor, verified with a recording fake.
+- [ ] Each real or virtual execution uses the exact approved input. Retries,
+      redirects and nested hook I/O receive independent decisions.
+- [ ] Tests cover bootstrap policy loading, remote evaluator access, cycles
+      and failed reloads. No startup path grants implicit permission.
+- [ ] Migration examples cover the server and embedded APIs, including
+      policy-only configurations and hooks that perform their own I/O.
 
-## Decisions for the next revision
+## Next design decision
 
-1. **Configuration.** Prefer a dedicated `authorize` list for a visible decision
-   boundary. Would an explicit role on a pre-hook be easier to migrate while
-   still enforcing final ordering?
-2. **Virtual executors.** Should an entirely virtual implementation require its
-   own approval even when it never invokes a host operation? Provisionally
-   keep the operation's authorization requirement for both executor types.
-3. **Composition.** Start with unanimous approval across configured authorizers.
-   Is there a use case for abstention when another authorizer explicitly allows?
+How should CLI and embedded callers supply the initial in-memory policy?
+Compare an inline policy document with a typed host configuration using the
+same startup and denial tests.
