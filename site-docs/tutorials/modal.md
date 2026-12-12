@@ -79,32 +79,50 @@ default allow = false
 # Which authorities may be dialed (api.modal.com plus any input-plane host).
 allow if {
     input.operation == "connect"
+    input.url_parsed.scheme == "https"
     endswith(input.url_parsed.host, ".modal.com")
 }
 allow if {
     input.operation == "connect"
+    input.url_parsed.scheme == "https"
     input.url_parsed.host == "modal.com"
 }
 
 # Which streams (per-RPC) may open on an allowed session.
 allow if {
-    input.operation == "request"
+    input.operation in {"request", "attach_credentials"}
     endswith(input.authority, ".modal.com")
 }
 allow if {
-    input.operation == "request"
+    input.operation in {"request", "attach_credentials"}
     input.authority == "modal.com"
+}
+allow if {
+    input.operation in {"send_data", "response", "read", "cancel_stream", "drop_stream", "ping", "close_session"}
 }
 ```
 
-## Step 2 — Start the server with the four capabilities
+## Step 2 — Start the server
+
+From the repository root, save the Step 1 policy as `http2.rego`. Combine
+the loopback [service policy](../install/overview.md#start-a-local-server)
+with grants for HTTP/2, esm.sh imports, SDK timers and randomness, and
+`console.log` for the result.
 
 ```bash
-mcp-v8 \
+jq -nc --arg base "file://$PWD" '{
+  service:{policies:[{url:($base + "/policies/service.rego")}]},
+  http2:{policies:[{url:($base + "/http2.rego")}]},
+  modules:{pre:[{url:"inline:js:function pre(i){return {allow:i.resolved_url.startsWith(\"https://esm.sh/\")}}"}]},
+  timers:{pre:[{url:"inline:js:function pre(i){return {allow:i.operation===\"sleep\"}}"}]},
+  entropy:{pre:[{url:"inline:js:function pre(i){return {allow:[\"get_random_values\",\"random_uuid\"].includes(i.operation)}}"}]},
+  console:{pre:[{url:"inline:js:function pre(i){return {allow:i.level===0}}"}]}
+}' > modal-policies.json
+mcp-v8 --bind-host 127.0.0.1 \
   --http-port 8080 \
   --allow-external-modules \
   --heap-store none \
-  --policies-json '{"http2":{"policies":[{"url":"file:///path/to/http2.rego"}]}}' \
+  --policies-json modal-policies.json \
   --fetch-header "host=*.modal.com,header=x-modal-token-id,value=ak-..." \
   --fetch-header "host=*.modal.com,header=x-modal-token-secret,value=as-..."
 ```
@@ -119,14 +137,15 @@ values. Injection **overwrites** the same-named header the SDK sets, so the
 placeholder the script passes (Step 3) is replaced by the real token before the
 request leaves the host.
 
-For a container or Kubernetes deployment, the same settings are environment
-variables (the JSON must be a single line):
+For a container or Kubernetes deployment, mount `modal-policies.json`
+and its Rego files under `/etc/mcp`. Update the file URLs in the JSON and
+review the service rules for your listener and storage before starting.
 
 ```
 MCP_V8_HTTP_PORT=8080
 MCP_V8_ALLOW_EXTERNAL_MODULES=true
 MCP_V8_HEAP_STORE=none
-MCP_V8_POLICIES_JSON={"http2":{"policies":[{"url":"file:///path/to/http2.rego"}]}}
+MCP_V8_POLICIES_JSON=/etc/mcp/modal-policies.json
 MCP_V8_FETCH_HEADER_CONFIG=[{"host":"*.modal.com","headers":{"x-modal-token-id":"ak-...","x-modal-token-secret":"as-..."}}]
 ```
 
@@ -220,31 +239,20 @@ in the repo documents every variable. The image requires the `JWKS_URL` configur
 before the first Railway startup. Then apply two
 Modal-specific changes.
 
-First, the policy file has no place on an ephemeral container, so write it from
-the **start command** (Settings → Deploy → Custom Start Command) before the
-server launches. Write it to `/tmp` — the image runs as a non-root user that
-can't create files under `/`, and the OS sandbox still grants read access to a
-`file://` policy path:
+First, provision the Step 2 policy bundle in the container at `/etc/mcp`.
+Update the [service rules](../concepts/policies.md#service-operations) for
+the Railway listener, storage volume and `identity.jwks` at your issuer.
+The local profile only permits loopback.
 
-```sh
-sh -c 'printf %s "package mcp.http2
-default allow = false
-allow if { input.operation == \"connect\"; endswith(input.url_parsed.host, \".modal.com\") }
-allow if { input.operation == \"request\"; endswith(input.authority, \".modal.com\") }
-" > /tmp/http2.rego
-exec mcp-v8-entrypoint'
-```
-
-Second, set the Modal variables alongside the standard ones — and note
-`MCP_V8_HEAP_STORE=none` (WebAssembly), which replaces the `dir` value the base
-guide uses. This example only configures an HTTP/2 policy, so guest filesystem
-snapshots are disabled. Set a nonempty filesystem policy before enabling them.
+Second, set the Modal variables alongside the standard ones. Keep heap
+persistence off for WebAssembly and disable filesystem snapshots for this
+example.
 
 ```env
 MCP_V8_HEAP_STORE=none
 MCP_V8_FS_STORE=none
 MCP_V8_ALLOW_EXTERNAL_MODULES=true
-MCP_V8_POLICIES_JSON={"http2":{"policies":[{"url":"file:///tmp/http2.rego"}]}}
+MCP_V8_POLICIES_JSON=/etc/mcp/modal-policies.json
 MCP_V8_FETCH_HEADER_CONFIG=[{"host":"*.modal.com","headers":{"x-modal-token-id":"ak-...","x-modal-token-secret":"as-..."}}]
 MCP_V8_ALLOWED_HOSTS=${{RAILWAY_PUBLIC_DOMAIN}},${{RAILWAY_PRIVATE_DOMAIN}}
 ```

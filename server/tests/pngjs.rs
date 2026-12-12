@@ -23,7 +23,9 @@ fn run(code: &str, config: &ModuleLoaderConfig) {
 fn config() -> ModuleLoaderConfig {
     ModuleLoaderConfig {
         allow_external: true,
-        hooks: None,
+        hooks: Some(Arc::new(server::engine::hooks::HookChain::from_policy(
+            "modules", approval::policy(),
+        ))),
         virtual_modules: None,
         virtual_commonjs_modules: None,
         virtual_files: None,
@@ -94,7 +96,7 @@ fn esm_sh_builtin_bridge_preserves_module_policy() {
         LocalPolicyEvaluator::from_file(&policy, "data.mcp.modules.allow".into()).unwrap();
     let mut config = config();
     config.hooks = Some(Arc::new(server::engine::hooks::HookChain::from_policy(
-        "module",
+        "modules",
         Arc::new(PolicyChain::new(
             vec![PolicyEvaluatorKind::Local(evaluator)],
             EvalMode::All,
@@ -106,7 +108,7 @@ fn esm_sh_builtin_bridge_preserves_module_policy() {
         ExecutionConfig::new(16 * 1024 * 1024).io_hooks(approval::io()).module_loader_config(&config),
     );
     let error = result.expect_err("CDN builtin aliases must not bypass module policy");
-    assert!(error.contains("Module import denied by policy"), "{error}");
+    assert!(error.contains("denied by policy"), "{error}");
     config.allow_external = false;
     let (result, _) = execute_stateless(
         "await import('https://esm.sh/node/stream.mjs');",

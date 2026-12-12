@@ -1,5 +1,21 @@
 # Transports: stdio, HTTP, SSE
 
+Install the [local service policy](policies.md#start-a-local-server) under
+`/etc/mcp/service.rego`. Save this configuration as `/etc/mcp/policies.json`.
+
+```json
+{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]}}
+```
+
+The shell examples below assume these settings. Approve any different bind
+address in the policy before exposing a server beyond loopback. Add guest
+grants for the operations you intend to run.
+
+```bash
+export MCP_V8_POLICIES_JSON=/etc/mcp/policies.json
+export MCP_V8_BIND_HOST=127.0.0.1
+```
+
 Recipes for starting mcp-v8 on each of its three transports and for locating the bundled OpenAPI spec.
 
 ## Configure stdio in an MCP client
@@ -13,7 +29,7 @@ Minimal configuration (Claude Desktop format):
   "mcpServers": {
     "mcp-v8": {
       "command": "mcp-v8",
-      "args": []
+      "args": ["--policies-json", "/etc/mcp/policies.json"]
     }
   }
 }
@@ -26,7 +42,7 @@ Pass additional flags via `args`. For example, to set a custom session database 
   "mcpServers": {
     "mcp-v8": {
       "command": "mcp-v8",
-      "args": ["--session-db-path", "/var/lib/mcp-v8/sessions"]
+      "args": ["--policies-json", "/etc/mcp/policies.json", "--session-db-path", "/var/lib/mcp-v8/sessions"]
     }
   }
 }

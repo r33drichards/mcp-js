@@ -106,7 +106,8 @@ in
           node_id = "test";
           http_port = 3000;
           allow_external_modules = true;
-          policies = {
+          bind_host = "127.0.0.1";
+          policies = (import ./policies.nix { inherit pkgs; console = true; }) // {
             filesystem.policies = [{ url = "file://${fsPolicy}"; }];
             modules.policies = [{ url = "file://${modPolicy}"; }];
             fetch.policies = [{ url = "file://${fetchPolicy}"; }];
