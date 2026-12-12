@@ -1,0 +1,42 @@
+{
+  "modules": {
+    "policies": [
+      {
+        "url": "http://opa:8181",
+        "policy_path": "mcp/modules"
+      }
+    ]
+  },
+  "evaluator": {
+    "url": "file:///policies/compose.rego",
+    "rule": "data.mcp.compose.evaluator"
+  },
+  "service": {
+    "mode": "any",
+    "policies": [
+      {
+        "url": "file:///policies/service.rego"
+      },
+      {
+        "url": "file:///policies/compose.rego",
+        "rule": "data.mcp.compose.listener"
+      }
+    ]
+  },
+  "console": {
+    "policies": [
+      {
+        "url": "file:///policies/compose.rego",
+        "rule": "data.mcp.compose.console"
+      }
+    ]
+  },
+  "runtime": {
+    "policies": [
+      {
+        "url": "file:///policies/compose.rego",
+        "rule": "data.mcp.compose.runtime"
+      }
+    ]
+  }
+}

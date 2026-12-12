@@ -1,4 +1,7 @@
 //! Real binary contract between the HTTP registry and its MCP management tools.
+#[path = "support/approval.rs"]
+mod approval;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -26,6 +29,7 @@ impl Server {
             .unwrap()
             .port();
         let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
+        command.arg("--policies-json").arg(approval::cli());
         command
             .args([
                 "--http-port",

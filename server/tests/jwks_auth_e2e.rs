@@ -195,7 +195,10 @@ impl HttpServer {
             ]);
         }
         let log = tempfile::tempfile()?;
+        let grant = json!({"pre":[{"url":"inline:js:function pre(){return {allow:true}}"}]});
         command
+            .arg("--policies-json")
+            .arg(json!({"service":grant, "console":grant, "runtime":grant, "artifacts":grant}).to_string())
             .env("MCP_V8_HTTP_FUNCTIONS_DIR", data.path().join("functions"))
             .args(["--heap-store", "none", "--session-db-path"])
             .arg(data.path().join("sessions"))

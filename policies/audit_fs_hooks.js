@@ -1,23 +1,6 @@
-// Example capability-bearing JS hook: audit every filesystem write to a
-// log file, without gating anything. Wire up with:
-//
-//   --policies-json '{
-//     "filesystem": {
-//       "pre": [{"url": "file:///etc/policies/audit_fs_hooks.js",
-//                "capabilities": ["fs"]}]
-//     }
-//   }'
-//
-// The "capabilities" list grants this hook's isolate pieces of the guest
-// environment, with the same JS API the sandbox sees: "fs" installs the
-// fs.* wrapper, "fetch" installs fetch() (plus atob/btoa). Hook-issued
-// operations are UNGATED — they run through no hook chain and no policy —
-// both because this file is operator-trusted config (the same trust as the
-// policy files themselves) and because gating them would recurse into the
-// very chain the hook runs inside.
-//
-// Capability-bearing hooks may be async; the call is still bounded by
-// timeout_ms (default 5000 ms) and fails the operation on expiry.
+// Observer only. Use a separate filesystem policy for the guest and a
+// hook_filesystem policy allowing appendFile to LOG for the hook.
+// See site-docs/how-to/policies.md for the complete configuration.
 
 const LOG = "/var/log/mcp-js/fs-audit.log";
 const WRITE_OPS = new Set([

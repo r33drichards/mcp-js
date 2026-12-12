@@ -4,6 +4,22 @@ from unittest.mock import patch
 
 
 class EngineTests(unittest.TestCase):
+    def test_permissions_are_opt_in(self):
+        from mcp_js import Engine, EngineError
+
+        observer = {"url": "inline:js:function pre() { return true }"}
+        grant = {"url": "inline:js:function pre() { return {allow:true} }"}
+        veto = {"url": "inline:js:function pre() { return false }"}
+        for hooks in ([], [observer], [grant, veto], [veto, grant]):
+            policies = {"console": {"pre": hooks}} if hooks else None
+            with self.subTest(hooks=hooks), Engine(policies=policies) as engine:
+                self.assertTrue(engine.run_js("if (6 * 7 !== 42) throw Error()").ok)
+                result = engine.run_js("console.log(42)")
+                self.assertIn("denied", result.error)
+                self.assertEqual(result.output, "")
+        with self.assertRaises(EngineError):
+            Engine(policies={"console": {"pre": [{"url": "inline:js:invalid !"}]}})
+
     def test_execution_without_subprocesses(self):
         with patch.object(
             subprocess,
@@ -12,7 +28,9 @@ class EngineTests(unittest.TestCase):
         ):
             from mcp_js import Engine, EngineError
 
-            with Engine(timeout_secs=1) as engine:
+            grant = {"pre": [{"url": "inline:js:function pre() { return {allow:true} }"}]}
+            policies = {"console": grant, "artifacts": grant}
+            with Engine(timeout_secs=1, policies=policies) as engine:
                 result = engine.run_js("console.log(6 * 7)")
                 self.assertTrue(result.ok)
                 self.assertIn("42", result.output)
@@ -38,7 +56,7 @@ class EngineTests(unittest.TestCase):
     def test_bad_arguments(self):
         from mcp_js import Engine
 
-        for kwargs in ({"memory_mb": True}, {"timeout_secs": 1.5}):
+        for kwargs in ({"memory_mb": True}, {"timeout_secs": 1.5}, {"policies": []}):
             with self.assertRaises(TypeError):
                 Engine(**kwargs)
         for kwargs in ({"memory_mb": 0}, {"timeout_secs": 301}):

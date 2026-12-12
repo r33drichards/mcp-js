@@ -1,6 +1,9 @@
 // A/B benchmark: rust-url-backed URL (product default) vs the bundled
 // whatwg-url JS implementation. Run explicitly:
 //   cargo test --test url_impl_bench -- --ignored --nocapture
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::{Arc, Once};
 
 use server::engine::execution::ExecutionRegistry;
@@ -25,7 +28,7 @@ fn build_engine() -> Engine {
     ));
     let registry =
         ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
-    Engine::new_stateless(256 * 1024 * 1024, 120, 4)
+    Engine::new_stateless(256 * 1024 * 1024, 120, 4).with_io_hooks(approval::io())
         .with_execution_registry(Arc::new(registry))
 }
 

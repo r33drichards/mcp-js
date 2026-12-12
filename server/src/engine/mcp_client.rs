@@ -12,6 +12,8 @@
 //! await mcp.callTool("server", "tool", {}) // {content: [...], isError: false} — throws McpToolError on error
 //! ```
 
+use crate::service_io::ServiceIo;
+use serde_json::json;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -194,6 +196,7 @@ struct ConnectedMcpServer {
 /// is a terminal result for that execution; replaying the same request in a
 /// fresh process would turn a fatal guest payload into a restart loop.
 pub(crate) struct EphemeralMcpClient {
+    io: ServiceIo,
     peer: Peer<RoleClient>,
     keep_alive: tokio::task::AbortHandle,
 }
@@ -203,14 +206,19 @@ impl EphemeralMcpClient {
         command: String,
         args: Vec<String>,
         env: HashMap<String, String>,
+        io: ServiceIo,
     ) -> Result<Self, String> {
-        let connected = connect_one(&McpServerConfig {
-            name: "execution-worker".to_string(),
-            transport: McpServerTransport::Stdio { command, args, env },
-            auth: None,
-        })
+        let connected = connect_one(
+            &McpServerConfig {
+                name: "execution-worker".to_string(),
+                transport: McpServerTransport::Stdio { command, args, env },
+                auth: None,
+            },
+            &io,
+        )
         .await?;
         Ok(Self {
+            io,
             peer: connected.peer,
             keep_alive: connected._keep_alive,
         })
@@ -223,6 +231,8 @@ impl EphemeralMcpClient {
     ) -> Result<CallToolResult, String> {
         let mut request = CallToolRequestParams::new(name.to_string());
         request.arguments = arguments.as_object().cloned();
+        self.io
+            .check("mcp.call", json!({"server":"execution-worker","tool":name}))?;
         self.peer
             .call_tool(request)
             .await
@@ -251,6 +261,7 @@ struct LiveConn {
 /// live connection behind a lock so a background liveness task (or a failed
 /// `call_tool`) can replace it in place.
 struct ServerConn {
+    io: ServiceIo,
     config: McpServerConfig,
     live: RwLock<LiveConn>,
 }
@@ -261,14 +272,47 @@ const LIVENESS_INTERVAL: Duration = Duration::from_secs(20);
 /// A cheap round-trip that fails if the transport is disconnected. Used both as
 /// the periodic liveness probe and to tell a dead connection apart from a
 /// genuine tool error inside `call_tool`.
-async fn is_healthy(peer: &Peer<RoleClient>) -> bool {
-    peer.list_all_tools().await.is_ok()
+async fn is_healthy(peer: &Peer<RoleClient>, server: &ServerConn) -> Result<bool, String> {
+    discover_tools(peer, &server.config.name, &server.io)
+        .await
+        .map(|result| result.is_ok())
+}
+
+/// Approval covers just one page of a remote catalog. A denied probe must
+/// not trigger recovery I/O as if the transport had failed.
+async fn discover_tools(
+    peer: &Peer<RoleClient>,
+    name: &str,
+    io: &ServiceIo,
+) -> Result<Result<Vec<Tool>, String>, String> {
+    let mut tools = Vec::new();
+    let mut cursor = None;
+    loop {
+        io.check(
+            "mcp.discover",
+            json!({"server":name, "continuation":cursor.is_some()}),
+        )?;
+        let page = match peer
+            .list_tools(Some(
+                rmcp::model::PaginatedRequestParams::default().with_cursor(cursor),
+            ))
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => return Ok(Err(format!("Failed to list tools from '{name}': {error}"))),
+        };
+        tools.extend(page.tools);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(Ok(tools));
+        }
+    }
 }
 
 /// Re-run the handshake for a server and swap in the fresh peer, aborting the
 /// stale RunningService. Tools are intentionally left as first-connect values.
 async fn reconnect(server: &ServerConn) -> Result<(), String> {
-    let fresh = connect_one(&server.config).await?;
+    let fresh = connect_one(&server.config, &server.io).await?;
     let mut live = server.live.write().await;
     live.keep_alive.abort();
     live.peer = fresh.peer;
@@ -286,7 +330,7 @@ fn spawn_liveness(server: Arc<ServerConn>, shutdown: CancellationToken) {
                 _ = tokio::time::sleep(LIVENESS_INTERVAL) => {}
             }
             let peer = { server.live.read().await.peer.clone() };
-            if is_healthy(&peer).await {
+            if !matches!(is_healthy(&peer, &server).await, Ok(false)) {
                 continue;
             }
             if shutdown.is_cancelled() {
@@ -341,6 +385,7 @@ impl Default for StubConfig {
 /// be populated independently for tests via `from_tools_for_test()`.
 #[derive(Clone)]
 pub struct McpClientManager {
+    io: ServiceIo,
     tools_by_server: Arc<HashMap<String, Vec<Tool>>>,
     servers: Arc<HashMap<String, Arc<ServerConn>>>,
     stub_config: StubConfig,
@@ -356,13 +401,20 @@ pub struct McpClientManager {
 impl McpClientManager {
     /// Connect to all configured MCP servers. Fails fast if any connection fails.
     pub async fn connect(configs: Vec<McpServerConfig>) -> Result<Self, String> {
+        Self::connect_with_service(configs, ServiceIo::default()).await
+    }
+
+    pub async fn connect_with_service(
+        configs: Vec<McpServerConfig>,
+        io: ServiceIo,
+    ) -> Result<Self, String> {
         let mut servers = HashMap::new();
         let mut tools_by_server: HashMap<String, Vec<Tool>> = HashMap::new();
         let shutdown = CancellationToken::new();
 
         for config in configs {
             tracing::info!("Connecting to MCP server '{}'...", config.name);
-            let connected = connect_one(&config).await?;
+            let connected = connect_one(&config, &io).await?;
 
             tracing::info!(
                 "MCP server '{}': {} tool(s) available",
@@ -379,6 +431,7 @@ impl McpClientManager {
             let name = config.name.clone();
             tools_by_server.insert(name.clone(), connected.tools.clone());
             let server = Arc::new(ServerConn {
+                io: io.clone(),
                 config,
                 live: RwLock::new(LiveConn {
                     peer: connected.peer,
@@ -393,6 +446,7 @@ impl McpClientManager {
         }
 
         Ok(Self {
+            io,
             tools_by_server: Arc::new(tools_by_server),
             servers: Arc::new(servers),
             stub_config: StubConfig::default(),
@@ -419,6 +473,7 @@ impl McpClientManager {
     #[cfg(test)]
     pub fn from_tools_for_test(tools_by_server: HashMap<String, Vec<Tool>>) -> Self {
         Self {
+            io: ServiceIo::for_tests(),
             tools_by_server: Arc::new(tools_by_server),
             servers: Arc::new(HashMap::new()),
             stub_config: StubConfig::default(),
@@ -475,7 +530,7 @@ impl McpClientManager {
     /// through the JavaScript runtime (`run_js` → `mcp.callTool(...)`).
     /// Returns an empty vec when stub exposure is disabled in the config.
     pub fn stub_tools(&self) -> Vec<Tool> {
-        if !self.stub_config.enabled {
+        if !self.stub_config.enabled || self.io.check("mcp.listStubs", json!({})).is_err() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -501,6 +556,9 @@ impl McpClientManager {
             return None;
         }
         let (server, tool) = parse_stub_tool_name(&self.stub_config.prefix, name)?;
+        self.io
+            .check("mcp.stub", json!({"server":server, "tool":tool}))
+            .ok()?;
         let tools = self.tools_by_server.get(&server)?;
         if !tools.iter().any(|t| t.name.as_ref() == tool) {
             return None;
@@ -547,6 +605,9 @@ impl McpClientManager {
             // The request is consumed by this one physical attempt. The
             // recovery branch cannot replay it without explicitly constructing
             // a new request, keeping transparent retries out of the normal path.
+            server
+                .io
+                .check("mcp.call", json!({"server":server_name, "tool":tool_name}))?;
             let result = match peer.call_tool(req).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -556,7 +617,7 @@ impl McpClientManager {
                     // healthy the error is genuine. A dead connection leaves the
                     // tool outcome ambiguous, so reconnect for future calls but
                     // never replay this request: it may already have taken effect.
-                    if is_healthy(&peer).await {
+                    if is_healthy(&peer, &server).await? {
                         return Err(format!(
                             "mcp.callTool({}.{}): {}",
                             server_name, tool_name, e
@@ -703,13 +764,78 @@ fn emit_stdio_auth_warning(config: &McpServerConfig, emit: impl FnOnce(&'static 
     }
 }
 
-async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, String> {
+/// Wrap the transport so notifications and handshakes cannot bypass the
+/// per-message decisions. Closing a dead peer always remains possible.
+struct CheckedTransport<T> {
+    inner: T,
+    server: String,
+    io: ServiceIo,
+    authenticated: bool,
+}
+
+impl<T: rmcp::transport::Transport<RoleClient>> rmcp::transport::Transport<RoleClient>
+    for CheckedTransport<T>
+{
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: rmcp::service::TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let check = self
+            .io
+            .check("mcp.send", json!({"server":self.server}))
+            .and_then(|()| {
+                if self.authenticated {
+                    self.io
+                        .check("mcp.attachCredential", json!({"server":self.server}))
+                } else {
+                    Ok(())
+                }
+            });
+        let send = check.map(|()| self.inner.send(item));
+        async move {
+            let send = send.map_err(std::io::Error::other)?;
+            send.await.map_err(std::io::Error::other)
+        }
+    }
+
+    async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleClient>> {
+        self.io
+            .check("mcp.receive", json!({"server":self.server}))
+            .ok()?;
+        self.inner.receive().await
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.inner.close().await.map_err(std::io::Error::other)
+    }
+}
+
+fn checked<T>(inner: T, config: &McpServerConfig, io: &ServiceIo) -> CheckedTransport<T> {
+    CheckedTransport {
+        inner,
+        server: config.name.clone(),
+        io: io.clone(),
+        authenticated: matches!(config.transport, McpServerTransport::Http { .. })
+            && config.auth.is_some(),
+    }
+}
+
+async fn connect_one(
+    config: &McpServerConfig,
+    io: &ServiceIo,
+) -> Result<ConnectedMcpServer, String> {
     use rmcp::ServiceExt;
 
     config.validate_for_connection()?;
 
     match &config.transport {
         McpServerTransport::Stdio { command, args, env } => {
+            io.check(
+                "mcp.connect",
+                json!({"server":config.name,"transport":"stdio"}),
+            )?;
             emit_stdio_auth_warning(config, |message| {
                 tracing::warn!(server = %config.name, "{message}");
             });
@@ -722,15 +848,14 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
                 .map_err(|e| format!("Failed to spawn '{}': {}", command, e))?;
 
             let service: rmcp::service::RunningService<RoleClient, ()> =
-                ().serve(transport).await.map_err(|e| {
-                    format!("MCP client handshake with '{}' failed: {}", config.name, e)
-                })?;
+                ().serve(checked(transport, config, io))
+                    .await
+                    .map_err(|e| {
+                        format!("MCP client handshake with '{}' failed: {}", config.name, e)
+                    })?;
 
             let peer = service.peer().clone();
-            let tools = peer
-                .list_all_tools()
-                .await
-                .map_err(|e| format!("Failed to list tools from '{}': {}", config.name, e))?;
+            let tools = discover_tools(&peer, &config.name, io).await??;
 
             let keep_alive = tokio::spawn(async move {
                 let _ = service.waiting().await;
@@ -746,18 +871,19 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
             // The standalone SSE client transport was removed in rmcp 1.x; the
             // Streamable HTTP client transport is its replacement and speaks to
             // the same `/mcp`-style endpoints modern MCP servers expose.
+            io.check("mcp.connect", json!({"server":config.name,"transport":"sse",
+                "origin":url::Url::parse(url).map_err(|_|"invalid upstream URL")?.origin().ascii_serialization()}))?;
             let transport = rmcp::transport::StreamableHttpClientTransport::from_uri(url.clone());
 
             let service: rmcp::service::RunningService<RoleClient, ()> =
-                ().serve(transport).await.map_err(|e| {
-                    format!("MCP client handshake with '{}' failed: {}", config.name, e)
-                })?;
+                ().serve(checked(transport, config, io))
+                    .await
+                    .map_err(|e| {
+                        format!("MCP client handshake with '{}' failed: {}", config.name, e)
+                    })?;
 
             let peer = service.peer().clone();
-            let tools = peer
-                .list_all_tools()
-                .await
-                .map_err(|e| format!("Failed to list tools from '{}': {}", config.name, e))?;
+            let tools = discover_tools(&peer, &config.name, io).await??;
 
             let keep_alive = tokio::spawn(async move {
                 let _ = service.waiting().await;
@@ -791,32 +917,34 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
             let mut retried_unauthorized = false;
 
             loop {
-                let token =
-                    if let Some((
-                        scope,
-                        client_id,
-                        client_secret,
-                        authorization_server,
-                        redirect_port,
-                        token_cache,
-                    )) = oauth
-                    {
-                        Some(
-                            super::mcp_oauth::resolve_browser_oauth(
-                                &config.name,
-                                url,
-                                scope,
-                                client_id,
-                                client_secret,
-                                authorization_server,
-                                redirect_port,
-                                token_cache,
-                            )
-                            .await?,
+                io.check("mcp.connect", json!({"server":config.name, "transport":"http",
+                    "origin":url::Url::parse(url).map_err(|_|"invalid upstream URL")?.origin().ascii_serialization()}))?;
+                let token = if let Some((
+                    scope,
+                    client_id,
+                    client_secret,
+                    authorization_server,
+                    redirect_port,
+                    token_cache,
+                )) = oauth
+                {
+                    Some(
+                        super::mcp_oauth::resolve_browser_oauth(
+                            io,
+                            &config.name,
+                            url,
+                            scope,
+                            client_id,
+                            client_secret,
+                            authorization_server,
+                            redirect_port,
+                            token_cache,
                         )
-                    } else {
-                        None
-                    };
+                        .await?,
+                    )
+                } else {
+                    None
+                };
                 let transport = match token {
                     Some(token) => {
                         use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -831,7 +959,7 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
                 };
 
                 let service: rmcp::service::RunningService<RoleClient, ()> =
-                    match ().serve(transport).await {
+                    match ().serve(checked(transport, config, io)).await {
                         Ok(service) => service,
                         Err(error)
                             if oauth.is_some()
@@ -840,6 +968,7 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
                         {
                             let token_cache = oauth.and_then(|value| value.5);
                             super::mcp_oauth::invalidate_cached_access_token(
+                                io,
                                 &config.name,
                                 token_cache,
                             )?;
@@ -855,9 +984,7 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
                     };
 
                 let peer = service.peer().clone();
-                let tools = peer.list_all_tools().await.map_err(|error| {
-                    format!("Failed to list tools from '{}': {}", config.name, error)
-                })?;
+                let tools = discover_tools(&peer, &config.name, io).await??;
 
                 let keep_alive = tokio::spawn(async move {
                     let _ = service.waiting().await;
@@ -898,8 +1025,8 @@ pub struct McpConfig {
 impl McpConfig {
     /// Build guest-visible MCP configuration. Upstream connectivity is not
     /// authorization, so it requires an operator-supplied hook chain. Host
-    /// tools are already restricted to the request-scoped server/tool allowlist
-    /// supplied by the embedding host and retain that explicit opt-in behavior.
+    /// tools require both the request-scoped allowlist and a hook grant.
+    /// Without hooks the host API remains visible but denies every call.
     pub fn for_provider(
         provider: McpToolProvider,
         hooks: Option<std::sync::Arc<super::hooks::HookChain>>,
@@ -1009,10 +1136,7 @@ async fn op_mcp_call_tool(
                     .unwrap_or(serde_json::Value::Null),
             };
             let input_value = serde_json::to_value(&policy_input).map_err(|e| {
-                JsErrorBox::generic(format!(
-                    "mcp.callTool: failed to serialize input: {}",
-                    e
-                ))
+                JsErrorBox::generic(format!("mcp.callTool: failed to serialize input: {}", e))
             })?;
             let provider = provider.clone();
             let executor: super::hooks::StackExecutor =
@@ -1020,9 +1144,7 @@ async fn op_mcp_call_tool(
                     let provider = provider.clone();
                     Box::pin(async move {
                         let eff: EffectiveMcpCall = serde_json::from_value(effective)
-                            .map_err(|e| {
-                                format!("mcp.callTool: invalid effective input: {}", e)
-                            })?;
+                            .map_err(|e| format!("mcp.callTool: invalid effective input: {}", e))?;
                         let arguments = match eff.arguments {
                             serde_json::Value::Object(map) => Some(map),
                             serde_json::Value::Null => None,
@@ -1035,9 +1157,7 @@ async fn op_mcp_call_tool(
                         };
                         provider.call_tool(&eff.server, &eff.tool, arguments).await
                     })
-                        as std::pin::Pin<
-                            Box<dyn std::future::Future<Output = _> + Send>,
-                        >
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
                 });
             let output = hooks
                 .run_stack_full(input_value, |_| Ok(()), executor)
@@ -1063,29 +1183,29 @@ async fn op_mcp_call_tool(
                 e
             ))
         })?;
-        let effective = match hooks.run_pre(input_value).await.map_err(|e| {
-            JsErrorBox::generic(format!("mcp.callTool: hook chain error: {}", e))
-        })? {
-            super::hooks::PreOutcome::Allow(v) => {
-                super::hooks::verify_operation(&v, "mcp_call_tool", "mcp.callTool")
-                    .map_err(JsErrorBox::generic)?;
-                v
-            }
-            super::hooks::PreOutcome::Deny(deny) => {
-                return Err(JsErrorBox::generic(format!(
-                    "mcp.callTool {}: {}.{} is not allowed",
-                    deny, server_name, tool_name
-                )));
-            }
-        };
+        let effective =
+            match hooks.run_pre(input_value).await.map_err(|e| {
+                JsErrorBox::generic(format!("mcp.callTool: hook chain error: {}", e))
+            })? {
+                super::hooks::PreOutcome::Allow(v) => {
+                    super::hooks::verify_operation(&v, "mcp_call_tool", "mcp.callTool")
+                        .map_err(JsErrorBox::generic)?;
+                    v
+                }
+                super::hooks::PreOutcome::Deny(deny) => {
+                    return Err(JsErrorBox::generic(format!(
+                        "mcp.callTool {}: {}.{} is not allowed",
+                        deny, server_name, tool_name
+                    )));
+                }
+            };
 
-        let eff: EffectiveMcpCall = serde_json::from_value(effective.clone())
-            .map_err(|e| {
-                JsErrorBox::generic(format!(
-                    "mcp.callTool: invalid effective input after pre hooks: {}",
-                    e
-                ))
-            })?;
+        let eff: EffectiveMcpCall = serde_json::from_value(effective.clone()).map_err(|e| {
+            JsErrorBox::generic(format!(
+                "mcp.callTool: invalid effective input after pre hooks: {}",
+                e
+            ))
+        })?;
         server_name = eff.server;
         tool_name = eff.tool;
         arguments = match eff.arguments {
@@ -1107,9 +1227,11 @@ async fn op_mcp_call_tool(
         // Post hooks see {"input": <effective call>, "output": <tool result>}
         // and may mutate or deny the result.
         if hooks.has_post() {
-            return match hooks.run_post(&effective, result).await.map_err(|e| {
-                JsErrorBox::generic(format!("mcp.callTool: post hook error: {}", e))
-            })? {
+            return match hooks
+                .run_post(&effective, result)
+                .await
+                .map_err(|e| JsErrorBox::generic(format!("mcp.callTool: post hook error: {}", e)))?
+            {
                 super::hooks::PostOutcome::Allow(v) => Ok(v.to_string()),
                 super::hooks::PostOutcome::Deny(deny) => Err(JsErrorBox::generic(format!(
                     "mcp.callTool result {}: {}.{}",
@@ -1131,40 +1253,52 @@ fn op_mcp_list_tools(
     state: &mut OpState,
     #[string] server_name: String,
 ) -> Result<String, JsErrorBox> {
-    let config = state
+    let chain = state
         .try_borrow::<McpConfig>()
-        .ok_or_else(|| JsErrorBox::generic("mcp: internal error — no MCP config available"))?;
-    let manager = match &config.provider {
-        McpToolProvider::Host(host) => return Ok(host.list(&server_name)),
-        McpToolProvider::Upstream(manager) => manager,
-    };
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "list_tools", "server_name": server_name});
+    super::hooks::io::run_sync(chain, "mcp_tools", input, || {
+        let config = state
+            .try_borrow::<McpConfig>()
+            .ok_or_else(|| JsErrorBox::generic("mcp: internal error — no MCP config available"))?;
+        let manager = match &config.provider {
+            McpToolProvider::Host(host) => return Ok(host.list(&server_name)),
+            McpToolProvider::Upstream(manager) => manager,
+        };
 
-    let server_filter = if server_name.is_empty() {
-        None
-    } else {
-        Some(server_name.as_str())
-    };
-    let tools = manager
-        .list_tools(server_filter)
-        .map_err(|e| JsErrorBox::generic(e))?;
+        let server_filter = if server_name.is_empty() {
+            None
+        } else {
+            Some(server_name.as_str())
+        };
+        let tools = manager
+            .list_tools(server_filter)
+            .map_err(|e| JsErrorBox::generic(e))?;
 
-    serde_json::to_string(&tools)
-        .map_err(|e| JsErrorBox::generic(format!("mcp.listTools: serialization error: {}", e)))
+        serde_json::to_string(&tools)
+            .map_err(|e| JsErrorBox::generic(format!("mcp.listTools: serialization error: {}", e)))
+    })
 }
 
 /// Sync op: list connected server names.
 #[op2]
 #[string]
 fn op_mcp_list_servers(state: &mut OpState) -> Result<String, JsErrorBox> {
-    let config = state
+    let chain = state
         .try_borrow::<McpConfig>()
-        .ok_or_else(|| JsErrorBox::generic("mcp: internal error — no MCP config available"))?;
-    let servers = match &config.provider {
-        McpToolProvider::Host(host) => return Ok(host.servers()),
-        McpToolProvider::Upstream(manager) => manager.server_names(),
-    };
-    serde_json::to_string(&servers)
-        .map_err(|e| JsErrorBox::generic(format!("mcp.servers: serialization error: {}", e)))
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "list_servers"});
+    super::hooks::io::run_sync(chain, "mcp_tools", input, || {
+        let config = state
+            .try_borrow::<McpConfig>()
+            .ok_or_else(|| JsErrorBox::generic("mcp: internal error — no MCP config available"))?;
+        let servers = match &config.provider {
+            McpToolProvider::Host(host) => return Ok(host.servers()),
+            McpToolProvider::Upstream(manager) => manager.server_names(),
+        };
+        serde_json::to_string(&servers)
+            .map_err(|e| JsErrorBox::generic(format!("mcp.servers: serialization error: {}", e)))
+    })
 }
 
 // ── Extension registration ──────────────────────────────────────────────
@@ -1278,10 +1412,60 @@ mod tests {
     }
 
     #[test]
+    fn missing_stub_grants_withhold_catalog_and_instructions() {
+        let mut manager = McpClientManager::from_tools_for_test(HashMap::from([(
+            "origin".to_owned(),
+            vec![tool("ping", "availability")],
+        )]));
+        manager.io = ServiceIo::default();
+        assert!(manager.stub_tools().is_empty());
+        assert!(
+            manager
+                .stub_call_response("runjs__origin__ping", None)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn denied_peer_messages_leave_only_cleanup_available() {
+        use rmcp::transport::Transport;
+
+        struct PeerProbe(bool);
+        impl Transport<RoleClient> for PeerProbe {
+            type Error = std::io::Error;
+            fn send(
+                &mut self,
+                _: rmcp::service::TxJsonRpcMessage<RoleClient>,
+            ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+                async { panic!("send reached transport") }
+            }
+            async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleClient>> {
+                panic!("read reached transport")
+            }
+            async fn close(&mut self) -> Result<(), Self::Error> {
+                self.0 = true;
+                Ok(())
+            }
+        }
+
+        let mut transport = CheckedTransport {
+            inner: PeerProbe(false),
+            server: "origin".to_owned(),
+            io: ServiceIo::default(),
+            authenticated: true,
+        };
+        let message =
+            serde_json::from_value(json!({"jsonrpc":"2.0","method":"ping","id":1})).unwrap();
+        assert!(transport.send(message).await.is_err());
+        assert!(transport.receive().await.is_none());
+        transport.close().await.unwrap();
+        assert!(transport.inner.0);
+    }
+
+    #[test]
     fn upstream_config_requires_hooks_and_host_tools_remain_explicitly_available() {
-        let upstream = McpToolProvider::Upstream(McpClientManager::from_tools_for_test(
-            HashMap::new(),
-        ));
+        let upstream =
+            McpToolProvider::Upstream(McpClientManager::from_tools_for_test(HashMap::new()));
         let host = McpToolProvider::Host(
             super::super::host_tools::HostToolRun::create(
                 "host".into(),
@@ -1299,16 +1483,27 @@ mod tests {
         assert!(McpConfig::for_provider(upstream.clone(), Some(hooks.clone())).is_none());
         let empty = super::super::hooks::HookChain::from_policy(
             "mcp_tools",
-            StdArc::new(super::super::opa::PolicyChain::new(Vec::new(), Default::default())),
+            StdArc::new(super::super::opa::PolicyChain::new(
+                Vec::new(),
+                Default::default(),
+            )),
         );
         assert!(McpConfig::for_provider(upstream.clone(), Some(StdArc::new(empty))).is_none());
         let config = serde_json::from_value(json!({
             "policies": [{"url": "https://policy.example/mcp"}]
-        })).unwrap();
+        }))
+        .unwrap();
         let authorized = super::super::hooks::build_hook_chain(
-            "mcp_tools", &config, "mcp/tools", "data.mcp.tools.allow",
-            super::super::hooks::HookCaps { input_mutation: true, post: true },
-        ).unwrap();
+            "mcp_tools",
+            &config,
+            "mcp/tools",
+            "data.mcp.tools.allow",
+            super::super::hooks::HookCaps {
+                input_mutation: true,
+                post: true,
+            },
+        )
+        .unwrap();
         assert!(McpConfig::for_provider(upstream, Some(StdArc::new(authorized))).is_some());
         assert!(McpConfig::for_provider(host.clone(), None).is_some());
         assert!(McpConfig::for_provider(host, Some(hooks)).is_some());
@@ -1619,4 +1814,30 @@ mod tests {
             "stub annotations should be absent"
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn upstream_connection_denied_before_handshake() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = McpServerConfig {
+        name: "calendar".into(),
+        transport: McpServerTransport::Http {
+            url: format!(
+                "http://{}/mcp?private=redacted",
+                listener.local_addr().unwrap()
+            ),
+        },
+        auth: None,
+    };
+    let Err(error) = McpClientManager::connect(vec![config]).await else {
+        panic!("unapproved connection succeeded")
+    };
+    assert!(error.contains("denied"), "{error}");
+    assert!(!error.contains("private"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
 }

@@ -1,3 +1,4 @@
+pub mod service_io;
 pub mod cluster;
 pub mod cli;
 pub mod config;

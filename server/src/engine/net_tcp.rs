@@ -190,44 +190,50 @@ fn op_tcp_listen(
     #[string] host: String,
     #[smi] port: u32,
 ) -> Result<String, JsErrorBox> {
-    ensure_enabled(state)?;
-    let ip = loopback_host(&host, host.contains(':'))?;
-    let addr = SocketAddr::new(ip, port as u16);
-    let std_listener = std::net::TcpListener::bind(addr).map_err(|e| {
-        let err = JsErrorBox::generic(format!("net: listen on {addr} failed: {e} ({})",
-            match e.kind() {
-                std::io::ErrorKind::AddrInUse => "EADDRINUSE",
-                std::io::ErrorKind::PermissionDenied => "EACCES",
-                _ => "EIO",
-            }));
-        err
-    })?;
-    std_listener
-        .set_nonblocking(true)
-        .map_err(|e| JsErrorBox::generic(format!("net: set_nonblocking failed: {e}")))?;
-    let listener = TcpListener::from_std(std_listener)
-        .map_err(|e| JsErrorBox::generic(format!("net: listener setup failed: {e}")))?;
-    let local = listener
-        .local_addr()
-        .map_err(|e| JsErrorBox::generic(format!("net: local_addr failed: {e}")))?;
+    let chain = super::hooks::io::configured(state, "tcp");
+    let input = serde_json::json!({"operation": "listen", "host": host, "port": port});
+    super::hooks::io::run_sync(chain, "tcp", input, || {
+        ensure_enabled(state)?;
+        let ip = loopback_host(&host, host.contains(':'))?;
+        let addr = SocketAddr::new(ip, port as u16);
+        let std_listener = std::net::TcpListener::bind(addr).map_err(|e| {
+            let err = JsErrorBox::generic(format!(
+                "net: listen on {addr} failed: {e} ({})",
+                match e.kind() {
+                    std::io::ErrorKind::AddrInUse => "EADDRINUSE",
+                    std::io::ErrorKind::PermissionDenied => "EACCES",
+                    _ => "EIO",
+                }
+            ));
+            err
+        })?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| JsErrorBox::generic(format!("net: set_nonblocking failed: {e}")))?;
+        let listener = TcpListener::from_std(std_listener)
+            .map_err(|e| JsErrorBox::generic(format!("net: listener setup failed: {e}")))?;
+        let local = listener
+            .local_addr()
+            .map_err(|e| JsErrorBox::generic(format!("net: local_addr failed: {e}")))?;
 
-    let registry = ensure_enabled(state)?;
-    let rid = registry.next_id;
-    registry.next_id += 1;
-    registry.listeners.insert(
-        rid,
-        ListenerHandle {
-            listener: Arc::new(listener),
-            cancel: CancellationToken::new(),
-        },
-    );
-    Ok(serde_json::json!({
-        "rid": rid,
-        "address": local.ip().to_string(),
-        "port": local.port(),
-        "family": if local.is_ipv6() { "IPv6" } else { "IPv4" },
+        let registry = ensure_enabled(state)?;
+        let rid = registry.next_id;
+        registry.next_id += 1;
+        registry.listeners.insert(
+            rid,
+            ListenerHandle {
+                listener: Arc::new(listener),
+                cancel: CancellationToken::new(),
+            },
+        );
+        Ok(serde_json::json!({
+            "rid": rid,
+            "address": local.ip().to_string(),
+            "port": local.port(),
+            "family": if local.is_ipv6() { "IPv6" } else { "IPv4" },
+        })
+        .to_string())
     })
-    .to_string())
 }
 
 /// Async op: accept one connection. Returns the stream's address JSON, or
@@ -235,23 +241,35 @@ fn op_tcp_listen(
 #[op2]
 #[string]
 async fn op_tcp_accept(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
-    let (ListenerHandle { listener, cancel, .. }, shutdown) = get_listener(&state, rid)?;
-    let accepted = tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Ok(None),
-            _ = shutdown.cancelled() => Ok(None),
-            accepted = listener.accept() => accepted.map(|(s, _)| Some(s)),
-        }
-    })
-    .await
-    .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?
-    .map_err(|e| JsErrorBox::generic(format!("net: accept failed: {e}")))?;
+    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
+    let input = serde_json::json!({"operation": "accept", "rid": rid});
+    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let (
+            ListenerHandle {
+                listener, cancel, ..
+            },
+            shutdown,
+        ) = get_listener(&state, rid)?;
+        let accepted = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ok(None),
+                _ = shutdown.cancelled() => Ok(None),
+                accepted = listener.accept() => accepted.map(|(s, _)| Some(s)),
+            }
+        })
+        .await
+        .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?
+        .map_err(|e| JsErrorBox::generic(format!("net: accept failed: {e}")))?;
 
-    match accepted {
-        None => Ok(serde_json::json!({"closed": true}).to_string()),
-        Some(stream) => Ok(register_stream(&state, stream)?.to_string()),
+        match accepted {
+            None => Ok(serde_json::json!({"closed": true}).to_string()),
+            Some(stream) => Ok(register_stream(&state, stream)?.to_string()),
+        }
     }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Async op: connect to a loopback address. Returns the stream's address JSON.
@@ -264,62 +282,69 @@ async fn op_tcp_connect(
     #[string] local_host: String,
     #[smi] local_port: u32,
 ) -> Result<String, JsErrorBox> {
-    let shutdown = {
-        let mut st = state.borrow_mut();
-        ensure_enabled(&mut st)?;
-        shutdown_token(&st)?
-    };
-    let ip = loopback_host(&host, host.contains(':'))?;
-    let addr = SocketAddr::new(ip, port as u16);
-    // Optional local bind (Node's localAddress/localPort connect options);
-    // pinned to loopback like every other bind in this module.
-    let local = if local_host.is_empty() && local_port == 0 {
-        None
-    } else {
-        let bind_host = if local_host.is_empty() {
-            "127.0.0.1".to_string()
+    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
+    let input = serde_json::json!({"operation": "connect", "host": host, "port": port, "local_host": local_host, "local_port": local_port});
+    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let shutdown = {
+            let mut st = state.borrow_mut();
+            ensure_enabled(&mut st)?;
+            shutdown_token(&st)?
+        };
+        let ip = loopback_host(&host, host.contains(':'))?;
+        let addr = SocketAddr::new(ip, port as u16);
+        // Optional local bind (Node's localAddress/localPort connect options);
+        // pinned to loopback like every other bind in this module.
+        let local = if local_host.is_empty() && local_port == 0 {
+            None
         } else {
-            local_host
+            let bind_host = if local_host.is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                local_host
+            };
+            let local_ip = loopback_host(&bind_host, bind_host.contains(':'))?;
+            Some(SocketAddr::new(local_ip, local_port as u16))
         };
-        let local_ip = loopback_host(&bind_host, bind_host.contains(':'))?;
-        Some(SocketAddr::new(local_ip, local_port as u16))
-    };
-    let stream = tokio::spawn(async move {
-        let connect = async move {
-            match local {
-                None => TcpStream::connect(addr).await,
-                Some(local_addr) => {
-                    let socket = if addr.is_ipv6() {
-                        tokio::net::TcpSocket::new_v6()?
-                    } else {
-                        tokio::net::TcpSocket::new_v4()?
-                    };
-                    socket.bind(local_addr)?;
-                    socket.connect(addr).await
+        let stream = tokio::spawn(async move {
+            let connect = async move {
+                match local {
+                    None => TcpStream::connect(addr).await,
+                    Some(local_addr) => {
+                        let socket = if addr.is_ipv6() {
+                            tokio::net::TcpSocket::new_v6()?
+                        } else {
+                            tokio::net::TcpSocket::new_v4()?
+                        };
+                        socket.bind(local_addr)?;
+                        socket.connect(addr).await
+                    }
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => Ok(Err(std::io::Error::other("net: shutting down"))),
+                connected = tokio::time::timeout(
+                    std::time::Duration::from_secs(30), connect) => connected,
             }
-        };
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => Ok(Err(std::io::Error::other("net: shutting down"))),
-            connected = tokio::time::timeout(
-                std::time::Duration::from_secs(30), connect) => connected,
-        }
-    })
-    .await
-    .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?
-    .map_err(|_| JsErrorBox::generic(format!("net: connect to {addr} timed out")))?
-    .map_err(|e| {
-        let code = match e.kind() {
-            std::io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
-            std::io::ErrorKind::AddrInUse => "EADDRINUSE",
-            std::io::ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL",
-            std::io::ErrorKind::TimedOut => "ETIMEDOUT",
-            _ => "EIO",
-        };
-        JsErrorBox::generic(format!("net: connect to {addr} failed: {e} ({code})"))
-    })?;
-    Ok(register_stream(&state, stream)?.to_string())
+        })
+        .await
+        .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?
+        .map_err(|_| JsErrorBox::generic(format!("net: connect to {addr} timed out")))?
+        .map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
+                std::io::ErrorKind::AddrInUse => "EADDRINUSE",
+                std::io::ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL",
+                std::io::ErrorKind::TimedOut => "ETIMEDOUT",
+                _ => "EIO",
+            };
+            JsErrorBox::generic(format!("net: connect to {addr} failed: {e} ({code})"))
+        })?;
+        Ok(register_stream(&state, stream)?.to_string())
+    }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Async op: read up to 64KB. Returns `{"data": <b64>}`, `{"eof": true}`
@@ -328,34 +353,39 @@ async fn op_tcp_connect(
 #[op2]
 #[string]
 async fn op_tcp_read(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
-    let (StreamHandle { read, cancel, .. }, shutdown) = get_stream(&state, rid)?;
-    let result = tokio::spawn(async move {
-        let mut guard = read.lock().await;
-        let mut buf = vec![0u8; 64 * 1024];
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Ok(None),
-            _ = shutdown.cancelled() => Ok(None),
-            n = guard.read(&mut buf) => n.map(|n| { buf.truncate(n); Some(buf) }),
-        }
-    })
-    .await
-    .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?;
+    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
+    let input = serde_json::json!({"operation": "read", "rid": rid});
+    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let (StreamHandle { read, cancel, .. }, shutdown) = get_stream(&state, rid)?;
+        let result = tokio::spawn(async move {
+            let mut guard = read.lock().await;
+            let mut buf = vec![0u8; 64 * 1024];
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ok(None),
+                _ = shutdown.cancelled() => Ok(None),
+                n = guard.read(&mut buf) => n.map(|n| { buf.truncate(n); Some(buf) }),
+            }
+        })
+        .await
+        .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?;
 
-    match result {
-        Ok(None) => Ok(serde_json::json!({"closed": true}).to_string()),
-        Ok(Some(bytes)) if bytes.is_empty() => Ok(serde_json::json!({"eof": true}).to_string()),
-        Ok(Some(bytes)) => {
-            Ok(serde_json::json!({"data": b64_encode(&bytes)}).to_string())
-        }
-        Err(e) => {
-            let code = match e.kind() {
-                std::io::ErrorKind::ConnectionReset => "ECONNRESET",
-                _ => "EIO",
-            };
-            Ok(serde_json::json!({"error": e.to_string(), "code": code}).to_string())
+        match result {
+            Ok(None) => Ok(serde_json::json!({"closed": true}).to_string()),
+            Ok(Some(bytes)) if bytes.is_empty() => Ok(serde_json::json!({"eof": true}).to_string()),
+            Ok(Some(bytes)) => Ok(serde_json::json!({"data": b64_encode(&bytes)}).to_string()),
+            Err(e) => {
+                let code = match e.kind() {
+                    std::io::ErrorKind::ConnectionReset => "ECONNRESET",
+                    _ => "EIO",
+                };
+                Ok(serde_json::json!({"error": e.to_string(), "code": code}).to_string())
+            }
         }
     }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Async op: write all bytes (base64 payload).
@@ -365,16 +395,20 @@ async fn op_tcp_write(
     #[smi] rid: u32,
     #[string] data: String,
 ) -> Result<(), JsErrorBox> {
-    let (StreamHandle { write, .. }, shutdown) = get_stream(&state, rid)?;
-    let bytes = b64_decode(&data).map_err(JsErrorBox::generic)?;
-    tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => Ok(()),
-            written = async { write.lock().await.write_all(&bytes).await } => written,
-        }
-    })
-    .await
+    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
+    let input = serde_json::json!({"operation": "write", "rid": rid, "data_length": data.len()});
+    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let (StreamHandle { write, .. }, shutdown) = get_stream(&state, rid)?;
+        let bytes = b64_decode(&data).map_err(JsErrorBox::generic)?;
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => Ok(()),
+                written = async { write.lock().await.write_all(&bytes).await } => written,
+            }
+        })
+        .await
         .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?
         .map_err(|e| {
             let code = match e.kind() {
@@ -384,37 +418,57 @@ async fn op_tcp_write(
             };
             JsErrorBox::generic(format!("net: write failed: {e} ({code})"))
         })
+    }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Async op: half-close the write side (FIN), as `socket.end()` does.
 #[op2]
 async fn op_tcp_shutdown(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<(), JsErrorBox> {
-    let (StreamHandle { write, .. }, _) = get_stream(&state, rid)?;
-    tokio::spawn(async move { write.lock().await.shutdown().await })
-        .await
-        .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?
-        // Peer may already be gone; a failed FIN is not worth surfacing.
-        .or(Ok(()))
+    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
+    let input = serde_json::json!({"operation": "shutdown", "rid": rid});
+    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let (StreamHandle { write, .. }, _) = get_stream(&state, rid)?;
+        tokio::spawn(async move { write.lock().await.shutdown().await })
+            .await
+            .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?
+            // Peer may already be gone; a failed FIN is not worth surfacing.
+            .or(Ok(()))
+    }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Fast op: drop a stream, waking any pending read.
 #[op2(fast)]
-fn op_tcp_close_stream(state: &mut OpState, #[smi] rid: u32) {
-    if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
-        if let Some(handle) = registry.streams.remove(&rid) {
-            handle.cancel.cancel();
+fn op_tcp_close_stream(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErrorBox> {
+    let chain = super::hooks::io::configured(state, "tcp");
+    let input = serde_json::json!({"operation": "close_stream", "rid": rid});
+    super::hooks::io::run_sync(chain, "tcp", input, || {
+        if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
+            if let Some(handle) = registry.streams.remove(&rid) {
+                handle.cancel.cancel();
+            }
         }
-    }
+        Ok(())
+    })
 }
 
 /// Fast op: drop a listener, waking any pending accept.
 #[op2(fast)]
-fn op_tcp_close_listener(state: &mut OpState, #[smi] rid: u32) {
-    if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
-        if let Some(handle) = registry.listeners.remove(&rid) {
-            handle.cancel.cancel();
+fn op_tcp_close_listener(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErrorBox> {
+    let chain = super::hooks::io::configured(state, "tcp");
+    let input = serde_json::json!({"operation": "close_listener", "rid": rid});
+    super::hooks::io::run_sync(chain, "tcp", input, || {
+        if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
+            if let Some(handle) = registry.listeners.remove(&rid) {
+                handle.cancel.cancel();
+            }
         }
-    }
+        Ok(())
+    })
 }
 
 // ── UDP (node:dgram) ────────────────────────────────────────────────────
@@ -440,44 +494,48 @@ fn op_udp_bind(
     #[string] host: String,
     #[smi] port: u32,
 ) -> Result<String, JsErrorBox> {
-    ensure_enabled(state)?;
-    let ip = loopback_host(&host, host.contains(':'))?;
-    let addr = SocketAddr::new(ip, port as u16);
-    let std_socket = std::net::UdpSocket::bind(addr).map_err(|e| {
-        JsErrorBox::generic(format!(
-            "dgram: bind on {addr} failed: {e} ({})",
-            match e.kind() {
-                std::io::ErrorKind::AddrInUse => "EADDRINUSE",
-                std::io::ErrorKind::PermissionDenied => "EACCES",
-                _ => "EIO",
-            }
-        ))
-    })?;
-    std_socket
-        .set_nonblocking(true)
-        .map_err(|e| JsErrorBox::generic(format!("dgram: set_nonblocking failed: {e}")))?;
-    let socket = tokio::net::UdpSocket::from_std(std_socket)
-        .map_err(|e| JsErrorBox::generic(format!("dgram: socket setup failed: {e}")))?;
-    let local = socket
-        .local_addr()
-        .map_err(|e| JsErrorBox::generic(format!("dgram: local_addr failed: {e}")))?;
-    let registry = ensure_enabled(state)?;
-    let rid = registry.next_id;
-    registry.next_id += 1;
-    registry.udp.insert(
-        rid,
-        UdpHandle {
-            socket: Arc::new(socket),
-            cancel: CancellationToken::new(),
-        },
-    );
-    Ok(serde_json::json!({
-        "rid": rid,
-        "address": local.ip().to_string(),
-        "port": local.port(),
-        "family": if local.is_ipv6() { "IPv6" } else { "IPv4" },
+    let chain = super::hooks::io::configured(state, "udp");
+    let input = serde_json::json!({"operation": "bind", "host": host, "port": port});
+    super::hooks::io::run_sync(chain, "udp", input, || {
+        ensure_enabled(state)?;
+        let ip = loopback_host(&host, host.contains(':'))?;
+        let addr = SocketAddr::new(ip, port as u16);
+        let std_socket = std::net::UdpSocket::bind(addr).map_err(|e| {
+            JsErrorBox::generic(format!(
+                "dgram: bind on {addr} failed: {e} ({})",
+                match e.kind() {
+                    std::io::ErrorKind::AddrInUse => "EADDRINUSE",
+                    std::io::ErrorKind::PermissionDenied => "EACCES",
+                    _ => "EIO",
+                }
+            ))
+        })?;
+        std_socket
+            .set_nonblocking(true)
+            .map_err(|e| JsErrorBox::generic(format!("dgram: set_nonblocking failed: {e}")))?;
+        let socket = tokio::net::UdpSocket::from_std(std_socket)
+            .map_err(|e| JsErrorBox::generic(format!("dgram: socket setup failed: {e}")))?;
+        let local = socket
+            .local_addr()
+            .map_err(|e| JsErrorBox::generic(format!("dgram: local_addr failed: {e}")))?;
+        let registry = ensure_enabled(state)?;
+        let rid = registry.next_id;
+        registry.next_id += 1;
+        registry.udp.insert(
+            rid,
+            UdpHandle {
+                socket: Arc::new(socket),
+                cancel: CancellationToken::new(),
+            },
+        );
+        Ok(serde_json::json!({
+            "rid": rid,
+            "address": local.ip().to_string(),
+            "port": local.port(),
+            "family": if local.is_ipv6() { "IPv6" } else { "IPv4" },
+        })
+        .to_string())
     })
-    .to_string())
 }
 
 /// Async op: send one datagram to a loopback target (base64 payload).
@@ -489,25 +547,32 @@ async fn op_udp_send(
     #[smi] port: u32,
     #[string] data: String,
 ) -> Result<(), JsErrorBox> {
-    let (UdpHandle { socket, .. }, _) = get_udp(&state, rid)?;
-    let ip = loopback_host(&host, host.contains(':'))?;
-    let addr = SocketAddr::new(ip, port as u16);
-    let bytes = b64_decode(&data).map_err(JsErrorBox::generic)?;
-    tokio::spawn(async move { socket.send_to(&bytes, addr).await })
-        .await
-        .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?
-        .map_err(|e| {
-            let code = match e.raw_os_error() {
-                Some(90) => "EMSGSIZE",
-                Some(13) => "EACCES",
-                _ => match e.kind() {
-                    std::io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
-                    _ => "EIO",
-                },
-            };
-            JsErrorBox::generic(format!("dgram: send failed: {e} ({code})"))
-        })?;
-    Ok(())
+    let chain = super::hooks::io::configured(&state.borrow(), "udp");
+    let input = serde_json::json!({"operation": "send", "rid": rid, "host": host, "port": port, "data_length": data.len()});
+    let attempt = super::hooks::io::Attempt::begin(chain, "udp", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let (UdpHandle { socket, .. }, _) = get_udp(&state, rid)?;
+        let ip = loopback_host(&host, host.contains(':'))?;
+        let addr = SocketAddr::new(ip, port as u16);
+        let bytes = b64_decode(&data).map_err(JsErrorBox::generic)?;
+        tokio::spawn(async move { socket.send_to(&bytes, addr).await })
+            .await
+            .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?
+            .map_err(|e| {
+                let code = match e.raw_os_error() {
+                    Some(90) => "EMSGSIZE",
+                    Some(13) => "EACCES",
+                    _ => match e.kind() {
+                        std::io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
+                        _ => "EIO",
+                    },
+                };
+                JsErrorBox::generic(format!("dgram: send failed: {e} ({code})"))
+            })?;
+        Ok(())
+    }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Async op: receive one datagram. Returns
@@ -516,42 +581,54 @@ async fn op_udp_send(
 #[op2]
 #[string]
 async fn op_udp_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
-    let (UdpHandle { socket, cancel }, shutdown) = get_udp(&state, rid)?;
-    let result = tokio::spawn(async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Ok(None),
-            _ = shutdown.cancelled() => Ok(None),
-            received = socket.recv_from(&mut buf) => {
-                received.map(|(n, from)| { buf.truncate(n); Some((buf, from)) })
+    let chain = super::hooks::io::configured(&state.borrow(), "udp");
+    let input = serde_json::json!({"operation": "receive", "rid": rid});
+    let attempt = super::hooks::io::Attempt::begin(chain, "udp", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let (UdpHandle { socket, cancel }, shutdown) = get_udp(&state, rid)?;
+        let result = tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Ok(None),
+                _ = shutdown.cancelled() => Ok(None),
+                received = socket.recv_from(&mut buf) => {
+                    received.map(|(n, from)| { buf.truncate(n); Some((buf, from)) })
+                }
             }
-        }
-    })
-    .await
-    .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?;
-
-    match result {
-        Ok(None) => Ok(serde_json::json!({"closed": true}).to_string()),
-        Ok(Some((bytes, from))) => Ok(serde_json::json!({
-            "data": b64_encode(&bytes),
-            "address": from.ip().to_string(),
-            "port": from.port(),
-            "family": if from.is_ipv6() { "IPv6" } else { "IPv4" },
         })
-        .to_string()),
-        Err(e) => Ok(serde_json::json!({"error": e.to_string()}).to_string()),
+        .await
+        .map_err(|e| JsErrorBox::generic(format!("net task join error: {e}")))?;
+
+        match result {
+            Ok(None) => Ok(serde_json::json!({"closed": true}).to_string()),
+            Ok(Some((bytes, from))) => Ok(serde_json::json!({
+                "data": b64_encode(&bytes),
+                "address": from.ip().to_string(),
+                "port": from.port(),
+                "family": if from.is_ipv6() { "IPv6" } else { "IPv4" },
+            })
+            .to_string()),
+            Err(e) => Ok(serde_json::json!({"error": e.to_string()}).to_string()),
+        }
     }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Fast op: drop a UDP socket, waking any pending recv.
 #[op2(fast)]
-fn op_udp_close(state: &mut OpState, #[smi] rid: u32) {
-    if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
-        if let Some(handle) = registry.udp.remove(&rid) {
-            handle.cancel.cancel();
+fn op_udp_close(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErrorBox> {
+    let chain = super::hooks::io::configured(state, "udp");
+    let input = serde_json::json!({"operation": "close", "rid": rid});
+    super::hooks::io::run_sync(chain, "udp", input, || {
+        if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
+            if let Some(handle) = registry.udp.remove(&rid) {
+                handle.cancel.cancel();
+            }
         }
-    }
+        Ok(())
+    })
 }
 
 /// Async op: hard-reset a stream. Cancels in-flight I/O, then reunites the
@@ -561,30 +638,37 @@ fn op_udp_close(state: &mut OpState, #[smi] rid: u32) {
 /// simply dropped (plain close).
 #[op2]
 async fn op_tcp_reset(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<(), JsErrorBox> {
-    let handle = {
-        let mut st = state.borrow_mut();
-        let registry = ensure_enabled(&mut st)?;
-        registry.streams.remove(&rid)
-    };
-    let Some(handle) = handle else {
-        return Ok(());
-    };
-    handle.cancel.cancel();
-    let StreamHandle { read, write, .. } = handle;
-    for _ in 0..100 {
-        if Arc::strong_count(&read) == 1 && Arc::strong_count(&write) == 1 {
-            break;
+    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
+    let input = serde_json::json!({"operation": "reset", "rid": rid});
+    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let handle = {
+            let mut st = state.borrow_mut();
+            let registry = ensure_enabled(&mut st)?;
+            registry.streams.remove(&rid)
+        };
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        handle.cancel.cancel();
+        let StreamHandle { read, write, .. } = handle;
+        for _ in 0..100 {
+            if Arc::strong_count(&read) == 1 && Arc::strong_count(&write) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    }
-    if let (Ok(read_mutex), Ok(write_mutex)) = (Arc::try_unwrap(read), Arc::try_unwrap(write)) {
-        let read_half = read_mutex.into_inner();
-        let write_half = write_mutex.into_inner();
-        if let Ok(stream) = read_half.reunite(write_half) {
-            let _ = stream.set_linger(Some(std::time::Duration::from_secs(0)));
+        if let (Ok(read_mutex), Ok(write_mutex)) = (Arc::try_unwrap(read), Arc::try_unwrap(write)) {
+            let read_half = read_mutex.into_inner();
+            let write_half = write_mutex.into_inner();
+            if let Ok(stream) = read_half.reunite(write_half) {
+                let _ = stream.set_linger(Some(std::time::Duration::from_secs(0)));
+            }
         }
+        Ok(())
     }
-    Ok(())
+    .await;
+    attempt.finish(result?).await
 }
 
 // ── Extension registration ──────────────────────────────────────────────

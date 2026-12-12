@@ -2,6 +2,9 @@
 /// WASM modules via the WebAssembly JavaScript API, including pre-loaded
 /// global WASM modules.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::{Arc, Once};
 use server::engine::{initialize_v8, Engine, WasmModule};
 use server::engine::execution::ExecutionRegistry;
@@ -18,7 +21,7 @@ fn ensure_v8() {
 fn create_test_engine() -> Engine {
     let tmp = std::env::temp_dir().join(format!("mcp-wasm-test-{}-{}", std::process::id(), rand_id()));
     let registry = ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
-    Engine::new_stateless(8 * 1024 * 1024, 30, 4)
+    Engine::new_stateless(8 * 1024 * 1024, 30, 4).with_io_hooks(approval::io())
         .with_execution_registry(Arc::new(registry))
 }
 

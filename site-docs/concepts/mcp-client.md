@@ -34,7 +34,7 @@ mcp-v8 could proxy upstream tool calls directly — receive an MCP request from 
 
 ## The stub/proxy model
 
-Upstream tool discoverability is handled through *stub tools*. When stubs are enabled (the default), mcp-v8 adds an entry to its own `list_tools` response for every upstream tool it knows about. The stub tool name follows this pattern:
+Upstream tool discoverability is handled through *stub tools*. When stubs are enabled (the default) and `mcp.listStubs` is approved, mcp-v8 adds an entry to its own `list_tools` response for every upstream tool it knows about. The stub tool name follows this pattern:
 
 ```
 {prefix}{server}__{tool}
@@ -62,6 +62,31 @@ This design serves two purposes:
 
 Stubs can be disabled entirely with `--mcp-stubs false`. The prefix can be changed with `--mcp-stub-prefix`. Changing the prefix does not affect the JavaScript `mcp` API, which always uses the original server and tool names.
 
+## Service operations
+
+The upstream client evaluates the host's local `service` chain with
+`caller` set to `service`, an `operation` and the following fixed `metadata`.
+Each attempt needs its own explicit approval. These checks also apply
+to the disposable execution worker when it uses MCP over stdio.
+
+| Operation | Metadata | When checked |
+| --- | --- | --- |
+| `mcp.connect` | `server`, `transport`, network `origin` when applicable | Before spawn or handshake, including reconnection and retries |
+| `mcp.discover` | `server`, `continuation` | Every tool catalog page, including background liveness probes |
+| `mcp.call` | `server`, `tool` | Before sending a tool request |
+| `mcp.send`, `mcp.receive` | `server` | Before each JSON-RPC transport operation |
+| `mcp.attachCredential` | `server` | Authenticated HTTP sends |
+| `mcp.listStubs` | Empty object | Before publishing the catalog |
+| `mcp.stub` | `server`, `tool` | Before returning invocation instructions |
+
+Rust callers pass `ServiceIo` to `McpClientManager::connect_with_service`.
+The legacy `connect` method has no grants. Denied discovery prevents
+startup, denied stub requests withhold the catalog or instructions, and
+denied reads close the receive path. Mandatory cleanup may close a peer
+without exposing additional data. The HTTP library manages pooled sockets
+and SSE stream resumption below the JSON-RPC boundary. These checks do
+not count individual packets or internal HTTP reconnects.
+
 ## Connecting multiple servers
 
 mcp-v8 connects to all configured upstream servers at startup and keeps those connections alive. Each server has a unique logical name (a duplicate name causes a startup error). Once an `mcp_tools` authorization chain is configured, its allowed tools are accessible through the JavaScript global `mcp` object:
@@ -88,6 +113,15 @@ await mcp.callTool("jira", "create_issue", {
 ```
 
 A single `run_js` call from the agent orchestrates two upstream MCP servers, with the JavaScript code handling the data mapping between them.
+
+## Guest operations
+
+The `mcp_tools` chain checks each guest invocation separately. Reading
+`mcp.servers` supplies `operation: "list_servers"`. Calling `mcp.listTools`
+supplies `operation: "list_tools"` and `server_name`, which is the empty string when
+listing all servers. The list post hook sees a JSON string in `output.result`. The
+`mcp_call_tool` post hook sees the tool result. These decisions also apply
+to host callbacks provided by an embedder.
 
 ## Policy and security
 

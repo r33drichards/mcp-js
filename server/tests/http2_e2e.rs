@@ -6,6 +6,9 @@
 /// policies. JS runs through the real Engine and imports `node:http2` via
 /// the module loader; thrown errors fail the execution.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Once};
 
@@ -170,6 +173,7 @@ fn build_engine(config: Http2Config) -> Engine {
 
     Engine::new_stateless(64 * 1024 * 1024, 30, 4)
         .with_http2_config(config)
+        .with_io_hooks(approval::network())
         .with_execution_registry(Arc::new(registry))
 }
 
@@ -347,7 +351,7 @@ package mcp.http2
 default allow = false
 
 allow if {
-    input.operation == "connect"
+    input.operation in {"connect", "send_data", "response", "read", "drop_stream", "close_session"}
 }
 
 allow if {

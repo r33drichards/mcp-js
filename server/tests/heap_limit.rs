@@ -3,6 +3,9 @@
 /// These tests verify that the heap_limits parameter correctly constrains
 /// V8 isolate memory usage, preventing unbounded heap growth.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::{Arc, Once};
 use std::time::Duration;
 use server::engine::ExecutionConfig;
@@ -314,12 +317,13 @@ fn worker_engine(data: &std::path::Path) -> server::engine::Engine {
         .unwrap(),
     );
     server::engine::Engine::new_stateless(16 * 1024 * 1024, 30, 1)
+        .with_io_hooks(approval::io())
         .with_execution_registry(registry)
         .with_execution_worker(server::engine::execution_worker::ExecutionWorkerConfig::new(
             env!("CARGO_BIN_EXE_server"),
-            Vec::new(),
+            vec!["--policies-json".into(), approval::cli()],
             data.join("workers"),
-        ))
+        ).with_service_io(approval::service()))
 }
 
 async fn start_worker_and_wait_for_output(engine: &server::engine::Engine) -> String {
@@ -363,9 +367,11 @@ async fn worker_exit_does_not_abort_server_engine() {
             fixture.to_str().unwrap().to_owned(),
             stop.to_str().unwrap().to_owned(),
             env!("CARGO_BIN_EXE_server").to_owned(),
+            "--policies-json".into(),
+            approval::cli(),
         ],
         data.path().join("workers"),
-    );
+    ).with_service_io(approval::service());
     let engine = worker_engine(data.path()).with_execution_worker(worker);
     let fatal = start_worker_and_wait_for_output(&engine).await;
     std::fs::write(stop, b"stop").unwrap();

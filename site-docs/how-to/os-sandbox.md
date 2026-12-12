@@ -112,7 +112,7 @@ startup (kernel rules attach to real inodes; nono rejects missing paths):
 
 Typical cases:
 
-- `--allow-run-js-file` or a `run_js_file` policy: grant the script roots.
+- an approving `run_js_file` policy: grant the script roots.
 - `--fs-passthrough`: grant the read-only lower-layer roots.
 - Subprocess policies that run tools outside the system paths: grant the
   tool and whatever it reads/writes.

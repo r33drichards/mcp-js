@@ -40,9 +40,14 @@ impl OuterServer {
 
         // The argument format is `name=stdio:command:arg1:arg2...`. We want the
         // upstream invocation to be `<server_bin> --heap-store dir --heap-dir <upstream_heap>`.
+        let policies = json!({
+            "service":{"pre":[{"url":"inline:js:function pre(){return {allow:true}}"}]}
+        });
+        let policy_path = std::path::Path::new(upstream_heap).join("upstream-policies.json");
+        std::fs::write(&policy_path, policies.to_string())?;
         let upstream_arg = format!(
-            "upstream=stdio:{}:--heap-store:dir:--heap-dir:{}",
-            server_bin, upstream_heap
+            "upstream=stdio:{}:--heap-store:dir:--heap-dir:{}:--session-db-path:{}/sessions:--policies-json:{}",
+            server_bin, upstream_heap, upstream_heap, policy_path.display()
         );
 
         let mut args: Vec<String> = vec![
@@ -50,6 +55,8 @@ impl OuterServer {
             "dir".to_string(),
             "--heap-dir".to_string(),
             outer_heap.to_string(),
+            "--session-db-path".to_string(),
+            format!("{outer_heap}/sessions"),
             "--mcp-server".to_string(),
             upstream_arg,
         ];
@@ -57,6 +64,8 @@ impl OuterServer {
 
         let mut child = Command::new(server_bin)
             .args(&args)
+            .arg("--policies-json")
+            .arg(policies.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -360,7 +369,10 @@ async fn disconnected_tool_call_is_recorded_once_and_next_call_uses_new_connecti
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/record_mcp_call.py");
     timeout(Duration::from_secs(15), async {
-        let manager = McpClientManager::connect(vec![McpServerConfig {
+        let io = server::service_io::ServiceIo::new(Some(serde_json::from_value(json!({
+            "pre": [{"url":"inline:js:function pre(i){return {allow:i.operation.startsWith('mcp.')}}"}]
+        })).unwrap())).unwrap();
+        let manager = McpClientManager::connect_with_service(vec![McpServerConfig {
             name: "local".into(),
             auth: None,
             transport: McpServerTransport::Stdio {
@@ -368,7 +380,7 @@ async fn disconnected_tool_call_is_recorded_once_and_next_call_uses_new_connecti
                 args: vec![script.display().to_string(), journal.display().to_string()],
                 env: Default::default(),
             },
-        }])
+        }], io)
         .await
         .unwrap();
         let args = |value: &str| Some(serde_json::Map::from_iter([("value".into(), json!(value))]));

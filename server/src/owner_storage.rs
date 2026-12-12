@@ -5,12 +5,45 @@ use crate::cluster::ClusterNode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Direct storage constructors are also used by the trusted host outside of
+/// an engine. Runtime bootstrap attaches its immutable service policy to every
+/// persistent store, including the empty (deny-all) policy.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StorePolicy(Option<crate::service_io::ServiceIo>);
+
+impl StorePolicy {
+    pub(crate) fn runtime(service: crate::service_io::ServiceIo) -> Self {
+        Self(Some(service))
+    }
+
+    pub(crate) fn check(
+        &self,
+        operation: &'static str,
+        metadata: serde_json::Value,
+    ) -> Result<(), String> {
+        match &self.0 {
+            Some(service) => service.check(operation, metadata),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn service(&self) -> Option<&crate::service_io::ServiceIo> {
+        self.0.as_ref()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct OwnerStorage {
     prefix: String,
+    pub(crate) policy: StorePolicy,
 }
 
 impl OwnerStorage {
+    pub fn with_service_io(mut self, service: crate::service_io::ServiceIo) -> Self {
+        self.policy = StorePolicy::runtime(service);
+        self
+    }
+
     pub fn from_cli(cli: &Cli) -> Result<Self, String> {
         if cli.jwks_url.is_none() {
             return Ok(Self::default());
@@ -37,6 +70,7 @@ impl OwnerStorage {
         hash.update(subject.as_bytes());
         Self {
             prefix: format!("owners/v1/{}/", hash.finalize().to_hex()),
+            policy: StorePolicy::default(),
         }
     }
 

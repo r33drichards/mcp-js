@@ -11,6 +11,9 @@
 /// endpoint correctly returns 404 with an informative message, and that
 /// behaviour is also tested here.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use reqwest::Client;
 use std::process::Stdio;
 use tokio::process::Command;
@@ -28,6 +31,7 @@ impl HttpServer {
         let port = find_available_port();
 
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--policies-json").arg(approval::cli())
             .args(["--http-port", &port.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

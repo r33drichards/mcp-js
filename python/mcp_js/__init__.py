@@ -32,10 +32,17 @@ class Engine:
 
     JavaScript errors/timeouts are returned in ExecutionResult.error; invalid
     Python arguments raise TypeError/ValueError, native failures raise EngineError.
-    Calls on one instance are serialized, including close.
+    Calls on one instance are serialized, including close. The host can supply
+    a policies dictionary using the server's per-operation policy schema.
     """
 
-    def __init__(self, memory_mb: int = 64, timeout_secs: int = 2):
+    def __init__(
+        self,
+        memory_mb: int = 64,
+        timeout_secs: int = 2,
+        *,
+        policies: dict[str, Any] | None = None,
+    ):
         for name, value, minimum, maximum in (
             ("memory_mb", memory_mb, 16, 4096),
             ("timeout_secs", timeout_secs, 1, 300),
@@ -44,6 +51,8 @@ class Engine:
                 raise TypeError(f"{name} must be an integer")
             if not minimum <= value <= maximum:
                 raise ValueError(f"{name} must be between {minimum} and {maximum}")
+        if policies is not None and not isinstance(policies, dict):
+            raise TypeError("policies must be a dictionary")
         try:
             from . import _bindings
         except ImportError as error:
@@ -57,7 +66,16 @@ class Engine:
         self._lock = RLock()
         self._bindings = _bindings
         try:
-            self._native = _bindings.Engine.create_stateless(memory_mb, timeout_secs)
+            limits = (
+                _bindings.ExecutionLimitsBuilder()
+                .heap_memory_max_mb(memory_mb)
+                .execution_timeout_secs(timeout_secs)
+                .build()
+            )
+            config = _bindings.EngineConfigBuilder().limits(limits)
+            if policies is not None:
+                config = config.policies_json(json.dumps(policies, allow_nan=False))
+            self._native = _bindings.Engine.create(config.build())
         except _bindings.RuntimeError as error:
             raise EngineError(str(error)) from error
 

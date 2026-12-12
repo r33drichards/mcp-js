@@ -1,4 +1,7 @@
+#[path = "support/approval.rs"]
+mod approval;
 use server::engine::execution::ExecutionRegistry;
+use server::engine::hooks::HookChain;
 use server::engine::module_loader::ModuleLoaderConfig;
 use server::engine::{Engine, initialize_v8};
 /// Tests for ES module import support — verifies that `npm:`, `jsr:`, and
@@ -9,6 +12,25 @@ use server::engine::{Engine, initialize_v8};
 ///   cargo test --test module_imports -- --ignored
 use std::sync::{Arc, Once};
 
+fn approved_modules() -> ModuleLoaderConfig {
+    ModuleLoaderConfig {
+        allow_external: true,
+        hooks: Some(Arc::new(HookChain::from_policy("modules", approval::policy()))),
+        virtual_modules: None,
+        virtual_commonjs_modules: None,
+        virtual_files: None,
+    }
+}
+
+#[test]
+fn resolve_rejects_external_without_policy() {
+    use deno_core::{ModuleLoader, ResolutionKind};
+    let loader = server::engine::module_loader::NetworkModuleLoader::new();
+    let err = loader.resolve("npm:example", "file:///main.js", ResolutionKind::Import)
+        .unwrap_err();
+    assert!(err.to_string().contains("no pre-hook"));
+}
+
 // ── Module specifier resolution unit tests ──────────────────────────────
 
 #[test]
@@ -17,7 +39,7 @@ fn test_npm_specifier_resolves() {
     use deno_core::ResolutionKind;
     use server::engine::module_loader::NetworkModuleLoader;
 
-    let loader = NetworkModuleLoader::new();
+    let loader = NetworkModuleLoader::with_config(approved_modules());
     let result = loader.resolve(
         "npm:cowsay@1.6.0",
         "file:///main.js",
@@ -33,7 +55,7 @@ fn test_jsr_specifier_resolves() {
     use deno_core::ResolutionKind;
     use server::engine::module_loader::NetworkModuleLoader;
 
-    let loader = NetworkModuleLoader::new();
+    let loader = NetworkModuleLoader::with_config(approved_modules());
     let result = loader.resolve(
         "jsr:@luca/cases@1.0.0",
         "file:///main.js",
@@ -52,7 +74,7 @@ fn test_url_specifier_resolves() {
     use deno_core::ResolutionKind;
     use server::engine::module_loader::NetworkModuleLoader;
 
-    let loader = NetworkModuleLoader::new();
+    let loader = NetworkModuleLoader::with_config(approved_modules());
     let result = loader.resolve(
         "https://deno.land/x/case/mod.ts",
         "file:///main.js",
@@ -68,7 +90,7 @@ fn test_relative_specifier_resolves() {
     use deno_core::ResolutionKind;
     use server::engine::module_loader::NetworkModuleLoader;
 
-    let loader = NetworkModuleLoader::new();
+    let loader = NetworkModuleLoader::with_config(approved_modules());
     let result = loader.resolve(
         "./utils.js",
         "https://esm.sh/cowsay@1.6.0/index.js",
@@ -101,7 +123,9 @@ fn create_test_engine() -> Engine {
     ));
     let registry =
         ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
-    Engine::new_stateless(16 * 1024 * 1024, 60, 4).with_execution_registry(Arc::new(registry))
+    Engine::new_stateless(16 * 1024 * 1024, 60, 4)
+        .with_io_hooks(approval::network())
+        .with_execution_registry(Arc::new(registry))
 }
 
 /// Create an engine with external modules explicitly allowed (for network-dependent tests).
@@ -114,13 +138,8 @@ fn create_test_engine_with_external_modules() -> Engine {
     let registry =
         ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
     Engine::new_stateless(16 * 1024 * 1024, 60, 4)
-        .with_module_loader_config(ModuleLoaderConfig {
-            allow_external: true,
-            hooks: None,
-            virtual_modules: None,
-            virtual_commonjs_modules: None,
-            virtual_files: None,
-        })
+        .with_module_loader_config(approved_modules())
+        .with_io_hooks(approval::network())
         .with_execution_registry(Arc::new(registry))
 }
 
@@ -141,6 +160,7 @@ fn create_test_engine_modules_blocked() -> Engine {
             virtual_commonjs_modules: None,
             virtual_files: None,
         })
+        .with_io_hooks(approval::network())
         .with_execution_registry(Arc::new(registry))
 }
 
@@ -966,7 +986,7 @@ fn test_package_import_deprecation_uses_node_test_flags() {
     "#;
     let (result, _) = execute_stateless(
         code,
-        ExecutionConfig::new(64 * 1024 * 1024)
+        ExecutionConfig::new(64 * 1024 * 1024).io_hooks(approval::network())
             .module_loader_config(&loader)
             .main_module_specifier("file:///app/main.mjs"),
     );
@@ -1023,7 +1043,7 @@ fn test_dynamic_import_legacy_package_main_warnings() {
     "#;
     let (result, _) = execute_stateless(
         code,
-        ExecutionConfig::new(64 * 1024 * 1024)
+        ExecutionConfig::new(64 * 1024 * 1024).io_hooks(approval::network())
             .module_loader_config(&loader)
             .main_module_specifier("file:///app/main.mjs"),
     );
@@ -1299,7 +1319,7 @@ fn test_resolve_url_blocked_when_external_disabled() {
 }
 
 #[test]
-fn test_resolve_relative_allowed_when_external_disabled() {
+fn test_resolve_relative_external_blocked_when_external_disabled() {
     use deno_core::ModuleLoader;
     use deno_core::ResolutionKind;
     use server::engine::module_loader::NetworkModuleLoader;
@@ -1317,8 +1337,8 @@ fn test_resolve_relative_allowed_when_external_disabled() {
         ResolutionKind::Import,
     );
     assert!(
-        result.is_ok(),
-        "Relative specifier should resolve even when external disabled: {:?}",
+        result.is_err(),
+        "Relative import resolving to a network URL should be blocked: {:?}",
         result
     );
 }
@@ -1329,13 +1349,7 @@ fn test_resolve_npm_allowed_when_external_enabled() {
     use deno_core::ResolutionKind;
     use server::engine::module_loader::NetworkModuleLoader;
 
-    let loader = NetworkModuleLoader::with_config(ModuleLoaderConfig {
-        allow_external: true,
-        hooks: None,
-        virtual_modules: None,
-        virtual_commonjs_modules: None,
-        virtual_files: None,
-    });
+    let loader = NetworkModuleLoader::with_config(approved_modules());
     let result = loader.resolve(
         "npm:lodash-es@4.17.21",
         "file:///main.js",

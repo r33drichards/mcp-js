@@ -3,6 +3,9 @@
 //! dispatch tools (image/* rendered as MCP image content), and the raw-bytes
 //! REST endpoints.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::{Arc, Once};
 
 use base64::Engine as _;
@@ -42,7 +45,9 @@ fn create_test_engine() -> Engine {
     ));
     let registry =
         ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
-    Engine::new_stateless(8 * 1024 * 1024, 30, 4).with_execution_registry(Arc::new(registry))
+    Engine::new_stateless(8 * 1024 * 1024, 30, 4)
+        .with_io_hooks(approval::io())
+        .with_execution_registry(Arc::new(registry))
 }
 
 /// Run stateless run_js via the shared dispatcher, returning the full
@@ -298,6 +303,7 @@ async fn test_artifact_on_fresh_and_restored_heap_snapshot() {
     ));
     let registry = ExecutionRegistry::new(tmp.to_str().unwrap()).expect("registry");
     let engine = Engine::new_stateful(heap_storage, None, None, 64 * 1024 * 1024, 30, 4)
+        .with_io_hooks(approval::io())
         .with_execution_registry(Arc::new(registry));
 
     // Fresh runtime: the artifact wrapper is injected and snapshotted.
@@ -352,6 +358,8 @@ impl HttpServer {
             .port();
         let data_dir = tempfile::tempdir()?;
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--policies-json")
+            .arg(approval::cli())
             .args(["--http-port", &port.to_string(), "--session-db-path"])
             .arg(data_dir.path())
             .kill_on_drop(true)
@@ -623,12 +631,39 @@ async fn serve_upload_router(engine: Arc<Engine>) -> String {
     base
 }
 
+// Issuing a single-use URL needs an independently approved source of entropy.
+fn upload_engine() -> Engine {
+    let config = server::engine::ffi_config::EngineConfigBuilder::new()
+        .limits(
+            server::engine::ffi_config::ExecutionLimitsBuilder::new()
+                .heap_memory_max_mb(64)
+                .execution_timeout_secs(10)
+                .build()
+                .unwrap(),
+        )
+        .policies_json(approval::cli())
+        .build()
+        .unwrap();
+    Arc::unwrap_or_clone(Engine::create(config).unwrap())
+}
+
+#[tokio::test]
+async fn upload_url_requires_service_entropy() {
+    ensure_v8();
+    let denied = server::mcp_dispatch::get_artifact_upload_url(
+        &create_test_engine(),
+        &json!({ "key": "form.pdf" }),
+    );
+    assert!(denied["error"].as_str().unwrap().contains("runtime.entropy"));
+    assert!(denied.get("url").is_none());
+}
+
 /// get_artifact_upload_url hands out a URL; PUTting raw bytes to it stores
 /// the artifact for scripts to read, and the URL then stops working.
 #[tokio::test]
 async fn test_upload_url_roundtrip_is_single_use() {
     ensure_v8();
-    let engine = Arc::new(create_test_engine());
+    let engine = Arc::new(upload_engine());
     let base = serve_upload_router(engine.clone()).await;
     let client = Client::new();
 
@@ -692,7 +727,7 @@ async fn test_upload_url_roundtrip_is_single_use() {
 #[tokio::test]
 async fn test_upload_url_mime_fallback_limits_and_public_url() {
     ensure_v8();
-    let engine = Arc::new(create_test_engine().with_public_url("https://mcp.example.com/".into()));
+    let engine = Arc::new(upload_engine().with_public_url("https://mcp.example.com/".into()));
     let base = serve_upload_router(engine.clone()).await;
     let client = Client::new();
 

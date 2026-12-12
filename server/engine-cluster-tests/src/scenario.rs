@@ -908,10 +908,11 @@ fn run_scenario(scenario: &Scenario) -> ScenarioResult {
                             }
                         }
                     };
-                    let node = ClusterNode::new_authenticated(
+                    let node = ClusterNode::new_authenticated_with_io(
                         config.clone(),
                         db,
                         CLUSTER_TOKEN.into(),
+                        test_cluster_io(),
                     )
                     .unwrap()
                     .with_peer_rpc(Arc::new(SimRpc));
@@ -1462,3 +1463,7 @@ mod review_regressions {
         }
     }
 }
+
+#[path = "../../tests/support/cluster.rs"]
+mod cluster_io_fixture;
+use cluster_io_fixture::test_cluster_io;

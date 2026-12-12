@@ -4,6 +4,9 @@
 //! capability-model-explaining behavior. With it, traffic works but only
 //! over the loopback interface.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::Once;
 
 use server::engine::{
@@ -17,6 +20,7 @@ fn run_with_net(code: &str) -> Result<String, String> {
     let (result, _) = execute_stateless(
         code,
         ExecutionConfig::new(64 * 1024 * 1024)
+            .io_hooks(approval::network())
             .maybe_net_tcp_config(Some(NetTcpConfig::default())),
     );
     result

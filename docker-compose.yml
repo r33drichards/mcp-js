@@ -11,12 +11,15 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.source
+    volumes:
+      - ./policies:/policies:ro
+      - ./examples/compose:/examples:ro
     command:
       - --http-port=3000
       - --heap-store=dir
       - --heap-dir=/data/heaps
       - --session-db-path=/data/sessions
-      - --policies-json={"fetch":{"policies":[{"url":"http://opa:8181"}]}}
+      - --policies-json=/examples/fetch.json
       - --fetch-header=host=api.github.com,header=Authorization,value=Bearer ${GITHUB_TOKEN}
     tmpfs:
       - /data:uid=1000,gid=1000

@@ -208,6 +208,43 @@ async fn do_ws_connect(
     // this map is exclusively server-side rule output; user precedence rules
     // are moot but the shared rule matcher still enforces origin and method.
     let mut headers: HashMap<String, String> = HashMap::new();
+    let credentials =
+        super::fetch::credential_references(&header_rules, &parsed_url, "GET", &mut headers);
+    let policy_input = WsPolicyInput {
+        operation: "connect",
+        url: url_str.clone(),
+        protocols: protocols.clone(),
+        headers: headers
+            .keys()
+            .map(|key| (key.clone(), "[redacted]".to_string()))
+            .collect(),
+        url_parsed: WsUrlParsed {
+            scheme: parsed_url.scheme().to_string(),
+            host: url_host.clone(),
+            port: parsed_url.port(),
+            path: parsed_url.path().to_string(),
+            query: parsed_url.query().unwrap_or("").to_string(),
+        },
+    };
+    let input_value = serde_json::to_value(&policy_input)
+        .map_err(|e| format!("websocket: failed to serialize policy input: {e}"))?;
+    // Gate-only: websocket does not apply input mutation, so a pre hook that
+    // attempts one fails the connect (enforced by the chain / gate stack).
+    if hooks.has_stack() {
+        hooks
+            .run_stack_gate(input_value.clone(), |_| Ok(()))
+            .await?;
+    } else if let PreOutcome::Deny(deny) = hooks.run_pre(input_value.clone()).await? {
+        return Err(format!(
+            "websocket {deny}: connect to {url_str} is not allowed"
+        ));
+    }
+
+    if !credentials.is_empty() {
+        let approval = hooks
+            .transport_gate(&input_value, "attach_credentials")
+            .await?;
+        headers.clear();
     apply_header_rules(
         &header_rules,
         parsed_url.scheme(),
@@ -219,31 +256,10 @@ async fn do_ws_connect(
         .await
         .map_err(|e| format!("websocket: credential injection failed for host '{url_host}': {e}"))?;
 
-    let policy_input = WsPolicyInput {
-        operation: "connect",
-        url: url_str.clone(),
-        protocols: protocols.clone(),
-        headers: headers.clone(),
-        url_parsed: WsUrlParsed {
-            scheme: parsed_url.scheme().to_string(),
-            host: url_host,
-            port: parsed_url.port(),
-            path: parsed_url.path().to_string(),
-            query: parsed_url.query().unwrap_or("").to_string(),
-        },
-    };
-    let input_value = serde_json::to_value(&policy_input)
-        .map_err(|e| format!("websocket: failed to serialize policy input: {e}"))?;
-    // Gate-only: websocket does not apply input mutation, so a pre hook that
-    // attempts one fails the connect (enforced by the chain / gate stack).
-    if hooks.has_stack() {
-        hooks.run_stack_gate(input_value, |_| Ok(())).await?;
-    } else if let PreOutcome::Deny(deny) = hooks.run_pre(input_value).await? {
-        return Err(format!(
-            "websocket {deny}: connect to {url_str} is not allowed"
-        ));
+        hooks
+            .check_post(&approval, serde_json::json!({"attached":true}))
+            .await?;
     }
-
     let mut request = url_str
         .as_str()
         .into_client_request()
@@ -282,6 +298,8 @@ async fn do_ws_connect(
         .unwrap_or("")
         .to_string();
 
+    let output = serde_json::json!({"protocol": accepted_protocol});
+    hooks.check_post(&input_value, output).await?;
     Ok((ws, accepted_protocol))
 }
 
@@ -294,20 +312,30 @@ async fn op_ws_send(
     #[string] kind: String,
     #[string] data: String,
 ) -> Result<(), JsErrorBox> {
-    let WsHandle { sink, .. } = take_handle(&state, rid)?;
-    let message = match kind.as_str() {
-        "text" => Message::Text(data.into()),
-        "binary" => Message::Binary(b64_decode(&data).map_err(JsErrorBox::generic)?.into()),
-        other => {
-            return Err(JsErrorBox::generic(format!(
-                "websocket: unknown frame kind '{other}'"
-            )));
-        }
-    };
-    tokio::spawn(async move { sink.lock().await.send(message).await })
-        .await
-        .map_err(|e| JsErrorBox::generic(format!("websocket task join error: {e}")))?
-        .map_err(|e| JsErrorBox::generic(format!("websocket: send failed: {e}")))
+    let chain = state
+        .borrow()
+        .try_borrow::<WebSocketConfig>()
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "send", "rid": rid, "kind": kind, "data_length": data.len()});
+    let attempt = super::hooks::io::Attempt::begin(chain, "websocket", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let WsHandle { sink, .. } = take_handle(&state, rid)?;
+        let message = match kind.as_str() {
+            "text" => Message::Text(data.into()),
+            "binary" => Message::Binary(b64_decode(&data).map_err(JsErrorBox::generic)?.into()),
+            other => {
+                return Err(JsErrorBox::generic(format!(
+                    "websocket: unknown frame kind '{other}'"
+                )));
+            }
+        };
+        tokio::spawn(async move { sink.lock().await.send(message).await })
+            .await
+            .map_err(|e| JsErrorBox::generic(format!("websocket task join error: {e}")))?
+            .map_err(|e| JsErrorBox::generic(format!("websocket: send failed: {e}")))
+    }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Async op: receive the next data or close event as JSON. Ping/pong frames
@@ -318,57 +346,69 @@ async fn op_ws_send(
 #[op2]
 #[string]
 async fn op_ws_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
-    let WsHandle { source, cancel, .. } = take_handle(&state, rid)?;
-    let event = tokio::spawn(async move {
-        let mut source = source.lock().await;
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    // op_ws_drop: surface as an abnormal close; the JS side
-                    // swallows it when it initiated the drop itself.
-                    return serde_json::json!({
-                        "kind": "close", "code": 1006, "reason": "", "wasClean": false,
-                    });
-                }
-                next = source.next() => next,
-            };
-            match next {
-                Some(Ok(Message::Text(text))) => {
-                    return serde_json::json!({"kind": "text", "data": text.as_str()});
-                }
-                Some(Ok(Message::Binary(bytes))) => {
-                    return serde_json::json!({"kind": "binary", "data": b64_encode(&bytes)});
-                }
-                // Ping/pong are auto-answered by tungstenite; not surfaced to
-                // JS (the browser API has no ping/pong access either).
-                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
-                Some(Ok(Message::Close(frame))) => {
-                    let (code, reason) = match frame {
-                        Some(CloseFrame { code, reason }) => (u16::from(code), reason.to_string()),
-                        None => (1005, String::new()),
-                    };
-                    return serde_json::json!({
-                        "kind": "close", "code": code, "reason": reason, "wasClean": true,
-                    });
-                }
-                Some(Ok(Message::Frame(_))) => continue,
-                Some(Err(e)) => {
-                    return serde_json::json!({"kind": "error", "message": e.to_string()});
-                }
-                // Stream ended without a close frame: abnormal closure.
-                None => {
-                    return serde_json::json!({
-                        "kind": "close", "code": 1006, "reason": "", "wasClean": false,
-                    });
+    let chain = state
+        .borrow()
+        .try_borrow::<WebSocketConfig>()
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "receive", "rid": rid});
+    let attempt = super::hooks::io::Attempt::begin(chain, "websocket", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let WsHandle { source, cancel, .. } = take_handle(&state, rid)?;
+        let event = tokio::spawn(async move {
+            let mut source = source.lock().await;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        // op_ws_drop: surface as an abnormal close; the JS side
+                        // swallows it when it initiated the drop itself.
+                        return serde_json::json!({
+                            "kind": "close", "code": 1006, "reason": "", "wasClean": false,
+                        });
+                    }
+                    next = source.next() => next,
+                };
+                match next {
+                    Some(Ok(Message::Text(text))) => {
+                        return serde_json::json!({"kind": "text", "data": text.as_str()});
+                    }
+                    Some(Ok(Message::Binary(bytes))) => {
+                        return serde_json::json!({"kind": "binary", "data": b64_encode(&bytes)});
+                    }
+                    // Ping/pong are auto-answered by tungstenite; not surfaced to
+                    // JS (the browser API has no ping/pong access either).
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
+                    Some(Ok(Message::Close(frame))) => {
+                        let (code, reason) = match frame {
+                            Some(CloseFrame { code, reason }) => {
+                                (u16::from(code), reason.to_string())
+                            }
+                            None => (1005, String::new()),
+                        };
+                        return serde_json::json!({
+                            "kind": "close", "code": code, "reason": reason, "wasClean": true,
+                        });
+                    }
+                    Some(Ok(Message::Frame(_))) => continue,
+                    Some(Err(e)) => {
+                        return serde_json::json!({"kind": "error", "message": e.to_string()});
+                    }
+                    // Stream ended without a close frame: abnormal closure.
+                    None => {
+                        return serde_json::json!({
+                            "kind": "close", "code": 1006, "reason": "", "wasClean": false,
+                        });
+                    }
                 }
             }
-        }
-    })
-    .await
-    .map_err(|e| JsErrorBox::generic(format!("websocket task join error: {e}")))?;
+        })
+        .await
+        .map_err(|e| JsErrorBox::generic(format!("websocket task join error: {e}")))?;
 
-    Ok(event.to_string())
+        Ok(event.to_string())
+    }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Async op: send a close frame. `code == 0` means "no code" (bare close).
@@ -379,32 +419,49 @@ async fn op_ws_close(
     #[smi] code: u32,
     #[string] reason: String,
 ) -> Result<(), JsErrorBox> {
-    let WsHandle { sink, .. } = take_handle(&state, rid)?;
-    let frame = if code == 0 {
-        None
-    } else {
-        Some(CloseFrame {
-            code: CloseCode::from(code as u16),
-            reason: reason.into(),
-        })
-    };
-    tokio::spawn(async move { sink.lock().await.send(Message::Close(frame)).await })
-        .await
-        .map_err(|e| JsErrorBox::generic(format!("websocket task join error: {e}")))?
-        // A close race (peer already closed) is not an error worth surfacing.
-        .or(Ok(()))
+    let chain = state
+        .borrow()
+        .try_borrow::<WebSocketConfig>()
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "close", "rid": rid, "code": code, "reason_length": reason.len()});
+    let attempt = super::hooks::io::Attempt::begin(chain, "websocket", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let WsHandle { sink, .. } = take_handle(&state, rid)?;
+        let frame = if code == 0 {
+            None
+        } else {
+            Some(CloseFrame {
+                code: CloseCode::from(code as u16),
+                reason: reason.into(),
+            })
+        };
+        tokio::spawn(async move { sink.lock().await.send(Message::Close(frame)).await })
+            .await
+            .map_err(|e| JsErrorBox::generic(format!("websocket task join error: {e}")))?
+            // A close race (peer already closed) is not an error worth surfacing.
+            .or(Ok(()))
+    }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Fast op: drop a connection's handles, closing the socket if it is still
 /// open. Called by the JS side once the close event has been delivered.
 #[op2(fast)]
-fn op_ws_drop(state: &mut OpState, #[smi] rid: u32) {
-    if let Some(conns) = state.try_borrow_mut::<WsConnections>() {
-        if let Some(handle) = conns.conns.remove(&rid) {
-            // Wake any pending recv so the execution's event loop can drain.
-            handle.cancel.cancel();
+fn op_ws_drop(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErrorBox> {
+    let chain = state
+        .try_borrow::<WebSocketConfig>()
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "drop", "rid": rid});
+    super::hooks::io::run_sync(chain, "websocket", input, || {
+        if let Some(conns) = state.try_borrow_mut::<WsConnections>() {
+            if let Some(handle) = conns.conns.remove(&rid) {
+                // Wake any pending recv so the execution's event loop can drain.
+                handle.cancel.cancel();
+            }
         }
-    }
+        Ok(())
+    })
 }
 
 // ── Extension registration ──────────────────────────────────────────────

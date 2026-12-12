@@ -1259,3 +1259,44 @@ async fn majority_of_old_term_entry_waits_for_current_term_commit() {
     assert_eq!(n.get("claim").await.unwrap().as_deref(), Some("old"));
     assert_eq!(n.get("barrier").await.unwrap().as_deref(), Some("term-2"));
 }
+
+#[test]
+fn denied_raft_startup_does_not_create_state_trees() {
+    let db = sled::Config::new().temporary(true).open().unwrap();
+    let before = db.tree_names();
+    let result = ClusterNode::new_with_io(
+        ClusterConfig::default(),
+        db.clone(),
+        ServiceIo::default(),
+    );
+    assert!(matches!(result, Err(reason) if reason.contains("cluster_read")));
+    assert_eq!(db.tree_names(), before);
+}
+
+#[test]
+fn denied_raft_flush_fences_voter_before_first_mutation() {
+    let io = ServiceIo::native(|input| {
+        Ok(Some(serde_json::json!({"allow": input["operation"] != "cluster_flush"})))
+    }).unwrap();
+    let db = sled::Config::new().temporary(true).open().unwrap();
+    let node = ClusterNode::new_with_io(ClusterConfig::default(), db.clone(), io).unwrap();
+    assert!(node.persist_meta(&RaftState::new()).is_err());
+    assert!(node.shutdown.is_cancelled());
+    assert!(db.get("raft_meta").unwrap().is_none());
+}
+
+#[test]
+fn repeated_rpc_rechecks_grant() {
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = attempts.clone();
+    let io = ServiceIo::native(move |input| {
+        let granted = input["operation"] != "cluster_rpc"
+            || count.fetch_add(1, Ordering::SeqCst) == 0;
+        Ok(Some(serde_json::json!({"allow":granted})))
+    }).unwrap();
+    let db = sled::Config::new().temporary(true).open().unwrap();
+    let node = ClusterNode::new_with_io(ClusterConfig::default(), db, io).unwrap();
+    assert!(node.rpc_gate("127.0.0.1:4000", "request_vote").is_ok());
+    assert!(node.rpc_gate("127.0.0.1:4000", "request_vote").is_err());
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}

@@ -287,7 +287,7 @@ fuzz_target!(|data: &[u8]| {
             let config = config.clone();
             async move {
                 let db = sled::Config::new().path(db_path).open().expect("sled");
-                let node = ClusterNode::new_authenticated(config, db, CLUSTER_TOKEN.into())
+                let node = ClusterNode::new_authenticated_with_io(config, db, CLUSTER_TOKEN.into(), test_cluster_io())
                     .unwrap()
                     .with_peer_rpc(Arc::new(SimRpc));
                 let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
@@ -509,3 +509,7 @@ fn pair<'a>(pick: u8, leader: &'a str, follower: &'a str) -> (&'a str, &'a str) 
         _ => (leader, follower),
     }
 }
+
+#[path = "../../../tests/support/cluster.rs"]
+mod cluster_io_fixture;
+use cluster_io_fixture::test_cluster_io;

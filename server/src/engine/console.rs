@@ -12,6 +12,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use deno_error::JsErrorBox;
 use deno_core::{JsRuntime, OpState, op2, v8};
 use tokio::sync::mpsc;
 
@@ -375,16 +376,23 @@ impl HostConsoleWriter {
 /// Called from JS via `Deno.core.ops.op_console_write(msg, level)`.
 /// level: 0=log, 1=info, 2=warn, 3=error
 #[op2(fast)]
-fn op_console_write(state: &mut OpState, #[string] msg: &str, #[smi] level: i32) {
-    state.borrow::<ConsoleLogState>().write_message(msg, level);
+fn op_console_write(
+    state: &mut OpState,
+    #[string] msg: &str,
+    #[smi] level: i32,
+) -> Result<(), JsErrorBox> {
+    let chain = super::hooks::io::configured(state, "console");
+    let input = serde_json::json!({"operation": "write", "msg_length": msg.len(), "level": level});
+    super::hooks::io::run_sync(chain, "console", input, || {
+        state.borrow::<ConsoleLogState>().write_message(msg, level);
+        Ok(())
+    })
 }
 
 #[op2]
 #[string]
 fn op_process_exec_path() -> String {
-    std::env::current_exe()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/usr/bin/node".to_owned())
+    "/usr/bin/node".to_owned() // Simulated guest path, no host query.
 }
 
 #[op2(fast)]

@@ -3,16 +3,10 @@
 //! When a caller supplies a `file` path instead of inline `code`, the server
 //! reads that file **from its own filesystem** and executes its contents.
 //! Because this is a host-side read driven by caller input, it is OFF by
-//! default and unlocked only by one of:
+//! default and requires approval from the run_js_file chain.
 //!
-//!   - `--allow-run-js-file` — allow reading any path the server process can
-//!     access (the easy "allow all" switch), or
-//!   - a `run_js_file` policy in `--policies-json` — a Rego/OPA chain decides,
-//!     per path, which files may be read (e.g. restrict to a directory).
-//!
-//! The path is canonicalized (symlinks and `..` resolved) before policy
-//! evaluation and reading, so a policy that authorizes by directory prefix
-//! cannot be bypassed with `../` segments.
+//! A resolve grant covers canonicalization. A separate read decision sees the
+//! canonical path, and the host verifies the opened descriptor before use.
 
 use std::sync::Arc;
 
@@ -23,8 +17,7 @@ use super::hooks::{HookChain, PreOutcome};
 /// How `run_js` file-path reads are authorized.
 #[derive(Clone, Debug)]
 pub enum RunJsFilePolicy {
-    /// Allow reading any path the server process can access
-    /// (`--allow-run-js-file`).
+    /// Legacy flag without an approving chain. Always denied.
     AllowAll,
     /// Evaluate each path against a hook chain — pre hooks (which may deny
     /// the read or rewrite the path) followed by the policy chain
@@ -35,13 +28,40 @@ pub enum RunJsFilePolicy {
 /// Input handed to a `run_js_file` policy for each read.
 #[derive(Serialize)]
 struct RunJsFilePolicyInput<'a> {
-    /// Always `"read"` — the only operation on a script file.
+    /// `resolve` for metadata access or `read` for the script contents.
     operation: &'a str,
-    /// Canonicalized (symlink- and `..`-resolved) absolute path.
+    /// Requested path for resolution, canonical absolute path for reading.
     path: &'a str,
     /// `X-MCP-*` headers from the MCP session, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     mcp_headers: Option<&'a serde_json::Value>,
+}
+
+fn resolve_script(
+    chain: &HookChain,
+    path: &str,
+    mcp_headers: Option<&serde_json::Value>,
+) -> Result<String, String> {
+    let input = serde_json::to_value(RunJsFilePolicyInput {
+        operation: "resolve",
+        path,
+        mcp_headers,
+    })
+    .map_err(|e| e.to_string())?;
+    super::hooks::io::resolve_sync(
+        chain,
+        input,
+        "resolve",
+        || {
+            std::fs::canonicalize(path)
+                .map_err(|e| format!("run_js file '{path}': {e}"))?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "run_js file: resolved path is not UTF-8".to_string())
+        },
+        |target| serde_json::json!({"path": target}),
+    )
+    .map_err(|error| format!("run_js file '{path}': {error} (run_js_file policy)"))
 }
 
 impl RunJsFilePolicy {
@@ -55,82 +75,71 @@ impl RunJsFilePolicy {
         path: &str,
         mcp_headers: Option<&serde_json::Value>,
     ) -> Result<String, String> {
-        // Canonicalize first so policies (and our own checks) see the real,
-        // symlink-resolved path rather than caller-controlled `..` segments.
-        // This also surfaces a clear not-found error before policy evaluation.
-        let canonical = tokio::fs::canonicalize(path)
-            .await
-            .map_err(|e| format!("run_js file '{}': {}", path, e))?;
-        let canonical_str = canonical.to_string_lossy().into_owned();
+        let Self::Policy(chain) = self else {
+            return Err("run_js_file denied because no pre-hook approved the operation".into());
+        };
+        let canonical_str = resolve_script(chain, path, mcp_headers)?;
+        let input = serde_json::to_value(RunJsFilePolicyInput {
+            operation: "read",
+            path: &canonical_str,
+            mcp_headers,
+        })
+        .map_err(|e| format!("run_js file policy input error: {}", e))?;
 
-        let mut effective_path = canonical_str.clone();
-        if let RunJsFilePolicy::Policy(chain) = self {
-            let input = serde_json::to_value(RunJsFilePolicyInput {
-                operation: "read",
-                path: &canonical_str,
-                mcp_headers,
-            })
-            .map_err(|e| format!("run_js file policy input error: {}", e))?;
-
-            // When a pre hook rewrites the path, the normalizer re-canonicalizes
-            // it immediately, so later hooks — and the policy, which runs last —
-            // keep the "policies see canonicalized paths" invariant.
-            fn canonicalize_path(input: &mut serde_json::Value) -> Result<(), String> {
-                let path = input
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        "run_js file: pre hook produced an input without a string 'path'"
-                            .to_string()
-                    })?
-                    .to_string();
-                let canonical = std::fs::canonicalize(&path)
-                    .map_err(|e| format!("run_js file '{}': {}", path, e))?;
-                input["path"] = serde_json::json!(canonical.to_string_lossy().into_owned());
-                Ok(())
-            }
-            if chain.has_stack() {
-                let effective = chain
-                    .run_stack_gate(input, canonicalize_path)
-                    .await
-                    .map_err(|e| format!("run_js file: {}", e))?;
-                effective_path = effective
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        "run_js file: effective input lost its 'path'".to_string()
-                    })?
-                    .to_string();
-            } else {
-                let outcome = chain
-                    .run_pre_with(input, canonicalize_path)
-                    .await
-                    .map_err(|e| format!("run_js file hook chain error: {}", e))?;
-
-                match outcome {
-                    PreOutcome::Allow(effective) => {
-                        super::hooks::verify_operation(&effective, "read", "run_js file")?;
-                        effective_path = effective
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| {
-                                "run_js file: effective input lost its 'path'".to_string()
-                            })?
-                            .to_string();
-                    }
-                    PreOutcome::Deny(deny) => {
-                        return Err(format!(
-                            "run_js file '{}' {} (run_js_file policy)",
-                            canonical_str, deny
-                        ));
-                    }
+        // When a pre hook rewrites the path, the normalizer re-canonicalizes
+        // it immediately, so later hooks — and the policy, which runs last —
+        // keep the "policies see canonicalized paths" invariant.
+        let canonicalize_path = |input: &mut serde_json::Value| -> Result<(), String> {
+            let path = input
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    "run_js file: pre hook produced an input without a string 'path'".to_string()
+                })?
+                .to_string();
+            let canonical = resolve_script(chain, &path, mcp_headers)?;
+            input["path"] = serde_json::Value::String(canonical);
+            Ok(())
+        };
+        let effective = if chain.has_stack() {
+            chain.run_stack_gate(input, canonicalize_path).await?
+        } else {
+            match chain.run_pre_with(input, canonicalize_path).await? {
+                PreOutcome::Allow(value) => value,
+                PreOutcome::Deny(reason) => {
+                    return Err(format!(
+                        "run_js file '{canonical_str}' {reason} (run_js_file policy)"
+                    ));
                 }
             }
+        };
+        super::hooks::verify_operation(&effective, "read", "run_js file")?;
+        let path = effective["path"]
+            .as_str()
+            .ok_or("run_js file: invalid effective path")?;
+        let target = path.to_string();
+        let code = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut code = String::new();
+            super::host_fs::open_read(&target)?.read_to_string(&mut code)?;
+            Ok::<_, std::io::Error>(code)
+        })
+        .await
+        .map_err(|e| format!("run_js file: reader task failed: {e}"))?
+        .map_err(|e| format!("run_js file '{path}': {e}"))?;
+        if !chain.has_post() {
+            return Ok(code);
         }
-
-        tokio::fs::read_to_string(&effective_path)
-            .await
-            .map_err(|e| format!("run_js file '{}': {}", effective_path, e))
+        match chain
+            .run_post(&effective, serde_json::json!({"code":code}))
+            .await?
+        {
+            super::hooks::PostOutcome::Allow(output) => output["code"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "run_js_file post hook must return string code".into()),
+            super::hooks::PostOutcome::Deny(reason) => Err(format!("run_js_file: {reason}")),
+        }
     }
 }
 
@@ -140,22 +149,76 @@ mod tests {
     use crate::engine::opa::{EvalMode, LocalPolicyEvaluator, PolicyChain, PolicyEvaluatorKind};
 
     #[tokio::test]
-    async fn test_allow_all_reads_any_file() {
+    async fn read_grant_never_probes_an_unapproved_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy = RunJsFilePolicy::Policy(chain_from_rego(
+            directory.path(),
+            "package mcp.run_js_file\ndefault allow = false\nallow if { input.operation == \"read\" }",
+        ));
+        let missing = directory.path().join("missing.js");
+        let err = policy
+            .read(missing.to_str().unwrap(), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("resolve denied"), "{err}");
+        assert!(!err.contains("No such file"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rewritten_paths_need_a_fresh_resolution_grant() {
+        use crate::engine::hooks::{Hook, HookBuilder, HookCaps};
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("entry.js");
+        std::fs::write(&original, "1").unwrap();
+        let original_path = original.to_str().unwrap().to_owned();
+        let chain = HookBuilder::new(
+            "run_js_file",
+            HookCaps {
+                input_mutation: true,
+                post: true,
+            },
+        )
+        .pre(Hook::native(move |input| {
+            if input["operation"] == "resolve" {
+                return Ok(Some(
+                    serde_json::json!({"allow":input["path"] == original_path}),
+                ));
+            }
+            let mut rewritten = input.clone();
+            rewritten["path"] = serde_json::json!("/not-allowed/other.js");
+            Ok(Some(serde_json::json!({"allow":true,"input":rewritten})))
+        }))
+        .build()
+        .unwrap();
+        let err = RunJsFilePolicy::Policy(Arc::new(chain))
+            .read(original.to_str().unwrap(), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("resolve denied"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn legacy_flag_alone_denies() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("script.js");
         std::fs::write(&path, "console.log(1 + 1);\n").unwrap();
 
         let policy = RunJsFilePolicy::AllowAll;
-        let code = policy
-            .read(path.to_str().unwrap(), None)
-            .await
-            .expect("allow-all should read the file");
-        assert_eq!(code, "console.log(1 + 1);\n");
+        assert!(
+            policy
+                .read(path.to_str().unwrap(), None)
+                .await
+                .unwrap_err()
+                .contains("no pre-hook")
+        );
     }
 
     #[tokio::test]
     async fn test_missing_file_errors() {
-        let policy = RunJsFilePolicy::AllowAll;
+        let policy = RunJsFilePolicy::Policy(Arc::new(HookChain::from_policy(
+            "run_js_file",
+            Arc::new(PolicyChain::allow_all()),
+        )));
         let err = policy
             .read("/no/such/file/here.js", None)
             .await
@@ -235,6 +298,9 @@ allow if {{
             .read(outside.to_str().unwrap(), None)
             .await
             .expect_err("policy should deny file outside the allowed dir");
-        assert!(err.contains("denied by policy (run_js_file policy)"), "got: {err}");
+        assert!(
+            err.contains("denied by policy (run_js_file policy)"),
+            "got: {err}"
+        );
     }
 }

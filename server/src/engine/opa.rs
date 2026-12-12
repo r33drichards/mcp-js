@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 pub struct OpaClient {
     base_url: String,
     client: reqwest::Client,
+    approval: Option<std::sync::Arc<LocalPolicyEvaluator>>,
 }
 
 #[derive(Serialize)]
@@ -54,14 +55,32 @@ enum Failure {
     Answer(String),
 }
 
+pub(super) fn authorize_evaluator(
+    policy: Option<&LocalPolicyEvaluator>,
+    url: &str,
+) -> Result<(), String> {
+    let input = serde_json::json!({"operation":"evaluate", "url":url, "method":"POST"});
+    if let Some(policy) = policy {
+        if policy.evaluate_policy(&input)? {
+            return Ok(());
+        }
+    }
+    Err("remote evaluation denied because no local policy approved the operation".into())
+}
+
 impl OpaClient {
     pub fn new(base_url: String) -> Self {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .expect("Failed to create OPA HTTP client");
-        Self { base_url, client }
+        Self {
+            base_url,
+            client,
+            approval: None,
+        }
     }
 
     /// Evaluate an OPA policy. Returns `Ok(true)` if the policy allows the
@@ -90,6 +109,7 @@ impl OpaClient {
     }
 
     async fn ask<T: Serialize>(&self, url: &str, body: &OpaRequest<&T>) -> Result<bool, Failure> {
+        authorize_evaluator(self.approval.as_deref(), url).map_err(Failure::Answer)?;
         let resp = self
             .client
             .post(url)
@@ -111,10 +131,10 @@ impl OpaClient {
             .await
             .map_err(|e| Failure::Answer(format!("Failed to parse OPA response: {}", e)))?;
 
-        Ok(opa_resp
+        opa_resp
             .result
             .and_then(|r| r.allow)
-            .unwrap_or(false))
+            .ok_or_else(|| Failure::Answer("OPA returned no decision".into()))
     }
 }
 
@@ -154,10 +174,16 @@ impl LocalPolicyEvaluator {
         let path = path.as_ref();
         let source = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read rego file '{}': {}", path.display(), e))?;
+        Self::from_source(path.display().to_string(), source, eval_rule)
+    }
+
+    pub fn from_source(name: String, source: String, eval_rule: String) -> Result<Self, String> {
         let mut engine = regorus::Engine::new();
         engine
-            .add_policy(path.display().to_string(), source)
-            .map_err(|e| format!("Failed to parse rego file '{}': {}", path.display(), e))?;
+            .add_policy(name.clone(), source)
+            .map_err(|e| format!("Failed to parse rego file '{name}': {e}"))?;
+        engine.compile_with_entrypoint(&eval_rule.as_str().into())
+            .map_err(|e| format!("Failed to compile rule '{eval_rule}': {e}"))?;
         Ok(Self {
             engine: Mutex::new(engine),
             eval_rule,
@@ -169,7 +195,9 @@ impl LocalPolicyEvaluator {
         let dir = dir.as_ref();
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .map_err(|e| format!("Failed to read policy directory '{}': {}", dir.display(), e))?
-            .filter_map(|e| e.ok())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Cannot enumerate policy directory: {e}"))?
+            .into_iter()
             .filter(|e| {
                 e.path().extension().and_then(|x| x.to_str()) == Some("rego")
             })
@@ -190,6 +218,8 @@ impl LocalPolicyEvaluator {
                 .map_err(|e| format!("Failed to parse '{}': {}", path.display(), e))?;
         }
 
+        engine.compile_with_entrypoint(&eval_rule.as_str().into())
+            .map_err(|e| format!("Failed to compile rule '{eval_rule}': {e}"))?;
         Ok(Self {
             engine: Mutex::new(engine),
             eval_rule,
@@ -213,7 +243,12 @@ impl LocalPolicyEvaluator {
 
         engine.set_input(regorus::Value::new_object());
 
-        Ok(result == regorus::Value::from(true))
+        match result {
+            regorus::Value::Bool(allow) => Ok(allow),
+            _ => Err(format!(
+                "Policy rule '{eval_rule}' returned no boolean decision"
+            )),
+        }
     }
 }
 
@@ -274,15 +309,34 @@ impl PolicyChain {
         Self::new(vec![PolicyEvaluatorKind::AllowAll], EvalMode::All)
     }
 
+    pub(super) fn set_evaluator_policy(
+        &mut self,
+        approval: Option<std::sync::Arc<LocalPolicyEvaluator>>,
+    ) {
+        for evaluator in &mut self.evaluators {
+            if let PolicyEvaluatorKind::Remote(remote) = evaluator {
+                remote.client.approval = approval.clone();
+            }
+        }
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.has_evaluators()
+            && self
+                .evaluators
+                .iter()
+                .all(|e| !matches!(e, PolicyEvaluatorKind::Remote(_)))
+    }
+
     pub(super) fn has_evaluators(&self) -> bool {
         !self.evaluators.is_empty()
     }
 
     /// Evaluate the policy chain. Returns `Ok(true)` if the chain allows.
-    /// An empty chain is permissive (returns `true`).
+    /// An empty chain has no authority.
     pub async fn evaluate(&self, input: &serde_json::Value) -> Result<bool, String> {
         if self.evaluators.is_empty() {
-            return Ok(true);
+            return Ok(false);
         }
 
         match self.mode {
@@ -345,6 +399,7 @@ pub struct PoliciesConfig {
 /// *final* pre hook, so they always evaluate the effective (post-mutation)
 /// operation input.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OperationPolicies {
     /// Evaluation mode for `policies`: `"all"` (default) or `"any"`.
     #[serde(default)]
@@ -374,6 +429,7 @@ pub struct OperationPolicies {
 
 /// A single policy source — either a remote OPA server or a local Rego file/directory.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicySource {
     /// URL of the policy source:
     /// - `http://` / `https://` → remote OPA REST API
@@ -408,6 +464,11 @@ pub fn build_policy_chain(
                 source.url.clone(),
                 policy_path,
             )));
+        } else if let Some(rego) = source.url.strip_prefix("inline:rego:") {
+            let rule = source.rule.clone().unwrap_or_else(|| default_local_rule.to_string());
+            evaluators.push(PolicyEvaluatorKind::Local(LocalPolicyEvaluator::from_source(
+                "inline.rego".into(), rego.into(), rule,
+            )?));
         } else if let Some(file_path) = source.url.strip_prefix("file://") {
             let rule = source
                 .rule
@@ -426,7 +487,7 @@ pub fn build_policy_chain(
             }
         } else {
             return Err(format!(
-                "Unsupported policy URL scheme: '{}'. Use http://, https://, or file://",
+                "Unsupported policy URL scheme: '{}'. Use http://, https://, file://, or inline:rego:",
                 source.url
             ));
         }
@@ -606,12 +667,12 @@ allow if { input.admin == true }
     }
 
     #[tokio::test]
-    async fn test_chain_empty_allows() {
+    async fn test_chain_empty_denies() {
         let chain = PolicyChain::new(vec![], EvalMode::All);
-        assert!(chain.evaluate(&serde_json::json!({})).await.unwrap());
+        assert!(!chain.evaluate(&serde_json::json!({})).await.unwrap());
 
         let chain = PolicyChain::new(vec![], EvalMode::Any);
-        assert!(chain.evaluate(&serde_json::json!({})).await.unwrap());
+        assert!(!chain.evaluate(&serde_json::json!({})).await.unwrap());
     }
 
     // ── build_policy_chain tests ─────────────────────────────────────────
@@ -865,8 +926,8 @@ allow if {
     }
 
     #[tokio::test]
-    async fn test_mcp_tools_policy_no_chain_allows_all() {
-        // Empty chain should allow all calls (permissive default).
+    async fn test_mcp_tools_policy_no_chain_denies_all() {
+        // Empty chains cannot authorize calls.
         let chain = PolicyChain::new(vec![], EvalMode::All);
         let input = serde_json::json!({
             "operation": "mcp_call_tool",
@@ -874,7 +935,7 @@ allow if {
             "tool": "whatever",
             "arguments": null
         });
-        assert!(chain.evaluate(&input).await.unwrap());
+        assert!(!chain.evaluate(&input).await.unwrap());
     }
     #[test]
     fn test_policies_config_subprocess() {
@@ -1070,9 +1131,21 @@ allow if {
     const ALLOW: &str = r#"{"result":{"allow":true}}"#;
     const DENY: &str = r#"{"result":{"allow":false}}"#;
 
+    fn approved_client(url: String) -> OpaClient {
+        let mut client = OpaClient::new(url);
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_rego_file(dir.path(), "allow.rego", allow_rego());
+        client.approval = Some(std::sync::Arc::new(
+            LocalPolicyEvaluator::from_file(path, "data.mcp.test.allow".into()).unwrap(),
+        ));
+        client
+    }
+
     async fn ask(replies: Vec<Reply>) -> (Result<bool, String>, usize) {
         let (url, seen) = stand_in(replies).await;
-        let result = OpaClient::new(url).evaluate("mcp/test", &serde_json::json!({"tool": "x"})).await;
+        let result = approved_client(url)
+            .evaluate("mcp/test", &serde_json::json!({"tool": "x"}))
+            .await;
         (result, seen.load(std::sync::atomic::Ordering::SeqCst))
     }
 
@@ -1115,7 +1188,8 @@ allow if {
         assert_eq!((result, requests), (Ok(true), 1));
 
         let (result, requests) = ask(vec![Reply::Http(200, "{}"), Reply::Http(200, ALLOW)]).await;
-        assert_eq!((result, requests), (Ok(false), 1));
+        assert!(result.is_err());
+        assert_eq!(requests, 1);
 
         for status in [400, 401, 404, 500] {
             let (result, requests) = ask(vec![Reply::Http(status, "{}"), Reply::Http(200, ALLOW)]).await;
@@ -1135,7 +1209,9 @@ allow if {
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
         let started = std::time::Instant::now();
-        let result = OpaClient::new(url).evaluate("mcp/test", &serde_json::json!({})).await;
+        let result = approved_client(url)
+            .evaluate("mcp/test", &serde_json::json!({}))
+            .await;
         assert!(result.unwrap_err().contains("and again"));
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }

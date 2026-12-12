@@ -14,8 +14,8 @@
 // fetch, no fs — pure computation); a source's "capabilities" list opts
 // into guest APIs (see audit_fs_hooks.js). Hooks may be async; each call
 // is bounded by timeout_ms (default 5000 ms). Return semantics:
-//   - undefined / null            → abstain (allow, no change)
-//   - true / false                → allow / deny
+//   - undefined / true            → abstain
+//   - {allow: true} / false       → approve / deny
 //   - {allow, reason, input}      → pre: deny with reason, or rewrite input
 //   - {allow, reason, output}     → post: deny with reason, or rewrite output
 

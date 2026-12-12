@@ -4,6 +4,8 @@
 //! backed by sled. Each node runs an HTTP server for Raft RPCs and a simple
 //! data API.
 
+use crate::service_io::ServiceIo;
+use serde_json::json;
 use futures::{stream::FuturesUnordered, StreamExt};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use http_body_util::BodyExt;
@@ -13,7 +15,6 @@ use rand::Rng;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -44,6 +45,7 @@ fn rpc_client(token: Option<&str>) -> Result<reqwest::Client, String> {
         headers.insert(reqwest::header::AUTHORIZATION, value);
     }
     reqwest::Client::builder().default_headers(headers)
+        .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5)).connect_timeout(Duration::from_millis(500))
         .build().map_err(|e| e.to_string())
@@ -619,6 +621,7 @@ impl RaftState {
 // ============================================================================
 
 pub struct ClusterNode {
+    pub(crate) io: ServiceIo,
     pub config: ClusterConfig,
     bind_host: std::net::IpAddr,
     pub state: Arc<RwLock<RaftState>>,
@@ -638,10 +641,17 @@ pub struct ClusterNode {
 }
 
 impl ClusterNode {
+    /// The consensus test harness owns its store and installs explicit test grants.
+    #[cfg(test)]
     pub fn new(config: ClusterConfig, db: sled::Db) -> Arc<Self> {
+        Self::new_with_io(config, db, ServiceIo::for_tests()).unwrap()
+    }
+
+    pub fn new_with_io(config: ClusterConfig, db: sled::Db, io: ServiceIo) -> Result<Arc<Self>, String> {
         let mut raft_state = RaftState::new();
 
         // A corrupt/unreadable consensus store must never bootstrap an empty voter.
+        io.check("cluster_read", json!({"store":"raft_meta"}))?;
         if let Some(data) = db.get("raft_meta").expect("read Raft metadata") {
             let meta: serde_json::Value =
                 serde_json::from_slice(&data).expect("decode Raft metadata");
@@ -649,7 +659,9 @@ impl ClusterNode {
             raft_state.voted_for =
                 serde_json::from_value(meta["voted_for"].clone()).expect("Raft vote");
         }
+        io.check("cluster_read", json!({"store":"raft_log"}))?;
         let log_tree = db.open_tree("raft_log").expect("open Raft log");
+        io.check("cluster_scan", json!({"store":"raft_log"}))?;
         for item in log_tree.iter() {
             let (key, val) = item.expect("read Raft log");
             let entry: LogEntry = serde_json::from_slice(&val).expect("decode Raft log");
@@ -669,6 +681,7 @@ impl ClusterNode {
             );
             raft_state.log.push(entry);
         }
+        io.check("cluster_read", json!({"store":"data"}))?;
         let data = db.open_tree("data").expect("open Raft data");
         if let Some(marker) = data.get(APPLIED_KEY).expect("read applied marker") {
             let (index, term): (u64, u64) =
@@ -684,6 +697,7 @@ impl ClusterNode {
             raft_state.commit_index = index;
             raft_state.last_applied = index;
         }
+        io.check("cluster_read", json!({"store":"raft_fixed_voters"}))?;
         let fixed_voters = db
             .get("raft_fixed_voters")
             .expect("read fixed voters")
@@ -705,6 +719,7 @@ impl ClusterNode {
             .peer_addrs
             .insert(config.node_id.clone(), self_addr);
 
+        io.check("cluster_read", json!({"store":"raft_peers"}))?;
         if let Some(data) = db.get("raft_peers").expect("read persisted peers") {
             let persisted: HashMap<String, String> =
                 serde_json::from_slice(&data).expect("decode persisted peers");
@@ -712,6 +727,7 @@ impl ClusterNode {
                 raft_state.peer_addrs.entry(id).or_insert(addr);
             }
         }
+        io.check("cluster_read", json!({"store":"raft_learners"}))?;
         if let Some(data) = db.get("raft_learners").expect("read persisted learners") {
             raft_state.learners = serde_json::from_slice(&data).expect("decode persisted learners");
         }
@@ -760,7 +776,8 @@ impl ClusterNode {
 
         let http_client = rpc_client(None).expect("Failed to build HTTP client");
 
-        Arc::new(Self {
+        Ok(Arc::new(Self {
+            io,
             config,
             bind_host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             state: Arc::new(RwLock::new(raft_state)),
@@ -774,27 +791,39 @@ impl ClusterNode {
             rpc_bearer: None,
             fixed_auth: None,
             fail_flush: std::sync::atomic::AtomicBool::new(false),
-        })
+        }))
     }
 
     /// Create a dynamic cluster node with authenticated inbound and outbound
     /// HTTP transport. Credentials remain process-local.
-    pub fn new_authenticated(
+    #[cfg(test)]
+    pub fn new_authenticated(config: ClusterConfig, db: sled::Db, token: String) -> Result<Arc<Self>, String> {
+        Self::new_authenticated_with_io(config, db, token, ServiceIo::for_tests())
+    }
+
+    pub fn new_authenticated_with_io(
         config: ClusterConfig,
         db: sled::Db,
         token: String,
+        io: ServiceIo,
     ) -> Result<Arc<Self>, String> {
         let client = rpc_client(Some(&token))?;
+        io.check("cluster_read", json!({"store":"raft_fixed_voters"}))?;
         if db.contains_key("raft_fixed_voters").map_err(|error| error.to_string())? {
             return Err("sealed fixed voters require peer identity credentials".into());
         }
-        Ok(Self::install_rpc_bearer(Self::new(config, db), token, client))
+        Ok(Self::install_rpc_bearer(Self::new_with_io(config, db, io)?, token, client))
     }
 
     /// Opt-in fixed voter set for scheduler fencing. All voters must use the
     /// same explicit id@address map. The durable seal prevents restart from
     /// silently reverting to dynamic membership. Learners may still join/leave.
+    #[cfg(test)]
     pub fn new_fixed(config: ClusterConfig, db: sled::Db) -> Result<Arc<Self>, String> {
+        Self::new_fixed_with_io(config, db, ServiceIo::for_tests())
+    }
+
+    pub fn new_fixed_with_io(config: ClusterConfig, db: sled::Db, io: ServiceIo) -> Result<Arc<Self>, String> {
         let mut voters = config.peer_addrs.clone();
         if config.peers.len() != voters.len()
             || config
@@ -821,6 +850,7 @@ impl ClusterNode {
         if unique.len() != voters.len() || voters.is_empty() {
             return Err("voter addresses must be unique and nonempty".into());
         }
+        io.check("cluster_read", json!({"store":"raft_fixed_voters"}))?;
         if let Some(old) = db.get("raft_fixed_voters").map_err(|e| e.to_string())? {
             let old: HashMap<String, String> =
                 serde_json::from_slice(&old).map_err(|e| e.to_string())?;
@@ -831,17 +861,20 @@ impl ClusterNode {
         // Never silently seal an existing dynamic cluster: membership and legacy
         // commit progress must be migrated with all voters offline by an operator.
         else {
+            io.check("cluster_scan", json!({"store":"trees"}))?;
             for name in db.tree_names() {
+                io.check("cluster_read", json!({"store":"tree_empty"}))?;
                 if !db.open_tree(name).map_err(|e| e.to_string())?.is_empty() {
                     return Err("fixed-voter mode requires a fresh consensus store".into());
                 }
             }
         }
+        io.check("cluster_write", json!({"store":"raft_fixed_voters"}))?;
+        io.check("cluster_flush", json!({"store":"raft_fixed_voters"}))?;
         db.insert("raft_fixed_voters", serde_json::to_vec(&voters).unwrap())
             .map_err(|e| e.to_string())?;
         db.flush().map_err(|e| e.to_string())?;
-        let node = Self::new(config, db);
-        Ok(node)
+        Self::new_with_io(config, db, io)
     }
 
     /// Install a peer transport before sharing or starting the node.
@@ -866,14 +899,20 @@ impl ClusterNode {
     /// Credentials are process-local and never persisted with membership or
     /// logs. The shared bearer protects every route, while the unique signing
     /// key binds consensus messages and quorum receipts to a sealed voter ID.
-    pub fn new_fixed_authenticated(
+    #[cfg(test)]
+    pub fn new_fixed_authenticated(config: ClusterConfig, db: sled::Db, token: String, identity: FixedPeerIdentity) -> Result<Arc<Self>, String> {
+        Self::new_fixed_authenticated_with_io(config, db, token, identity, ServiceIo::for_tests())
+    }
+
+    pub fn new_fixed_authenticated_with_io(
         config: ClusterConfig,
         db: sled::Db,
         token: String,
         identity: FixedPeerIdentity,
+        io: ServiceIo,
     ) -> Result<Arc<Self>, String> {
         let client = rpc_client(Some(&token))?;
-        let mut node = Self::new_fixed(config, db)?;
+        let mut node = Self::new_fixed_with_io(config, db, io)?;
         let voters = node.fixed_voters.as_ref().expect("fixed voters");
         if voters.keys().any(|id| !identity.public_keys.contains_key(id))
             || !identity.public_keys.contains_key(&node.config.node_id)
@@ -918,6 +957,7 @@ impl ClusterNode {
 
     /// Register this authenticated node with a dynamic cluster seed.
     pub async fn join_seed(&self, seed_addr: &str, req: JoinRequest) -> Result<(), String> {
+        self.rpc_gate(seed_addr, "join")?;
         let response = self
             .http_client
             .post(format!("http://{seed_addr}/raft/join"))
@@ -1054,6 +1094,7 @@ impl ClusterNode {
         if limit == Some(0) {
             return Ok(vec![]);
         }
+        self.io.check("cluster_scan", json!({"store":"data", "reverse":reverse, "limit":limit}))?;
         let data = self.db.open_tree("data").map_err(|e| e.to_string())?;
         let rows = data.scan_prefix(prefix.as_bytes());
         let rows: Box<dyn Iterator<Item = sled::Result<(sled::IVec, sled::IVec)>>> = if reverse {
@@ -1231,7 +1272,13 @@ impl ClusterNode {
             && identities.len() >= majority
     }
 
-    fn durable<T>(&self, result: sled::Result<T>) -> Result<T, String> {
+    /// Both decisions must precede the first mutation. Losing permission
+    /// during a state transition fences the voter as a failed flush would.
+    fn durable<T>(&self, store: &'static str, write: impl FnOnce() -> sled::Result<T>) -> Result<T, String> {
+        let result = self.io.check("cluster_write", json!({"store":store}))
+            .and_then(|_| self.io.check("cluster_flush", json!({"store":store})))
+            .map_err(sled::Error::Unsupported)
+            .and_then(|_| write());
         let result = if self.fail_flush.load(std::sync::atomic::Ordering::SeqCst) {
             Err(sled::Error::Unsupported("injected flush failure".into()))
         } else {
@@ -1255,13 +1302,13 @@ impl ClusterNode {
             "raft_learners",
             serde_json::to_vec(&state.learners).unwrap(),
         );
-        self.durable(self.db.apply_batch(batch))
+        self.durable("raft_peers", || self.db.apply_batch(batch))
     }
 
     fn persist_meta(&self, state: &RaftState) -> Result<(), String> {
         let meta =
             serde_json::json!({"current_term": state.current_term, "voted_for": state.voted_for});
-        self.durable(
+        self.durable("raft_meta", ||
             self.db
                 .insert("raft_meta", serde_json::to_vec(&meta).unwrap()),
         )
@@ -1271,20 +1318,22 @@ impl ClusterNode {
     fn persist_log_entry(&self, entry: &LogEntry) -> Result<(), String> {
         let bytes = serde_json::to_vec(entry).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_APPEND_BYTES { return Err("Raft entry exceeds replication budget".into()); }
-        self.durable(self.db.open_tree("raft_log").and_then(|tree| {
+        self.durable("raft_log", || self.db.open_tree("raft_log").and_then(|tree| {
             tree.insert(entry.index.to_be_bytes(), bytes)
         })).map(|_| ())
     }
 
     fn truncate_log_from(&self, from_index: u64) -> Result<(), String> {
-        self.durable((|| {
+        self.durable("raft_log_truncate", || {
+            self.io.check("cluster_scan", json!({"store":"raft_log","from_index":from_index}))
+                .map_err(sled::Error::Unsupported)?;
             let tree = self.db.open_tree("raft_log")?;
             let mut batch = sled::Batch::default();
             for item in tree.range(from_index.to_be_bytes()..) {
                 batch.remove(item?.0);
             }
             tree.apply_batch(batch)
-        })())
+        })
     }
 
     fn valid_keys(key: &str, extra: &[(String, String)]) -> bool {
@@ -1317,9 +1366,22 @@ impl ClusterNode {
 
     // --- Election -----------------------------------------------------------
 
+    // Check the dispatch site, including calls through a custom PeerRpc.
+    // Never expose the request body, signing keys or bearer tokens.
+    fn rpc_gate(&self, peer: &str, action: &'static str) -> Result<(), String> {
+        if peer.contains('@') || peer.contains('/') || peer.contains('?') || peer.contains('#') {
+            return Err("invalid cluster peer address".into());
+        }
+        self.io.check("cluster_rpc", json!({"peer":peer, "action":action}))
+    }
+
     async fn run_election_timer(self: Arc<Self>) {
         loop {
             let timeout = {
+                if self.io.check("cluster_entropy", json!({"purpose":"election_timeout"})).is_err() {
+                    self.shutdown();
+                    return;
+                }
                 let mut rng = rand::thread_rng();
                 Duration::from_millis(rng.gen_range(
                     self.config.election_timeout_min.as_millis() as u64
@@ -1412,7 +1474,10 @@ impl ClusterNode {
         for peer in &peers {
             let req = vote_request.clone();
             let rpc = self.peer_rpc.clone();
-            requests.push(async move { rpc.request_vote(peer, req).await });
+            requests.push(async move {
+                self.rpc_gate(peer, "request_vote").ok()?;
+                rpc.request_vote(peer, req).await
+            });
         }
 
         while votes < majority {
@@ -1642,6 +1707,7 @@ impl ClusterNode {
             req.signature = Some(auth.sign(&req.signing_bytes()));
         }
 
+        if self.rpc_gate(peer, "append_entries").is_err() { return; }
         if let Some(ae_resp) = self.peer_rpc.append_entries(peer, req).await {
             self.accept_append_response(
                 peer,
@@ -1834,7 +1900,7 @@ impl ClusterNode {
     // The progress marker and all companion writes are one atomic batch.
     // A successful ACK requires a durable flush of both data and marker.
     fn apply_log_entry(&self, entry: &LogEntry) -> Result<(), String> {
-        self.durable((|| {
+        self.durable("data", || {
             let tree = self.db.open_tree("data")?;
             let mut batch = sled::Batch::default();
             batch.insert(entry.key.as_bytes(), entry.value.as_bytes());
@@ -1846,7 +1912,7 @@ impl ClusterNode {
                 serde_json::to_vec(&(entry.index, entry.term)).unwrap(),
             );
             tree.apply_batch(batch)
-        })())
+        })
     }
 
     // --- RPC Handlers -------------------------------------------------------
@@ -2178,6 +2244,7 @@ impl ClusterNode {
                 let leader_addr = leader_addr
                     .ok_or_else(|| format!("unknown leader address for node '{}'", id))?;
                 let req = PutRequest { key, value, extra };
+                self.rpc_gate(&leader_addr, "forward_put")?;
                 match self.peer_rpc.forward_put(&leader_addr, req).await {
                     Some(_) => Ok(()),
                     None => Err("failed to forward to leader".to_string()),
@@ -2237,7 +2304,6 @@ impl ClusterNode {
             if state.role != Role::Leader
                 || expected_term.is_some_and(|term| term != state.current_term)
             {
-                eprintln!("DBG-CAS-NOTLEADER node={} role={:?} term={} expected_term={:?} leader={:?}", self.config.node_id, state.role, state.current_term, expected_term, state.leader_id);
                 return Err(format!(
                     "not the leader; current leader: {:?}",
                     state.leader_id
@@ -2268,7 +2334,6 @@ impl ClusterNode {
                 None => self.read_applied(&key)?,
             };
             if current.as_deref() != expected.as_deref() {
-                eprintln!("DBG-CAS-CONFLICT node={} term={} log_tail={:?} applied={:?} expected={:?} log_len={}", self.config.node_id, state.current_term, current, self.read_applied(&key).ok().flatten(), expected, state.log.len());
                 return Ok(false);
             }
             let entry = LogEntry {
@@ -2338,6 +2403,7 @@ impl ClusterNode {
                     new,
                     extra,
                 };
+                self.rpc_gate(&leader_addr, "forward_cas")?;
                 match self.peer_rpc.forward_cas(&leader_addr, req).await {
                     Some(resp) => Ok(resp.applied),
                     None => Err("failed to forward cas to leader".to_string()),
@@ -2349,6 +2415,7 @@ impl ClusterNode {
 
     /// Read the applied (committed) value of a key from the state-machine tree.
     fn read_applied(&self, key: &str) -> Result<Option<String>, String> {
+        self.io.check("cluster_read", json!({"store":"data"}))?;
         let result = self
             .db
             .open_tree("data")
@@ -2483,6 +2550,7 @@ impl ClusterNode {
 
         match (leader_id, leader_addr) {
             (Some(_), Some(addr)) => {
+                self.rpc_gate(&addr, "forward_join")?;
                 match self.peer_rpc.forward_join(&addr, req).await {
                     Some(_) => Ok(()),
                     None => Err("failed to forward join to leader".to_string()),
@@ -2516,6 +2584,7 @@ impl ClusterNode {
 
         match (leader_id, leader_addr) {
             (Some(_), Some(addr)) => {
+                self.rpc_gate(&addr, "forward_leave")?;
                 match self.peer_rpc.forward_leave(&addr, req).await {
                     Some(_) => Ok(()),
                     None => Err("failed to forward leave to leader".to_string()),
@@ -2527,6 +2596,7 @@ impl ClusterNode {
 
     /// Read a key. Can be called on any node (returns locally committed data).
     pub async fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.io.check("cluster_read", json!({"store":"data"}))?;
         let data_tree = self.db.open_tree("data").map_err(|e| e.to_string())?;
         match data_tree.get(key.as_bytes()) {
             Ok(Some(value)) => Ok(Some(String::from_utf8_lossy(&value).to_string())),
@@ -2592,7 +2662,26 @@ fn error_response(status: u16, msg: &str) -> Response<String> {
 async fn route(
     node: Arc<ClusterNode>,
     req: Request<Incoming>,
-) -> Result<Response<String>, Infallible> {
+) -> Result<Response<String>, std::io::Error> {
+    // Body processing and returning the response are distinct effects. A
+    // rejected write closes this connection without transmitting a body.
+    let route = match req.uri().path() {
+        "/raft/append-entries" | "/raft/request-vote" | "/raft/status"
+        | "/raft/join" | "/raft/leave" | "/data/put" | "/data/cas" => req.uri().path(),
+        path if path.starts_with("/data/get/") => "/data/get",
+        _ => "unknown",
+    };
+    let metadata = json!({"route":route, "method":req.method().as_str()});
+    node.io.check("cluster_receive", metadata.clone()).map_err(std::io::Error::other)?;
+    let response = dispatch(&node, req).await?;
+    node.io.check("cluster_respond", metadata).map_err(std::io::Error::other)?;
+    Ok(response)
+}
+
+async fn dispatch(
+    node: &ClusterNode,
+    req: Request<Incoming>,
+) -> Result<Response<String>, std::io::Error> {
     let Some(token) = &node.rpc_bearer else {
         return Ok(error_response(503, "cluster authentication unavailable"));
     };
@@ -2757,6 +2846,7 @@ pub async fn start_cluster_server(
     } else {
         std::net::SocketAddr::new(node.bind_host, node.config.cluster_port).to_string()
     };
+    node.io.check("cluster_bind", json!({"address":addr}))?;
     let tcp_listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(
         "[{}] Cluster HTTP server listening on {}",
@@ -2767,6 +2857,7 @@ pub async fn start_cluster_server(
     let shutdown = node.shutdown.clone();
 
     loop {
+        node.io.check("cluster_accept", json!({"address":addr}))?;
         tokio::select! {
             accept = tcp_listener.accept() => {
                 let (stream, _addr) = accept?;

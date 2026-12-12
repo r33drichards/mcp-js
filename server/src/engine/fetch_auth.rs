@@ -36,6 +36,7 @@ pub struct OAuthClientCredentialsTokenSource {
     client: Client,
     config: OAuthTokenSourceConfig,
     state: Arc<Mutex<TokenSourceState>>,
+    hooks: Option<Arc<super::hooks::HookChain>>,
 }
 
 impl std::fmt::Debug for OAuthClientCredentialsTokenSource {
@@ -119,7 +120,15 @@ impl OAuthClientCredentialsTokenSource {
             client,
             config,
             state: Arc::new(Mutex::new(TokenSourceState::default())),
+            hooks: None,
         }
+    }
+
+    /// Start a fresh cache so a reload never inherits an in-flight grant.
+    pub fn with_hooks(&self, hooks: Option<Arc<super::hooks::HookChain>>) -> Self {
+        let mut source = Self::new(self.client.clone(), self.config.clone());
+        source.hooks = hooks;
+        source
     }
 
     pub async fn authorization_header_value(&self) -> Result<String, String> {
@@ -203,6 +212,16 @@ impl OAuthClientCredentialsTokenSource {
     }
 
     async fn fetch_token(&self, grant: TokenGrant) -> Result<CachedToken, String> {
+        let endpoint =
+            url::Url::parse(&self.config.token_url).map_err(|_| "invalid token URL".to_string())?;
+        let input = serde_json::json!({
+            "operation": grant.grant_type(),
+            "origin": endpoint.origin().ascii_serialization(),
+            "header": self.config.header,
+        });
+        let attempt = super::hooks::io::Attempt::begin(self.hooks.clone(), "oauth", input)
+            .await
+            .map_err(|error| error.to_string())?;
         let mut form = vec![
             ("grant_type", grant.grant_type().to_string()),
             ("client_id", self.config.client_id.clone()),
@@ -226,6 +245,13 @@ impl OAuthClientCredentialsTokenSource {
             .map_err(|error| format!("token request failed: {error}"))?;
 
         let status = response.status();
+        let observed = attempt
+            .finish(status.as_u16())
+            .await
+            .map_err(|e| e.to_string())?;
+        if observed != status.as_u16() {
+            return Err("oauth: status cannot be rewritten".into());
+        }
         if !status.is_success() {
             let body = response
                 .text()
@@ -312,7 +338,8 @@ fn remember_failure(state: &mut TokenSourceState, generation: u64, error: String
         state.recent_failures.pop_front();
     }
 
-    state.recent_failures
+    state
+        .recent_failures
         .push_back(CompletedFailure { generation, error });
 }
 
@@ -378,6 +405,25 @@ fn derive_expiry(access_token: &str, expires_in: Option<u64>) -> Result<SystemTi
     UNIX_EPOCH
         .checked_add(Duration::from_secs(token_data.claims.exp))
         .ok_or_else(|| "token JWT exp overflowed system clock".to_string())
+}
+
+#[cfg(test)]
+pub(super) fn test_hooks() -> Arc<super::hooks::HookChain> {
+    use super::hooks::{Hook, HookBuilder, HookCaps};
+    Arc::new(
+        HookBuilder::new(
+            "oauth",
+            HookCaps {
+                input_mutation: false,
+                post: true,
+            },
+        )
+        .pre(Hook::native(|_| {
+            Ok(Some(serde_json::json!({"allow":true})))
+        }))
+        .build()
+        .unwrap(),
+    )
 }
 
 #[cfg(test)]
@@ -473,14 +519,14 @@ mod tests {
             };
             state.requests.lock().await.push(record);
 
-            let response = state
-                .responses
-                .lock()
-                .await
-                .pop_front()
-                .unwrap_or_else(|| TokenResponseSpec::failure(StatusCode::INTERNAL_SERVER_ERROR, json!({
-                    "error": "no_more_responses"
-                })));
+            let response = state.responses.lock().await.pop_front().unwrap_or_else(|| {
+                TokenResponseSpec::failure(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "error": "no_more_responses"
+                    }),
+                )
+            });
 
             if !response.delay.is_zero() {
                 tokio::time::sleep(response.delay).await;
@@ -509,6 +555,28 @@ mod tests {
             base_url: format!("http://{}", address),
             state,
         }
+    }
+
+    fn approved_source(
+        client: Client,
+        config: OAuthTokenSourceConfig,
+    ) -> OAuthClientCredentialsTokenSource {
+        OAuthClientCredentialsTokenSource::new(client, config).with_hooks(Some(test_hooks()))
+    }
+
+    #[tokio::test]
+    async fn missing_token_grant_never_contacts_issuer() {
+        let server = start_token_server(vec![]).await;
+        let source =
+            OAuthClientCredentialsTokenSource::new(Client::new(), test_config(server.token_url()));
+        assert!(
+            source
+                .authorization_header_value()
+                .await
+                .unwrap_err()
+                .contains("denied")
+        );
+        assert!(server.requests().await.is_empty());
     }
 
     fn test_config(token_url: String) -> OAuthTokenSourceConfig {
@@ -553,10 +621,7 @@ mod tests {
         }))])
         .await;
 
-        let source = OAuthClientCredentialsTokenSource::new(
-            Client::new(),
-            test_config(server.token_url()),
-        );
+        let source = approved_source(Client::new(), test_config(server.token_url()));
 
         let first = source.authorization_header_value().await.unwrap();
         let second = source.authorization_header_value().await.unwrap();
@@ -588,10 +653,7 @@ mod tests {
         ])
         .await;
 
-        let source = OAuthClientCredentialsTokenSource::new(
-            Client::new(),
-            test_config(server.token_url()),
-        );
+        let source = approved_source(Client::new(), test_config(server.token_url()));
 
         assert_eq!(
             source.authorization_header_value().await.unwrap(),
@@ -634,10 +696,7 @@ mod tests {
         ])
         .await;
 
-        let source = OAuthClientCredentialsTokenSource::new(
-            Client::new(),
-            test_config(server.token_url()),
-        );
+        let source = approved_source(Client::new(), test_config(server.token_url()));
 
         assert_eq!(
             source.authorization_header_value().await.unwrap(),
@@ -682,7 +741,7 @@ mod tests {
         ])
         .await;
 
-        let source = Arc::new(OAuthClientCredentialsTokenSource::new(
+        let source = Arc::new(approved_source(
             Client::new(),
             test_config(server.token_url()),
         ));
@@ -721,9 +780,12 @@ mod tests {
                 "expires_in": 1,
                 "refresh_token": "refresh-1"
             })),
-            TokenResponseSpec::failure(StatusCode::BAD_REQUEST, json!({
-                "error": "invalid_grant"
-            })),
+            TokenResponseSpec::failure(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_grant"
+                }),
+            ),
             TokenResponseSpec::success(json!({
                 "access_token": "reacquired-token",
                 "token_type": "Bearer",
@@ -732,10 +794,7 @@ mod tests {
         ])
         .await;
 
-        let source = OAuthClientCredentialsTokenSource::new(
-            Client::new(),
-            test_config(server.token_url()),
-        );
+        let source = approved_source(Client::new(), test_config(server.token_url()));
 
         assert_eq!(
             source.authorization_header_value().await.unwrap(),
@@ -774,7 +833,7 @@ mod tests {
 
         let mut config = test_config(server.token_url());
         config.scope = None;
-        let source = OAuthClientCredentialsTokenSource::new(Client::new(), config);
+        let source = approved_source(Client::new(), config);
 
         let first = source.authorization_header_value().await.unwrap();
         tokio::time::sleep(Duration::from_millis(2_100)).await;
@@ -806,7 +865,7 @@ mod tests {
         ])
         .await;
 
-        let source = Arc::new(OAuthClientCredentialsTokenSource::new(
+        let source = Arc::new(approved_source(
             Client::new(),
             test_config(server.token_url()),
         ));
@@ -837,7 +896,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_waiter_from_old_future_observes_newer_state_before_returning() {
-        let source = OAuthClientCredentialsTokenSource::new(
+        let source = approved_source(
             Client::new(),
             OAuthTokenSourceConfig {
                 header: "Authorization".to_string(),
@@ -872,7 +931,10 @@ mod tests {
 
         let source_for_waiter = source.clone();
         let waiter = tokio::spawn(async move {
-            source_for_waiter.authorization_header_value().await.unwrap()
+            source_for_waiter
+                .authorization_header_value()
+                .await
+                .unwrap()
         });
 
         entered_rx.await.unwrap();
@@ -896,9 +958,15 @@ mod tests {
         assert_eq!(waiter.await.unwrap(), "Bearer newer-token");
 
         let state = source.state.lock().await;
-        let cached = state.cached_token.as_ref().expect("newer cached token should remain");
+        let cached = state
+            .cached_token
+            .as_ref()
+            .expect("newer cached token should remain");
         assert_eq!(cached.access_token, "newer-token");
-        assert!(state.in_flight.is_some(), "newer in-flight future should remain");
+        assert!(
+            state.in_flight.is_some(),
+            "newer in-flight future should remain"
+        );
     }
 
     #[test]
@@ -911,7 +979,7 @@ mod tests {
             scope: Some("read:all".to_string()),
             refresh_buffer_secs: 30,
         };
-        let source = OAuthClientCredentialsTokenSource::new(Client::new(), config.clone());
+        let source = approved_source(Client::new(), config.clone());
 
         let config_debug_output = format!("{config:?}");
         let source_debug_output = format!("{source:?}");

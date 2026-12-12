@@ -74,38 +74,45 @@ public-listener authentication, and one-click template setup.
 
 ### Connect an MCP client
 
-```bash
-# Claude Code (stdio)
-claude mcp add mcp-v8 -- mcp-v8 --heap-store dir --heap-dir /tmp/mcp-v8-heaps   # stateful
-claude mcp add mcp-v8 -- mcp-v8 --heap-store none                          # stateless
-```
-
-For Claude Desktop / Cursor, add to the client's `mcpServers` config:
+A server needs explicit permission to read requests and send replies. For local
+development, review [the example service policy](./policies/service.rego) and
+save it as `/etc/mcp-v8/service.rego`. Put this in `/etc/mcp-v8/policies.json`.
 
 ```json
-{ "mcpServers": { "js": { "command": "mcp-v8", "args": ["--heap-store", "none"] } } }
+{
+  "service": {"policies":[{"url":"file:///etc/mcp-v8/service.rego"}]},
+  "console": {"pre":[{"url":"inline:js:function pre(i) { return {allow: i.level === 0} }"}]}
+}
 ```
 
-Then ask the agent: *"Run this JavaScript: `console.log([1,2,3].map(x => x*2))`"*.
+For Claude Code over stdio, run
+
+```bash
+claude mcp add mcp-v8 -- mcp-v8 --heap-store none --policies-json /etc/mcp-v8/policies.json
+```
+
+For Claude Desktop or Cursor, add this to the client configuration.
+
+```json
+{ "mcpServers": { "js": { "command": "mcp-v8", "args": ["--heap-store", "none", "--policies-json", "/etc/mcp-v8/policies.json"] } } }
+```
+
+Ask the agent to run `console.log([1,2,3].map(x => x*2))`. Remove the
+`console` entry to verify that the call is denied. Pure computation in an
+embedded, in-memory engine works with an empty policy map.
 
 ### Run over HTTP
 
 ```bash
-mcp-v8 --heap-store none --http-port 8080
-# MCP endpoint: POST http://localhost:8080/mcp
-# REST sidecar: POST http://localhost:8080/api/exec  (JSON body, or a raw-body file upload)
+mcp-v8 --heap-store none --bind-host 127.0.0.1 --http-port 8080 --policies-json /etc/mcp-v8/policies.json
+# MCP endpoint: POST http://127.0.0.1:8080/mcp
+# REST sidecar: POST http://127.0.0.1:8080/api/exec
 ```
 
-`/api/exec` accepts either a JSON body or a raw-body file upload — send the
-script as the request body with a non-JSON `Content-Type`
-(`curl --data-binary @script.js -H 'Content-Type: application/javascript' .../api/exec`).
-The `run_js` MCP tool can also read a script from a path on the server itself
-via an optional `file` parameter — off by default, enabled with
-`--allow-run-js-file` or a `run_js_file`
-[policy](https://r33drichards.github.io/mcp-js/concepts/policies/).
-
-See the [Quick Start tutorials](https://r33drichards.github.io/mcp-js/) and the
-[transports guide](https://r33drichards.github.io/mcp-js/concepts/transports/) for more.
+The REST endpoint accepts JSON or a raw JavaScript upload. The MCP `run_js`
+tool also accepts a server-side `file` path with a separate `run_js_file`
+grant. See [the operation inventory](./site-docs/concepts/policies.md#operation-inventory)
+for the host, transport and guest permissions required for each operation.
 
 ### Configure with a single file
 
@@ -116,8 +123,11 @@ WASM / MCP-server / fetch-header / policy JSON files:
 ```toml
 # server.toml — run with: mcp-v8 --config server.toml
 http_port = 8080
-heap_store = "dir"
-heap_dir = "/var/lib/mcp-v8/heaps"
+bind_host = "127.0.0.1"
+heap_store = "none"
+
+[policies.service]
+policies = [{ url = "file:///etc/mcp-v8/service.rego" }]
 
 [policies.fetch]
 policies = [{ url = "file:///etc/mcp-v8/fetch.rego" }]

@@ -16,13 +16,17 @@ mcp-v8 exposes two JavaScript globals:
 
 **`child_process.exec`** wraps the command string in a shell invocation (`/bin/sh -c <command>` on POSIX, `cmd /C <command>` on Windows).  It is convenient for compound shell expressions but carries the usual shell-injection risks if the command string is built from untrusted input.
 
-Both are implemented as async Deno ops that spawn a `tokio::process::Command`, collect stdout and stderr, and return once the process exits.  There is no streaming or interactive I/O; the process runs to completion and all output is buffered.
+Both APIs launch a `tokio::process::Command`, collect stdout and stderr and return a buffered result once the process exits.
 
-`Deno.Command.outputSync()` and `Deno.Command.spawn()` are not implemented; calling them throws.
+`Deno.Command.outputSync()` uses the same checks as `output()`. Direct `Deno.Command.spawn()` is unsupported.
 
 ## Per-call policy enforcement
 
-Every invocation — not just the first — is checked against the policy chain before the process is spawned.
+The runtime checks each launch and each requested stream or option before
+spawning the process. A denied operation leaves the child unstarted. The
+same checks run for each retry through a middleware layer. A virtual executor
+that returns data without starting a process needs approval for the virtual
+invocation. It has no OS pipes to authorize.
 
 ```mermaid
 sequenceDiagram
@@ -32,7 +36,10 @@ sequenceDiagram
     participant OS as Operating system
 
     JS->>Op: Deno.Command("ls").output()
-    Op->>OPA: evaluate(input)
+    Op->>OPA: check launch and effective command
+    loop each requested option, stream and exit status
+        Op->>OPA: check this operation
+    end
     alt denied
         OPA-->>Op: false
         Op-->>JS: Error: denied by policy
@@ -54,7 +61,14 @@ The input document sent to OPA contains:
 | `cwd` | string or omitted | string or omitted |
 | `env` | complete child environment, or omitted for empty | complete child environment, or omitted for empty |
 
-The entrypoint evaluated is `data.mcp.subprocess.allow`.
+For sub-operations, `parent_operation` identifies the original launch.
+`operation` is `cwd`, `env` or `stdin` when supplied, then `stdout`, `stderr`
+and `status`. These are fixed inputs, so scope command rewrites to launch
+operations. Post hooks can withhold completion metadata for each step.
+The metadata contains `applied` for cwd or env, `bytes` for a stream, or
+`code` and `success` for status. The launch post hook can filter the full result.
+
+The policy entrypoint is `data.mcp.subprocess.allow`.
 
 ## Security model and risks
 

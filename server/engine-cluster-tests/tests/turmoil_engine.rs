@@ -179,7 +179,7 @@ fn js_file_output_pushes_label_through_raft_under_partition() {
             let config = config.clone();
             async move {
                 let db = sled::Config::new().path(db_path).open().expect("sled");
-                let node = ClusterNode::new_authenticated(config, db, CLUSTER_TOKEN.into())
+                let node = ClusterNode::new_authenticated_with_io(config, db, CLUSTER_TOKEN.into(), test_cluster_io())
                     .unwrap()
                     .with_peer_rpc(Arc::new(SimRpc));
                 let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
@@ -340,3 +340,7 @@ async fn wait_head_on_all(nodes: &HashMap<String, Arc<ClusterNode>>, label: &str
         wait_head_on(&nodes[name], label, head).await;
     }
 }
+
+#[path = "../../tests/support/cluster.rs"]
+mod cluster_io_fixture;
+use cluster_io_fixture::test_cluster_io;

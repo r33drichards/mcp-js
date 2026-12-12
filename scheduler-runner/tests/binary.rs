@@ -143,7 +143,7 @@ async fn three_real_binaries_manage_dispatch_and_preserve_unknown_after_leader_d
     let public_key_envs = public_key_envs(&node_ids);
     let mut runners = Vec::new();
     for i in 0..3 {
-        let config = json!({"node_id":format!("r{i}"),"advertise_addr":format!("127.0.0.1:{}",ports[i]),"cluster_port":ports[i],"peers":(0..3).filter(|j| *j!=i).map(|j| format!("r{j}@127.0.0.1:{}",ports[j])).collect::<Vec<_>>(),"admission_addr":"127.0.0.1:0","admission_bearer_env":"PATH", "cluster_bearer_env":"PATH","cluster_signing_key_env":format!("TEST_CLUSTER_SIGNING_{i}"),"cluster_public_key_envs":public_key_envs,"data_dir":directory.path().join(format!("data-{i}")),"schedules":[],"remote":authority});
+        let config = json!({"service_operations":TEST_GRANTS,"node_id":format!("r{i}"),"advertise_addr":format!("127.0.0.1:{}",ports[i]),"cluster_port":ports[i],"peers":(0..3).filter(|j| *j!=i).map(|j| format!("r{j}@127.0.0.1:{}",ports[j])).collect::<Vec<_>>(),"admission_addr":"127.0.0.1:0","admission_bearer_env":"PATH", "cluster_bearer_env":"PATH","cluster_signing_key_env":format!("TEST_CLUSTER_SIGNING_{i}"),"cluster_public_key_envs":public_key_envs,"data_dir":directory.path().join(format!("data-{i}")),"schedules":[],"remote":authority});
         let path = directory.path().join(format!("config-{i}.json"));
         std::fs::write(&path, config.to_string()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-js-scheduler-runner"));
@@ -251,7 +251,7 @@ fn existing_unsealed_or_foreign_store_is_rejected_without_reset() {
         } else {
             std::fs::write(data.join("state.sqlite3"), "preserved").unwrap();
         }
-        let config = json!({"node_id":"r","advertise_addr":"127.0.0.1:4401","cluster_port":4401,"peers":[],"admission_addr":"127.0.0.1:0","admission_bearer_env":"PATH", "cluster_bearer_env":"PATH","cluster_signing_key_env":"TEST_CLUSTER_SIGNING_0","cluster_public_key_envs":{"r":"TEST_CLUSTER_PUBLIC_0"},"data_dir":data,"remote":remote("http://127.0.0.1:1")});
+        let config = json!({"service_operations":TEST_GRANTS,"node_id":"r","advertise_addr":"127.0.0.1:4401","cluster_port":4401,"peers":[],"admission_addr":"127.0.0.1:0","admission_bearer_env":"PATH", "cluster_bearer_env":"PATH","cluster_signing_key_env":"TEST_CLUSTER_SIGNING_0","cluster_public_key_envs":{"r":"TEST_CLUSTER_PUBLIC_0"},"data_dir":data,"remote":remote("http://127.0.0.1:1")});
         let path = directory.path().join("config.json");
         std::fs::write(&path, config.to_string()).unwrap();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_mcp-js-scheduler-runner"))
@@ -325,7 +325,7 @@ async fn graceful_shutdown_keeps_admission_callbacks_alive_until_dispatch_drains
         .map(|s| s.local_addr().unwrap().port())
         .collect();
     drop(sockets);
-    let config = json!({"node_id":"drain-runner","advertise_addr":format!("127.0.0.1:{}",ports[0]),"cluster_port":ports[0],
+    let config = json!({"service_operations":TEST_GRANTS,"node_id":"drain-runner","advertise_addr":format!("127.0.0.1:{}",ports[0]),"cluster_port":ports[0],
         "peers":[],"data_dir":dir.path().join("state"),"admission_addr":format!("127.0.0.1:{}",ports[1]),
         "admission_bearer_env":"PATH","cluster_bearer_env":"PATH","cluster_signing_key_env":"TEST_CLUSTER_SIGNING_0",
         "cluster_public_key_envs":{"drain-runner":"TEST_CLUSTER_PUBLIC_0"},"schedules":[],"remote":remote(&worker_url)});
@@ -400,3 +400,28 @@ async fn graceful_shutdown_keeps_admission_callbacks_alive_until_dispatch_drains
     );
     server.abort();
 }
+
+const TEST_GRANTS: &[&str] = &[
+    "runtime.signal",
+    "diagnostics.log",
+    "cluster_open",
+    "cluster_read",
+    "cluster_scan",
+    "cluster_write",
+    "cluster_flush",
+    "cluster_bind",
+    "cluster_accept",
+    "cluster_receive",
+    "cluster_respond",
+    "cluster_rpc",
+    "cluster_entropy",
+    "scheduler_read",
+    "scheduler_write",
+    "scheduler_reserve",
+    "scheduler_secret",
+    "scheduler_bind",
+    "scheduler_submit",
+    "scheduler_status",
+    "scheduler_cancel",
+    "scheduler_admit",
+];

@@ -1,5 +1,8 @@
 //! Real pngjs@7.0.0 package coverage. The pinned esm.sh bundle is vendored
 //! for an offline gate; the optional live test checks CDN graph drift.
+#[path = "support/approval.rs"]
+mod approval;
+
 use server::engine::module_loader::ModuleLoaderConfig;
 use server::engine::{ExecutionConfig, execute_stateless, initialize_v8};
 use std::collections::HashMap;
@@ -12,7 +15,7 @@ fn run(code: &str, config: &ModuleLoaderConfig) {
     INIT.call_once(initialize_v8);
     let (result, _) = execute_stateless(
         code,
-        ExecutionConfig::new(64 * 1024 * 1024).module_loader_config(config),
+        ExecutionConfig::new(64 * 1024 * 1024).io_hooks(approval::io()).module_loader_config(config),
     );
     assert!(result.is_ok(), "pngjs execution failed: {result:?}");
 }
@@ -100,14 +103,14 @@ fn esm_sh_builtin_bridge_preserves_module_policy() {
     INIT.call_once(initialize_v8);
     let (result, _) = execute_stateless(
         "await import('https://esm.sh/node/stream.mjs');",
-        ExecutionConfig::new(16 * 1024 * 1024).module_loader_config(&config),
+        ExecutionConfig::new(16 * 1024 * 1024).io_hooks(approval::io()).module_loader_config(&config),
     );
     let error = result.expect_err("CDN builtin aliases must not bypass module policy");
     assert!(error.contains("Module import denied by policy"), "{error}");
     config.allow_external = false;
     let (result, _) = execute_stateless(
         "await import('https://esm.sh/node/stream.mjs');",
-        ExecutionConfig::new(16 * 1024 * 1024).module_loader_config(&config),
+        ExecutionConfig::new(16 * 1024 * 1024).io_hooks(approval::io()).module_loader_config(&config),
     );
     assert!(
         result

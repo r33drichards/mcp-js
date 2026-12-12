@@ -38,6 +38,7 @@ pub struct SessionMount {
 
 impl SessionMount {
     pub async fn pull(store: FsStore, id: Hash) -> anyhow::Result<Self> {
+        store.policy.check("snapshot.pull", serde_json::json!({"root":id.to_hex().as_str()})).map_err(anyhow::Error::msg)?;
         // Lazy: only pin the root hash. The tree is walked on demand.
         Ok(Self {
             store,
@@ -64,6 +65,7 @@ impl SessionMount {
     /// [`FsStore::prefetch`]. No-op for an empty (fresh) mount.
     pub async fn warm(&self) -> anyhow::Result<()> {
         if let Some(id) = self.base_id {
+            self.store.policy.check("snapshot.warm", serde_json::json!({"root":id.to_hex().as_str()})).map_err(anyhow::Error::msg)?;
             self.store.prefetch(*id.as_bytes()).await?;
         }
         Ok(())
@@ -335,6 +337,7 @@ impl SessionMount {
     /// Fold the upper over the base into a new pure snapshot; return its root id.
     /// Writes only the changed tree nodes (structural sharing).
     pub async fn push(&self) -> anyhow::Result<Hash> {
+        self.store.policy.check("snapshot.commit", serde_json::json!({"changes": self.upper.len()})).map_err(anyhow::Error::msg)?;
         let mut changes: Vec<(Vec<String>, Option<Entry>)> = Vec::with_capacity(self.upper.len());
         for (path, w) in &self.upper {
             let comps = components_of(path);
