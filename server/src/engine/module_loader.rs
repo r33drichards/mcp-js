@@ -931,6 +931,8 @@ fn resolve_virtual_package(
 impl NetworkModuleLoader {
     fn build_client() -> reqwest::Client {
         reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(super::fetch::PolicyDnsResolver))
             .connect_timeout(MODULE_FETCH_CONNECT_TIMEOUT)
             .timeout(MODULE_FETCH_TIMEOUT)
             // Redirects must stay visible so policy can authorize every hop.

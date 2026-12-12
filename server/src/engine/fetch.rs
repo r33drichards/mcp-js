@@ -534,7 +534,7 @@ pub async fn apply_header_rules_tracked(
 /// resolved once here; every answer is validated before the exact returned
 /// socket addresses are handed to reqwest's connector.
 #[derive(Debug)]
-struct PolicyDnsResolver;
+pub(crate) struct PolicyDnsResolver;
 
 impl Resolve for PolicyDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
