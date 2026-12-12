@@ -302,7 +302,7 @@ async fn discover_authorization_server(
         )
         .await?
         {
-            validate_authorization_metadata(&metadata)?;
+            validate_authorization_metadata(authorization_server, &metadata)?;
             return Ok(Some(DiscoveredAuthorization {
                 authorization_server: authorization_server
                     .as_str()
@@ -470,6 +470,7 @@ async fn register_dynamic_client(
     let mut url = url::Url::parse(endpoint)
         .map_err(|_| "OAuth registration endpoint is invalid".to_string())?;
     let requested_auth_method = select_registration_auth_method(metadata)?;
+    let registration_origin = url.origin();
     let body = serde_json::json!({
         "client_name": client_name,
         "redirect_uris": [redirect_uri],
@@ -480,6 +481,9 @@ async fn register_dynamic_client(
     });
     for _ in 0..=MAX_DISCOVERY_REDIRECTS {
         validate_oauth_url(&url, "registration endpoint")?;
+        if url.origin() != registration_origin {
+            return Err("cross-origin OAuth registration redirect".into());
+        }
         let response = client
             .post(url.clone())
             .json(&body)
@@ -984,14 +988,21 @@ fn validate_oauth_url(url: &url::Url, label: &str) -> Result<(), String> {
     ))
 }
 
-fn validate_authorization_metadata(metadata: &AuthorizationMetadata) -> Result<(), String> {
-    if let Some(issuer) = &metadata.issuer {
-        validate_oauth_endpoint(issuer, "issuer URL")?;
-    }
-    validate_oauth_endpoint(&metadata.authorization_endpoint, "authorization endpoint")?;
-    validate_oauth_endpoint(&metadata.token_endpoint, "token endpoint")?;
-    if let Some(registration_endpoint) = &metadata.registration_endpoint {
-        validate_oauth_endpoint(registration_endpoint, "registration endpoint")?;
+fn validate_authorization_metadata(
+    server: &url::Url,
+    metadata: &AuthorizationMetadata,
+) -> Result<(), String> {
+    for endpoint in [
+        Some(metadata.authorization_endpoint.as_str()),
+        Some(metadata.token_endpoint.as_str()),
+        metadata.registration_endpoint.as_deref(),
+        metadata.issuer.as_deref(),
+    ].into_iter().flatten() {
+        let url = url::Url::parse(endpoint).map_err(|_| "invalid OAuth endpoint")?;
+        validate_oauth_url(&url, "authorization metadata")?;
+        if url.origin() != server.origin() || !url.username().is_empty() || url.password().is_some() {
+            return Err("OAuth endpoint does not match the authorization server origin".into());
+        }
     }
     Ok(())
 }
@@ -1363,6 +1374,15 @@ mod tests {
             "token_received_at": received_at
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn security_regression_discovery_requires_consistent_origins() {
+        let server = url::Url::parse("https://auth.example").unwrap();
+        let mut metadata = test_discovered("https://auth.example").metadata;
+        validate_authorization_metadata(&server, &metadata).unwrap();
+        metadata.token_endpoint = "https://other.example/token".into();
+        assert!(validate_authorization_metadata(&server, &metadata).is_err());
     }
 
     fn test_authorization_metadata(issuer: &str) -> serde_json::Value {
