@@ -1,4 +1,4 @@
-"""Synchronous, in-process JavaScript execution. No runtime subprocesses."""
+"""Synchronous JavaScript execution through the native UniFFI library."""
 
 from __future__ import annotations
 

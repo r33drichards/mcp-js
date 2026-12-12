@@ -2970,6 +2970,9 @@ impl Engine {
         mcp_headers: Option<serde_json::Value>,
         host_tools: Option<Arc<host_tools::HostToolRun>>,
     ) -> Result<ExecutionId, String> {
+        if matches!(self.execution_process, execution_worker::ExecutionProcess::Unconfigured) {
+            return Err("JavaScript execution requires MCP_JS_WORKER_BINARY pointing to the matching server executable. Only for trusted scripts, set MCP_JS_TRUSTED_IN_PROCESS=1.".into());
+        }
         if let Some(key) = heap.as_deref().filter(|key| !key.is_empty()) {
             // Validate caller input before resolving source files or touching storage.
             parse_heap_snapshot_key(key)?;

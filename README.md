@@ -33,6 +33,8 @@ MCP servers) are all **off by default** and unlocked only by explicit
 
 ## Documentation
 
+Review the [embedded execution guide](./docs/embedded-execution.md) before upgrading UniFFI applications.
+
 Maintainers: see [Publishing to the MCP Registry](./docs/mcp-registry.md) for
 the Docker-backed registry manifest and automated release process.
 

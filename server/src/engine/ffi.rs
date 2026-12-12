@@ -273,6 +273,72 @@ fn blob_store_parts(store: Option<&BlobStore>, default_dir: &str) -> Result<Blob
     }
 }
 
+// A fatal V8 allocation failure cannot unwind through Rust or UniFFI.
+// Never silently fall back to the embedding process if the worker is missing.
+fn embedding_process(
+    config: &EngineConfig,
+    data_dir: &str,
+) -> Result<execution_worker::ExecutionProcess, RuntimeError> {
+    use execution_worker::{ExecutionProcess, ExecutionWorkerConfig};
+    let Some(binary) = std::env::var_os("MCP_JS_WORKER_BINARY") else {
+        return Ok(if std::env::var("MCP_JS_TRUSTED_IN_PROCESS").as_deref() == Ok("1") {
+            ExecutionProcess::Embedded
+        } else {
+            ExecutionProcess::Unconfigured
+        });
+    };
+    let invalid = |message: &str| RuntimeError::InvalidConfig { message: message.to_owned() };
+    let path = std::path::Path::new(&binary);
+    if !path.is_absolute() || !path.is_file() {
+        return Err(invalid("MCP_JS_WORKER_BINARY must be an absolute path to the server executable"));
+    }
+    let command = path.to_str().ok_or_else(|| invalid("worker path must be UTF-8"))?;
+    let mut args = vec![
+        format!("--heap-memory-max={}", config.limits.heap_memory_max_mb),
+        format!("--execution-timeout={}", config.limits.execution_timeout_secs),
+    ];
+    let mut env = HashMap::new();
+    for (kind, store, suffix) in [
+        ("heap", config.heap_store.as_ref(), "heaps"),
+        ("fs", config.fs_snapshot_store.as_ref(), "fs-blobs"),
+    ] {
+        if let Some(store) = store {
+            if store.backend != StoreBackend::Directory {
+                return Err(invalid("isolated embedded execution requires directory blob stores"));
+            }
+            let dir = store.path.clone().unwrap_or_else(|| format!("{data_dir}/{suffix}"));
+            args.push(format!("--{kind}-store=dir"));
+            args.push(format!("--{kind}-dir={dir}"));
+        }
+    }
+    if config.wasm_modules.as_ref().is_some_and(|v| !v.is_empty()) {
+        return Err(invalid("isolated embedded execution does not support preloaded WASM"));
+    }
+    if let Some(script) = &config.pre_run_script {
+        if script.starts_with('@') {
+            return Err(invalid("isolated pre-run script must be inline"));
+        }
+        env.insert("MCP_V8_PRE_RUN_SCRIPT".into(), script.clone());
+    }
+    let mut policies = serde_json::Map::new();
+    for (key, source) in [
+        ("filesystem", config.filesystem.as_ref().map(|f| &f.policies_json)),
+        ("mcp_tools", config.mcp_tools_policies_json.as_ref()),
+    ] {
+        if let Some(source) = source {
+            policies.insert(key.to_owned(), serde_json::from_str(source)
+                .map_err(|_| invalid("invalid embedded policy JSON"))?);
+        }
+    }
+    if config.filesystem.as_ref().and_then(|f| f.passthrough) == Some(true) {
+        args.push("--fs-passthrough".into());
+    }
+    env.insert("MCP_V8_POLICIES_JSON".into(), serde_json::Value::Object(policies).to_string());
+    Ok(ExecutionProcess::Supervisor(
+        ExecutionWorkerConfig::new(command, args, format!("{data_dir}/workers")).for_embedding(env),
+    ))
+}
+
 #[uniffi::export]
 impl Engine {
     /// Enable hook/policy-gated host filesystem access without enabling
@@ -484,7 +550,7 @@ impl Engine {
         let artifact_blobs = memory.as_ref().map(|storage| {
             storage.clone() as Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>
         });
-        let limits = config.limits;
+        let limits = config.limits.clone();
         if !(16..=4096).contains(&limits.heap_memory_max_mb)
             || !(1..=300).contains(&limits.execution_timeout_secs)
         {
@@ -506,7 +572,7 @@ impl Engine {
         // WASM modules are engine-level: heap snapshots bake the compiled
         // modules in, so an engine has either a heap store or modules.
         let wasm_modules = config
-            .wasm_modules
+            .wasm_modules.clone()
             .unwrap_or_default()
             .into_iter()
             .map(|module| {
@@ -558,7 +624,7 @@ impl Engine {
                 message: format!("mcp_tools_policies_json: {error}"),
             })?;
 
-        let (data_dir, ephemeral) = match config.data_dir {
+        let (data_dir, ephemeral) = match config.data_dir.clone() {
             Some(path) => (path, None),
             None => {
                 let directory = tempfile::tempdir().map_err(|e| RuntimeError::Initialization {
@@ -571,6 +637,7 @@ impl Engine {
             }
         };
 
+        let process = embedding_process(&config, &data_dir)?;
         let heap = blob_store_parts(config.heap_store.as_ref(), &format!("{data_dir}/heaps"))?;
         let fs = blob_store_parts(config.fs_snapshot_store.as_ref(), &format!("{data_dir}/fs-blobs"))?;
         let (s3_bucket, cache_dir) = match (&heap.s3, &fs.s3) {
@@ -703,6 +770,7 @@ impl Engine {
             .and_then(|store| store.with_lru(artifact_budget, memory))
             .map_err(|message| RuntimeError::Initialization { message })?;
         engine_mut.artifact_store_override = Some(store);
+        engine_mut.execution_process = process;
         Ok(engine)
     }
 

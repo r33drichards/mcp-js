@@ -151,7 +151,7 @@ jobs:
           '
           npm run test:unit --prefix node
           npm run typecheck --prefix node
-          timeout 90s npm test --prefix node
+          MCP_JS_TRUSTED_IN_PROCESS=1 timeout 90s npm test --prefix node
           timeout 240s node node/scripts/test-package.mjs result/*.tgz
       - name: Stage exact tested tarball
         if: steps.select.outputs.selected == 'true'

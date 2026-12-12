@@ -203,12 +203,13 @@ impl EphemeralMcpClient {
         command: String,
         args: Vec<String>,
         env: HashMap<String, String>,
+        clean_env: bool,
     ) -> Result<Self, String> {
-        let connected = connect_one(&McpServerConfig {
+        let connected = connect_one_with_env(&McpServerConfig {
             name: "execution-worker".to_string(),
             transport: McpServerTransport::Stdio { command, args, env },
             auth: None,
-        })
+        }, clean_env)
         .await?;
         Ok(Self {
             peer: connected.peer,
@@ -704,6 +705,10 @@ fn emit_stdio_auth_warning(config: &McpServerConfig, emit: impl FnOnce(&'static 
 }
 
 async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, String> {
+    connect_one_with_env(config, false).await
+}
+
+async fn connect_one_with_env(config: &McpServerConfig, clean_env: bool) -> Result<ConnectedMcpServer, String> {
     use rmcp::ServiceExt;
 
     config.validate_for_connection()?;
@@ -714,6 +719,9 @@ async fn connect_one(config: &McpServerConfig) -> Result<ConnectedMcpServer, Str
                 tracing::warn!(server = %config.name, "{message}");
             });
             let mut cmd = tokio::process::Command::new(command);
+            if clean_env {
+                cmd.env_clear();
+            }
             cmd.args(args);
             for (k, v) in env {
                 cmd.env(k, v);

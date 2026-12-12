@@ -1,5 +1,11 @@
 # mcp-js Python library
 
+Set `MCP_JS_WORKER_BINARY` to the absolute path of the matching Rust server
+before creating an engine. Build it from the same checkout with
+`cargo build --release -p server --bin server` and set the variable to
+`$PWD/target/release/server` from the repository root. The wheel does not
+include the server.
+
 ```python
 from mcp_js import Engine
 
@@ -10,8 +16,11 @@ with Engine(memory_mb=64, timeout_secs=2) as engine:
         print(result.error)
 ```
 
-The package loads its bundled UniFFI shared library directly. Import, engine
-creation, execution, and close never invoke a shell, Cargo, or a server process.
+The native library launches a fresh worker for each script. If you control
+every script and accept that a fatal V8 error may terminate Python, you can
+explicitly opt into the original in-process mode with
+`MCP_JS_TRUSTED_IN_PROCESS=1` and no worker path. Never use that mode for
+untrusted input.
 JavaScript Promise awaiting is supported. `run_js` captures console output,
 not an arbitrary final JavaScript expression's return value. JavaScript failures
 and deadlines populate `result.error`; native API failures raise `EngineError`.
