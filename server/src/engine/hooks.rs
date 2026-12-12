@@ -1589,6 +1589,13 @@ pub fn build_hook_chain(
     default_local_rule: &str,
     caps: HookCaps,
 ) -> Result<HookChain, String> {
+    if op == "subprocess"
+        && config.policies.is_empty()
+        && config.pre.is_empty()
+        && config.stack.iter().all(|entry| matches!(entry, StackEntry::Builtin(_)))
+    {
+        return Err(format!("{op} requires an authorization policy or pre hook"));
+    }
     if !caps.post && !config.post.is_empty() {
         return Err(format!(
             "post hooks are not supported for operation '{}'",
@@ -1842,6 +1849,14 @@ mod tests {
     use super::*;
     use crate::engine::opa::{EvalMode, PolicySource};
     use std::io::Write;
+
+    #[test]
+    fn security_regression_subprocess_requires_authorization() {
+        for raw in [r#"{}"#, r#"{"stack":["@execute"]}"#, r#"{"policies":[],"pre":[]}"#] {
+            let config = serde_json::from_str(raw).unwrap();
+            assert!(build_hook_chain("subprocess", &config, "unused", "unused", CAPS_FULL).is_err());
+        }
+    }
 
     fn write_rego(dir: &std::path::Path, name: &str, content: &str) -> std::path::PathBuf {
         let path = dir.join(name);
