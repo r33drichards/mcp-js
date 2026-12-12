@@ -1596,6 +1596,13 @@ pub fn build_hook_chain(
         ));
     }
 
+    if op == "run_js_file"
+        && config.policies.is_empty()
+        && config.pre.is_empty()
+        && config.stack.iter().all(|entry| matches!(entry, StackEntry::Builtin(_)))
+    {
+        return Err(format!("{op} requires an authorization policy or pre hook"));
+    }
     if !config.stack.is_empty() {
         if !config.pre.is_empty() || !config.post.is_empty() {
             return Err(
@@ -1861,6 +1868,14 @@ mod tests {
             pre,
             post,
             stack: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn security_regression_run_js_file_requires_authorization() {
+        for raw in [r#"{}"#, r#"{"stack":["@execute"]}"#, r#"{"policies":[],"pre":[]}"#] {
+            let config = serde_json::from_str(raw).unwrap();
+            assert!(build_hook_chain("run_js_file", &config, "unused", "unused", CAPS_FULL).is_err());
         }
     }
 
