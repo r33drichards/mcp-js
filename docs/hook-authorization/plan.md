@@ -25,6 +25,10 @@ heaps, MCP tools and host callbacks. Include I/O initiated by hooks, virtual
 executors, background jobs and the runtime itself. Treat unknown operation
 types as denied until classified.
 
+The trusted host acquires configuration and hook source before starting
+the runtime. That authority stays with the host. All I/O mediated by the
+runtime requires approval, including I/O requested by hook code.
+
 ## I/O inventory
 
 Use this as the functional checklist for implementation. Each row groups
@@ -64,7 +68,7 @@ metadata to hooks so observing an operation does not disclose secrets.
 
 | Surface | Operations to cover |
 | --- | --- |
-| Bootstrap and reload | Read configuration, environment, secrets, keys, certificates, hooks and policy files. Contact remote policy evaluators. |
+| Runtime configuration and evaluation | Authorize runtime reads of environment, secrets, keys and certificates, dynamic resource loading and remote evaluator requests. The host supplies initial and replacement hook definitions in memory. |
 | Identity | Verify credentials against external services, retrieve keys, exchange or refresh OAuth tokens and access stored credentials. |
 | Server transports | Bind listeners, accept requests, read and write MCP stdio, SSE and streamable HTTP, serve HTTP APIs and functions, stream results and close connections. |
 | Sessions and heaps | Load and save session state, restore and persist heaps, manage tags, ownership, session logs, console payloads, retention and deletion. |
@@ -82,17 +86,61 @@ possible after a denial without granting further data access.
 **Boundary cases to classify during implementation.** Review config and
 executable-path queries, exit requests, clocks, timers, random bytes and
 UUIDs. Distinguish cached or simulated values from actual host interaction.
-Require policy for host I/O, including OS entropy reads. In-memory parsing,
+Require policy for runtime-mediated host I/O, including OS entropy reads. In-memory parsing,
 encoding, compression, hashing and computation on supplied bytes are pure
 with respect to I/O. Track runtime-internal effects separately from guest
 permissions so a guest cannot grant itself access to backing stores.
 
 ## Proposed solution
 
+### Build the hook registry in the trusted host
+
+The CLI is an embedding application. Use the same in-process builder for
+the CLI and library callers. The host supplies the initial policy through
+ordinary hooks. No separate bootstrap policy or worker process is needed.
+
+1. **Acquire.** The CLI reads operator-selected configuration and resolves
+   hook file references into source bytes. Embedders can supply JavaScript
+   or Rego directly from memory, bundle it with the application, or register
+   native callbacks. Only the host selects these inputs. Guest requests
+   cannot choose initialization paths or trigger a trusted reload.
+2. **Build.** Validate definitions, compile supplied source and freeze the
+   ordered registry before accepting work. The builder never fetches missing
+   source. Supply startup dependencies in memory. If initialization executes
+   hook code, deny its I/O until the registry is ready. Fail startup on
+   invalid definitions or missing dependencies. An empty registry still
+   permits pure computation.
+3. **Run.** Apply the decision rules below to every runtime I/O attempt.
+   Loading a filesystem hook from disk gives the guest no permission to
+   read that file. Dynamic imports, nested effects and remote evaluations
+   require independent approval.
+4. **Reload.** The host builds a complete replacement using the same checks.
+   Publish it atomically for new attempts. Each attempt uses one registry
+   throughout. Keep the previous registry if validation fails.
+
+Illustrative Rust API for a host that embeds source and supplies a native
+function named `check_file_access`. The names are provisional.
+
+```rust
+let runtime = Runtime::builder()
+    .pre_hook("fetch", Hook::javascript(include_str!("fetch.js")))
+    .pre_hook("filesystem", Hook::native(check_file_access))
+    .pre_hook("subprocess", Hook::rego(include_str!("exec.rego")))
+    .build()?;
+```
+
+Native hooks participate in the same ordered pre- and post-hook chains.
+Map native pre-hook decisions to the same allow, deny, abstain and rewrite
+outcomes as source hooks. A callback failure stops execution. Only the
+host can register native functions. Invoking a registered decision hook is
+part of policy evaluation. Guest calls to host tools remain separate I/O
+operations that require approval. Direct native code runs with host
+privileges, so the embedder owns any I/O it performs outside mcp-js.
+
 ### Require an explicit pre-hook decision
 
 Enforce this in [HookChain](../../server/src/engine/hooks.rs) for every I/O
-attempt. Keep the existing hook configuration. The runtime determines
+attempt. Keep existing CLI hook file references. The runtime determines
 authorization from the results of the pre-hooks in declaration order.
 
 ```json
@@ -138,18 +186,14 @@ that combines a rewrite with approval to keep the approved input unambiguous.
    executor. Recheck each retry, redirect and execution through `next()`.
    Post-hooks can filter a result but cannot authorize an earlier effect.
 
-### Account for nested I/O and startup
+### Account for nested I/O
 
 A hook that writes an audit record needs its own write policy, even when
 the parent request has been approved. Evaluate nested effects through the
 policy step without re-entering the same user hooks. Deny evaluation cycles.
-A host callback requires approval at dispatch. The host remains responsible
-for effects it performs outside the runtime's control.
-
-Start from an explicit policy supplied in memory by the host or launcher.
-Use it to authorize bootstrap I/O such as loading a policy file or contacting
-a remote evaluator. A remote evaluator cannot authorize its own initial
-connection. If the required decision cannot be made locally, deny the I/O.
+For a remote evaluator, a local hook must approve the connection before
+the runtime contacts the evaluator. Deny the operation if the evaluator
+would have to authorize its own connection.
 
 ### Roll out the contract
 
@@ -176,7 +220,9 @@ in `pre` and add an explicit policy for each intended effect.
 3. Update the [CLI](../../site-docs/reference/cli-flags.md),
    [configuration](../../site-docs/reference/config-file.md) and
    [embedded API](../../site-docs/reference/uniffi-bindings.md) references.
-   Explain startup policy injection, reload failures and denial errors.
+   Show how the CLI resolves hook files and how embedders preload source
+   and register native callbacks. Document the host trust boundary,
+   callback lifetime, reload failures and denial errors.
    Update the [project](../../README.md), [Node](../../node/README.md) and
    [Python](../../python/README.md) quickstarts.
 4. Add a before-and-after migration to the
@@ -210,17 +256,19 @@ in `pre` and add an explicit policy for each intended effect.
       calls to the corresponding executor, verified with a recording fake.
 - [ ] Each real or virtual execution uses the exact approved input. Retries,
       redirects and nested hook I/O receive independent decisions.
-- [ ] Tests cover bootstrap policy loading, remote evaluator access, cycles
-      and failed reloads. No startup path grants implicit permission.
+- [ ] Run equivalent CLI and embedded cases with preloaded source. Verify
+      that runtime construction makes no file or network requests for hooks
+      and guest reads of the CLI's hook files still require approval.
+- [ ] Exercise native and source hooks together. Verify ordering, abstention,
+      approval, veto, rewrite invalidation and callback errors.
+- [ ] Reject startup I/O from hook code, missing dependencies, guest changes
+      to the registry and remote evaluation cycles. Verify a locally approved
+      evaluator request can proceed.
+- [ ] Invalid startup definitions prevent execution. Failed reloads preserve
+      the active registry. Concurrent attempts never mix registry versions.
 - [ ] Migration examples cover the server and embedded APIs, including
       policy-only configurations and hooks that perform their own I/O.
 - [ ] Every inventory row maps to documented decisions and tests. Reconcile
       the list against registered operations and service entry points in CI.
 - [ ] Run the documented allow and deny examples for server and embedded
       callers. The docs build and link checks pass.
-
-## Next design decision
-
-How should CLI and embedded callers supply the initial in-memory policy?
-Compare an inline policy document with a typed host configuration using the
-same startup and denial tests.
