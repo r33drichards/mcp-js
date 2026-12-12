@@ -56,12 +56,29 @@ impl HeapTagStore {
         format!("{}{}", HT_PREFIX, heap)
     }
 
+    async fn check_write(&self, key: &str, bytes: usize) -> Result<(), String> {
+        if key.len() + bytes > 16 * 1024 {
+            return Err("heap tag row exceeds 16 KiB".into());
+        }
+        let exists = match &self.cluster_node {
+            Some(cluster) => cluster.get(key).await?.is_some(),
+            None => self.db.get("heap_tags", key.as_bytes()).await?.is_some(),
+        };
+        if !exists {
+            super::index_quota::reserve(
+                self.db.as_ref(), self.cluster_node.as_ref(), "heap_tags", HT_PREFIX.as_bytes(), HT_PREFIX,
+            ).await?;
+        }
+        Ok(())
+    }
+
     /// Replace all tags for a heap. Pass an empty map to clear tags.
     pub async fn set_tags(&self, heap: &str, tags: HashMap<String, String>) -> Result<(), String> {
         let key = Self::make_key(heap);
         let value =
             serde_json::to_string(&tags).map_err(|e| format!("Failed to serialize tags: {}", e))?;
 
+        self.check_write(&key, value.len()).await?;
         if let Some(ref cluster) = self.cluster_node {
             cluster.put_or_forward(key, value).await?;
             return Ok(());
@@ -113,6 +130,7 @@ impl HeapTagStore {
             merged.extend(tags);
             let value = serde_json::to_string(&merged)
                 .map_err(|e| format!("Failed to serialize tags: {}", e))?;
+            self.check_write(&key, value.len()).await?;
             cluster.put_or_forward(key, value).await?;
             return Ok(());
         }
@@ -125,6 +143,7 @@ impl HeapTagStore {
             };
             existing.extend(tags.clone());
             let value = serde_json::to_vec(&existing).map_err(|e| e.to_string())?;
+            self.check_write(&key, value.len()).await?;
             if self.db.compare_and_swap(Write::new("heap_tags", key.as_bytes(), value), old, vec![]).await? { return Ok(()); }
         }
         Err("heap tag contention: retry merge".into())
