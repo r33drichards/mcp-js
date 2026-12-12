@@ -51,5 +51,7 @@ in pkgs.mkShell {
   V8_FROM_SOURCE = "1";
   shellHook = ''
     unset RUSTY_V8_ARCHIVE RUSTY_V8_SRC_BINDING_PATH CLANG_BASE_PATH
+    # Bindgen loads Chromium's libclang, which needs libz at runtime.
+    export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath [ pkgs.zlib ]}:$LD_LIBRARY_PATH
   '';
 }
