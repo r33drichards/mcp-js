@@ -1,11 +1,9 @@
 //! Policy-gated WebSocket client for the JavaScript runtime.
 //!
 //! Exposes the WHATWG `WebSocket` global (the JS class lives in
-//! `web_compat/websocket.js`) backed by four async ops over
-//! tokio-tungstenite. Like `fetch`, the capability is off by default and
-//! unlocked by a `websocket` section in `--policies-json`; the policy is
-//! evaluated once per connection at handshake time with input
-//! `{operation: "connect", url, protocols, headers, url_parsed}`.
+//! `web_compat/websocket.js`) backed by tokio-tungstenite. A `websocket`
+//! policy approves the handshake and any credential attachment separately.
+//! Send, receive, close and drop each need a fresh decision on the handle.
 //!
 //! Fetch header-injection rules (`--fetch-header` / `--fetch-header-config`)
 //! are applied to the handshake request for matching hosts, so credentials
@@ -24,10 +22,10 @@ use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use serde::Serialize;
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use super::fetch::{HeaderRule, apply_header_rules, b64_decode, b64_encode};
@@ -69,14 +67,18 @@ impl std::fmt::Debug for WebSocketConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Header rules can carry static credentials; keep them out of logs.
         f.debug_struct("WebSocketConfig")
-            .field("header_rules", &format!("<{} rule(s)>", self.header_rules.len()))
+            .field(
+                "header_rules",
+                &format!("<{} rule(s)>", self.header_rules.len()),
+            )
             .finish_non_exhaustive()
     }
 }
 
 // ── Connection registry ──────────────────────────────────────────────────
 
-type WsSink = Arc<tokio::sync::Mutex<SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>>>;
+type WsSink =
+    Arc<tokio::sync::Mutex<SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>>>;
 type WsSource = Arc<tokio::sync::Mutex<SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>>>;
 
 #[derive(Clone)]
@@ -158,12 +160,11 @@ async fn op_ws_connect(
 
     // Same spawn pattern as op_fetch: keep the deeply nested async state
     // machine off deno_core's op driver (RefCell re-entrancy, see fetch.rs).
-    let (ws, accepted_protocol) = tokio::spawn(async move {
-        do_ws_connect(url, protocols, hooks, header_rules).await
-    })
-    .await
-    .map_err(|e| JsErrorBox::generic(format!("websocket task join error: {e}")))?
-    .map_err(JsErrorBox::generic)?;
+    let (ws, accepted_protocol) =
+        tokio::spawn(async move { do_ws_connect(url, protocols, hooks, header_rules).await })
+            .await
+            .map_err(|e| JsErrorBox::generic(format!("websocket task join error: {e}")))?
+            .map_err(JsErrorBox::generic)?;
 
     let (sink, source) = ws.split();
     let rid = {
@@ -245,16 +246,18 @@ async fn do_ws_connect(
             .transport_gate(&input_value, "attach_credentials")
             .await?;
         headers.clear();
-    apply_header_rules(
-        &header_rules,
-        parsed_url.scheme(),
-        &url_host,
-        parsed_url.port(),
-        "GET",
-        &mut headers,
-    )
+        apply_header_rules(
+            &header_rules,
+            parsed_url.scheme(),
+            &url_host,
+            parsed_url.port(),
+            "GET",
+            &mut headers,
+        )
         .await
-        .map_err(|e| format!("websocket: credential injection failed for host '{url_host}': {e}"))?;
+        .map_err(|e| {
+            format!("websocket: credential injection failed for host '{url_host}': {e}")
+        })?;
 
         hooks
             .check_post(&approval, serde_json::json!({"attached":true}))
@@ -468,7 +471,13 @@ fn op_ws_drop(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErrorBox> {
 
 deno_core::extension!(
     websocket_ext,
-    ops = [op_ws_connect, op_ws_send, op_ws_recv, op_ws_close, op_ws_drop],
+    ops = [
+        op_ws_connect,
+        op_ws_send,
+        op_ws_recv,
+        op_ws_close,
+        op_ws_drop
+    ],
 );
 
 /// Create the websocket extension for use in `RuntimeOptions::extensions`.

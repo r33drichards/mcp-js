@@ -183,15 +183,18 @@ allow if {
 ''')
         policies = self.write("policies.json", {
             "service": {"policies": [{"url": """inline:rego:package mcp.service
+default allow = false
 allow if { input.caller == "service" }
 """}]},
             "runtime": {"policies": [{"url": """inline:rego:package mcp.runtime
+default allow = false
 allow if {
     input.operation in {"readSession", "appendSession"}
     input.session == "nixos-scheduler"
 }
 """}]},
             "timers": {"policies": [{"url": """inline:rego:package mcp.timers
+default allow = false
 allow if {
     input.operation == "sleep"
     input.delay_ms == 100

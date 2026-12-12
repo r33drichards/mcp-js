@@ -642,6 +642,49 @@ allow if {{
     );
 }
 
+#[tokio::test]
+async fn fs_stream_failed_chunk_post_hook_invalidates_writer() {
+    use server::engine::hooks::{Hook, HookBuilder};
+    use serde_json::json;
+
+    ensure_v8();
+    let dir = tempfile::tempdir().unwrap();
+    let chain = HookBuilder::new("filesystem", server::engine::fs::HOOK_CAPS)
+        .pre(Hook::native(|_| Ok(Some(json!({"allow":true})))))
+        .post(Hook::native(|event| {
+            if event["input"]["operation"] == "writeChunk" {
+                match event["input"]["length"].as_u64() {
+                    Some(1) => return Ok(Some(json!(false))),
+                    Some(2) => return Err("chunk post failure".into()),
+                    _ => {}
+                }
+            }
+            Ok(None)
+        }))
+        .build()
+        .unwrap();
+    let config = FsConfig::new_with_hooks(Arc::new(chain)).unwrap();
+    let engine = build_engine().with_fs_config(config);
+    for (path, chunk, reason) in [
+        ("text", "'x'", "denied"),
+        ("buffer", "new Uint8Array([65, 66])", "chunk post failure"),
+    ] {
+        let path = json!(dir.path().join(path));
+        let out = eval(
+            &engine,
+            format!(r#"(async () => {{
+                const stream = await fs.createWriteStream({path});
+                const failure = await stream.write({chunk}).then(() => "", String);
+                if (!failure.includes("{reason}")) throw Error("unexpected write result: " + failure);
+                const retry = await stream.write("later").then(() => "", String);
+                const close = await stream.close().then(() => "", String);
+                return retry.includes("invalid handle") && close.includes("invalid handle");
+            }})()"#),
+        ).await;
+        assert_eq!(out, "true");
+    }
+}
+
 // ── fs: a hook that drops `destination` fails the operation ─────────────────
 
 #[tokio::test]

@@ -462,6 +462,8 @@ fn engine_with_cluster(node: Arc<ClusterNode>, path: &std::path::Path) -> (Arc<E
     let labels = LabelStore::in_memory().with_cluster(node);
     let engine = Engine::from_engine(
         Engine::new_stateless(64 * 1024 * 1024, 30, 4)
+            .with_io_hooks(crate::scenario_io())
+            .with_fs_snapshot_policy(Arc::new(PolicyChain::allow_all()))
             .with_fs_config(fs_config)
             .with_execution_registry(Arc::new(registry))
             .with_fs_snapshots(store.clone(), Arc::new(labels)),
@@ -490,6 +492,8 @@ pub fn engine_with_cluster_host(
     let fs_config = FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy");
     let engine = Engine::from_engine(
         Engine::new_stateless(64 * 1024 * 1024, 30, 4)
+            .with_io_hooks(crate::scenario_io())
+            .with_fs_snapshot_policy(Arc::new(PolicyChain::allow_all()))
             .with_fs_config(fs_config)
             .with_execution_registry(registry)
             .with_host_console_bridge(console_bridge.clone())
@@ -1433,7 +1437,8 @@ mod review_regressions {
             } else {
                 Engine::new_stateless(64 << 20, 10, 1)
             };
-            engine = engine.with_execution_registry(registry.clone())
+            engine = engine.with_io_hooks(crate::scenario_io())
+                .with_execution_registry(registry.clone())
                 .with_host_console_bridge(bridge.clone());
 
             for revoked in [false, true] {

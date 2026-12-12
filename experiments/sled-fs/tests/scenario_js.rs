@@ -745,6 +745,7 @@ fn stalled_console_owner_fails_execution_and_releases_worker() {
         // Hold the receiver open without polling it until execution finishes.
         let (bridge, _pump) = HostConsoleBridge::new(registry.clone());
         let engine = Engine::new_stateless(64 << 20, 30, 1)
+            .with_io_hooks(engine_cluster_tests::scenario_io())
             .with_execution_registry(registry)
             .with_host_console_bridge(bridge);
         let id = engine

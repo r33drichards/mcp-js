@@ -97,6 +97,8 @@ fn engine_with_cluster(node: Arc<ClusterNode>, registry_path: &std::path::Path) 
     let labels = LabelStore::in_memory().with_cluster(node);
     Engine::from_engine(
         Engine::new_stateless(64 * 1024 * 1024, 30, 4)
+            .with_io_hooks(engine_cluster_tests::scenario_io())
+            .with_fs_snapshot_policy(Arc::new(PolicyChain::allow_all()))
             .with_fs_config(fs_config)
             .with_execution_registry(Arc::new(registry))
             .with_fs_snapshots(store, Arc::new(labels)),

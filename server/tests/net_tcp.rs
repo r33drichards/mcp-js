@@ -9,9 +9,7 @@ mod approval;
 
 use std::sync::Once;
 
-use server::engine::{
-    ExecutionConfig, execute_stateless, initialize_v8, net_tcp::NetTcpConfig,
-};
+use server::engine::{ExecutionConfig, execute_stateless, initialize_v8, net_tcp::NetTcpConfig};
 
 static INIT: Once = Once::new();
 
@@ -176,5 +174,121 @@ fn non_loopback_addresses_are_refused() {
         }
         "#,
     );
-    assert!(result.is_ok(), "loopback pinning contract failed: {result:?}");
+    assert!(
+        result.is_ok(),
+        "loopback pinning contract failed: {result:?}"
+    );
+}
+
+// The post hook reports the allocated port or id in its denial so the test
+// can check the resource while the same isolate and registry are still live.
+fn run_with_denied_handles(code: &str) -> Result<String, String> {
+    use serde_json::{Value, json};
+    use server::engine::hooks::{Hook, HookBuilder, HookCaps};
+    use std::sync::Arc;
+
+    let chain = |protocol: &str| {
+        let hooks = HookBuilder::new(
+            protocol,
+            HookCaps {
+                input_mutation: false,
+                post: true,
+            },
+        )
+        .pre(Hook::native(|_| Ok(Some(json!({"allow":true})))))
+        .post(Hook::native(|payload| {
+            let input = &payload["input"];
+            let key = match input["operation"].as_str() {
+                Some("listen" | "bind") if input["host"] == "localhost" => {
+                    return Ok(Some(json!({"output":{"result":"{}"}})));
+                }
+                Some("listen" | "bind") if input["host"] == "127.0.0.1" && input["port"] == 0 => {
+                    "port"
+                }
+                Some("connect" | "accept") => "rid",
+                _ => return Ok(None),
+            };
+            let raw = payload["output"]["result"]
+                .as_str()
+                .ok_or("missing socket metadata")?;
+            let result: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            Ok(Some(json!({
+                "allow": false,
+                "reason": format!("withheld {key} {}", result[key]),
+            })))
+        }))
+        .build()
+        .unwrap();
+        Some(Arc::new(hooks))
+    };
+    let mut hooks = approval::network();
+    hooks.tcp = chain("tcp");
+    hooks.udp = chain("udp");
+    INIT.call_once(initialize_v8);
+    let (result, _) = execute_stateless(
+        code,
+        ExecutionConfig::new(64 * 1024 * 1024)
+            .io_hooks(hooks)
+            .maybe_net_tcp_config(Some(NetTcpConfig::default())),
+    );
+    result
+}
+
+#[test]
+fn rejected_listener_and_datagram_socket_release_their_ports() {
+    let result = run_with_denied_handles(
+        r#"
+        const ops = globalThis.__mcpV8NetOps;
+        for (const [bind, close] of [[ops.listen, ops.closeListener], [ops.udpBind, ops.udpClose]]) {
+            let port;
+            try { bind('127.0.0.1', 0); } catch (e) {
+                const match = /withheld port (\d+)/.exec(e.message);
+                if (!match) throw e;
+                port = Number(match[1]);
+            }
+            if (!port) throw new Error('missing post denial');
+            const rebound = JSON.parse(bind('127.0.0.1', port));
+            close(rebound.rid);
+
+            try { bind('localhost', 0); } catch (e) {
+                if (!/cannot replace a live handle/.test(e.message)) throw e;
+                continue;
+            }
+            throw new Error('allowed a replacement handle');
+        }
+        "#,
+    );
+    assert!(result.is_ok(), "bind post gate failed: {result:?}");
+}
+
+#[test]
+fn rejected_tcp_connect_and_accept_never_publish_streams() {
+    let result = run_with_denied_handles(
+        r#"
+        const ops = globalThis.__mcpV8NetOps;
+        const listener = JSON.parse(ops.listen('0.0.0.0', 0));
+        async function withheld(promise) {
+            try { await promise; } catch (e) {
+                const match = /withheld rid (\d+)/.exec(e.message);
+                if (!match) throw e;
+                return Number(match[1]);
+            }
+            throw new Error('missing stream post denial');
+        }
+        const ids = await Promise.all([
+            withheld(ops.accept(listener.rid)),
+            withheld(ops.connect('127.0.0.1', listener.port, '', 0)),
+        ]);
+        ops.closeListener(listener.rid);
+        if (ids[0] === ids[1]) throw new Error('reservation collision');
+        for (const id of ids) {
+            try { await ops.shutdown(id); } catch (e) {
+                if (!/unknown socket id/.test(e.message)) throw e;
+                continue;
+            }
+            throw new Error('denied stream remained registered');
+        }
+        "#,
+    );
+    assert!(result.is_ok(), "stream post gate failed: {result:?}");
 }

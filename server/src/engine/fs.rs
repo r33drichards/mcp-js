@@ -1606,12 +1606,7 @@ async fn op_fs_write_stream_chunk_buffer(
     let chain = extract_config(&state)?.hooks().clone();
     let input = serde_json::json!({"operation":"writeChunk", "id":id, "length":data.len()});
     let attempt = super::hooks::io::Attempt::begin(Some(chain), "filesystem", input).await?;
-    // Run inline: the overlay FileWriter uses deno_unsync, which requires the
-    // current-thread isolate runtime; tokio::spawn would abort the process.
-    let result = feed_stream(&writers, id, &data)
-        .await
-        .map_err(JsErrorBox::generic)?;
-    attempt.finish(result).await
+    feed_stream(&writers, id, &data, attempt).await
 }
 
 /// Feed a chunk of text to an open write stream.
@@ -1626,12 +1621,7 @@ async fn op_fs_write_stream_chunk_text(
     let chain = extract_config(&state)?.hooks().clone();
     let input = serde_json::json!({"operation":"writeChunk", "id":id, "length":data.len()});
     let attempt = super::hooks::io::Attempt::begin(Some(chain), "filesystem", input).await?;
-    // Run inline: the overlay FileWriter uses deno_unsync, which requires the
-    // current-thread isolate runtime; tokio::spawn would abort the process.
-    let result = feed_stream(&writers, id, data.as_bytes())
-        .await
-        .map_err(JsErrorBox::generic)?;
-    attempt.finish(result).await
+    feed_stream(&writers, id, data.as_bytes(), attempt).await
 }
 
 /// Finish an open write stream: flush the final chunk and install the file.
@@ -1675,26 +1665,36 @@ async fn op_fs_write_stream_close(
     attempt.finish("{}".to_string()).await
 }
 
-/// Feed bytes to writer `id`: take it out of the registry, feed, put it back, so
-/// the registry lock is never held across the await.
-async fn feed_stream(writers: &FsWriters, id: u32, data: &[u8]) -> Result<String, String> {
-    let mut ow = writers
+/// Keep the handle private until the chunk and its post hooks both succeed.
+/// Cancellation, write errors and vetoes drop the writer without publishing a
+/// partial overlay file. Bytes already sent to a host file cannot be revoked.
+async fn feed_stream(
+    writers: &FsWriters,
+    id: u32,
+    data: &[u8],
+    attempt: super::hooks::io::Attempt,
+) -> Result<String, JsErrorBox> {
+    let mut writer = writers
         .0
         .lock()
         .await
         .map
         .remove(&id)
-        .ok_or_else(|| "fs write stream: invalid handle".to_string())?;
-    let res = match &mut ow {
-        OpenWrite::Overlay { writer, .. } => writer.feed(data).await.map_err(|e| e.to_string()),
-        OpenWrite::Real(f) => {
-            use tokio::io::AsyncWriteExt;
-            f.write_all(data).await.map_err(|e| e.to_string())
+        .ok_or_else(|| JsErrorBox::generic("fs write stream: invalid handle"))?;
+    // The overlay FileWriter uses deno_unsync on the current-thread isolate.
+    // Never hold the registry lock across the write or a hook.
+    match &mut writer {
+        OpenWrite::Overlay { writer, .. } => {
+            writer.feed(data).await.map_err(|e| JsErrorBox::generic(e.to_string()))?;
         }
-    };
-    writers.0.lock().await.map.insert(id, ow);
-    res?;
-    Ok("{}".to_string())
+        OpenWrite::Real(file) => {
+            use tokio::io::AsyncWriteExt;
+            file.write_all(data).await.map_err(|e| JsErrorBox::generic(e.to_string()))?;
+        }
+    }
+    let result = attempt.finish("{}".to_string()).await?;
+    writers.0.lock().await.map.insert(id, writer);
+    Ok(result)
 }
 
 // ── Extension registration ──────────────────────────────────────────────
