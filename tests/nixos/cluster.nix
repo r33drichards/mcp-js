@@ -3,12 +3,25 @@
 let
   # ── Peer list ─────────────────────────────────────────────────────────
 
+  # Ephemeral credentials for this VM test only.
+  testTls = pkgs.runCommand "raft-test-tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+    mkdir "$out"
+    openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=raft-test-ca -days 3650 \
+      -addext basicConstraints=critical,CA:TRUE -keyout ca.key -out "$out/ca.crt"
+    for node in node1 node2 node3 node4 node5; do
+      openssl req -newkey rsa:2048 -nodes -subj "/CN=$node" -keyout "$out/$node.key" -out req.csr
+      echo "subjectAltName=DNS:$node" > extensions
+      openssl x509 -req -in req.csr -CA "$out/ca.crt" -CAkey ca.key -CAcreateserial \
+        -extfile extensions -days 3650 -out "$out/$node.crt"
+    done
+  '';
+
   allPeerAddrs = [
-    "node1@node1:4000"
-    "node2@node2:4000"
-    "node3@node3:4000"
-    "node4@node4:4000"
-    "node5@node5:4000"
+    "node1@node1:4443"
+    "node2@node2:4443"
+    "node3@node3:4443"
+    "node4@node4:4443"
+    "node5@node5:4443"
   ];
 
   peersFor =
@@ -29,7 +42,8 @@ let
           node_id = nodeId;
           http_port = 3000;
           cluster_port = 4000;
-          cluster_bind_host = "0.0.0.0";
+          cluster_bind_host = "127.0.0.1";
+          advertise_addr = "${nodeId}:4443";
           cluster_token = "vm-only-raft";
           heap_store = "dir";
           heap_dir = "/var/lib/mcp-js";
@@ -41,7 +55,19 @@ let
         };
       };
 
-      networking.firewall.allowedTCPPorts = [ 4000 ];
+      systemd.services.mcp-js.environment.MCP_V8_CLUSTER_CA_FILE = "${testTls}/ca.crt";
+      services.nginx = {
+        enable = true;
+        virtualHosts."${nodeId}" = {
+          onlySSL = true;
+          listen = [ { addr = "0.0.0.0"; port = 4443; ssl = true; } ];
+          sslCertificate = "${testTls}/${nodeId}.crt";
+          sslCertificateKey = "${testTls}/${nodeId}.key";
+          locations."/".proxyPass = "http://127.0.0.1:4000";
+          extraConfig = "client_max_body_size 16m;";
+        };
+      };
+      networking.firewall.allowedTCPPorts = [ 4443 ];
     };
 in
 

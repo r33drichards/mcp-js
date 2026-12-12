@@ -59,7 +59,20 @@ fn rpc_client(token: Option<&str>) -> Result<reqwest::Client, String> {
         value.set_sensitive(true);
         headers.insert(reqwest::header::AUTHORIZATION, value);
     }
-    reqwest::Client::builder().no_proxy().default_headers(headers)
+    let mut builder = reqwest::Client::builder().no_proxy().default_headers(headers);
+    if token.is_some() && let Some(path) = std::env::var_os("MCP_V8_CLUSTER_CA_FILE") {
+        let pem = std::fs::read(path).map_err(|e| format!("read cluster CA: {e}"))?;
+        let roots = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|e| format!("parse cluster CA: {e}"))?;
+        if roots.is_empty() {
+            return Err("empty cluster CA bundle".into());
+        }
+        builder = builder.tls_built_in_root_certs(false);
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
+    }
+    builder
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5)).connect_timeout(Duration::from_millis(500))
         .build().map_err(|e| e.to_string())
@@ -2765,10 +2778,15 @@ pub async fn start_cluster_server(
     node: Arc<ClusterNode>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     node.require_network_credentials()?;
-    let addr = std::net::SocketAddr::new(
-        if node.bind_host.is_loopback() { node.bind_host } else { std::net::Ipv4Addr::LOCALHOST.into() },
-        node.config.cluster_port,
-    );
+    let local = node.config.advertise_addr.as_deref()
+        .and_then(|value| value.parse::<std::net::SocketAddr>().ok())
+        .filter(|addr| node.has_fixed_voters() && addr.ip().is_loopback());
+    let bind = if node.bind_host.is_loopback() {
+        node.bind_host
+    } else {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    };
+    let addr = local.unwrap_or_else(|| std::net::SocketAddr::new(bind, node.config.cluster_port));
     let tcp_listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(
         "[{}] Cluster HTTP server listening on {}",
