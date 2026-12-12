@@ -1,4 +1,4 @@
-# Require an explicit policy for every I/O operation
+# Require explicit approval for every I/O operation
 
 **Draft for discussion.** This plan changes no runtime behavior.
 
@@ -15,7 +15,7 @@ author to remember to opt into authorization.
 
 ## Goal
 
-**No applicable policy, no I/O.** Every I/O attempt mediated by mcp-js
+**No explicit approval, no I/O.** Every I/O attempt mediated by mcp-js
 requires an explicit allow decision on the final request. Pure computation
 can run without a policy. Apply the same rule in embedded and server modes.
 
@@ -36,14 +36,9 @@ and `run_js_file`). A row here does not imply a working configuration key.
 ### Guest and embedded calls
 
 **Every operation in all nine categories below must support configurable
-pre-hooks and post-hooks and require an explicit permission policy.**
-Installing custom hooks is optional. The runtime must expose both hook
-points even when the caller configures only a policy.
-
-For each operation, run ordinary pre-hooks, evaluate the permission policy
-on the final request, execute only on allow, then run configured post-hooks
-on the result before returning it. An ordinary pre-hook can veto. Returning `true`
-only continues the chain. A post-hook cannot undo an effect.
+pre-hooks and post-hooks and require explicit approval of the final request.**
+A pre-hook can observe, rewrite, approve or veto. Run post-hooks after
+execution and before returning the result. They cannot authorize an effect.
 
 Apply this contract to each step, including operations on existing handles.
 For example, WebSocket connect, send, receive and close each have their own
@@ -94,49 +89,51 @@ permissions so a guest cannot grant itself access to backing stores.
 
 ## Proposed solution
 
-### Require the permission label at runtime
+### Require an explicit pre-hook decision
 
-The runtime requires at least one applicable pre-hook labeled `permission`
-for every I/O operation, including newly registered operations. Enforce
-this centrally in [HookChain](../../server/src/engine/hooks.rs). The host
-assigns generic string labels to hooks. There is no `role` field or
-configurable `require_labels` list. Labels such as `audit` are optional
-metadata. Guest input cannot supply labels or change the requirement.
+Enforce this in [HookChain](../../server/src/engine/hooks.rs) for every I/O
+attempt. Keep the existing hook configuration. The runtime determines
+authorization from the results of the pre-hooks in declaration order.
 
 ```json
 {
   "fetch": {
     "pre": [
-      { "url": "file:///etc/hooks/audit.js", "labels": ["audit"] },
-      { "url": "file:///etc/policies/fetch.rego", "labels": ["permission", "network"] }
+      { "url": "file:///etc/hooks/audit.js" },
+      { "url": "file:///etc/hooks/check-destination.js" }
     ]
   }
 }
 ```
 
-Match the exact label on the current operation's pre-hooks. A post-hook
-or a permission hook for another operation cannot satisfy the check.
-One hook may cover several operations, but it must decide each attempt.
-For example, a fetch policy grants no implicit permission for a DNS lookup.
+| Pre-hook result | Meaning |
+| --- | --- |
+| No return value or bare `true` | Abstain. Continue without granting permission. |
+| `{ allow: true }` | Approve the request as seen by this hook. Continue checking later hooks. |
+| `{ allow: false }` or bare `false` | Deny immediately. No other approval can override a veto. |
+| Valid rewrite | Apply the rewrite and clear prior approval. Require fresh approval. |
+| Malformed decision, exception or timeout | Stop and deny, even after approval. |
 
-Run ordinary pre-hooks first. Then evaluate applicable permission hooks
-as decision-only checks on the final request, regardless of declaration
-order. Require an explicit allow from each. For compatibility, treat an
-existing `policies` chain as one permission-labeled check that preserves
-its configured combination mode. An empty chain never counts.
+For example, an audit hook can return nothing. If the destination check
+returns `{ allow: true }`, the request may proceed. If a later hook changes
+the destination, the new request needs its own approval. Reject a result
+that combines a rewrite with approval to keep the approved input unambiguous.
 
 ### Enforce the decision at execution
 
-1. **Configure.** Leave unconfigured I/O disabled. Reject attempts to enable
-   I/O with an empty, invalid or missing policy. Name the operation and
-   missing requirement, for example `websocket.send requires a pre-hook
-   labeled permission`. Retain the last valid configuration on a failed reload.
-2. **Prepare.** Apply supported rewrites, normalization and injection. Keep
-   the caller identity and origin under host control. Any I/O needed during
-   preparation requires its own decision before it occurs.
-3. **Decide.** Evaluate the policy chain on the effective request. Proceed
-   only on an explicit allow. Denial, no matching rule, an absent or malformed
-   result, evaluation errors and timeouts all stop the operation.
+1. **Configure.** Leave unconfigured I/O disabled. Validate hook definitions
+   at load time and retain the last valid configuration on failed reload.
+   A configured hook alone cannot establish approval.
+2. **Prepare.** Start each attempt without approval. Normalize the request
+   before evaluation. Keep caller identity and origin under host control.
+   Any later change to the effective input, including runtime injection,
+   clears approval. Any nested I/O needs an independent decision.
+3. **Decide.** Require at least one explicit approval of the final input
+   and no veto. Otherwise report the operation and reason, for example
+   `websocket.send denied because no pre-hook approved the final request`.
+   Treat an existing nonempty `policies` chain as a final pre-hook. Preserve
+   its configured combination mode. Its aggregate allow counts as approval.
+   Its denial, missing decision or evaluation failure blocks execution.
 4. **Execute.** Pass the approved input unchanged to the real or virtual
    executor. Recheck each retry, redirect and execution through `next()`.
    Post-hooks can filter a result but cannot authorize an earlier effect.
@@ -166,7 +163,7 @@ in `pre` and add an explicit policy for each intended effect.
 
 1. Revise [Hooks](../../site-docs/concepts/hooks.md) and
    [Security policies](../../site-docs/concepts/policies.md) together.
-   Explain the runtime default and show the missing-label error.
+   Explain the runtime default and show the error for missing approval.
    Correct the observer-only example and flow diagram. Show an observer returning
    true, a rewrite followed by the final policy decision and a denied request
    that never reaches its executor.
@@ -185,31 +182,31 @@ in `pre` and add an explicit policy for each intended effect.
 4. Add a before-and-after migration to the
    [policy guide](../../site-docs/how-to/policies.md) and
    [upgrade notes](../../site-docs/reference/release-upgrade.md).
-   Show a observer-only setup, a policy-only setup and a hook with a separately
+   Show an observer-only setup, a policy-only setup and a hook with a separately
    authorized audit write. Explain which enable flags still apply and how
    to grant the minimum required access in server and embedded modes.
 
 ## Success criteria
 
-- [ ] Server and embedded tests cover missing labels, audit alone, permission
-      on a post-hook or another operation, and a newly registered operation.
-      All deny by default. No configuration can clear the requirement.
-- [ ] A multi-label permission hook works without an audit hook. Test a
-      permission hook declared before a rewrite, multiple permission hooks
-      with one denial, and legacy policy chains in both combination modes.
+- [ ] In both modes, empty chains, post-hooks alone and observers returning
+      nothing or bare true cannot grant access. An explicit approval with
+      observers before or after it succeeds. A veto wins in either order.
+- [ ] Approval followed by a rewrite fails without fresh approval. A rewrite
+      followed by explicit approval succeeds. Test mixed rewrite and approval
+      results, runtime input changes and both legacy policy combination modes.
 - [ ] For every operation in the nine guest and embedded categories, verify
       the order with recording hooks and a fake executor. An allowed call
-      runs pre-hook → policy → executor → post-hook. A policy-only allow
+      runs pre-hooks → approval check → executor → post-hooks. A policy-only allow
       works. Observer-only and denied calls never reach the executor.
 - [ ] Test follow-up operations independently. With permission only to
       connect a WebSocket, guest send, receive and close attempts each
       require their own decision. Runtime cleanup still releases the socket.
-- [ ] Without policies, pure computation succeeds and all attempted I/O is denied.
+- [ ] Without approval, pure computation succeeds and all attempted I/O is denied.
 - [ ] Every registered I/O operation in both modes passes shared allow and
       deny tests. New unclassified operations fail closed.
 - [ ] An ordinary pre-hook returning true, an executor or a capability alone cannot
       enable I/O. An earlier veto still stops an otherwise allowed request.
-- [ ] Missing, invalid, undefined, timed-out and denied decisions produce zero
+- [ ] Missing final approval, malformed results, timeouts and vetoes produce zero
       calls to the corresponding executor, verified with a recording fake.
 - [ ] Each real or virtual execution uses the exact approved input. Retries,
       redirects and nested hook I/O receive independent decisions.
