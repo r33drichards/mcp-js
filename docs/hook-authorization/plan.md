@@ -40,9 +40,9 @@ pre-hooks and post-hooks and require an explicit permission policy.**
 Installing custom hooks is optional. The runtime must expose both hook
 points even when the caller configures only a policy.
 
-For each operation, run configured pre-hooks, evaluate the permission policy
+For each operation, run ordinary pre-hooks, evaluate the permission policy
 on the final request, execute only on allow, then run configured post-hooks
-on the result before returning it. A pre-hook can veto. Returning `true`
+on the result before returning it. An ordinary pre-hook can veto. Returning `true`
 only continues the chain. A post-hook cannot undo an effect.
 
 Apply this contract to each step, including operations on existing handles.
@@ -94,32 +94,43 @@ permissions so a guest cannot grant itself access to backing stores.
 
 ## Proposed solution
 
-### Use the existing policy step
+### Require the permission label at runtime
 
-Keep the decision inside [HookChain](../../server/src/engine/hooks.rs).
-Use the existing `policies` configuration and final policy step described in
-the [hooks reference](../../site-docs/concepts/hooks.md). A separate
-`authorize` list is unnecessary. Ordinary pre-hooks may veto or transform a
-request. A hook capability makes an API available, but only the applicable
-policy can authorize its use.
-
-For example, the audit hook can observe a request. The policy decides
-whether the operation may proceed.
+The runtime requires at least one applicable pre-hook labeled `permission`
+for every I/O operation, including newly registered operations. Enforce
+this centrally in [HookChain](../../server/src/engine/hooks.rs). The host
+assigns generic string labels to hooks. There is no `role` field or
+configurable `require_labels` list. Labels such as `audit` are optional
+metadata. Guest input cannot supply labels or change the requirement.
 
 ```json
 {
   "fetch": {
-    "pre": [{ "url": "file:///etc/hooks/audit.js" }],
-    "policies": [{ "url": "file:///etc/policies/fetch.rego" }]
+    "pre": [
+      { "url": "file:///etc/hooks/audit.js", "labels": ["audit"] },
+      { "url": "file:///etc/policies/fetch.rego", "labels": ["permission", "network"] }
+    ]
   }
 }
 ```
 
+Match the exact label on the current operation's pre-hooks. A post-hook
+or a permission hook for another operation cannot satisfy the check.
+One hook may cover several operations, but it must decide each attempt.
+For example, a fetch policy grants no implicit permission for a DNS lookup.
+
+Run ordinary pre-hooks first. Then evaluate applicable permission hooks
+as decision-only checks on the final request, regardless of declaration
+order. Require an explicit allow from each. For compatibility, treat an
+existing `policies` chain as one permission-labeled check that preserves
+its configured combination mode. An empty chain never counts.
+
 ### Enforce the decision at execution
 
 1. **Configure.** Leave unconfigured I/O disabled. Reject attempts to enable
-   I/O with an empty, invalid or missing policy. Identify the operation in the
-   error and retain the last valid configuration on a failed reload.
+   I/O with an empty, invalid or missing policy. Name the operation and
+   missing requirement, for example `websocket.send requires a pre-hook
+   labeled permission`. Retain the last valid configuration on a failed reload.
 2. **Prepare.** Apply supported rewrites, normalization and injection. Keep
    the caller identity and origin under host control. Any I/O needed during
    preparation requires its own decision before it occurs.
@@ -148,14 +159,15 @@ connection. If the required decision cannot be made locally, deny the I/O.
 Inventory I/O operations and record each operation's policy, caller context,
 executor and tests. Start with subprocess and `run_js_file`, then cover the
 remaining categories before declaring the requirement met. Document the
-breaking change for hook-only configurations. Keep observers and transformers
+breaking change for observer-only configurations. Keep observers and transformers
 in `pre` and add an explicit policy for each intended effect.
 
 ### Update documentation with the implementation
 
 1. Revise [Hooks](../../site-docs/concepts/hooks.md) and
    [Security policies](../../site-docs/concepts/policies.md) together.
-   Correct the hook-only example and flow diagram. Show an observer returning
+   Explain the runtime default and show the missing-label error.
+   Correct the observer-only example and flow diagram. Show an observer returning
    true, a rewrite followed by the final policy decision and a denied request
    that never reaches its executor.
 2. Publish the inventory in the policy reference. Map each operation to its
@@ -173,23 +185,29 @@ in `pre` and add an explicit policy for each intended effect.
 4. Add a before-and-after migration to the
    [policy guide](../../site-docs/how-to/policies.md) and
    [upgrade notes](../../site-docs/reference/release-upgrade.md).
-   Show a hook-only setup, a policy-only setup and a hook with a separately
+   Show a observer-only setup, a policy-only setup and a hook with a separately
    authorized audit write. Explain which enable flags still apply and how
    to grant the minimum required access in server and embedded modes.
 
 ## Success criteria
 
+- [ ] Server and embedded tests cover missing labels, audit alone, permission
+      on a post-hook or another operation, and a newly registered operation.
+      All deny by default. No configuration can clear the requirement.
+- [ ] A multi-label permission hook works without an audit hook. Test a
+      permission hook declared before a rewrite, multiple permission hooks
+      with one denial, and legacy policy chains in both combination modes.
 - [ ] For every operation in the nine guest and embedded categories, verify
       the order with recording hooks and a fake executor. An allowed call
       runs pre-hook → policy → executor → post-hook. A policy-only allow
-      works. Hook-only and denied calls never reach the executor.
+      works. Observer-only and denied calls never reach the executor.
 - [ ] Test follow-up operations independently. With permission only to
       connect a WebSocket, guest send, receive and close attempts each
       require their own decision. Runtime cleanup still releases the socket.
 - [ ] Without policies, pure computation succeeds and all attempted I/O is denied.
 - [ ] Every registered I/O operation in both modes passes shared allow and
       deny tests. New unclassified operations fail closed.
-- [ ] A pre-hook returning true, an executor or a capability alone cannot
+- [ ] An ordinary pre-hook returning true, an executor or a capability alone cannot
       enable I/O. An earlier veto still stops an otherwise allowed request.
 - [ ] Missing, invalid, undefined, timed-out and denied decisions produce zero
       calls to the corresponding executor, verified with a recording fake.
