@@ -1967,7 +1967,11 @@ fn validate_mount_paths(input: &mut serde_json::Value) -> Result<(), String> {
             }
             let components = super::fs_tree::components_of(Path::new(path));
             let prefix = if Path::new(path).has_root() { "/" } else { "" };
-            let normalized = format!("{prefix}{}", components.join("/"));
+            let normalized = if prefix.is_empty() && components.is_empty() && !path.is_empty() {
+                ".".to_owned()
+            } else {
+                format!("{prefix}{}", components.join("/"))
+            };
             input[field] = serde_json::Value::String(normalized);
         }
     }
@@ -2183,6 +2187,9 @@ mod tests {
         let mut input = serde_json::json!({"path":"/work/./a//b"});
         super::validate_mount_paths(&mut input).unwrap();
         assert_eq!(input["path"], "/work/a/b");
+        let mut link = serde_json::json!({"path":"/repo/link", "destination":"."});
+        super::validate_mount_paths(&mut link).unwrap();
+        assert_eq!(link["destination"], ".");
     }
 
     use super::*;
