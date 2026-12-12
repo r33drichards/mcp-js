@@ -52,7 +52,7 @@ jobs:
           else
             echo selected=false >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.select.outputs.selected == 'true'
         with:
           fetch-depth: 0
@@ -79,11 +79,11 @@ jobs:
           node node/scripts/release-tag.mjs --stage '${{ matrix.directory }}' "$requested_version"
           test "$(node -p "require('./${{ matrix.directory }}/package.json').version")" = "$requested_version"
           test "$(node -p "require('./${{ matrix.directory }}/package-lock.json').version")" = "$requested_version"
-      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         if: steps.select.outputs.selected == 'true'
       - uses: ./.github/actions/use-nix-cache
         if: steps.select.outputs.selected == 'true'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: steps.select.outputs.selected == 'true'
         with:
           node-version: '24'
@@ -111,7 +111,7 @@ jobs:
           timeout 180s node clients/typescript/scripts-test-package.mjs result/*.tgz
       - name: Cache glibc SDK build
         if: steps.select.outputs.selected == 'true' && matrix.id == 'node'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -162,7 +162,7 @@ jobs:
           test -f "${tarballs[0]}"
           mkdir release-artifacts
           cp "${tarballs[0]}" release-artifacts/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.select.outputs.selected == 'true'
         with:
           name: npm-tarball-${{ matrix.id }}
@@ -183,13 +183,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: npm-tarball-{node,node-musl}
           path: sdk-inputs
           merge-multiple: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
           cache: npm
@@ -224,7 +224,7 @@ jobs:
               cp -R /source/node/node_modules/typescript /tmp/sdk/node/node_modules/
               node /tmp/sdk/node/scripts/test-npm-packages.mjs /artifacts
             '
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: npm-tarball-node-registry
           path: release-artifacts/*.tgz
@@ -239,8 +239,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: npm-tarball-{node,node-musl,client}
           path: release-artifacts
@@ -264,7 +264,7 @@ jobs:
           musl="release-artifacts/wholelottahoopla-mcp-js-node-$version-linux-x64-musl"
           test -s "$musl.tgz"
           mv "$musl.tgz" "$musl.tar.gz"
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: release-artifacts/*.tar.gz
           fail_on_unmatched_files: true
@@ -281,18 +281,18 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: npm-tarball-node-registry
           path: release-artifacts/node
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: npm-tarball-client
           path: release-artifacts/client
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
