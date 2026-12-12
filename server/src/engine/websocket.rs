@@ -28,7 +28,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls};
 
 use super::fetch::{HeaderRule, apply_header_rules, b64_decode, b64_encode};
 use super::hooks::{HookChain, PreOutcome};
@@ -269,7 +269,15 @@ async fn do_ws_connect(
 
     let (ws, response) = tokio::time::timeout(
         std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS),
-        connect_async(request),
+        async {
+            let host = parsed_url.host_str().ok_or("missing WebSocket host")?;
+            let port = parsed_url.port_or_known_default().ok_or("missing WebSocket port")?;
+            let addresses = super::fetch::resolve_network_target(host, port).await?;
+            let stream = tokio::net::TcpStream::connect(addresses.as_slice())
+                .await
+                .map_err(|e| e.to_string())?;
+            client_async_tls(request, stream).await.map_err(|e| e.to_string())
+        },
     )
     .await
     .map_err(|_| format!("websocket: connect to {url_str} timed out"))?
