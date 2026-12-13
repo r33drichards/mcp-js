@@ -1,8 +1,49 @@
 # Pi on Terminal-Bench 2.0 with mcp-js and unkernel
 
-**Stock Pi passed 62/75 tasks (82.7%). Pi using only mcp-js
-in unkernel passed 46/75 (61.3%).** Stock Pi finished sooner on
-72 of the 75 paired tasks, including 42 of the 44 that both setups passed.
+## MCP normal plus extended vs. stock Pi at normal limits
+
+**Pi using only mcp-js in unkernel passed 51/75 tasks (68.0%) including
+the extended reruns. Stock Pi passed 62/75 (82.7%) at normal limits.**
+Stock Pi led by 11 tasks, or 14.7 percentage points.
+
+| Measure | MCP normal + extended | Stock Pi normal |
+| --- | ---: | ---: |
+| Tasks where the original VM run finished within budget | 45/59 | 48/59 |
+| Tasks where the original VM run hit its deadline | 6/16 | 14/16 |
+| **All graded tasks** | **51/75 (68.0%)** | **62/75 (82.7%)** |
+| Scored attempts | 91 | 75 |
+| Total agent-hours | 27.15 | 3.22 |
+| Tool calls | 1,640 | 953 |
+
+The [combined results](combined.csv) count each task once. A pass on
+either VM attempt earns credit. The VM passed 46 tasks at normal limits.
+We gave the 16 tasks that reached their deadlines a fresh attempt with
+three times their original agent budget. Six reruns passed, including
+`largest-eigenval`, which had already passed. Stock Pi had one scored
+attempt per task.
+
+The **five additional passes** were `count-dataset-tokens`, `mailman`,
+`pytorch-model-recovery`, `sqlite-with-gcov` and `train-fasttext`.
+Stock Pi had passed all five. In total, both setups passed 49 tasks.
+Stock Pi alone passed 13, the VM alone passed two, and neither passed 11.
+
+The time and call totals include both VM attempts on all 16 rerun tasks.
+Agent-hours sum model and tool time across scored attempts, excluding
+setup and grading. Some attempts ran concurrently. The VM used 8.43×
+the total agent time of stock Pi.
+
+The [checkpoint comparison](extended.md) separates fresh attempts from
+the effects of extra time. Three reruns failed at the original deadline
+and passed by the end. Two already passed within the original limit.
+The sixth passed at the end, but its earlier checkpoint could not be
+scored. Six tasks still hit the longer deadline.
+
+## Both setups at normal limits
+
+The remaining comparisons use the original budgets. **Stock Pi passed
+62/75 tasks (82.7%). Pi with mcp-js passed 46/75 (61.3%).** Stock Pi
+finished sooner on 72 of the 75 paired tasks, including 42 of the 44
+that both setups passed.
 
 The largest difference came on tasks where the VM run reached its time
 limit. Those tasks account for **13 of stock Pi's 16 net additional passes**.
@@ -24,7 +65,7 @@ These local scores reflect the complete setups. Differences in system
 prompts, available packages, hardware, inputs and grading prevent us from
 attributing the gap to MCP alone or treating the results as leaderboard scores.
 
-## Where the results differed
+### Where the results differed
 
 | Task set | Stock Pi | Pi with mcp-js |
 | --- | ---: | ---: |
@@ -54,15 +95,6 @@ stops agent work, and the grader still checks the saved files.
 `largest-eigenval` passed all 27 cases that way. Per-call limits were
 separate. The server recorded 23 `run_js` timeouts across 1,019 calls.
 
-### What changed with three times the agent budget?
-
-In a [separate rerun of the 16 VM timeouts](extended.md), Pi with
-mcp-js passed **6/16**. Three submissions failed at the old cutoff and
-passed by the end of the same attempt. Two already passed within the
-old limit. The sixth passed at the end, but its earlier checkpoint
-could not be scored. Six tasks still hit the longer deadline.
-The original 75-task comparison above keeps its equal time budgets.
-
 ### Examples from the same tasks
 
 | Task | Stock Pi | Pi with mcp-js | What happened |
@@ -78,7 +110,7 @@ Pi's saved file passed repeated checks after its initial failure. We kept
 the initial stock result. The [timing investigation](methods.md#invalid-launches-and-regrades)
 explains why this particular difference is uncertain.
 
-## How long the agent took
+### How long the agent took
 
 | Metric | Stock Pi | Pi with mcp-js |
 | --- | ---: | ---: |
@@ -101,7 +133,7 @@ also do several shell or file operations. This breakdown points to time spent
 executing work in the guest as a useful place to investigate. It cannot
 separate emulation, filesystem, checkpoint and command costs.
 
-## How sensitive is the comparison?
+### How sensitive is the comparison?
 
 | Pairs retained | Stock Pi | Pi with mcp-js |
 | --- | ---: | ---: |
@@ -152,7 +184,9 @@ all categories. Small groups and single attempts make these counts descriptive.
 ## Check the numbers
 
 The [methods](methods.md) cover offline setup, interruptions, grader changes
-and column definitions. [comparison.csv](comparison.csv) pairs the two
+and column definitions. [combined.csv](combined.csv) joins the 75 graded
+pairs with the [16 reruns](extended.csv). Blank extended fields mean the
+task had no rerun. [comparison.csv](comparison.csv) pairs the two original
 setups. [results.csv](results.csv) gives the original VM measurements and
 [pilot.csv](pilot.csv) includes the pilot's separate x86-64 checks.
 

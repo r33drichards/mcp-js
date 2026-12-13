@@ -1,6 +1,7 @@
-"""Validate the 3× budget study and compare checkpoints from the same attempt."""
+"""Check the 3× reruns and the combined results against normal-budget stock Pi."""
 
 from collections import Counter
+from decimal import Decimal
 
 from check import check_result, check_time, read, require, score
 from compare import validate
@@ -50,8 +51,79 @@ def check_trial(row, baseline):
         check_result(row, "new_at_original_limit", "early_passed")
 
 
+def combine(pair, rerun):
+    """Credit each task once and charge all scored attempts to that task."""
+    original = pair["mcp_result"]
+    extended = rerun["new_final"] if rerun else ""
+    seconds = Decimal(pair["mcp_s"]) + (Decimal(rerun["agent_s"]) if rerun else 0)
+    calls = int(pair["mcp_calls"]) + (int(rerun["calls"]) if rerun else 0)
+    return {
+        "task": pair["task"],
+        "mcp_combined": "pass" if "pass" in (original, extended) else "fail",
+        "stock_normal": pair["stock_result"],
+        "mcp_normal": original,
+        "mcp_extended": extended,
+        "mcp_normal_s": pair["mcp_s"],
+        "mcp_extended_s": rerun["agent_s"] if rerun else "",
+        "mcp_total_s": f"{seconds:.2f}",
+        "stock_s": pair["stock_s"],
+        "mcp_total_calls": str(calls),
+        "stock_calls": pair["stock_calls"],
+    }
+
+
+def check_combined(pairs, study):
+    combined = read("combined.csv", len(pairs))
+    for pair in pairs:
+        task = pair["task"]
+        require(
+            combined.get(task) == combine(pair, study.get(task)), f"combined {task}"
+        )
+    rows = list(combined.values())
+    for label, group in [
+        ("Original VM only", [r for r in rows if not r["mcp_extended"]]),
+        ("VM rerun available", [r for r in rows if r["mcp_extended"]]),
+        ("Combined", rows),
+    ]:
+        print(
+            label,
+            "MCP",
+            score(group, "mcp_combined"),
+            "stock",
+            score(group, "stock_normal"),
+        )
+    outcomes = Counter((r["mcp_combined"], r["stock_normal"]) for r in rows)
+    for (mcp, stock), count in sorted(outcomes.items()):
+        print("  MCP", mcp, "stock", stock, count)
+    gains = [
+        r["task"]
+        for r in rows
+        if r["mcp_normal"] == "fail" and r["mcp_extended"] == "pass"
+    ]
+    print("Additional passes", len(gains), *gains)
+    lead = outcomes["fail", "pass"] - outcomes["pass", "fail"]
+    print(f"Stock lead {lead} tasks, {100 * lead / len(rows):.1f} percentage points")
+    totals = {}
+    for side, attempts in (("mcp_total", len(rows) + len(study)), ("stock", len(rows))):
+        seconds = sum(Decimal(r[side + "_s"]) for r in rows)
+        totals[side] = seconds
+        calls = sum(int(r[side + "_calls"]) for r in rows)
+        print(
+            side,
+            attempts,
+            "attempts",
+            f"{seconds / 3600:.2f} agent-hours",
+            calls,
+            "calls",
+        )
+    print(
+        f"Ratio of total MCP to stock time {totals['mcp_total'] / totals['stock']:.2f}"
+    )
+
+
 def main():
-    baseline = {r["task"]: r for r in validate() if r["mcp_timeout"] == "1"}
+    pairs = validate()
+    baseline = {r["task"]: r for r in pairs if r["mcp_timeout"] == "1"}
     study = read("extended.csv", 16)
     require(study.keys() == baseline.keys(), "original VM timeouts")
     for task, row in study.items():
@@ -106,6 +178,7 @@ def main():
         "prompt_changed",
     ):
         print(field, sum(int(r[field]) for r in rows))
+    check_combined(pairs, study)
 
 
 if __name__ == "__main__":

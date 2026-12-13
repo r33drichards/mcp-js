@@ -22,9 +22,12 @@ with the final submission from the same attempt.
 
 Across the 15 attempts with both grades, the result went from **2/15 at
 the original limit to 5/15 at the end**. Ten failed at both points. No
-passing submission went on to fail. The original 75-task comparison stays
-at 46/75 for the VM and 62/75 for stock Pi. This follow-up gave extra time
-only to a selected subset.
+passing submission went on to fail.
+
+Across the [75 graded tasks](combined.csv), counting a pass on either
+VM attempt raises the score from 46/75 to **51/75**. Stock Pi passed
+**62/75** at normal limits. All five additional VM passes were tasks
+stock Pi had already passed. The gap narrowed from 16 tasks to 11.
 
 ## What passed on each task?
 
