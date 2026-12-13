@@ -28,6 +28,7 @@ on:
       - '.github/workflows/nixos-integration-test.yml'
       - '.github/actions/use-nix-cache/**'
   workflow_dispatch:
+  workflow_call:
   # Weekly full run regardless of paths, so a long stretch of unrelated
   # pushes cannot leave these tests unverified.
   schedule:

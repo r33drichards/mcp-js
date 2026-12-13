@@ -3,6 +3,24 @@
 Use source and runtime validation separately: a cached executable is not a cached
 test verdict, and a benchmark improvement is not a compatibility guarantee.
 
+## Run integration tests on a pull request
+
+Add **`integration-tests`** to a pull request from a branch in this repository
+to run all four suites. To run one suite, add its label from the table.
+GitHub tests the PR merge commit when you add the label. Later pushes and
+unrelated labels leave that run alone. Remove and reapply the label to
+test a newer commit.
+
+| Label | Suite | Pushes to `main` that trigger it | Schedule (UTC) |
+| --- | --- | --- | --- |
+| `integration-docker` | Docker Compose | Source Dockerfile, default Compose file, policies or Compose test script | Daily at 06:00 |
+| `integration-nixos` | Five NixOS VMs covering clustering, load balancing, fetch and filesystem policies, and isomorphic-git | Server, selected VM tests, Nix configuration or workflow dependencies | Mondays at 06:17 |
+| `integration-sqlite` | SQLite, sled, blob storage and heap restore | Server source, metadata store, selected storage tests, Cargo files or CI helpers | None |
+| `integration-dynamodb` | DynamoDB via LocalStack and sled | Metadata store, selected storage and configuration files, metadata tests or Cargo files | None |
+
+Each suite also supports **Run workflow** in GitHub Actions. Choose the
+individual workflow and branch there to run it without a PR label.
+
 ## Reuse Crane compilation artifacts
 
 The [Crane comparison pipeline](https://github.com/r33drichards/mcp-js/blob/main/nix/benchmarks/README-crane.md)
