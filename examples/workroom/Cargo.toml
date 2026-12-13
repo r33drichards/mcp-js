@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["desktop", "engine"]
+exclude = ["vendor/wrev"]
+
+[profile.dev]
+debug = 0

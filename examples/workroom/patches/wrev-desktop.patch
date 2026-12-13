@@ -1,0 +1,235 @@
+diff --git a/src/auth.rs b/src/auth.rs
+index c6ed712..c804cc0 100644
+--- a/src/auth.rs
++++ b/src/auth.rs
+@@ -17,7 +17,7 @@ use std::{
+     io::{BufRead, BufReader, Read, Write},
+     net::TcpListener,
+     path::{Path, PathBuf},
+-    process::Command,
++    process::Child,
+     thread,
+     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+ };
+@@ -102,8 +102,10 @@ fn store_dir() -> Result<PathBuf> {
+     bail!("This initial version requires Unix owner-only credential permissions.");
+     #[cfg(unix)]
+     {
+-        let home = std::env::var_os("HOME").context("HOME is not set")?;
+-        let dir = PathBuf::from(home).join(".config/minimal-mcp-agent");
++        let dir = crate::auth::credential_directory(
++            std::env::var_os("XDG_CONFIG_HOME"),
++            std::env::var_os("HOME"),
++        )?;
+         fs::DirBuilder::new()
+             .recursive(true)
+             .mode(0o700)
+@@ -158,7 +160,7 @@ fn reject_symlink(path: &Path) -> Result<()> {
+     Ok(())
+ }
+ fn load(dir: &Path) -> Result<Store> {
+-    let path = dir.join("accounts.json");
++    let path = dir.join(".accounts.json");
+     reject_symlink(&path)?;
+     if !path.exists() {
+         return Ok(Store {
+@@ -182,7 +184,7 @@ fn load(dir: &Path) -> Result<Store> {
+ }
+ fn save(dir: &Path, store: &Store) -> Result<()> {
+     // Never truncate the live credential file: rotating tokens replace it atomically.
+-    let temporary = dir.join(format!("accounts-{}.tmp", random()));
++    let temporary = dir.join(format!(".accounts-{}.tmp", random()));
+     let mut options = OpenOptions::new();
+     options.write(true).create_new(true);
+     #[cfg(unix)]
+@@ -191,7 +193,7 @@ fn save(dir: &Path, store: &Store) -> Result<()> {
+     let outcome = (|| -> Result<()> {
+         file.write_all(&serde_json::to_vec(store)?)?;
+         file.sync_all()?;
+-        fs::rename(&temporary, dir.join("accounts.json"))?;
++        fs::rename(&temporary, dir.join(".accounts.json"))?;
+         File::open(dir)?.sync_all()?;
+         Ok(())
+     })();
+@@ -201,36 +203,17 @@ fn save(dir: &Path, store: &Store) -> Result<()> {
+     outcome
+ }
+ 
+-fn choose_account(store: &Store) -> Result<Option<usize>> {
+-    if store.accounts.is_empty() {
+-        return Ok(None);
+-    }
+-    println!("Choose a ChatGPT account (registrations may represent different workspaces):");
+-    for (i, a) in store.accounts.iter().enumerate() {
+-        println!(
+-            "  {}. {} [{}]",
+-            i + 1,
+-            a.email.as_deref().unwrap_or("ChatGPT account"),
+-            a.client_id
+-        );
+-    }
+-    println!("  n. Add another ChatGPT account/workspace");
+-    print!("Account: ");
+-    std::io::stdout().flush()?;
+-    let mut choice = String::new();
+-    std::io::stdin().read_line(&mut choice)?;
+-    if choice.trim() == "n" {
+-        return Ok(None);
+-    }
+-    let index = choice
+-        .trim()
+-        .parse::<usize>()
+-        .context("Enter an account number or n")?;
+-    ensure!(
+-        index > 0 && index <= store.accounts.len(),
+-        "Invalid account number"
+-    );
+-    Ok(Some(index - 1))
++pub fn signed_in() -> Result<bool> {
++    let store = load(&store_dir()?)?;
++    let Some(index) = store.active else {
++        return Ok(false);
++    };
++    Ok(store
++        .accounts
++        .get(index)
++        .context("Invalid active account")?
++        .tokens
++        .is_some())
+ }
+ 
+ pub fn login() -> Result<()> {
+@@ -238,8 +221,10 @@ pub fn login() -> Result<()> {
+     let _lock = lock(&dir, Duration::ZERO)?;
+     let mut store = load(&dir)?;
+     save(&dir, &store)?; // Persist the stable host ID before its first authorization.
+-    let selected = choose_account(&store)?;
+-    let old = selected.map(|i| &store.accounts[i]);
++    let selected = store.active;
++    let old = selected
++        .map(|i| store.accounts.get(i).context("Invalid active account"))
++        .transpose()?;
+     let client_id = old.map_or("dynamic_agent_client", |a| a.client_id.as_str());
+     let listener = TcpListener::bind("127.0.0.1:0")?;
+     let redirect = format!(
+@@ -267,15 +252,10 @@ pub fn login() -> Result<()> {
+     ]);
+     if old.is_none() {
+         url.query_pairs_mut()
+-            .append_pair("agent_name_hint", "Minimal MCP Agent");
++            .append_pair("agent_name_hint", "Workroom");
+     }
+-    // No token-bearing login hints in this printed URL.
+-    println!("Continue with ChatGPT: open this URL in your browser:\n{url}");
+-    #[cfg(target_os = "macos")]
+-    let _ = Command::new("open").arg(url.as_str()).spawn();
+-    #[cfg(target_os = "linux")]
+-    let _ = Command::new("xdg-open").arg(url.as_str()).spawn();
+-    let callback = wait_callback(listener, &state)?;
++    let browser = crate::auth::open_browser(url.as_str())?;
++    let callback = wait_callback(listener, &state, browser)?;
+     let issued = callback_client_id(&callback, old.map(|a| a.client_id.as_str()))?;
+     let code = callback
+         .get("code")
+@@ -315,7 +295,6 @@ pub fn login() -> Result<()> {
+         store.active = Some(store.accounts.len() - 1);
+     }
+     save(&dir, &store)?;
+-    println!("Signed in with ChatGPT. Your plan's app usage limits apply.");
+     Ok(())
+ }
+ 
+@@ -358,12 +337,22 @@ fn parse_callback(target: &str, expected_state: &str) -> Result<HashMap<String,
+     );
+     Ok(query)
+ }
+-fn wait_callback(listener: TcpListener, state: &str) -> Result<HashMap<String, String>> {
++fn wait_callback(
++    listener: TcpListener,
++    state: &str,
++    mut browser: Child,
++) -> Result<HashMap<String, String>> {
+     listener.set_nonblocking(true)?;
+     let settings = crate::config::OAuthCallbackConfig::from_env()?;
+     let deadline = Instant::now() + settings.timeout;
+     let read_timeout = settings.read_timeout;
+     while Instant::now() < deadline {
++        if let Some(status) = browser.try_wait()? {
++            ensure!(
++                status.success(),
++                "Could not open your system browser for ChatGPT sign-in"
++            );
++        }
+         match listener.accept() {
+             Ok((mut stream, _)) => {
+                 stream.set_read_timeout(Some(
+@@ -387,9 +376,9 @@ fn wait_callback(listener: TcpListener, state: &str) -> Result<HashMap<String, S
+                     Err(anyhow::anyhow!("Invalid callback request"))
+                 };
+                 let body = if result.is_ok() {
+-                    "Authorization received. Return to your terminal to finish verification."
++                    "Authorization received. Return to Workroom to finish signing in."
+                 } else {
+-                    "Invalid authorization callback. Return to the terminal."
++                    "Invalid authorization callback. Return to Workroom."
+                 };
+                 let status = if result.is_ok() {
+                     "200 OK"
+@@ -509,7 +498,7 @@ pub fn access_token() -> Result<String> {
+     let mut store = load(&dir)?;
+     let index = store
+         .active
+-        .context("Not signed in. Run: minimal-mcp-agent login")?;
++        .context("Sign in with ChatGPT to start a task")?;
+     let account = store
+         .accounts
+         .get_mut(index)
+@@ -517,7 +506,7 @@ pub fn access_token() -> Result<String> {
+     let previous = account
+         .tokens
+         .as_ref()
+-        .context("Signed out. Run: minimal-mcp-agent login")?;
++        .context("Sign in with ChatGPT to start a task")?;
+     if previous.expires_at > now()? + 30 {
+         return Ok(previous.access_token.clone());
+     }
+@@ -563,8 +552,6 @@ pub fn logout() -> Result<()> {
+                 eprintln!(
+                     "Signed out locally; remote revocation was not confirmed. Disconnect this app in ChatGPT Settings."
+                 );
+-            } else {
+-                println!("Signed out. Registration retained for your next sign-in.");
+             }
+         }
+     }
+@@ -694,7 +681,7 @@ mod tests {
+         };
+         save(&dir, &store).unwrap();
+         assert_eq!(
+-            fs::metadata(dir.join("accounts.json"))
++            fs::metadata(dir.join(".accounts.json"))
+                 .unwrap()
+                 .permissions()
+                 .mode()
+diff --git a/src/model.rs b/src/model.rs
+index d37ed11..c6d4a24 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -88,7 +88,7 @@ pub fn prompt(
+ /// and static-prefix version. Bump the version whenever the static prefix
+ /// changes shape.
+ fn cache_key(model: &str) -> String {
+-    format!("wrev-review-v1:{model}")
++    format!("workroom-v1:{model}")
+ }
+ 
+ /// Build the Responses request body.
+@@ -210,7 +210,7 @@ mod tests {
+         assert_eq!(body["input"][1]["role"], "user");
+         // One stable cache key per model and prefix version. Retention is
+         // omitted unless opted in: the ChatGPT-token path rejects the field.
+-        assert_eq!(body["prompt_cache_key"], "wrev-review-v1:some-model");
++        assert_eq!(body["prompt_cache_key"], "workroom-v1:some-model");
+         assert!(body.get("prompt_cache_retention").is_none());
+     }
+ 

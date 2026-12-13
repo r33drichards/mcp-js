@@ -6,6 +6,7 @@ members = [
     "mcp-v8-uniffi",
     "mcp-v8-uniffi-python",
 ]
+exclude = ["examples/workroom"]
 resolver = "2"
 
 # V8-linked binaries with full debug info are ~600MB each and slow to link;
