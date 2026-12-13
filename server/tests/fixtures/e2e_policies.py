@@ -7,10 +7,10 @@ import sys
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def policies(suite):
+def policies(suite, mode=None):
     service = (ROOT / "policies/service.rego").read_text()
     config = {}
-    if suite in ("cli", "chartjs", "tools", "python"):
+    if suite in ("cli", "chartjs", "tools", "python", "single", "cluster"):
         config["console"] = {
             "pre": [{"url": "inline:js:function pre(i) { return {allow: i.level === 0} }"}]
         }
@@ -39,10 +39,10 @@ allow if {
         )}]}
         config["fetch"] = {"policies": [{"url": (directory / "fetch.rego").as_uri()}]}
         config["filesystem"] = {"policies": [{"url": (directory / "fs.rego").as_uri()}]}
-    if suite in ("single", "cluster"):
+    # The load test submits fresh snippets without heap or session inputs.
+    if suite in ("single", "cluster") and mode == "stateful":
         config["runtime"] = {"pre": [{"url": (
-            "inline:js:function pre(i) { return {allow: "
-            "['loadHeap','saveHeap','readSession','appendSession'].includes(i.operation)} }"
+            "inline:js:function pre(i) { return {allow: i.operation === 'saveHeap'} }"
         )}]}
     if suite == "cluster":
         service += """
@@ -70,4 +70,4 @@ allow if {
 
 
 if __name__ == "__main__":
-    print(policies(sys.argv[1]))
+    print(policies(*sys.argv[1:]))
