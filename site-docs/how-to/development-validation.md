@@ -5,21 +5,23 @@ test verdict, and a benchmark improvement is not a compatibility guarantee.
 
 ## Run integration tests on a pull request
 
-Add **`integration-tests`** to a pull request from a branch in this repository
-to run all four suites. To run one suite, add its label from the table.
-GitHub tests the PR merge commit when you add the label. Later pushes and
-unrelated labels leave that run alone. Remove and reapply the label to
-test a newer commit.
+GitHub runs each matching suite automatically when you open, reopen or
+push commits to a PR targeting `main`. GitHub checks the PR diff against
+each suite's path filters. Pushes to `main` use the same filters.
 
-| Label | Suite | Pushes to `main` that trigger it | Schedule (UTC) |
+| On-demand label | Suite | Changes that trigger a run | Schedule (UTC) |
 | --- | --- | --- | --- |
-| `integration-docker` | Docker Compose | Source Dockerfile, default Compose file, policies or Compose test script | Daily at 06:00 |
-| `integration-nixos` | Five NixOS VMs covering clustering, load balancing, fetch and filesystem policies, and isomorphic-git | Server, selected VM tests, Nix configuration or workflow dependencies | Mondays at 06:17 |
-| `integration-sqlite` | SQLite, sled, blob storage and heap restore | Server source, metadata store, selected storage tests, Cargo files or CI helpers | None |
-| `integration-dynamodb` | DynamoDB via LocalStack and sled | Metadata store, selected storage and configuration files, metadata tests or Cargo files | None |
+| `integration-docker` | Docker Compose | Source Dockerfile, default Compose file, fetch configuration, policies, Compose test script or workflow | Daily at 06:00 |
+| `integration-nixos` | Five NixOS VMs covering clustering, load balancing, fetch and filesystem policies, and isomorphic-git | Server, selected VM tests, shared test policies, Nix configuration or workflow dependencies | Mondays at 06:17 |
+| `integration-sqlite` | SQLite, sled, blob storage and heap restore | Server source, metadata store, selected storage tests, Cargo files, CI helpers or workflow | None |
+| `integration-dynamodb` | DynamoDB via LocalStack and sled | Metadata store, selected storage and configuration files, metadata tests, Cargo files or workflow | None |
 
-Each suite also supports **Run workflow** in GitHub Actions. Choose the
-individual workflow and branch there to run it without a PR label.
+On a PR from a branch in this repository, add **`integration-tests`** to
+run all four suites regardless of the changed paths. Add an individual
+label to run just that suite. Each label addition tests the current PR
+merge commit once. Remove and reapply the label to request another run.
+You can also choose **Run workflow** for an individual suite and branch
+in GitHub Actions.
 
 ## Reuse Crane compilation artifacts
 

@@ -1,19 +1,10 @@
 name: NixOS Integration Test
 
 on:
-  push:
+  push: &main_nixos_changes
     branches: [ main ]
-    # These five VM tests exercise the server package (src = server/), the
-    # NixOS module under nix/, and their own test definitions. Pushes that
-    # touch none of those (docs-only, other workflows, site changes) cannot
-    # change the outcome, so they no longer spend five VM jobs each.
-    # Modeled on the path scoping already used by the Scheduler and HTTP
-    # functions NixOS workflows. Run manually via workflow_dispatch when in
-    # doubt.
-    #
-    # WARNING: when adding a check to the matrix below, add its test file
-    # here too, or it will never run on push. The weekly schedule below is
-    # the backstop: it runs the full matrix regardless of paths.
+    # Include each matrix test and its shared fixtures here so changes to
+    # either run the five VM jobs on PRs and on pushes to main.
     paths:
       - 'server/**'
       - 'tests/nixos/cluster.nix'
@@ -21,12 +12,15 @@ on:
       - 'tests/nixos/fetch-opa.nix'
       - 'tests/nixos/fs-opa.nix'
       - 'tests/nixos/isomorphic-git.nix'
+      - 'tests/nixos/policies.nix'
+      - 'policies/service.rego'
       - 'tests/nixos/vendor/**'
       - 'nix/**'
       - 'flake.nix'
       - 'flake.lock'
       - '.github/workflows/nixos-integration-test.yml'
       - '.github/actions/use-nix-cache/**'
+  pull_request: *main_nixos_changes
   workflow_dispatch:
   workflow_call:
   # Weekly full run regardless of paths, so a long stretch of unrelated
@@ -37,11 +31,10 @@ on:
 permissions:
   contents: read
 
-# A newer push to main supersedes an in-flight push run, as in the
-# sibling NixOS workflows. The group is scoped by event so a push can
-# never cancel the weekly scheduled run or a manual dispatch.
+# A label call inherits the PR event and ref. Include the caller's workflow
+# name so it cannot cancel the automatic run for the same PR.
 concurrency:
-  group: nixos-integration-${{ github.event_name }}-${{ github.ref }}
+  group: nixos-integration-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

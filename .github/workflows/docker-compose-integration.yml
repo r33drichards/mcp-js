@@ -1,13 +1,16 @@
 name: Docker Compose Integration Test
 
 on:
-  push:
+  push: &main_compose_changes
     branches: [main]
     paths:
       - Dockerfile.source
       - docker-compose.yml
+      - examples/compose/fetch.json
       - policies/**
       - tests/docker-compose-integration.sh
+      - .github/workflows/docker-compose-integration.yml
+  pull_request: *main_compose_changes
   schedule:
     - cron: "0 6 * * *" # daily at 06:00 UTC
   workflow_dispatch:
