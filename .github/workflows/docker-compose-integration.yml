@@ -20,7 +20,8 @@ jobs:
   integration-test:
     name: Docker Compose Integration
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # A cold release build can take ten minutes before the tests and teardown.
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code
