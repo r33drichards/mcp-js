@@ -1,0 +1,17 @@
+task,original_limit_s,extended_limit_s,original_result,stock_result,new_at_original_limit,new_final,early_grade_from,early_state_s,early_passed,final_passed,tests_total,agent_s,timed_out,calls,call_timeouts,provider_errors,final_grader_repeat,vm_reconnected,replaced_launch,prompt_changed
+adaptive-rejection-sampler,900,2700,fail,pass,fail,fail,finished,447.04,7,7,9,447.04,0,7,0,0,0,0,0,0
+build-cython-ext,900,2700,fail,pass,fail,fail,snapshot,759.18,2,2,11,2700.09,1,46,1,0,0,0,0,0
+caffe-cifar-10,1200,3600,fail,fail,fail,fail,snapshot,1085.83,1,1,6,3600.06,1,51,1,0,1,0,0,0
+compile-compcert,2400,7200,fail,pass,fail,fail,snapshot,2300.18,0,0,3,7200.07,1,75,1,0,0,1,0,0
+count-dataset-tokens,900,2700,fail,pass,pass,pass,finished,807.33,1,1,1,807.33,0,12,1,0,0,0,0,0
+large-scale-text-editing,1200,3600,fail,pass,fail,fail,snapshot,976.86,2,3,5,1782.57,0,29,3,0,0,0,0,0
+largest-eigenval,900,2700,pass,pass,pass,pass,finished,499.27,27,27,27,499.27,0,13,0,0,0,0,0,1
+mailman,1800,5400,fail,pass,unscored,pass,inconclusive,1755.88,,3,3,2660.62,0,50,0,0,0,0,0,0
+mcmc-sampling-stan,1800,5400,fail,pass,fail,fail,snapshot,1786.98,2,2,6,3192.11,0,59,1,0,0,0,0,0
+pytorch-model-recovery,900,2700,fail,pass,fail,pass,snapshot,727.59,1,5,5,1259.11,0,7,0,0,0,0,0,0
+qemu-alpine-ssh,900,2700,fail,pass,fail,fail,snapshot,857.99,0,0,1,2700.12,1,56,0,0,0,0,0,0
+qemu-startup,900,2700,fail,pass,fail,fail,snapshot,889.9,0,0,1,2700.15,1,33,1,0,0,0,0,0
+rstan-to-pystan,1800,5400,fail,pass,fail,fail,snapshot,1756.08,1,1,6,5400.12,1,68,1,2,0,1,0,0
+sanitize-git-repo,900,2700,fail,fail,fail,fail,snapshot,844.25,1,2,3,1859.51,0,34,2,1,0,0,1,0
+sqlite-with-gcov,900,2700,fail,pass,fail,pass,snapshot,790.47,2,3,3,2143.09,0,23,2,0,0,0,0,0
+train-fasttext,3600,10800,fail,pass,fail,pass,snapshot,3500.31,1,2,2,4956.05,0,58,1,1,0,0,0,0

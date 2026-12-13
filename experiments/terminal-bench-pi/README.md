@@ -53,8 +53,15 @@ Stock Pi reached no task deadlines. The VM run reached 16. A deadline
 stops agent work, and the grader still checks the saved files.
 `largest-eigenval` passed all 27 cases that way. Per-call limits were
 separate. The server recorded 23 `run_js` timeouts across 1,019 calls.
-Grouping tasks by observed timeouts describes where the gap appeared.
-It cannot tell us how many extra passes a longer deadline would buy.
+
+### What changed with three times the agent budget?
+
+In a [separate rerun of the 16 VM timeouts](extended.md), Pi with
+mcp-js passed **6/16**. Three submissions failed at the old cutoff and
+passed by the end of the same attempt. Two already passed within the
+old limit. The sixth passed at the end, but its earlier checkpoint
+could not be scored. Six tasks still hit the longer deadline.
+The original 75-task comparison above keeps its equal time budgets.
 
 ### Examples from the same tasks
 
@@ -149,10 +156,11 @@ and column definitions. [comparison.csv](comparison.csv) pairs the two
 setups. [results.csv](results.csv) gives the original VM measurements and
 [pilot.csv](pilot.csv) includes the pilot's separate x86-64 checks.
 
-Run both commands from the repository root with Python 3.9 or later.
+Run these commands from the repository root with Python 3.9 or later.
 They validate the CSVs and recompute the summaries offline.
 
 ```sh
 python3 experiments/terminal-bench-pi/check.py
 python3 experiments/terminal-bench-pi/compare.py
+python3 experiments/terminal-bench-pi/check_extended.py
 ```
