@@ -12,6 +12,8 @@ start with [Install](../install/overview.md).
 
 - Install the embedded engine with npm and call a Node.js host tool from guest
   JavaScript. [Use mcp-js in a Node.js app](node-package.md)
+- [Screen MCP tool calls with Jev](jev-tool-hooks.md) — check tool actions and
+  results with pre and post hooks and send dangerous findings to a webhook.
 - [Deploy on Lambda with DynamoDB and S3](lambda-dynamodb.md) — package the
   HTTP server with Lambda Web Adapter, configure durable metadata and virtual
   filesystem storage, and verify recovery in another function.
