@@ -11,6 +11,10 @@
       {
         "file": "0002-match-libclang.patch",
         "sha256": "9f23038b5a377e39f76a2f25377ebfb0ae8aa351c3a777855d9af39d1e5d407c"
+      },
+      {
+        "file": "0003-reject-oversized-sparse-fill.patch",
+        "sha256": "10271792cde721c60155b55a62ab0c8c64ce15b68217066af620326051c53e69"
       }
     ]
   },

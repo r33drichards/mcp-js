@@ -31,6 +31,9 @@ def main() -> None:
             refused = run("new ArrayBuffer(64 * 1024 * 1024 + 1)")
             error = refused.get("error", "")
             assert "RangeError" in error or "Out of memory: V8 heap limit exceeded" in error, refused
+            refused = run("const arr = new Array(1e9).fill(0); arr.length")
+            assert "RangeError" in refused.get("error", ""), refused
+            assert run("console.log(new Array(1e9).fill(9, 3, 5)[4])")["output"].strip() == "9"
             assert "42" in run("console.log(new Uint16Array([42])[0])")["output"]
         assert "awaited" in run('console.log(await Promise.resolve("awaited"))')["output"]
         assert "probe-error" in run('throw new Error("probe-error")')["error"]

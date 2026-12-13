@@ -83,6 +83,12 @@ initial length is zero. The charge lasts until the final backing-store
 reference is released. Rust-owned bytes are copied into V8-owned storage.
 Budget refusal can be handled as an error and the host can continue.
 
+The patched V8 rejects a full fill of an oversized, empty sparse array with
+a `RangeError` before entering the generic property loop. This covers the
+structural allocation reported by Daybreak. Tests exercise the reported
+expression and a later call through the same embedded engine. Partial fills
+remain valid. Other fatal V8 errors can still terminate the process.
+
 The V8 Sandbox mitigates some forms of memory corruption. Fatal V8 errors
 can still end the host process. The ArrayBuffer budget excludes WebAssembly
 linear memory and temporary snapshot copies. It cannot bound total RSS.

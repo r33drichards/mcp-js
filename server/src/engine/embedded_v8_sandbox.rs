@@ -6,6 +6,50 @@ use deno_core::JsBuffer;
 use std::sync::Barrier;
 
 #[test]
+fn embedded_engine_survives_daybreak_structural_allocation() {
+    use super::{Engine, execution_worker::ExecutionProcess};
+    let engine = Engine::create_stateless(16, 10).unwrap();
+    assert!(super::v8_sandbox_enabled());
+    assert!(matches!(
+        engine.execution_process,
+        ExecutionProcess::Embedded
+    ));
+    let run = |code: &str| -> serde_json::Value {
+        serde_json::from_str(
+            &engine
+                .call_tool(
+                    "run_js".into(),
+                    serde_json::json!({"code": code}).to_string(),
+                    None,
+                    None,
+                )
+                .unwrap(),
+        )
+        .unwrap()
+    };
+
+    // The exact expression identified in the Daybreak report must be
+    // rejected before V8's fatal allocation path, inside the same process.
+    let refusal = run("const arr = new Array(1e9).fill(0); arr.length");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("RangeError")),
+        "{refusal}"
+    );
+    for (code, expected) in [
+        ("console.log(6 * 7)", "42"),
+        ("console.log(new Uint16Array([7])[0])", "7"),
+        ("console.log(new Array(1e9).fill(9, 3, 5)[4])", "9"),
+    ] {
+        let result = run(code);
+        assert!(result["error"].is_null(), "{result}");
+        assert_eq!(result["output"].as_str().unwrap().trim(), expected);
+    }
+    assert!(!engine.close().unwrap().already_shutdown);
+}
+
+#[test]
 fn linked_sandbox_enforces_buffer_budgets() {
     super::initialize_v8();
     assert!(
