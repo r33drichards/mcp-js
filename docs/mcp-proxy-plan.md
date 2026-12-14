@@ -1,4 +1,4 @@
-# Proxy resources, skills and prompts through mcp-js
+# Proxy MCP capabilities through mcp-js
 
 **Design proposal** · Based on `40f4182` and MCP `2026-07-28`.
 The new configuration and APIs below have yet to ship.
@@ -7,6 +7,9 @@ Let an MCP client browse and read content from several configured servers
 through one mcp-js endpoint. Start with native resources and resource
 templates. Skills reuse the read path, and prompts reuse the same routing
 when they return resource links. Keep tool execution in `run_js` by default.
+The [implementation sequence](#implementation-sequence) also covers the
+JavaScript API, subscriptions, progress, elicitation, direct tools, Apps,
+remote tasks, all three Events delivery modes and legacy compatibility.
 
 ## What the first release should do
 
@@ -81,6 +84,36 @@ documentation reviewed on 2026-12-14.
 
 ## Implementation sequence
 
+Implement steps 1–10 in order. Each step is a deliverable with its own
+exit tests. Step 11 covers deployments that still need deprecated features.
+Keep new capabilities off by default and enable them independently per
+source. The proposed switches below belong in the `proxy` array unless
+marked as compatibility settings.
+
+| Step | Deliverable | Enabling conditions |
+| --- | --- | --- |
+| 1 | [Connection lifecycle](#1-negotiate-capabilities-and-refresh-connections) | Required for every opted-in source |
+| 2 | [Resources and templates](#2-route-and-authorize-resources) | `resources` |
+| 3 | [Skills](#3-relay-the-skills-extension) | `skills` and `resources` |
+| 4 | [Prompts and completion](#4-add-prompts-and-argument-completion) | `prompts` for prompt access. `completions` also requires access to the referenced prompt or resource. |
+| 5 | [JavaScript API](#5-expose-resource-skill-and-prompt-operations-to-javascript) | `javascript` and each underlying feature |
+| 6 | [Live changes](#6-forward-catalog-changes-and-resource-updates) | `subscriptions` and permission for each watched surface |
+| 7 | [Progress and elicitation](#7-carry-progress-cancellation-and-requests-for-input) | `progress` and `elicitation` independently |
+| 8 | [Executable tools and Apps](#8-offer-executable-tools-and-mcp-apps) | `direct_tools`, with `apps` and `resources` for UI |
+| 9 | [Remote tasks](#9-route-remote-tasks-through-the-existing-task-handlers) | `tasks` and `direct_tools` |
+| 10 | [Events](#10-implement-events-discovery-polling-push-and-webhooks) | `events` for discovery and polling, `event_streams` and `event_webhooks` for additional modes |
+| 11 | [Deprecated features](#11-isolate-compatibility-with-deprecated-features) | Separate compatibility settings for roots, sampling, logging and HTTP+SSE |
+
+**Shared rules.** Track the authenticated subject and tenant independently
+from the connection. For local stdio, bind state to the configured local
+principal and process where appropriate. Withhold cross-request features
+from anonymous HTTP when ownership cannot be established. Recheck policy at
+dispatch, resume and delivery. Distinguish a connection generation from a
+stable source identity so durable tasks and event cursors survive an ordinary
+reconnect but cannot migrate to a different server reusing the same alias.
+Store no caller credentials in handles. Make expiry, quotas and cleanup
+observable without logging payloads or private identifiers.
+
 ### 1. Negotiate capabilities and refresh connections
 
 1. Test a primary SDK upgrade in isolation. [The server](../server/Cargo.toml)
@@ -88,7 +121,8 @@ documentation reviewed on 2026-12-14.
    support](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.9.0).
    Test 3.14.0 first. It includes later manifest and cache fixes and keeps
    the same minimum Rust version. Leave `rmcp_legacy` and the separate
-   scheduler workspace alone. Proxying remote files needs no `skills-fs` feature.
+   scheduler workspace alone during this upgrade. Proxying remote files
+   needs no `skills-fs` feature.
 2. Parse the per-server `proxy` setting described in step 2, then factor
    the common setup out of the stdio and HTTP connection paths.
    The current client call to `().serve(checked(...))` uses legacy initialization.
@@ -185,8 +219,9 @@ policies = [{ url = "file:///etc/mcp/proxy.rego", rule = "data.mcp.proxy.allow" 
   proxy connections. Use `resultType: "complete"`, `ttlMs: 0` and
   `cacheScope: "private"` on modern cacheable responses. Report a failed
   page explicitly so clients can distinguish an outage from the end of a
-  list. Local reads and other sources' direct reads stay available. Map unknown resources
-  to `-32602` on modern MCP and unsupported methods to `-32601`.
+  list. Local reads and other sources' direct reads stay available. Map
+  unknown resources to `-32602` on modern MCP and unsupported methods
+  to `-32601`.
 
 **Exit test.** List two paginated servers alongside the built-ins. Expand
 a template with escaped characters and read text and binary results. On a
@@ -216,7 +251,10 @@ controls file access, including through ordinary resource listings and reads.
   direct lookups. If a static file is denied or resolves to a different
   source, hide the whole skill on both paths. Recheck access on each read.
 - Leave `directoryRead` off until every exposed skill namespace can support
-  paginated `resources/directory/read` for all its directories.
+  paginated `resources/directory/read` for all its directories. Then route
+  one directory to its owner, check each immediate child, rewrite returned
+  URIs and bind the cursor to the requested directory. Test a nested
+  listing, a denied child and a source that drops directory support.
 - Keep approval, content verification and activation with the host. A read
   grants no tools and runs no scripts. Document how a skill referring to
   `search` on east maps to `mcp.callTool("east", "search", args)`. Changing
@@ -246,20 +284,426 @@ second argument using the first, then open its linked resource. Only the
 selected source sees those requests. Deny the reference and verify that
 completion sends no request to either server.
 
-## Follow-up work, in priority order
+### 5. Expose resource, skill and prompt operations to JavaScript
 
-| Feature | Implementation boundary |
+Add an explicit `javascript` grant per source. Each method also requires
+its underlying feature and a `policies.mcp_proxy` decision for the JS caller.
+Keep the current synchronous tool catalog and asynchronous `mcp.callTool`
+behavior. A host can grant content access without granting tool access.
+
+| Proposed Promise API | Successful value |
 | --- | --- |
-| JavaScript composition | Add async `mcp.listResources`, `listResourceTemplates`, `readResource`, `listSkills`, `getSkill`, `listPrompts`, `getPrompt` and `complete` with explicit server names and original identifiers. Reuse the router, policy and owning Tokio runtime. Split guest method grants in `McpConfig::for_provider` so read-only configurations expose no tool execution. Preserve request-scoped host tools. |
-| Live changes | Use `subscriptions/listen` for list changes and per-URI updates. Start with tool catalog refresh. Acknowledge only authorized, supported filters, translate URIs and subscription IDs, bound queues and clean up on disconnect. Invalidate and resubscribe on reconnect. Handle legacy `resources/subscribe` separately. |
-| Progress and elicitation | Correlate progress tokens and cancellation per request. Use `read_resource_once` and `get_prompt_once` to detect `input_required`. Only relay supported interactions. Bind opaque continuation state to the caller, target, arguments and expiry. Never rerun an entire JS program to resume one call. |
-| Executable tools and Apps | Make direct execution a separate opt-in. First extract shared tool authorization and preserve `structuredContent`, output schemas, resource links and permitted metadata. Apps also need routed `ui://` resources, `_meta.ui.resourceUri` and working UI tool callbacks. Keep these off instructional stubs. |
-| Remote tasks | Keep local `run_js` tasks separate. A forwarded task needs an owner-bound handle mapping to the server and original ID for `tasks/get`, `tasks/update` and `tasks/cancel`, with expiry and recovery. |
-| Events | Start with namespaced `events/list` and `events/poll` and source-specific cursors. Streaming and webhook delivery require separate lifecycle and consent work. |
+| `mcp.listResources(server, {cursor}?)` | One page of `resources` and an optional `nextCursor` |
+| `mcp.listResourceTemplates(server, {cursor}?)` | One page of `resourceTemplates` and an optional `nextCursor` |
+| `mcp.readResource(server, uri)` | All `contents` blocks, including text or base64 blobs |
+| `mcp.listSkills(server, {cursor}?)` | One page of `skills` and an optional `nextCursor` |
+| `mcp.getSkill(server, uri)` | The validated `skill` entry, with no file fetch |
+| `mcp.listPrompts(server, {cursor}?)` | One page of `prompts` and an optional `nextCursor` |
+| `mcp.getPrompt(server, name, args?)` | The prompt result with its description and ordered messages |
+| `mcp.complete(server, ref, argument, context?)` | The `completion` object with values and optional counts |
 
-Defer new work on roots, sampling, protocol logging and legacy HTTP+SSE.
+Use the configured server name and original identifiers throughout the JS
+API. For example, a guest can inspect a manifest and read its entry in two
+calls. Returning the original URI lets the guest pass it back unchanged.
+
+```js
+const skill = await mcp.getSkill("east", "skill://review/SKILL.md")
+const { contents } = await mcp.readResource("east", skill.uri)
+```
+
+1. Split tool and content grants in `McpConfig::for_provider`. Update both
+   [engine paths](../server/src/engine/mod.rs), the extension registration
+   and `inject_mcp`. Build the JS object from the permitted methods. Recheck
+   grants in Rust even when a saved JS reference outlives its original run.
+   Keep `mcp.servers`, `listTools` and `callTool` behind their existing checks.
+   Preserve [request-scoped host tools](../server/src/engine/host_tools.rs)
+   and their precedence. A host-only provider cannot fall back to a connected
+   server on a miss.
+2. Register the async ops in [the client](../server/src/engine/mcp_client.rs)
+   and [hook inventory](../server/src/engine/hooks/inventory.rs). Validate
+   input shape, sizes, availability and capability before I/O. Pass a typed
+   request to the same router as native MCP, including caller, execution ID
+   and `surface = js`. Keep cursor handles scoped to that caller, method and
+   server. Apply the same list filtering and per-file checks.
+3. Copy owned arguments out of `OpState` before awaiting. Run peer I/O on
+   the manager's Tokio runtime. Count calls, bytes and in-flight work
+   against the execution's limits. Cancel pending requests on teardown,
+   timeout or isolate disposal. Never snapshot live peers or grants.
+4. Return the shapes above. Reject failures with a typed JS error carrying
+   a safe code, method and server. Distinguish denial, unsupported method,
+   missing content, cancellation and transport failure. Support interaction
+   only through the live continuation mechanism in step 7. Update the JS
+   reference, type declarations, sandbox help and runnable examples.
+
+**Exit test.** Exercise all eight methods in both runtime modes. Read a
+binary block and a checklist, use the second page of each list, and complete
+a second argument. With content-only grants, prove that tool calls and raw
+unauthorized ops cannot dispatch. Restore a heap with narrower grants and
+repeat. Cancel one of two concurrent calls and check that only its peer
+request ends. Run a host callback with a same-name connected tool.
+
+### 6. Forward catalog changes and resource updates
+
+1. Add a subscription manager shared by the primary services. Replace the
+   empty client handler on opted-in peers with one that routes notifications
+   by connection generation and request ID. Separate background catalog
+   watches from client subscriptions. Start with `toolsListChanged`. Fetch
+   the approved pages, publish the new catalog atomically, then signal
+   clients so an immediate relist sees the change. Coalesce bursts and
+   discard old-generation results. Apply the same invalidation rules to
+   prompts, resources, templates and dependent skill metadata.
+2. Implement `subscriptions/listen` with `toolsListChanged`,
+   `promptsListChanged`, `resourcesListChanged` and `resourceSubscriptions`.
+   Intersect each filter with the caller's permissions and advertised
+   support. Split URI sets by owner, restore original identifiers and open
+   bounded child listeners. Await each source's accepted subset. Omit
+   rejected URIs. Only promise a global list-change flag when coverage
+   includes every visible contributor that can change, using an approved
+   refresh loop where needed.
+3. **Resolve the SDK ordering constraint first.** In `rmcp` 3.14.0,
+   `accepted_subscription_filter` is synchronous and the SDK acknowledges
+   before `ServerHandler::listen` runs. Add an async admission step in the
+   service adapter or use an SDK release with an equivalent hook. It must
+   see the caller, collect child acknowledgements and return the actual
+   filter before a single `notifications/subscriptions/acknowledged` is
+   written. Buffer early messages within a limit. Extend the typed filter
+   for `taskIds` and `eventsListChanged` in steps 9 and 10.
+4. Use the outer listen request ID as `io.modelcontextprotocol/subscriptionId`
+   on every outgoing message. Translate `notifications/resources/updated`
+   URIs and forward only requested, still-authorized changes. Suppress
+   list changes that only affect hidden entries. Keep ordered, bounded
+   queues per listener. On overflow end the affected stream and require a
+   fresh list. Keep other listeners independent.
+5. On stdio cancellation, HTTP response-stream disconnect or policy
+   revocation, remove the listener, cancel its children and release queues.
+   Send a final complete result on graceful server shutdown. On downstream
+   reconnect, invalidate affected state, resubscribe with the current
+   permissions and refresh catalogs. End the outer stream if the old
+   acknowledgement can no longer be honored or updates may have been lost.
+6. For a negotiated legacy peer, map `resources/subscribe` and
+   `resources/unsubscribe` to per-URI watches. Reference-count only
+   equivalent authorized watches on that connection. Convert legacy
+   list-change notifications for active listeners. For legacy clients,
+   track their own subscriptions per initialized connection and release
+   them at disconnect. Do not attach watches to sessionless HTTP requests
+   after their response ends.
+
+**Exit test.** One source accepts one of two URIs while a second accepts
+both. Check the exact first frame and all three rewritten URIs. Interleave
+two listeners with matching child IDs, cancel one, and verify the other
+continues. Test a change before acknowledgement, hidden-only changes,
+slow readers, a dropped peer, reconnect with reduced grants, and final
+legacy unsubscribe. Assert zero orphan watches after shutdown.
+
+### 7. Carry progress, cancellation and requests for input
+
+Implement progress and elicitation as independent switches. A content read
+can need input even when direct tool execution is off.
+
+1. Give each in-flight operation a record containing its authenticated
+   caller or local execution scope, transport instance, outer request ID, selected
+   source and generation, child ID, deadlines and cancellation token.
+   Never key a global map by JSON-RPC ID alone. Allocate child progress
+   tokens only when requested. Map `notifications/progress` back to the
+   original string or integer token. Require increasing values, preserve
+   optional totals and safe messages, rate-limit delivery and stop at
+   completion. For parallel guest calls, expose progress to the owning
+   callback or aggregate it monotonically for the outer execution.
+2. Translate cancellation independently on each leg. Abort an HTTP
+   request stream or send `notifications/cancelled` with its stdio child
+   ID. Stop work on client disconnect, execution teardown or deadline.
+   Release all mappings on completion or cancellation. Discard late
+   results and progress. Enforce an absolute deadline even when progress
+   extends the idle timeout. Once a task handle exists, use step 9 for
+   cancellation of the underlying work.
+3. For the modern protocol, use `read_resource_once`, `get_prompt_once`
+   and, in step 8, `call_tool_once`. Match complete, `input_required`
+   and supported task responses explicitly. Allow multi-round input only
+   for `resources/read`, `prompts/get` and `tools/call`. Derive advertised
+   input modes from the host, request and source policy. Reject unexpected
+   input on other methods and undeclared modes. Never invent a response.
+4. Validate each `inputRequests` entry, preserve its key, and identify the
+   requesting source to the host. Support form and URL `elicitation/create`.
+   Validate form answers against the requested schema. Keep sensitive
+   interactions out of forms. Show the URL and source for user approval,
+   let the host handle navigation and relay accept, decline or cancel.
+   Accepting a URL only authorizes the interaction. Let the source decide
+   on the next round whether it completed.
+5. Store the exact downstream `requestState`, including whether it was
+   absent, with the outstanding keys, owner, source identity, method,
+   effective arguments, expiry and round count. Return an opaque proxy
+   handle. Support state-only rounds. On retry, require a new request ID,
+   matching operation and current approvals. Atomically claim the handle,
+   validate `inputResponses` against the outstanding requests and forward
+   only this round's responses. Echo source state only when it was supplied.
+   Rotate the handle on another round. Bound rounds, storage and time.
+   Reject expired, reused or mismatched handles before I/O.
+6. For legacy bidirectional peers, dispatch callbacks only to the live
+   parent request on an isolated channel. If a legacy peer must stay open
+   across modern retries, pin its pending request to the owning process
+   with a deadline. If the transport cannot preserve that association,
+   withhold this capability. For JS, suspend the individual Promise via a
+   host callback or an input-capable execution task. If no live bridge
+   exists, fail explicitly. Never replay a JS program or retry an ambiguous
+   side effect to reconstruct state.
+
+**Exit test.** Interleave two callers with identical IDs and progress tokens.
+Cover cancellation during a read, progress after completion, a state-only
+round, multiple form requests, decline, a URL needing a second round and
+an unsupported mode. Change the caller, arguments or grant between rounds
+and check zero dispatch. Race two resumes, expire a pinned request and
+verify its cleanup. A counter incremented before a suspended JS call must
+still equal one afterward.
+
+### 8. Offer executable tools and MCP Apps
+
+**Direct tools.** Enable `direct_tools` separately for each source. Keep
+the current stub path for every source that has not opted in.
+
+1. Share one catalog across `list_tools`, `get_tool`, search and dispatch
+   in both services. Expose an executable name such as `east__search`.
+   Keep `runjs__east__search` instructional whenever configured. Preserve
+   local, HTTP management, host and WASM names. Reject collisions with any
+   reserved or configured prefix and invalid or overlong names before
+   publication. Recheck the mapping on catalog refresh. Never truncate a
+   name or guess a target.
+2. Extract the effective tool call and hook handling from
+   `op_mcp_call_tool` into a shared Rust dispatcher. Require proxy exposure
+   and caller authorization, the existing `mcp_tools` chain and host
+   approvals including `mcp.call`. Validate the final name, arguments,
+   schema and permissions after pre-hook mutations. Reject a redirected
+   invocation outside the approved route. Run post hooks once. Keep JS
+   conversion at the boundary so native callers receive the full result.
+3. Preserve input and output schemas, titles, descriptions, icons,
+   annotations and permitted metadata. Validate structured output against
+   its declared schema. Keep text, image, audio, `structuredContent`,
+   `isError`, links and embedded resources. Route and authorize every
+   resource reference. Rebuild schema-directed HTTP headers from the
+   effective arguments. Separate protocol errors from tool error results.
+   Honor steps 7 and 9. On an ambiguous disconnect, mark the outcome
+   unknown and reconnect only for future calls.
+
+**Apps.** Require `apps`, `direct_tools`, `resources`, a trusted source and a
+host declaring `io.modelcontextprotocol/ui` with the matching MIME type.
+
+1. Map `ui://reports/dashboard` to `ui://east/reports/dashboard` and use
+   that mapping in tool metadata, listings, links, direct reads and results.
+   Normalize the deprecated flat UI key to `_meta.ui.resourceUri`, rejecting
+   conflicting values. Support preloading before tool invocation even when
+   the resource is unlisted. Check access to its associated tool and UI
+   resource. Preserve `text/html;profile=mcp-app`, HTML bytes and approved
+   CSP, origin and permissions metadata. Never broaden requested privileges.
+2. Respect `_meta.ui.visibility` for both model and app calls, including
+   the default when omitted. Keep app-only tools out of model search,
+   stubs and JS. Let the host sandbox, initialize and tear down the view.
+   Require the host bridge to bind callback origin to the actual view and
+   source, translate original names and URIs, and enforce that source's
+   grants for `tools/call` and `resources/read`. An alias supplied by app
+   code cannot establish origin. Keep private result metadata out of model
+   content.
+3. Standard hosts may pass an app's literal `search` call with no source
+   attribution. Provide a source-scoped endpoint exposing original tool
+   names and resources for these hosts. If neither a trusted bridge nor
+   an isolated endpoint is available, omit UI metadata and offer the
+   authorized model-visible tool's ordinary output. Keep UI references off
+   instructional stubs. Never patch bundled HTML to rename callbacks.
+
+**Exit test.** Expose two same-name tools and two identical UI URIs. Check
+stub, JS and direct behavior, hook vetoes and mutations, structured errors,
+binary output, malformed schema and one physical call on disconnect. In
+an Apps host, preload each view, invoke its original callback and read its
+linked resource. Verify source isolation, model-only and app-only visibility,
+view teardown, denied permissions and fallback in a client without Apps.
+
+### 9. Route remote tasks through the existing task handlers
+
+1. Negotiate `io.modelcontextprotocol/tasks` for eligible `tools/call`
+   requests. Require the caller's declaration, `direct_tools`, `tasks`,
+   source support and an owner that can be verified on later requests.
+   Otherwise omit task support on the source request. A source can choose
+   an immediate answer, another input round or a task. Accept all three
+   declared shapes. Reject an undeclared task without trying the call again.
+   Keep existing local `run_js`, `wait` and JS return behavior.
+2. Add a remote task store next to the shared `TaskManager` in
+   [transport setup](../server/src/main.rs). Route both services'
+   `get_task`, `update_task` and `cancel_task` through a common resolver.
+   Give remote handles a reserved, disjoint namespace with random IDs.
+   Local IDs still go to the local manager. An unrecognized remote ID
+   cannot fall through to a local task or another source.
+3. Reserve capacity before dispatch. Persist owner, stable source identity,
+   original task ID, effective tool and authorization scope, timestamps,
+   TTL, poll interval and pending input keys before returning the flat
+   `resultType: "task"` response. Bind the mapping to the stable source
+   across reconnects. A reassigned alias cannot inherit it. Use shared
+   storage across HTTP replicas. If saving a received handle fails, record
+   the failure for reconciliation and report an indeterminate outcome.
+   Never create the tool call a second time.
+4. Require current ownership, underlying tool permission and the method's
+   service approval on every operation. Restore the original task ID for
+   the source and the proxy ID for all responses and notifications.
+
+   | Method | Required behavior |
+   | --- | --- |
+   | `tasks/get` | Preserve `working`, `input_required`, `completed`, `failed` and `cancelled`, status messages and times. Validate and rewrite completed tool output as in step 8. A result with `isError: true` is still completed. Preserve the JSON-RPC error on failure. |
+   | `tasks/update` | Validate partial `inputResponses` for pending keys using step 7. Ignore unknown or already satisfied keys. Forward accepted answers once and return the empty acknowledgement. Poll for the resulting state. |
+   | `tasks/cancel` | Forward cancellation and relay the acknowledgement. Continue to accept the source's authoritative terminal result if it finishes before cancellation takes effect. |
+
+5. Preserve the source's suggested polling interval and compute the exposed
+   TTL from creation, bounded by proxy retention. Handle a changing or
+   unlimited TTL explicitly. Ignore stale updates after a terminal state,
+   purge expired records and distinguish transient outages from expiration.
+   Reconcile uncertain updates or cancellation with `tasks/get`. Never
+   synthesize a terminal failure for a transport timeout.
+6. Support `taskIds` on the step 6 stream. Group authorized IDs by owner,
+   map acknowledgements back, and apply the same validation to each
+   `notifications/tasks` payload as to a poll. Keep polling available
+   without notifications. The stable extension carries results on
+   `tasks/get`. Isolate the older experimental `tasks/result` and
+   `tasks/list` protocol from this path.
+
+**Exit test.** Use two sources returning the same ID alongside a local task.
+Poll from a different HTTP service and restart the proxy between requests.
+Check partial inputs, repeated keys, cancel versus complete, a tool error
+versus a protocol failure, task notifications, store failure and expiry.
+Verify that a second principal, a replacement source and a revoked caller
+cannot use the old handle. Count exactly one originating tool call.
+
+### 10. Implement Events discovery, polling, push and webhooks
+
+Pin the [beta Events specification](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx)
+and its schema to the same reviewed revision when implementing. The beta
+can change under its existing identifier. Add typed request, result and
+notification codecs for the methods below. Use the SDK's custom request
+path for one-shot calls where supported. Test long-lived HTTP and stdio
+dispatch separately. Keep the extension off until the selected delivery
+modes work end to end.
+
+**10a. Discover event types and poll.**
+
+1. Require a modern peer advertising `io.modelcontextprotocol/events`.
+   Implement paginated `events/list` with names such as
+   `east__issue.updated`. Preserve titles, descriptions, input and payload
+   schemas. Intersect each `delivery` list with enabled and authorized
+   `poll`, `push` and `webhook` modes. Omit types with no remaining mode.
+   Use the step 6 `eventsListChanged` filter for
+   `notifications/events/list_changed` when supported. Refresh changed
+   descriptors and terminate incompatible subscriptions.
+2. Resolve one source per `events/poll`. Validate arguments and requested
+   mode. For every named Events method validate incoming `Mcp-Name` and
+   schema-declared `Mcp-Param-*` headers, then rebuild them with the
+   original name and arguments on the HTTP source leg. Keep `events/list`
+   free of `Mcp-Name`. Enforce request, batch, payload and caller limits.
+3. Keep event positions separate from short-lived catalog page cursors.
+   Bind non-null positions to the caller, source identity, type and
+   canonical arguments so they survive restart. Treat an omitted or null
+   cursor as starting now. Preserve null for sources without replay.
+   Pass through `maxAgeMs`, `maxEvents`, `hasMore`, `nextPollMs` and
+   `truncated`. Return the batch cursor even on empty polls. Respect
+   replay gaps. A client can drain a backlog immediately when `hasMore`
+   is true.
+4. Validate each occurrence against the chosen descriptor. Rewrite the
+   event name and cursor, preserve stable `eventId`, timestamp and data,
+   and keep source order within a poll or push subscription. Treat payloads
+   as untrusted data. Deduplicate retries within a subscription only.
+   Never invoke a tool, script or schedule in response to delivery.
+
+**10b. Stream events.** Implement `events/stream` as one long-lived request
+per subscription. Its traffic is separate from the catalog listener.
+Translate `io.modelcontextprotocol/subscriptionId` to the outer request
+ID. Under `notifications/events/`, forward `active` first, then `event`,
+`heartbeat` and recoverable `error` messages. Preserve the granted
+`heartbeatMs`, cursor advances during quiet periods and a new `active`
+with `truncated: true` after a gap. Treat `terminated` as final. Send the
+completion frame on graceful server closure. On HTTP abort or stdio
+cancellation release the child stream immediately. Bound buffering,
+detect missed heartbeats and close a stalled stream so the client can
+resume with its last delivered cursor.
+
+**10c. Deliver webhooks.** Enable this mode only with authenticated
+principals, explicit callback consent, durable state and approved HTTPS
+delivery. The proxy must mediate both legs because rewriting an event
+changes the signed payload.
+
+1. Implement `events/subscribe` as an idempotent upsert keyed by principal,
+   verified callback URL, qualified name and canonical arguments. Derive
+   a stable public subscription ID. Verify destination ownership before
+   activation and apply the host's outbound policy to every delivery.
+   Register a distinct proxy receiver with the source. Keep the two
+   registrations, signing materials and IDs separate, protected at rest
+   and out of logs. Reserve the route before activation to handle an
+   early verification callback.
+2. Verify each incoming Standard Webhooks delivery over its original
+   bytes and check freshness and message identity. Confirm the source,
+   subscription and current authorization. Persist accepted messages
+   before acknowledging receipt. Transform the occurrence or control
+   envelope and sign the outgoing bytes for the approved destination.
+   Keep the outbound delivery ID stable across retries and scope
+   deduplication by subscription. Keep the client cursor behind any
+   outstanding earlier deliveries.
+3. Handle verification, gap and termination envelopes. Retry transient
+   failures with bounded backoff, record permanent failures and expose
+   `deliveryStatus` on refresh. Support signing key rotation and recover
+   the queue after restart. Return the actual `refreshBefore` deadline
+   and safe cursor. Renew the source lease for the authorized lifetime.
+   Only grant no expiry when explicitly requested and durably supported.
+4. Resolve `events/unsubscribe` by the same compound key. Stop local
+   delivery immediately, remove the source registration and retry failed
+   cleanup separately. On expiry, revocation or removal, stop renewals,
+   clear pending work and apply the mode's termination signal. Return
+   the specified Events error for invalid input, unavailable mode, missing
+   type, forbidden access, exhausted capacity or callback failure.
+
+**Exit test.** Run a deterministic producer and recording HTTPS receiver.
+Cover duplicate names and IDs across sources, empty polls, paging,
+`hasMore`, gaps, null cursors and restart. Interleave two streams, drop a
+heartbeat and cancel only one. Exercise verification, refresh, early
+delivery, duplicate and out-of-order callbacks, a failed signature,
+rotation, retry, expiry, revocation and unsubscribe. Verify no delivery
+after cleanup and no cursor advancement past unacknowledged work.
+
+### 11. Isolate compatibility with deprecated features
+
 The [2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)
-marks them deprecated.
+marks all four features below deprecated and discourages new adoption.
+Keep them out of the default profile. For deployments with existing
+clients that require them, implement each adapter behind an independent
+compatibility setting. Record the negotiated version on each leg and
+document an equivalent migration path. Never restore a removed wire
+method on a modern connection.
+
+1. **Roots.** Gate `roots/list` on explicit host and per-source permission.
+   For modern requests use step 7's input exchange. For legacy peers,
+   correlate the callback to one active client and relay
+   `notifications/roots/list_changed` only where negotiated. Filter the
+   answer to the approved `file://` roots for that source. A root grants
+   no file reads. Clear cached roots on scope changes or disconnect.
+   Migrate to explicit tool parameters or resource URIs.
+2. **Sampling.** Route `sampling/createMessage` only to the requesting
+   caller's consenting host via the corresponding modern input round or
+   legacy callback. Check model and token budgets, tool support, nested
+   depth and approval of the prompt and result. Omit cross-server context
+   and reject unsupported context requests. Do not automatically run tools
+   returned by sampling. Prefer a host-managed model integration.
+3. **Protocol logging.** On modern requests propagate the allowed
+   `io.modelcontextprotocol/logLevel` only for that request. Relay
+   `notifications/message` at the requested severity or higher on its
+   response stream before completion. Without a requested level send
+   nothing. Keep legacy `logging/setLevel` on isolated legacy connections.
+   Redact private data, bound the rate and never broadcast logs on
+   subscription streams. Prefer host diagnostics or tracing.
+4. **HTTP+SSE.** Extend [the legacy adapter](../server/src/mcp_sse.rs)
+   separately from Streamable HTTP. Keep `GET /sse` and `POST /message`
+   tied to one authorized connection. Convert the supported tool, prompt,
+   resource and subscription shapes at the adapter boundary using the same
+   router and policies. Return method-not-found for unsupported methods.
+   Never advertise modern-only semantics on the older SDK. Cancel pending
+   work when the event stream closes. Document moving to `--http-port`.
+
+**Exit test.** Run a modern client and a legacy client concurrently with
+each switch off, then on independently. Verify root isolation, sampling
+decline and budget exhaustion, per-request log filtering, SSE disconnect
+and no stray callback after shutdown. Assert that removed methods, private
+messages and connection-local settings never cross into the other client.
 
 ## Release checks
 
@@ -270,6 +714,16 @@ legacy initialization, denied metadata and reads, reconnects, timeouts,
 and cancellation. Assert the exact source methods and arguments received.
 With all new flags off, compare tool stubs and the four local docs to the
 baseline and check that legacy SSE advertises no new features.
+
+For each step, submit the implementation, its policy inventory and examples,
+protocol fixtures, regression tests and user documentation together. Include
+a disabled, allowed, denied and revoked case. Use a controllable clock for
+timeouts and leases, bounded queues for overload tests and a second HTTP
+replica for durable handles. Capture request counts and final open handles.
+Round-trip at least one real client per advertised extension before enabling
+it for production. Exercise Apps in a sandboxed host and webhooks against
+an isolated test receiver. Verify that disabling a feature stops new work,
+closes its active streams and cleans up registrations or retained state.
 
 Keep [stub and no-replay tests](../server/tests/mcp_stub_e2e.rs),
 [sessionless HTTP](../server/tests/sessionless_http_e2e.rs),
@@ -289,4 +743,14 @@ each feature ships.
 [Caching](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching) ·
 [Subscriptions](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions) ·
 [Multi round-trip requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr) ·
+[Progress](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/progress) ·
+[Cancellation](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/cancellation) ·
+[Elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation) ·
+[Apps specification](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx) ·
+[Tasks lifecycle](https://modelcontextprotocol.io/extensions/tasks/overview) ·
+[Tasks schema](https://github.com/modelcontextprotocol/ext-tasks/blob/main/schema/2026-07-28/schema.ts) ·
+[Events schema](https://github.com/modelcontextprotocol/ext-events/blob/main/schema/beta/schema.ts) ·
+[Roots](https://modelcontextprotocol.io/specification/2026-07-28/client/roots) ·
+[Sampling](https://modelcontextprotocol.io/specification/2026-07-28/client/sampling) ·
+[Logging](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/logging) ·
 [Extension status](https://modelcontextprotocol.io/extensions/overview)
