@@ -21,6 +21,18 @@ Some APIs are omitted when unconfigured. Others remain visible and deny calls wi
 
 The `run_js_file` category is slightly different from the others: rather than gating a JS global inside the isolate, it gates a **host-side file read** that happens *before* execution — when a `run_js` call supplies a `file` path instead of inline `code`, the server reads that path from its own filesystem. The legacy flag alone is insufficient. A `run_js_file` policy authorizes paths individually (the path is canonicalized first, so `..` cannot escape an allowed directory).
 
+## Startup validation
+
+Omit an optional I/O category to leave it disabled. If you configure a category,
+supply a policy, a pre-hook or a stack gate capable of approving requests.
+An empty object, a post-hook alone or a stack containing only an executor
+fails startup. For example, remove `"subprocess": {}` to disable subprocesses
+or supply a subprocess policy. A rejected reload keeps the previous registry.
+
+Validation checks the structure of the chain. A pre-hook can still abstain
+at runtime. Each attempt requires an explicit grant, and a veto stops it.
+Service and nested hook I/O retain their additional local policy requirements.
+
 ## Default-deny within a category
 
 When a policy chain is present, its evaluators return a boolean decision for each operation. The default rule in every well-formed Rego policy is:

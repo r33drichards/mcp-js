@@ -744,8 +744,7 @@ pub struct Cli {
     pub fetch_header_config: Option<String>,
 
     /// Allow external module imports (npm:, jsr:, and URL imports).
-    /// When disabled (the default), code using import declarations for external
-    /// packages will be rejected. Enable with --allow-external-modules.
+    /// Enabling imports requires a modules policy or pre-hook at startup.
     #[arg(
         long = "allow-external-modules",
         env = "MCP_V8_ALLOW_EXTERNAL_MODULES",

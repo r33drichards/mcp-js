@@ -232,7 +232,11 @@ impl ServiceIo {
     }
 
     fn start(chain: Arc<HookChain>) -> Result<Evaluator, RuntimeError> {
-        if chain.has_stack() || chain.has_post() || !chain.is_service_safe() {
+        if chain.has_stack()
+            || chain.has_post()
+            || !chain.is_service_safe()
+            || !chain.has_pre_authorizer()
+        {
             return Err(RuntimeError::InvalidConfig {
                 message: "invalid service hook chain".into(),
             });
@@ -350,8 +354,25 @@ mod tests {
     }
 
     #[test]
+    fn empty_service_chains_cannot_start_or_replace_a_working_registry() {
+        let empty = || Arc::new(HookChain::permissive("service"));
+        assert!(ServiceIo::from_chain(empty()).is_err());
+        let host = ServiceRegistry::new(
+            serde_json::from_value(json!({
+                "pre":[{"url":"inline:rego:package mcp.service\npre := {\"allow\":true}"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let service = host.service_io();
+        assert!(host.replace_chain(empty()).is_err());
+        service.check("transport.read", Value::Null).unwrap();
+    }
+
+    #[test]
     fn service_denies_cycles_and_vetoes() {
         for config in [
+            json!({}),
             json!({"pre":[{"url":"https://example.org"}]}),
             json!({"policies":[{"url":"https://example.org"}]}),
             json!({"pre":[{"url":"inline:js:function pre(){}","capabilities":["fetch"]}]}),

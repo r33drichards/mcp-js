@@ -2148,6 +2148,23 @@ mod tests {
     }
 
     #[test]
+    fn embedded_startup_rejects_executor_only_policies() {
+        for op in ["subprocess", "run_js_file"] {
+            let mut config = test_engine_config(5);
+            let mut policies: Value = serde_json::from_str(&test_io_policies()).unwrap();
+            policies[op] = json!({"stack": ["@execute"]});
+            config.policies_json = Some(policies.to_string());
+            match Engine::create(config) {
+                Err(RuntimeError::InvalidConfig { message }) => {
+                    assert!(message.contains(op), "{message}");
+                }
+                Err(error) => panic!("unexpected startup error for {op}: {error}"),
+                Ok(_) => panic!("accepted executor-only {op}"),
+            }
+        }
+    }
+
+    #[test]
     fn pure_computation_needs_no_policy_but_output_does() {
         let engine = Engine::create_stateless(64, 5).unwrap();
         for (code, denied) in [("6*7", false), ("console.log(42)", true)] {
