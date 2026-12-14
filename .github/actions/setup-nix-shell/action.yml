@@ -4,6 +4,12 @@ inputs:
   shared-key:
     description: Cargo build family; keep release CLI artifacts separate from debug tests.
     default: nix-server
+  workspaces:
+    description: Cargo workspace and target directory mappings for rust-cache.
+    default: '. -> target'
+  dev-shell:
+    description: Development shell installable to prepare.
+    default: '.'
   extra-conf:
     description: Additional Nix installer configuration.
     default: ''
@@ -29,7 +35,7 @@ runs:
       uses: nix-community/cache-nix-action@d8cff2f74b9341e0d90fbf3c0c0212a161ceaef6 # v6
       with:
         # v3 additionally keeps the sources needed to evaluate the flake.
-        primary-key: nix-shell-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix', 'shell.nix', '.github/actions/setup-nix-shell/**') }}
+        primary-key: nix-shell-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.dev-shell }}-${{ hashFiles('flake.lock', 'flake.nix', 'shell.nix', '.github/actions/setup-nix-shell/**') }}
         restore-prefixes-first-match: nix-shell-v3-${{ runner.os }}-${{ runner.arch }}-
         gc-max-store-size-linux: 3G
     - name: Reject a cache hit that failed to extract
@@ -51,4 +57,5 @@ runs:
     - uses: ./.github/actions/rust-cache
       with:
         shared-key: ${{ inputs.shared-key }}-${{ hashFiles('flake.lock', 'flake.nix', 'shell.nix') }}
+        workspaces: ${{ inputs.workspaces }}
         cmd-format: nix develop "${{ steps.profile.outputs.profile }}" --command {0}
