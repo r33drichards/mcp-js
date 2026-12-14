@@ -321,7 +321,16 @@ fn check_dispatch<O: IoOperation>(op: O, handler: &str) {
     state.put(config.compile_io(&HookPermissions::default()).unwrap().io);
     // Metadata cannot replace the operation chosen by the handler.
     let request = Request::new(&state, op, json!({"operation":"untrusted"}));
-    assert_eq!(request.run_sync(|| Ok(42)).unwrap(), 42);
+    assert_eq!(
+        request
+            .run_sync(|grant| {
+                let input: serde_json::Value = grant.into_input()?;
+                assert_eq!(input["operation"], O::ACTION);
+                Ok(42)
+            })
+            .unwrap(),
+        42
+    );
 }
 
 #[cfg(test)]

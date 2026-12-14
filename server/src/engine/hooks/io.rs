@@ -9,42 +9,80 @@ use std::sync::Arc;
 pub use super::inventory::IoHooks;
 use super::inventory::{FIXED_ACTIONS, IoOperation};
 
-/// Capture the chain before borrowing mutable op state or awaiting the backend.
-pub(crate) struct Request {
-    chain: Option<Arc<HookChain>>,
-    key: &'static str,
+/// One approval of one registered operation. Only this module can issue
+/// a grant. A backend consumes it and reads targets from the approved
+/// metadata, keeping payload bytes out of the policy document.
+#[must_use]
+pub(crate) struct Authorized<O: IoOperation> {
     input: Value,
+    operation: std::marker::PhantomData<fn(O) -> O>,
 }
 
-impl Request {
-    pub fn new<O: IoOperation>(state: &OpState, op: O, mut input: Value) -> Self {
+impl<O: IoOperation> Authorized<O> {
+    pub(crate) fn into_input<T: DeserializeOwned>(self) -> Result<T, JsErrorBox> {
+        serde_json::from_value(self.input).map_err(|error| {
+            JsErrorBox::generic(format!(
+                "{}.{}: invalid approved input: {error}",
+                O::KEY,
+                O::ACTION
+            ))
+        })
+    }
+}
+
+/// Capture the chain before borrowing mutable op state or awaiting the backend.
+#[must_use]
+pub(crate) struct Request<O: IoOperation> {
+    chain: Option<Arc<HookChain>>,
+    input: Value,
+    operation: std::marker::PhantomData<fn(O) -> O>,
+}
+
+impl<O: IoOperation> Request<O> {
+    pub fn new(state: &OpState, op: O, input: Value) -> Self {
+        Self::from_hooks(state.try_borrow::<IoHooks>(), op, input)
+    }
+
+    pub fn from_hooks(hooks: Option<&IoHooks>, op: O, mut input: Value) -> Self {
         input["operation"] = Value::from(O::ACTION);
         Self {
-            chain: state
-                .try_borrow::<IoHooks>()
-                .and_then(|hooks| op.chain(hooks)),
-            key: O::KEY,
+            chain: hooks.and_then(|hooks| op.chain(hooks)),
             input,
+            operation: std::marker::PhantomData,
         }
     }
 
     pub fn run_sync<T: Serialize + DeserializeOwned + Send + Sync>(
         self,
-        execute: impl FnOnce() -> Result<T, JsErrorBox>,
+        execute: impl FnOnce(Authorized<O>) -> Result<T, JsErrorBox>,
     ) -> Result<T, JsErrorBox> {
-        run_sync(self.chain, self.key, self.input, execute)
+        // Avoid starting a sync policy worker for a disabled operation.
+        if self.chain.is_none() {
+            return Err(missing_approval(O::KEY, O::ACTION));
+        }
+        let (grant, attempt) = wait(self.begin())?;
+        let result = execute(grant)?;
+        if !attempt.chain.has_post() {
+            return Ok(result);
+        }
+        wait(attempt.finish(result))
     }
 
-    pub async fn begin(self) -> Result<Attempt, JsErrorBox> {
-        Attempt::begin(self.chain, self.key, self.input).await
+    pub async fn begin(self) -> Result<(Authorized<O>, Attempt), JsErrorBox> {
+        let attempt = Attempt::begin(self.chain, O::KEY, self.input).await?;
+        let grant = Authorized {
+            input: attempt.input.clone(),
+            operation: self.operation,
+        };
+        Ok((grant, attempt))
     }
 
     pub async fn run<T: Serialize + DeserializeOwned>(
         self,
-        execute: impl AsyncFnOnce() -> Result<T, JsErrorBox>,
+        execute: impl AsyncFnOnce(Authorized<O>) -> Result<T, JsErrorBox>,
     ) -> Result<T, JsErrorBox> {
-        let attempt = self.begin().await?;
-        attempt.finish(execute().await?).await
+        let (grant, attempt) = self.begin().await?;
+        attempt.finish(execute(grant).await?).await
     }
 }
 
@@ -65,6 +103,12 @@ impl IoHooks {
             .await?;
         Ok(result)
     }
+}
+
+fn missing_approval(key: &str, action: &str) -> JsErrorBox {
+    JsErrorBox::generic(format!(
+        "{key}.{action} denied because no pre-hook approved the operation"
+    ))
 }
 
 /// Pin the same chain through both phases, without holding OpState across await.
@@ -88,11 +132,7 @@ impl Attempt {
                 "unclassified operation {key}.{operation}"
             )));
         }
-        let chain = chain.ok_or_else(|| {
-            JsErrorBox::generic(format!(
-                "{key}.{operation} denied because no pre-hook approved the operation"
-            ))
-        })?;
+        let chain = chain.ok_or_else(|| missing_approval(key, operation))?;
         let effective = if chain.has_stack() {
             chain
                 .run_stack_gate(input.clone(), |_| Ok(()))
@@ -205,10 +245,10 @@ pub(crate) fn run_sync<T: Serialize + DeserializeOwned + Send + Sync>(
     execute: impl FnOnce() -> Result<T, JsErrorBox>,
 ) -> Result<T, JsErrorBox> {
     if chain.is_none() {
-        return Err(JsErrorBox::generic(format!(
-            "{key}.{} denied because no pre-hook approved the operation",
-            input["operation"].as_str().unwrap_or("unknown")
-        )));
+        return Err(missing_approval(
+            key,
+            input["operation"].as_str().unwrap_or("unknown"),
+        ));
     }
     let attempt = wait(Attempt::begin(chain, key, input))?;
     let result = execute()?;
@@ -233,7 +273,7 @@ mod tests {
         let request = Request::new(&state, TimerSleep, json!({}));
         assert!(
             request
-                .run::<()>(async || panic!("unapproved work ran"))
+                .run::<()>(async |_| panic!("unapproved work ran"))
                 .await
                 .is_err()
         );
@@ -256,7 +296,7 @@ mod tests {
             ..Default::default()
         });
         let request = Request::new(&state, TimerSleep, json!({}));
-        assert_eq!(request.run(async || Ok(7)).await.unwrap(), 42);
+        assert_eq!(request.run(async |_| Ok(7)).await.unwrap(), 42);
     }
 
     #[tokio::test]
