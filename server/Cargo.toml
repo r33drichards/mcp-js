@@ -22,7 +22,11 @@ anyhow = "1.0.98"
 axum = { version = "0.8.4", features = ["ws"] }
 base64 = "0.22"
 ring = "0.17"
-rmcp = { version = "3.5.1", features = ["server", "client", "macros", "schemars", "server-side-http", "transport-streamable-http-server", "transport-io", "transport-child-process", "client-side-sse", "transport-streamable-http-client-reqwest", "reqwest", "auth"] }
+# Task and Events subscription filters. See ../vendor/rmcp/PATCH.md.
+rmcp = { path = "../vendor/rmcp", version = "3.14.0", features = ["server", "client", "macros", "schemars", "server-side-http", "transport-streamable-http-server", "transport-io", "transport-child-process", "client-side-sse", "transport-streamable-http-client-reqwest", "reqwest", "auth"] }
+# Match the primary SDK HTTP client when adapting proxy request headers.
+rmcp_reqwest = { package = "reqwest", version = "0.13", default-features = false }
+sse-stream = "0.2"
 # Legacy rmcp pinned ONLY for its standalone HTTP+SSE server transport, which
 # rmcp dropped after 0.1.x. Renamed so it coexists with the primary `rmcp` above;
 # used solely by mcp_sse.rs to keep `--sse-port` working.
@@ -91,6 +95,8 @@ http = "1"
 tokio-rustls = "0.26"
 webpki-roots = "0.26"
 url = "2"
+iri-string = "0.7"
+jsonschema = { version = "0.30", default-features = false }
 data-url = "0.3"
 futures = "0.3"
 wasmparser = "0.225"

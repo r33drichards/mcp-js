@@ -10,6 +10,8 @@ let
       ../Cargo.toml
       ../Cargo.lock
       ../server
+      ../vendor/rmcp
+      ../policies/mcp_proxy.rego
       ../mcp-v8-client
       ../mcp-v8-uniffi
       ../mcp-v8-uniffi-python
