@@ -238,6 +238,21 @@ fn main() {
     lines.extend(render_mode(stateful));
     lines.push(String::new());
     lines.extend(render_mode(stateless));
+    lines.push(String::new());
+    lines.push("## Optional skill authoring".into());
+    lines.push(String::new());
+    lines.push("These tools require an [agent label and explicit edit permission](../how-to/skills.md). Each file has a relative `path` and exactly one of UTF-8 `text` or base64 `blob`.".into());
+    for tool in server::skills::tools() {
+        let doc = server::mcp::ToolDoc::from_tool(tool);
+        lines.extend([
+            String::new(),
+            format!("### `{}`", doc.name),
+            String::new(),
+            doc.description.unwrap_or_default(),
+            String::new(),
+        ]);
+        lines.extend(render_params(&doc.input_schema));
+    }
 
     println!("{}", lines.join("\n").trim_end());
 }

@@ -13,6 +13,11 @@ use crate::cluster::ClusterNode;
 use crate::owner_storage::ClusterStorage;
 use mcp_metadata_store::{MetadataStore, SledStore, Write};
 
+pub(crate) const SKILL_PREFIX: &str = "__mcp_skills__/";
+pub(crate) fn reserved(label: &str) -> bool {
+    label.starts_with(SKILL_PREFIX)
+}
+
 pub type CaId = [u8; 32];
 
 /// Upper bound on a reflog message, in bytes. The reflog is append-only and

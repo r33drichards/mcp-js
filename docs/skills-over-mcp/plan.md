@@ -1,10 +1,11 @@
 # Plan for Skills over MCP
 
-**Proposed.** Let an MCP client discover and read skills from a host directory
-and the supplied copy-on-write (CoW) filesystem in the same session. An operator
-can also let an agent register and revise its own skills in that filesystem.
-Clients can discover a published edit on their next request and after a
-restart. This proposal changes no runtime behavior.
+**Implemented.** See [Serve skills over MCP](../../site-docs/how-to/skills.md)
+for configuration, policy examples and client requests. An MCP client can
+discover and read skills from a host directory and the copy-on-write (CoW)
+filesystem in the same session. An operator can also let an agent register
+and revise its own skills in that filesystem. Clients can discover a
+published edit on their next request and after a restart.
 
 Implement the server side of the [Skills extension, Beta][beta] (SEP-2640)
 on MCP `2026-07-28`. The extension defines discovery and reads. It reserves
@@ -13,7 +14,7 @@ authoring. Loading, approval and execution remain with the client.
 
 ## Operator choices
 
-This proposed TOML fragment shows all sources enabled. The deployment also
+This TOML fragment shows all sources enabled. The deployment also
 needs its usual storage, authentication and policy configuration.
 
 ```toml
@@ -288,7 +289,7 @@ decoded bytes, byte counts and SHA-256 digests with the fixture files.
 
 ### Running the suite
 
-The proposed target runs locally and in the existing [server test job][ci]
+The target runs locally and in the existing [server test job][ci]
 without Docker, live AWS access or a model API. Use bounded readiness waits
 and clean up child processes on failure. Add the target to the [Crane test
 inventory][inventory] and the path filters and Cargo command in the
@@ -298,12 +299,12 @@ inventory][inventory] and the path filters and Cargo command in the
 cargo test --locked -p server --test skills_e2e -- --test-threads=1
 ```
 
-## Remaining acceptance checks
+## Acceptance checks
 
-- [ ] Cover invalid YAML, duplicate paths, malformed URIs, exact and exceeded
+- [x] Cover invalid YAML, duplicate paths, malformed URIs, exact and exceeded
       limits, symlink swaps and hook rewrites. Retest legacy initialization,
       SSE and tasks with Skills disabled.
-- [ ] Ship an example bundle, minimal read-only and authoring policies,
+- [x] Ship an example bundle, minimal read-only and authoring policies,
       updated CLI/config/tool and Nix references, and the service operation
       inventory. Run `cargo test --locked -p server -- --test-threads=1`
       and the generated documentation check with the implementation.

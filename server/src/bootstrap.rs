@@ -83,9 +83,40 @@ pub struct PolicyBootstrapConfig {
     pub modules: Option<OperationPolicies>,
     pub filesystem: Option<OperationPolicies>,
     pub fs_snapshot: Option<OperationPolicies>,
+    pub skills: Option<OperationPolicies>,
     pub mcp_tools: Option<OperationPolicies>,
     pub subprocess: Option<OperationPolicies>,
     pub run_js_file: Option<OperationPolicies>,
+}
+
+/// Validate the final clap value after CLI, environment and file resolution.
+pub fn skills_config(
+    cli: &crate::cli::Cli,
+    policies: &PolicyBootstrapConfig,
+) -> Result<Option<crate::config::SkillsConfig>> {
+    let Some(value) = &cli.skills_config else {
+        return Ok(None);
+    };
+    if cli.sse_port.is_some() {
+        bail!("Skills require stdio or --http-port instead of --sse-port");
+    }
+    let contents = if value.trim_start().starts_with('{') {
+        value.clone()
+    } else {
+        std::fs::read_to_string(value).map_err(|e| anyhow!("reading --skills-config: {e}"))?
+    };
+    let config: crate::config::SkillsConfig =
+        serde_json::from_str(&contents).map_err(|e| anyhow!("invalid --skills-config: {e}"))?;
+    config.validate(cli.http_port.is_some(), cli.jwks_url.is_some())?;
+    if policies.skills.is_none() {
+        bail!("Skills require an explicit skills policy");
+    }
+    if (config.snapshot.is_some() || config.agent.is_some())
+        && (!cli.fs_enabled() || policies.filesystem.is_none() || policies.fs_snapshot.is_none())
+    {
+        bail!("Snapshot and agent skills require --fs-store, filesystem and fs_snapshot policies");
+    }
+    Ok(Some(config))
 }
 
 /// Host-selected module files have their own gate, independent of guest fs.
@@ -443,6 +474,14 @@ impl RuntimeBootstrap {
             .map_err(|message| RuntimeError::InvalidConfig {
                 message: format!("failed to build filesystem hook chain: {message}"),
             })?;
+        self.engine.skills_hooks = build_op_hooks(
+            &permissions,
+            policies.skills,
+            "skills",
+            "mcp/skills",
+            "data.mcp.skills.allow",
+            CAPS_GATE_ONLY,
+        )?;
         let fs_snapshot_hooks = build_op_hooks(
             &permissions,
             policies.fs_snapshot,

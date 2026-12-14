@@ -216,6 +216,7 @@ value (including JSON strings, byte arrays or null for void calls).
 | `wasm` | Host-selected module load with name and path | Module bytes, bootstrap and embedded tests |
 | `timers` | Guest sleep with delay_ms | Completion, cancellation tests |
 | `entropy` | Guest get_random_values with byte length or random_uuid | Buffer fill or UUID, crypto |
+| `skills` | [Skill sources and members](../how-to/skills.md) by operation, URI and caller | Gate only |
 | `fs_snapshot` | Engine checks with op, label and content address | Gate only |
 | `oauth` | Fetch header rules acquiring or refreshing tokens with operation client_credentials or refresh_token, issuer origin and header name | HTTP status only, fetch_auth and fetch_header_injection tests |
 | `evaluator` | Host local Rego source deciding each remote POST with operation evaluate and url | Boolean, opa tests |
@@ -285,5 +286,6 @@ last column exercise each subsystem.
 | Console and artifacts | `console.persist`, `console.read`, `artifact.open`, `artifact.grants` | Execution ID and page length or store scope. artifacts_e2e |
 | Session log | `session.append`, `session.list`, `session.read`, `session.fork`, `session.retention`, `session.flush` | Session or retention scope. session_log |
 | Heap tags | `tags.read`, `tags.write`, `tags.merge`, `tags.delete`, `tags.query` | Heap or query scope. heap_tags |
+| Host skill catalog | `skills.readdir`, `skills.read` | Absolute directory or file path. skills_e2e |
 | Filesystem snapshots | `snapshot.create`, `snapshot.resolve`, `snapshot.push`, `snapshot.reset`, `snapshot.log`, `snapshot.list`, `snapshot.pull`, `snapshot.warm`, `snapshot.commit`, `snapshot.merge`, `snapshot.collect` | Label or snapshot ID. fs_labels, fs_snapshot_e2e |
 | Owner binding | `ownerRead`, `ownerClaim`, `ownerFlush` | Backend. owner_binding |
