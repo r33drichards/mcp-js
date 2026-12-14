@@ -1,12 +1,13 @@
 # Proxy MCP capabilities through mcp-js
 
-**Design proposal** · Based on `40f4182` and MCP `2026-07-28`.
-The new configuration and APIs below have yet to ship.
+**Design and implementation guide** · Based on `40f4182` and MCP `2026-07-28`.
+For the implemented configuration, see [Authorizing proxy requests](../site-docs/concepts/mcp-client.md#authorizing-proxy-requests).
 
 Let an MCP client browse and read content from several configured servers
 through one mcp-js endpoint. Start with native resources and resource
 templates. Skills reuse the read path, and prompts reuse the same routing
-when they return resource links. Keep tool execution in `run_js` by default.
+when they return resource links. Policy determines which tools are callable
+directly and which are available inside `run_js`.
 The [implementation sequence](#implementation-sequence) also covers the
 JavaScript API, subscriptions, progress, elicitation, direct tools, Apps,
 remote tasks, all three Events delivery modes and legacy compatibility.
@@ -29,7 +30,35 @@ Listing a skill fetches no file bodies and executes no code.
 | `skill://west/review/references/checklist.md` | `resources/read` on west for `skill://review/references/checklist.md` |
 | `west__review` | `prompts/get` on west for `review`, with the supplied arguments |
 
-## Where the code stands
+## Implementation status
+
+The [two-source guide](../site-docs/how-to/mcp-client.md#read-from-two-sources-through-one-endpoint)
+covers the first release. Configuring `policies.mcp_proxy` enables
+modern negotiation. Its [hooks](../site-docs/how-to/mcp-client.md#control-proxy-access-with-hooks)
+decide each request by source, method, surface and caller when present. The
+[recording suite](../server/tests/mcp_proxy_e2e.rs) exercises both service
+modes over stdio and Streamable HTTP. Run it from the workspace root with
+`cargo test --locked -p server --test mcp_proxy_e2e -- --test-threads=1`.
+
+| Area | Implemented scope |
+| --- | --- |
+| Steps 1–5 | Capability discovery, qualified resources and templates, skills, prompts, completion and [eight JS methods](../site-docs/how-to/js-execution.md#read-mcp-content-in-run_js). Authenticated HTTP replicas can share encrypted page cursors. |
+| Steps 6–7 | Resource watches and catalog changes, per-request progress, cancellation and multi-round input. [JS callbacks](../site-docs/how-to/js-execution.md#read-mcp-content-in-run_js) and initialized peers can participate. Resume interactive requests on the same process. |
+| Step 8 | Executable tools and [Apps](../site-docs/concepts/mcp-client.md#isolated-apps-endpoints) on trusted sources. Aggregate views use qualified URIs. Each authenticated callback endpoint is scoped to one source. The host owns sandboxing and view teardown. |
+| Step 9 | [Durable remote task handles](../site-docs/how-to/mcp-client.md#follow-a-remote-task), partial input, cancel, polling and task notifications. Replicas require a shared, consistent metadata backend. |
+| Step 10 | [Events](../site-docs/how-to/mcp-client.md#discover-and-poll-event-types) discovery, catalog changes, polling, push and [signed webhooks](../site-docs/how-to/mcp-client.md#deliver-events-by-webhook). Webhooks require authenticated HTTP, approved destinations and encrypted storage. |
+| Step 11 | Separate compatibility settings for roots, limited sampling, protocol logging and authenticated HTTP+SSE. Initialized connections can make callbacks and own isolated logging and resource subscriptions. |
+
+The [SDK patch](../vendor/rmcp/PATCH.md) carries `taskIds` and
+`eventsListChanged` through subscription negotiation on both legs.
+The [Apps fixture](../server/tests/fixtures/mcp_app.html) runs in its own
+V8 process. Its test host passes serialized messages between that process
+and a source-scoped client. Browser rendering and enforcement of CSP and
+permissions remain the responsibility of the embedding host.
+See [release checks](#release-checks) for the production qualification
+matrix, including real host interoperability.
+
+## Starting point at 40f4182
 
 - [McpClientManager](../server/src/engine/mcp_client.rs) connects at startup.
   Each `connect_one` branch and the 20-second liveness probe call
@@ -86,22 +115,22 @@ documentation reviewed on 2026-12-14.
 
 Implement steps 1–10 in order. Each step is a deliverable with its own
 exit tests. Step 11 covers deployments that still need deprecated features.
-Keep new capabilities off by default and enable them independently per
-source. The proposed switches below belong in the `proxy` array unless
-marked as compatibility settings.
+Use the existing `mcp_proxy` hook contract for all modern capabilities.
+The host separately approves service operations. Compatibility settings,
+trusted Apps and approved webhook destinations remain explicit.
 
 | Step | Deliverable | Enabling conditions |
 | --- | --- | --- |
-| 1 | [Connection lifecycle](#1-negotiate-capabilities-and-refresh-connections) | Required for every opted-in source |
-| 2 | [Resources and templates](#2-route-and-authorize-resources) | `resources` |
-| 3 | [Skills](#3-relay-the-skills-extension) | `skills` and `resources` |
-| 4 | [Prompts and completion](#4-add-prompts-and-argument-completion) | `prompts` for prompt access. `completions` also requires access to the referenced prompt or resource. |
-| 5 | [JavaScript API](#5-expose-resource-skill-and-prompt-operations-to-javascript) | `javascript` and each underlying feature |
-| 6 | [Live changes](#6-forward-catalog-changes-and-resource-updates) | `subscriptions` and permission for each watched surface |
-| 7 | [Progress and elicitation](#7-carry-progress-cancellation-and-requests-for-input) | `progress` and `elicitation` independently |
-| 8 | [Executable tools and Apps](#8-offer-executable-tools-and-mcp-apps) | `direct_tools`, with `apps` and `resources` for UI |
-| 9 | [Remote tasks](#9-route-remote-tasks-through-the-existing-task-handlers) | `tasks` and `direct_tools` |
-| 10 | [Events](#10-implement-events-discovery-polling-push-and-webhooks) | `events` for discovery and polling, `event_streams` and `event_webhooks` for additional modes |
+| 1 | [Connection lifecycle](#1-negotiate-capabilities-and-refresh-connections) | Required for every configured source |
+| 2 | [Resources and templates](#2-route-and-authorize-resources) | Approve listing, template discovery and reads separately |
+| 3 | [Skills](#3-relay-the-skills-extension) | Skills extension, metadata approval and read access to files |
+| 4 | [Prompts and completion](#4-add-prompts-and-argument-completion) | Authorize the prompt or template and any completion request |
+| 5 | [JavaScript API](#5-expose-resource-skill-and-prompt-operations-to-javascript) | Authorize the underlying methods on `surface == "js"` |
+| 6 | [Live changes](#6-forward-catalog-changes-and-resource-updates) | Authorize the subscription and each watched item or catalog |
+| 7 | [Progress and elicitation](#7-carry-progress-cancellation-and-requests-for-input) | Authorize `notifications/progress` and `elicitation/create` independently |
+| 8 | [Executable tools and Apps](#8-offer-executable-tools-and-mcp-apps) | Proxy and tool approval, with trust and resource access for Apps |
+| 9 | [Remote tasks](#9-route-remote-tasks-through-the-existing-task-handlers) | Tasks extension, approved tool and task methods |
+| 10 | [Events](#10-implement-events-discovery-polling-push-and-webhooks) | Events extension and approval for each delivery method |
 | 11 | [Deprecated features](#11-isolate-compatibility-with-deprecated-features) | Separate compatibility settings for roots, sampling, logging and HTTP+SSE |
 
 **Shared rules.** Track the authenticated subject and tenant independently
@@ -123,13 +152,12 @@ observable without logging payloads or private identifiers.
    the same minimum Rust version. Leave `rmcp_legacy` and the separate
    scheduler workspace alone during this upgrade. Proxying remote files
    needs no `skills-fs` feature.
-2. Parse the per-server `proxy` setting described in step 2, then factor
-   the common setup out of the stdio and HTTP connection paths.
-   The current client call to `().serve(checked(...))` uses legacy initialization.
-   For opted-in sources use `serve_with_lifecycle` with
+2. Load the `policies.mcp_proxy` chain described in step 2 before
+   connecting sources. Share setup between stdio and HTTP connections.
+   When the chain is present, use `serve_with_lifecycle` with
    `ClientLifecycleMode::Auto` to try `server/discover` and fall back to
-   legacy `initialize`. Keep the current startup path for existing
-   configurations and disposable execution workers. Test a peer that ignores
+   legacy `initialize`. Preserve the original behavior when the chain is
+   absent and on the private worker connection. Test a peer that ignores
    discovery because the SDK's automatic fallback can add ten seconds.
 3. Read the negotiated version and capabilities from `peer_info()`. Only
    fetch tools if declared. Keep an entry for every configured server,
@@ -160,19 +188,25 @@ necessary [service grants](../site-docs/concepts/mcp-client.md#service-operation
 name = "east"
 transport = "http"
 url = "https://east.example/mcp"
-proxy = ["resources", "skills"]
 
 [policies.mcp_proxy]
-policies = [{ url = "file:///etc/mcp/proxy.rego", rule = "data.mcp.proxy.allow" }]
+pre = [{ url = '''inline:js:function pre(i) {
+  const methods = ["resources/list", "resources/read", "skills/list", "skills/get"]
+  return {allow: i.surface === "mcp" && i.caller?.transport === "stdio" &&
+                 i.server === "east" && methods.includes(i.method)}
+}''' }]
 ```
 
-- **Exposure.** Default `proxy` to empty. Validate feature names and
-  dependencies at startup. Require a pre-dispatch authorizer for new
-  surfaces. Keep `--mcp-stubs`, compact `--mcp-server`, local docs and
-  existing tool policy behavior unchanged. Use a config wrapper to avoid
-  breaking Rust callers that construct `McpServerConfig` directly.
+- **Exposure.** Apply the same hook chain to compact and structured
+  entries. A pre hook returning `{allow: true}` approves the request.
+  Returning `{allow: false}` vetoes it. An abstention such as bare `true`
+  grants nothing by itself. Reject the former per-source `proxy` field,
+  including an empty array, so a stale restriction cannot silently
+  disappear. Preserve `--mcp-stubs`, local docs and existing tool policies.
+  Use a config wrapper to avoid breaking Rust callers that construct
+  `McpServerConfig` directly.
 - **Capabilities.** Keep local capabilities. Add a feature only when an
-  enabled source advertises it and the proxy implements it for the caller's
+  upstream source advertises it and the proxy implements it for the caller's
   protocol. Share a capability builder across both `get_info` implementations.
   Filter the legacy `initialize` response separately from `server/discover`.
   Never merge remote instructions or arbitrary extensions into discovery.
@@ -190,13 +224,14 @@ policies = [{ url = "file:///etc/mcp/proxy.rego", rule = "data.mcp.proxy.allow" 
   or task poll can be the first operation on a fresh HTTP service. Resolve
   the verified identity there too. Check server and method before dispatch,
   filter individual list entries and check every direct lookup again.
-  Include the verified caller when available, surface (MCP or JS), server
-  alias, method, original URI or name, and relevant arguments. Distinguish local stdio
-  and anonymous HTTP. Use the configured source credentials. Never relay
+  Include the verified caller when available, surface (`mcp`, `js`, `app`
+  or `bridge`), server alias, method, original URI or name, and relevant
+  arguments. Distinguish local stdio and anonymous HTTP. Use the
+  configured source credentials. Never relay
   caller bearer tokens or treat a session header as authorization. Require
   both caller and service approval before sending a proxied request.
 - **Routing.** Use unique, stable aliases matching `[a-z][a-z0-9-]*` for
-  opted-in sources. This keeps the alias valid at the start of a scheme
+  upstream sources. This keeps the alias valid at the start of a scheme
   and excludes both `+` and the prompt separator `__`. Reserve local
   `docs://` addresses. Prefix ordinary absolute URIs and templates with
   `<alias>+`. Split only at the first `+` in the scheme so `east+svn+ssh:`
@@ -238,9 +273,9 @@ page and verify that the proxy sends no request and starts no reconnect.
 
 Enable the [beta Skills extension](https://modelcontextprotocol.io/extensions/skills/overview)
 for `2026-07-28` clients when a configured source declares both `resources`
-and `io.modelcontextprotocol/skills`. Require the operator to enable both.
-The Skills switch controls discovery and lookup. The resource policy still
-controls file access, including through ordinary resource listings and reads.
+and `io.modelcontextprotocol/skills`. Authorize discovery and lookup with
+`skills/list` and `skills/get`. Check access separately for ordinary
+resource listings and file reads.
 
 - Implement `skills/list` and `skills/get` with the SDK's `list_skills` and
   `get_skill` handlers. Support direct lookup by URI for unlisted skills.
@@ -290,12 +325,12 @@ completion sends no request to either server.
 
 ### 5. Expose resource, skill and prompt operations to JavaScript
 
-Add an explicit `javascript` grant per source. Each method also requires
-its underlying feature and a `policies.mcp_proxy` decision for the JS caller.
+Check each source and method with `policies.mcp_proxy` on the `js` surface.
+Require the corresponding source capability and service approvals.
 Keep the current synchronous tool catalog and asynchronous `mcp.callTool`
 behavior. A host can grant content access without granting tool access.
 
-| Proposed Promise API | Successful value |
+| Promise API | Successful value |
 | --- | --- |
 | `mcp.listResources(server, {cursor}?)` | One page of `resources` and an optional `nextCursor` |
 | `mcp.listResourceTemplates(server, {cursor}?)` | One page of `resourceTemplates` and an optional `nextCursor` |
@@ -349,9 +384,12 @@ request ends. Run a host callback with a same-name connected tool.
 ### 6. Forward catalog changes and resource updates
 
 1. Add a subscription manager shared by the primary services. Replace the
-   empty client handler on opted-in peers with one that routes notifications
-   by connection generation and request ID. Separate background catalog
-   watches from client subscriptions. Start with `toolsListChanged`. Fetch
+   empty client handler on proxy connections with one that routes
+   notifications by connection generation and request ID. Separate
+   background catalog watches from client subscriptions. Check
+   `surface == "background"` without a caller for `subscriptions/listen`
+   with `arguments.toolsListChanged == true` and for `tools/list`.
+   Require both grants and the corresponding service approvals. Fetch
    the approved pages, publish the new catalog atomically, then signal
    clients so an immediate relist sees the change. Coalesce bursts and
    discard old-generation results. Apply the same invalidation rules to
@@ -401,8 +439,8 @@ legacy unsubscribe. Assert zero orphan watches after shutdown.
 
 ### 7. Carry progress, cancellation and requests for input
 
-Implement progress and elicitation as independent switches. A content read
-can need input even when direct tool execution is off.
+Check `notifications/progress` and `elicitation/create` independently.
+A content read can need input even when direct tool execution is denied.
 
 1. Give each in-flight operation a record containing its authenticated
    caller or local execution scope, transport instance, outer request ID,
@@ -464,8 +502,9 @@ still equal one afterward.
 
 ### 8. Offer executable tools and MCP Apps
 
-**Direct tools.** Enable `direct_tools` separately for each source. Keep
-the current stub path for every source that has not opted in.
+**Direct tools.** Authorize `tools/list` and `tools/call` through
+`mcp_proxy`. Require the `mcp_tools` chain for execution. Keep the stub
+path independent.
 
 1. Share one catalog across `list_tools`, `get_tool`, search and dispatch
    in both services. Expose an executable name such as `east__search`.
@@ -490,8 +529,10 @@ the current stub path for every source that has not opted in.
    Honor steps 7 and 9. On an ambiguous disconnect, mark the outcome
    unknown and reconnect only for future calls.
 
-**Apps.** Require `apps`, `direct_tools`, `resources`, a trusted source and a
-host declaring `io.modelcontextprotocol/ui` with the matching MIME type.
+**Apps.** Require a trusted source, separate grants for tool and resource
+access, and an authenticated host declaring `io.modelcontextprotocol/ui`
+with the matching MIME type. Authorize the isolated `app` surface and the
+aggregate `bridge` surface independently.
 
 1. Map `ui://reports/dashboard` to `ui://east/reports/dashboard` and use
    that mapping in tool metadata, listings, links, direct reads and results.
@@ -525,14 +566,15 @@ view teardown, denied permissions and fallback in a client without Apps.
 ### 9. Route remote tasks through the existing task handlers
 
 1. Negotiate `io.modelcontextprotocol/tasks` for eligible `tools/call`
-   requests. Require the caller's declaration, `direct_tools`, `tasks`,
+   requests. Require the caller's declaration, an authorized tool call,
    source support and an owner that can be verified on later requests.
    Otherwise omit task support on the source request. A source can choose
    an immediate answer, another input round or a task. Accept all three
    declared shapes. Reject an undeclared task without trying the call again.
    Keep existing local `run_js`, `wait` and JS return behavior.
 2. Add a remote task store next to the shared `TaskManager` in
-   [transport setup](../server/src/main.rs). Route both services'
+   [transport setup](../server/src/main.rs). Open guarded metadata on
+   first use for remote tasks and Events. Route both services'
    `get_task`, `update_task` and `cancel_task` through a common resolver.
    Give remote handles a reserved, disjoint namespace with random IDs.
    Local IDs still go to the local manager. An unrecognized remote ID
@@ -582,15 +624,15 @@ and its schema to the same reviewed revision when implementing. The beta
 can change under its existing identifier. Add typed request, result and
 notification codecs for the methods below. Use the SDK's custom request
 path for one-shot calls where supported. Test long-lived HTTP and stdio
-dispatch separately. Keep the extension off until the selected delivery
-modes work end to end.
+dispatch separately. Expose each delivery mode only when its source, caller and
+service requirements are met.
 
 **10a. Discover event types and poll.**
 
 1. Require a modern peer advertising `io.modelcontextprotocol/events`.
    Implement paginated `events/list` with names such as
    `east__issue.updated`. Preserve titles, descriptions, input and payload
-   schemas. Intersect each `delivery` list with enabled and authorized
+   schemas. Intersect each `delivery` list with supported and authorized
    `poll`, `push` and `webhook` modes. Omit types with no remaining mode.
    Use the step 6 `eventsListChanged` filter for
    `notifications/events/list_changed` when supported. Refresh changed
@@ -721,8 +763,9 @@ Add a recording fixture under `server/tests/fixtures` and a
 with both runtime modes. Exercise modern request metadata and HTTP headers,
 legacy initialization, denied metadata and reads, reconnects, timeouts,
 and cancellation. Assert the exact source methods and arguments received.
-With all new flags off, compare tool stubs and the four local docs to the
-baseline and check that legacy SSE advertises no new features.
+With `policies.mcp_proxy` omitted and compatibility settings at their
+defaults, compare tool stubs and the four local docs to the baseline
+and check that legacy SSE advertises no new features.
 
 For each step, submit the implementation, its policy inventory and examples,
 protocol fixtures, regression tests and user documentation together. Include
@@ -731,7 +774,7 @@ timeouts and leases, bounded queues for overload tests and a second HTTP
 replica for durable handles. Capture request counts and final open handles.
 Round-trip at least one real client per advertised extension before enabling
 it for production. Exercise Apps in a sandboxed host and webhooks against
-an isolated test receiver. Verify that disabling a feature stops new work,
+an isolated test receiver. Verify that revoking permission stops new work,
 closes its active streams and cleans up registrations or retained state.
 
 Keep [stub and no-replay tests](../server/tests/mcp_stub_e2e.rs),

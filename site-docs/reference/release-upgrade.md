@@ -18,6 +18,21 @@ to add a final policy and authorize audit writes separately. The legacy
 `--allow-run-js-file` flag requires a policy. External modules still require
 `--allow-external-modules`. Rebuild native bindings for the new configuration field.
 
+## Move MCP source restrictions into hooks
+
+If you used the per-source `proxy` field, replace it with
+[`policies.mcp_proxy` pre hooks](../how-to/mcp-client.md#control-proxy-access-with-hooks).
+The server rejects the former field, including an empty array. Translate
+each restriction into a decision on the source alias, method and surface
+before deleting the field. For a previously excluded source, veto every
+proxy request for its alias. Test both a known approved request and a
+request that should be denied.
+
+Without `policies.mcp_proxy`, existing tool and stub configurations keep
+their original behavior. Remove any source `webhooks` and `compatibility`
+entries if you omit the chain. When proxying, keep separate service
+approvals, tool grants, Apps trust and approved webhook destinations.
+
 ## Persistence is opt-in
 
 Heap and filesystem snapshots are separate selectors, both defaulting to `none`.
@@ -52,6 +67,12 @@ a valid payload checksum does not establish compatibility with another V8
 version, flags, or extensions. Keep a compatible runtime and tested restore
 procedure for retained heaps. Incompatible snapshots fail validation. Fresh
 execution module URLs avoid reusing a saved module's identity after restoration.
+
+The MCP proxy adds guest operations and changes the extension order for
+MCP-enabled heaps. Test a copy of each retained heap against the new runtime
+before upgrading. If a heap needs the previous runtime, export its application
+state there and start a fresh heap on the new release. Within this release,
+restoring a heap checks the current MCP grants again.
 
 ## Keep scheduler deployment boundaries explicit
 
