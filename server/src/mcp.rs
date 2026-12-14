@@ -251,58 +251,84 @@ fn arguments_to_json(arguments: Option<&JsonObject>) -> String {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RunJsArgs {
+    /// JavaScript or TypeScript code to run. Provide either `code` or `file`, not both (passing both is an error).
     #[serde(default)]
     pub code: Option<String>,
+    /// Path to a JavaScript/TypeScript file on the server's own filesystem to read and execute instead of inline `code`. Disabled by default: the server must be started with `--allow-run-js-file` or a `run_js_file` policy, otherwise the call is rejected.
     #[serde(default)]
     pub file: Option<String>,
+    /// Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags. Omit for a fresh session.
     #[serde(default)]
     pub heap: Option<String>,
+    /// Filesystem snapshot to mount at /work: a label name or a CA id (hex),
+    /// e.g. from fs_ls/fs_pull or a previous execution's `fs` result. Omit to
+    /// continue this session's filesystem, which is mounted automatically.
     #[serde(default)]
     pub fs: Option<String>,
     /// Wait for execution and snapshot persistence before returning. Useful for
     /// request-scoped hosts such as Lambda; false preserves asynchronous mode.
     #[serde(default)]
     pub wait: bool,
+    /// Maximum V8 heap memory in megabytes for this execution (minimum 4, default 8), overriding the server default.
     #[serde(default)]
     pub heap_memory_max_mb: Option<usize>,
+    /// Maximum execution time in seconds for this execution (1-300, default 30), overriding the server default.
     #[serde(default)]
     pub execution_timeout_secs: Option<u64>,
+    /// Key-value string pairs to associate with the resulting heap snapshot,
+    /// for later retrieval via query_heaps_by_tags.
     #[serde(default)]
     pub tags: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct StatelessRunJsArgs {
+    /// JavaScript or TypeScript code to run. Provide either `code` or `file`, not both (passing both is an error).
     #[serde(default)]
     pub code: Option<String>,
+    /// Path to a JavaScript/TypeScript file on the server's own filesystem to read and execute instead of inline `code`. Disabled by default: the server must be started with `--allow-run-js-file` or a `run_js_file` policy, otherwise the call is rejected.
     #[serde(default)]
     pub file: Option<String>,
+    /// Maximum V8 heap memory in megabytes for this execution (minimum 4, default 8), overriding the server default.
     #[serde(default)]
     pub heap_memory_max_mb: Option<usize>,
+    /// Maximum execution time in seconds for this execution (1-300, default 30), overriding the server default.
     #[serde(default)]
     pub execution_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ExecutionIdArg {
+    /// ID returned by run_js when the execution was submitted.
     pub execution_id: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct GetExecutionOutputArgs {
+    /// ID returned by run_js when the execution was submitted.
     pub execution_id: String,
+    /// Line-based paging: one-based console-output line number to start
+    /// reading from (1 is the first line; the default). Use
+    /// next_line_offset from a previous response to resume.
     #[serde(default)]
     pub line_offset: Option<u64>,
+    /// Maximum number of console-output lines to return in line-based mode.
     #[serde(default)]
     pub line_limit: Option<u64>,
+    /// Byte-based paging: byte offset into the console output to start
+    /// reading from. If provided, byte mode takes precedence over line mode.
+    /// Use next_byte_offset from a previous response to resume.
     #[serde(default)]
     pub byte_offset: Option<u64>,
+    /// Maximum number of console-output bytes to return in byte-based mode.
     #[serde(default)]
     pub byte_limit: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ListSessionSnapshotsArgs {
+    /// Comma-separated fields to include per entry: index, input_heap,
+    /// output_heap, code, timestamp. Omit for all fields.
     #[serde(default)]
     pub fields: Option<String>,
 }
@@ -315,8 +341,11 @@ pub struct ArtifactKeyArg {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ExecutionWorkerArtifactArg {
+    /// Artifact key to store the payload under (same key overwrites).
     pub key: String,
+    /// Mime type to store with the artifact, e.g. "image/png".
     pub mime_type: String,
+    /// Artifact payload bytes, base64-encoded.
     pub data_base64: String,
 }
 
@@ -335,78 +364,114 @@ pub struct ArtifactUploadUrlArgs {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct HeapArg {
+    /// Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags.
     pub heap: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SetHeapTagsArgs {
+    /// Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags.
     pub heap: String,
+    /// Key-value string pairs to set as the heap's tags. Replaces all
+    /// existing tags.
     pub tags: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct DeleteHeapTagsArgs {
+    /// Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags.
     pub heap: String,
+    /// Comma-separated tag keys to delete. Omit to delete all tags.
     #[serde(default)]
     pub keys: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct TagsArg {
+    /// Key-value string pairs to match. Returns heaps whose tags contain all
+    /// of these pairs.
     pub tags: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsPullArgs {
+    /// Filesystem snapshot label name to resolve to its head CA id (see fs_ls).
     pub label: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsLabelArgs {
+    /// Label name to create or repoint.
     pub name: String,
+    /// Filesystem snapshot content-addressed ID (hex), e.g. the `fs` value returned by run_js or fs_ls/fs_pull.
     pub ca_id: String,
+    /// Optional commit-style note recorded on the label's reflog entry (max 4096 bytes).
     #[serde(default)]
     pub message: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsLogArgs {
+    /// Filesystem snapshot label name whose reflog (move history) to show.
     pub label: String,
+    /// Return only the most recent N reflog entries. Omit for the full history.
     #[serde(default)]
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsPushArgs {
+    /// Filesystem snapshot content-addressed ID (hex), e.g. the `fs` value returned by run_js or fs_ls/fs_pull.
     pub ca_id: String,
+    /// Label to advance to `ca_id`. Required unless detach=true.
     #[serde(default)]
     pub label: Option<String>,
+    /// The label head you pulled (CA id, hex). The push is rejected if the
+    /// label moved since (reject-and-rebase). Omit only when creating a new
+    /// label: pushing to an existing label without `expected` is rejected
+    /// unless force=true.
     #[serde(default)]
     pub expected: Option<String>,
+    /// Move the label to `ca_id` unconditionally, overriding the
+    /// reject-and-rebase check (even if it advanced since `expected`, or
+    /// `expected` was omitted).
     #[serde(default)]
     pub force: Option<bool>,
+    /// Return the CA id without touching any label (status=detached).
     #[serde(default)]
     pub detach: Option<bool>,
+    /// Optional commit-style note recorded on the label's reflog entry (max 4096 bytes).
     #[serde(default)]
     pub message: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsResetArgs {
+    /// Filesystem snapshot label name to reset (rollback).
     pub label: String,
+    /// Filesystem snapshot content-addressed ID (hex), e.g. the `fs` value returned by run_js or fs_ls/fs_pull.
     pub ca_id: String,
+    /// Allow resetting to a CA id that does not appear in the label's
+    /// reflog. Default false: the CA id must appear in the reflog (see fs_log).
     #[serde(default)]
     pub allow_unlogged: Option<bool>,
+    /// Optional commit-style note recorded on the label's reflog entry (max 4096 bytes).
     #[serde(default)]
     pub message: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsMergeArgs {
+    /// CA id (hex) of one filesystem snapshot to merge (the "ours" side).
     pub ours: String,
+    /// CA id (hex) of the other filesystem snapshot to merge (the "theirs" side).
     pub theirs: String,
+    /// CA id (hex) of the snapshot both sides diverged from, so only paths
+    /// both sides changed conflict. Omit for a 2-way merge.
     #[serde(default)]
     pub base: Option<String>,
+    /// Auto-resolve remaining conflicts to this side: "ours" or "theirs".
+    /// Omit to get conflict details back instead.
     #[serde(default)]
     pub prefer: Option<String>,
 }
@@ -603,7 +668,7 @@ impl McpService {
         self.dispatch("get_execution_output", &args).await
     }
 
-    #[tool(description = "Cancel a running execution. Terminates the V8 isolate.")]
+    #[tool(description = "Cancel a running execution. Terminates the V8 isolate; cancellation is terminal — the execution ends with status cancelled and produces no result or heap snapshot. Cancelling an execution that is not running is an error. Returns { ok: true } on success.")]
     pub async fn cancel_execution(
         &self,
         Parameters(args): Parameters<ExecutionIdArg>,
@@ -611,7 +676,7 @@ impl McpService {
         self.dispatch("cancel_execution", &args).await
     }
 
-    #[tool(description = "List all executions with their status.")]
+    #[tool(description = "List all executions known to the server with their status. Returns { executions: [{ execution_id, status, started_at, completed_at }] }; use get_execution for a single execution's result.")]
     pub async fn list_executions(&self) -> Result<CallToolResult, McpError> {
         self.dispatch("list_executions", &json!({})).await
     }

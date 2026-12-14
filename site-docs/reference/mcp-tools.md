@@ -42,13 +42,13 @@ These tools execute in isolated runs and return output directly.
 ### `cancel_execution`
 <a id="heap+fs-cancel-execution"></a>
 
-Cancel a running execution. Terminates the V8 isolate.
+Cancel a running execution. Terminates the V8 isolate; cancellation is terminal — the execution ends with status cancelled and produces no result or heap snapshot. Cancelling an execution that is not running is an error. Returns { ok: true } on success.
 
 Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `execution_id` | `string` | yes | - |
+| `execution_id` | `string` | yes | ID returned by run_js when the execution was submitted. |
 
 ### `delete_heap_tags`
 <a id="heap+fs-delete-heap-tags"></a>
@@ -59,8 +59,8 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `heap` | `string` | yes | - |
-| `keys` | `string | null` | no | - |
+| `heap` | `string` | yes | Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags. |
+| `keys` | `string | null` | no | Comma-separated tag keys to delete. Omit to delete all tags. |
 
 ### `fs_label`
 <a id="heap+fs-fs-label"></a>
@@ -71,9 +71,9 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `ca_id` | `string` | yes | - |
-| `message` | `string | null` | no | - |
-| `name` | `string` | yes | - |
+| `ca_id` | `string` | yes | Filesystem snapshot content-addressed ID (hex), e.g. the `fs` value returned by run_js or fs_ls/fs_pull. |
+| `message` | `string | null` | no | Optional commit-style note recorded on the label's reflog entry (max 4096 bytes). |
+| `name` | `string` | yes | Label name to create or repoint. |
 
 ### `fs_log`
 <a id="heap+fs-fs-log"></a>
@@ -84,8 +84,8 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `label` | `string` | yes | - |
-| `limit` | `integer | null` | no | - |
+| `label` | `string` | yes | Filesystem snapshot label name whose reflog (move history) to show. |
+| `limit` | `integer | null` | no | Return only the most recent N reflog entries. Omit for the full history. |
 
 ### `fs_ls`
 <a id="heap+fs-fs-ls"></a>
@@ -106,10 +106,10 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `base` | `string | null` | no | - |
-| `ours` | `string` | yes | - |
-| `prefer` | `string | null` | no | - |
-| `theirs` | `string` | yes | - |
+| `base` | `string | null` | no | CA id (hex) of the snapshot both sides diverged from, so only paths both sides changed conflict. Omit for a 2-way merge. |
+| `ours` | `string` | yes | CA id (hex) of one filesystem snapshot to merge (the "ours" side). |
+| `prefer` | `string | null` | no | Auto-resolve remaining conflicts to this side: "ours" or "theirs". Omit to get conflict details back instead. |
+| `theirs` | `string` | yes | CA id (hex) of the other filesystem snapshot to merge (the "theirs" side). |
 
 ### `fs_pull`
 <a id="heap+fs-fs-pull"></a>
@@ -120,7 +120,7 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `label` | `string` | yes | - |
+| `label` | `string` | yes | Filesystem snapshot label name to resolve to its head CA id (see fs_ls). |
 
 ### `fs_push`
 <a id="heap+fs-fs-push"></a>
@@ -131,12 +131,12 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `ca_id` | `string` | yes | - |
-| `detach` | `boolean | null` | no | - |
-| `expected` | `string | null` | no | - |
-| `force` | `boolean | null` | no | - |
-| `label` | `string | null` | no | - |
-| `message` | `string | null` | no | - |
+| `ca_id` | `string` | yes | Filesystem snapshot content-addressed ID (hex), e.g. the `fs` value returned by run_js or fs_ls/fs_pull. |
+| `detach` | `boolean | null` | no | Return the CA id without touching any label (status=detached). |
+| `expected` | `string | null` | no | The label head you pulled (CA id, hex). The push is rejected if the label moved since (reject-and-rebase). Omit only when creating a new label: pushing to an existing label without `expected` is rejected unless force=true. |
+| `force` | `boolean | null` | no | Move the label to `ca_id` unconditionally, overriding the reject-and-rebase check (even if it advanced since `expected`, or `expected` was omitted). |
+| `label` | `string | null` | no | Label to advance to `ca_id`. Required unless detach=true. |
+| `message` | `string | null` | no | Optional commit-style note recorded on the label's reflog entry (max 4096 bytes). |
 
 ### `fs_reset`
 <a id="heap+fs-fs-reset"></a>
@@ -147,10 +147,10 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `allow_unlogged` | `boolean | null` | no | - |
-| `ca_id` | `string` | yes | - |
-| `label` | `string` | yes | - |
-| `message` | `string | null` | no | - |
+| `allow_unlogged` | `boolean | null` | no | Allow resetting to a CA id that does not appear in the label's reflog. Default false: the CA id must appear in the reflog (see fs_log). |
+| `ca_id` | `string` | yes | Filesystem snapshot content-addressed ID (hex), e.g. the `fs` value returned by run_js or fs_ls/fs_pull. |
+| `label` | `string` | yes | Filesystem snapshot label name to reset (rollback). |
+| `message` | `string | null` | no | Optional commit-style note recorded on the label's reflog entry (max 4096 bytes). |
 
 ### `get_artifact`
 <a id="heap+fs-get-artifact"></a>
@@ -185,7 +185,7 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `execution_id` | `string` | yes | - |
+| `execution_id` | `string` | yes | ID returned by run_js when the execution was submitted. |
 
 ### `get_execution_output`
 <a id="heap+fs-get-execution-output"></a>
@@ -196,11 +196,11 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `byte_limit` | `integer | null` | no | - |
-| `byte_offset` | `integer | null` | no | - |
-| `execution_id` | `string` | yes | - |
-| `line_limit` | `integer | null` | no | - |
-| `line_offset` | `integer | null` | no | - |
+| `byte_limit` | `integer | null` | no | Maximum number of console-output bytes to return in byte-based mode. |
+| `byte_offset` | `integer | null` | no | Byte-based paging: byte offset into the console output to start reading from. If provided, byte mode takes precedence over line mode. Use next_byte_offset from a previous response to resume. |
+| `execution_id` | `string` | yes | ID returned by run_js when the execution was submitted. |
+| `line_limit` | `integer | null` | no | Maximum number of console-output lines to return in line-based mode. |
+| `line_offset` | `integer | null` | no | Line-based paging: one-based console-output line number to start reading from (1 is the first line; the default). Use next_line_offset from a previous response to resume. |
 
 ### `get_heap_tags`
 <a id="heap+fs-get-heap-tags"></a>
@@ -211,7 +211,7 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `heap` | `string` | yes | - |
+| `heap` | `string` | yes | Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags. |
 
 ### `list_artifacts`
 <a id="heap+fs-list-artifacts"></a>
@@ -226,7 +226,7 @@ Parameters:
 ### `list_executions`
 <a id="heap+fs-list-executions"></a>
 
-List all executions with their status.
+List all executions known to the server with their status. Returns { executions: [{ execution_id, status, started_at, completed_at }] }; use get_execution for a single execution's result.
 
 Parameters:
 
@@ -242,7 +242,7 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `fields` | `string | null` | no | - |
+| `fields` | `string | null` | no | Comma-separated fields to include per entry: index, input_heap, output_heap, code, timestamp. Omit for all fields. |
 
 ### `list_sessions`
 <a id="heap+fs-list-sessions"></a>
@@ -263,7 +263,7 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `tags` | `object<string, string>` | yes | - |
+| `tags` | `object<string, string>` | yes | Key-value string pairs to match. Returns heaps whose tags contain all of these pairs. |
 
 ### `run_js`
 <a id="heap+fs-run-js"></a>
@@ -392,13 +392,13 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `code` | `string | null` | no | - |
-| `execution_timeout_secs` | `integer | null` | no | - |
-| `file` | `string | null` | no | - |
-| `fs` | `string | null` | no | - |
-| `heap` | `string | null` | no | - |
-| `heap_memory_max_mb` | `integer | null` | no | - |
-| `tags` | `object | null` | no | - |
+| `code` | `string | null` | no | JavaScript or TypeScript code to run. Provide either `code` or `file`, not both (passing both is an error). |
+| `execution_timeout_secs` | `integer | null` | no | Maximum execution time in seconds for this execution (1-300, default 30), overriding the server default. |
+| `file` | `string | null` | no | Path to a JavaScript/TypeScript file on the server's own filesystem to read and execute instead of inline `code`. Disabled by default: the server must be started with `--allow-run-js-file` or a `run_js_file` policy, otherwise the call is rejected. |
+| `fs` | `string | null` | no | Filesystem snapshot to mount at /work: a label name or a CA id (hex), e.g. from fs_ls/fs_pull or a previous execution's `fs` result. Omit to continue this session's filesystem, which is mounted automatically. |
+| `heap` | `string | null` | no | Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags. Omit for a fresh session. |
+| `heap_memory_max_mb` | `integer | null` | no | Maximum V8 heap memory in megabytes for this execution (minimum 4, default 8), overriding the server default. |
+| `tags` | `object | null` | no | Key-value string pairs to associate with the resulting heap snapshot, for later retrieval via query_heaps_by_tags. |
 | `wait` | `boolean` | no | Wait for execution and snapshot persistence before returning. Useful for request-scoped hosts such as Lambda; false preserves asynchronous mode. |
 
 ### `set_heap_tags`
@@ -410,8 +410,8 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `heap` | `string` | yes | - |
-| `tags` | `object<string, string>` | yes | - |
+| `heap` | `string` | yes | Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags. |
+| `tags` | `object<string, string>` | yes | Key-value string pairs to set as the heap's tags. Replaces all existing tags. |
 
 
 ## Stateless mode
@@ -558,7 +558,7 @@ Parameters:
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `code` | `string | null` | no | - |
-| `execution_timeout_secs` | `integer | null` | no | - |
-| `file` | `string | null` | no | - |
-| `heap_memory_max_mb` | `integer | null` | no | - |
+| `code` | `string | null` | no | JavaScript or TypeScript code to run. Provide either `code` or `file`, not both (passing both is an error). |
+| `execution_timeout_secs` | `integer | null` | no | Maximum execution time in seconds for this execution (1-300, default 30), overriding the server default. |
+| `file` | `string | null` | no | Path to a JavaScript/TypeScript file on the server's own filesystem to read and execute instead of inline `code`. Disabled by default: the server must be started with `--allow-run-js-file` or a `run_js_file` policy, otherwise the call is rejected. |
+| `heap_memory_max_mb` | `integer | null` | no | Maximum V8 heap memory in megabytes for this execution (minimum 4, default 8), overriding the server default. |
