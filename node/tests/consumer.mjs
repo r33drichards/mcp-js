@@ -23,6 +23,19 @@ try {
   const result = JSON.parse(engine.callTool('run_js', JSON.stringify({ code: 'console.log(await Promise.resolve(6 * 7))' }), undefined, undefined));
   assert.equal(result.error, undefined);
   assert.equal(result.output.trim(), '42');
+  const refused = JSON.parse(engine.callTool('run_js', JSON.stringify({
+    code: 'new ArrayBuffer(64 * 1024 * 1024 + 1)',
+  }), undefined, undefined));
+  // V8 can reject the length directly or invoke the engine's heap-limit callback.
+  assert.match(refused.error ?? '', /RangeError|Out of memory: V8 heap limit exceeded/);
+  const oversized = JSON.parse(engine.callTool('run_js', JSON.stringify({
+    code: 'const arr = new Array(1e9).fill(0); arr.length',
+  }), undefined, undefined));
+  assert.match(oversized.error ?? '', /RangeError/);
+  const partial = JSON.parse(engine.callTool('run_js', JSON.stringify({
+    code: 'console.log(new Array(1e9).fill(9, 3, 5)[4])',
+  }), undefined, undefined));
+  assert.equal(partial.output.trim(), '9');
   const request = new ToolCallRequestBuilder()
     .name('run_js')
     .argumentsJson(JSON.stringify({ code: 'console.log(7 * 6)' }))

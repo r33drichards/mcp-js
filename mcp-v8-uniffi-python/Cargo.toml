@@ -8,5 +8,8 @@ publish = false
 name = "mcp_v8_uniffi"
 crate-type = ["cdylib"]
 
+[features]
+v8-sandbox = ["server/v8-sandbox"]
+
 [dependencies]
 server = { path = "../server" }
