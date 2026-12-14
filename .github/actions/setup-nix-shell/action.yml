@@ -52,6 +52,7 @@ runs:
       id: profile
       shell: bash
       env:
+        DEV_SHELL: ${{ inputs.dev-shell }}
         PREPARE_SCRIPT: ${{ github.action_path }}/prepare.sh
       run: bash "$PREPARE_SCRIPT"
     - uses: ./.github/actions/rust-cache

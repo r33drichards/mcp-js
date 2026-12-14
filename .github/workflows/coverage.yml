@@ -41,7 +41,13 @@ jobs:
           tool: cargo-llvm-cov@0.9.4
       - name: Run instrumented Rust tests
         run: |
-          nix develop "$MCP_CI_NIX_PROFILE" --command scripts/coverage.sh
+          # Expand tool paths inside the selected shell.
+          # shellcheck disable=SC2016
+          nix develop "$MCP_CI_NIX_PROFILE" --command bash -euc '
+            "$LLVM_COV" --version
+            "$LLVM_PROFDATA" --version
+            scripts/coverage.sh
+          '
           cat target/coverage/summary/README.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         id: html

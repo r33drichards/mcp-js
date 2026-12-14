@@ -150,7 +150,7 @@
                 rustToolchain = toolchain;
               };
             in shell.overrideAttrs (_: {
-              # cargo-llvm-cov cannot infer these paths from the Nix rustc wrapper.
+              # Use the matching tools even if the runner also has rustup.
               LLVM_COV = "${llvmBin}/llvm-cov";
               LLVM_PROFDATA = "${llvmBin}/llvm-profdata";
             });
