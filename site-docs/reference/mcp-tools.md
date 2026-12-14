@@ -200,7 +200,7 @@ Parameters:
 | `byte_offset` | `integer | null` | no | Byte-based paging: byte offset into the console output to start reading from. If provided, byte mode takes precedence over line mode. Use next_byte_offset from a previous response to resume. |
 | `execution_id` | `string` | yes | ID returned by run_js when the execution was submitted. |
 | `line_limit` | `integer | null` | no | Maximum number of console-output lines to return in line-based mode. |
-| `line_offset` | `integer | null` | no | Line-based paging: number of console-output lines to skip before reading. Use next_line_offset from a previous response to resume. |
+| `line_offset` | `integer | null` | no | Line-based paging: one-based console-output line number to start reading from (1 is the first line; the default). Use next_line_offset from a previous response to resume. |
 
 ### `get_heap_tags`
 <a id="heap+fs-get-heap-tags"></a>

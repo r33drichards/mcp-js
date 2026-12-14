@@ -307,8 +307,9 @@ pub struct ExecutionIdArg {
 pub struct GetExecutionOutputArgs {
     /// ID returned by run_js when the execution was submitted.
     pub execution_id: String,
-    /// Line-based paging: number of console-output lines to skip before
-    /// reading. Use next_line_offset from a previous response to resume.
+    /// Line-based paging: one-based console-output line number to start
+    /// reading from (1 is the first line; the default). Use
+    /// next_line_offset from a previous response to resume.
     #[serde(default)]
     pub line_offset: Option<u64>,
     /// Maximum number of console-output lines to return in line-based mode.
