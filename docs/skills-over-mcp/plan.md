@@ -241,25 +241,68 @@ REST and native callers. Leave ordinary workspace labels unchanged.
    heads per reflog policy for operator rollback. Log the operation, source,
    outcome and revision without file contents, header values or credentials.
 
-## Acceptance checks
+## Integration testing
 
-- [ ] Validate wire fixtures against the [pinned Beta schema][schema] and
-      assert the prose requirements separately. Exercise real stdio and
-      [sessionless HTTP][http] requests, empty and disabled catalogs,
-      pagination, direct lookup, directory errors, text and binary reads.
-      Retest legacy initialization, SSE, tasks and `docs://` resources.
-- [ ] Run identical fixtures on host, directory-backed CoW and S3-backed CoW
-      with a local S3-compatible endpoint. Test mixed sources, duplicate
-      names, nested manifests, invalid YAML, exact and exceeded limits,
-      symlink swaps and a missing CoW file with host passthrough enabled.
-- [ ] Prove that disabled tools cannot be called by name. Exercise denied
-      reads on a warm cache, changed policy, wrong owner, rewritten paths,
-      reserved labels and attempts to edit host or shared entries.
-- [ ] Register, read, edit and rediscover a skill from a fresh process with
-      the same blob and metadata stores. Verify every digest, including a
-      changed reference. Race two creates and two edits. Inject a failed
-      upload and a lost commit reply. Check the head, reflog, rollback,
-      collection and [cluster convergence][cluster] after each scenario.
+Add `server/tests/skills_e2e.rs` alongside the first read implementation.
+Start the built `CARGO_BIN_EXE_server` with temporary roots and explicit
+[test policies][approval]. Drive JSON-RPC from a separate client using the
+[stdio][stdio] and [sessionless HTTP][http] harnesses. Share the same
+assertions across both transports. Use real request metadata and HTTP
+headers. Check responses against the [pinned Beta schema][schema] offline,
+then independently parse frontmatter and compare the exact set of URIs,
+decoded bytes, byte counts and SHA-256 digests with the fixture files.
+
+### Scenarios to add with each implementation step
+
+| Step | Setup and action | Required observations |
+| --- | --- | --- |
+| 1. Discovery | Start with no configuration, an empty host root, then a host bundle with a nested skill, reference and binary asset. | Only configured servers advertise Skills. Look up an entry before listing. Force two pages, compare list and get, walk directories and read every file. Verify nested files in both manifests, errors for unknown URIs and unchanged `docs://` reads. |
+| 2. Combined sources | As an authorized publisher, use `run_js` with `wait: true` to seed a different `daily` skill. Push its returned `fs` ID to `handbook` via `fs_push`. Push a second version with the first ID as `expected`. | Host and CoW URIs resolve independently. A detached change stays invisible. After a push the label follows the new bytes, a pinned ID keeps the old bytes and a stale cursor fails. A missing CoW file never reads the host copy, even with passthrough enabled. |
+| 3. Self-editing | Run the registration and edit examples above. Read from a second HTTP client, then restart with edits disabled. | Both clients see the new reference and revised manifest. The host files and shared head stay unchanged. After restart the skill is readable, the tools are absent from discovery and calling either by name fails. |
+
+### Prove persistence and failure behavior
+
+- Run the CoW scenarios with `--fs-store dir` and `--fs-store s3`. Use
+  [the loopback S3 fixture][s3] to exercise the AWS SDK with test credentials.
+  Include an asset larger than the [64 KiB inline limit][chunker] to exercise
+  chunk reads. Record GETs in the fixture. Restart with the same fixture
+  and metadata but an empty local cache. Assert the server reads the tree
+  and chunk objects from S3 and returns the original asset. Repeat with
+  [sled and SQLite][sqlite].
+- Set the fixture's `hold_put` and wait for `put_started` to advance.
+  Check that the published head still resolves to the old, complete bundle.
+  Release the upload and verify the complete new version. Repeat with
+  `fail_put` and require an error, unchanged head and unchanged reflog.
+  Drop a successful commit response and reconcile by reading back the
+  manifest. Assert exactly one publication.
+- Race two clients registering the same name and then editing from the
+  same revision. For each race require one success, one conflict and one
+  reflog append. Refresh and retry the losing edit. Extend the [cluster
+  tests][cluster] to check follower convergence, and verify rollback and
+  retention with the [GC tests][gc-tests].
+- Use the [JWKS fixture][jwks] to reject a different subject. Deny reads
+  after warming the cache, check that lists and direct reads disclose
+  nothing, and attempt edits against host, shared and foreign URIs.
+  Exercise the reserved label through generic MCP and REST operations.
+  Confirm that denied requests change neither files nor labels.
+
+### Running the suite
+
+The proposed target runs locally and in the existing [server test job][ci]
+without Docker, live AWS access or a model API. Use bounded readiness waits
+and clean up child processes on failure. Add the target to the [Crane test
+inventory][inventory] and the path filters and Cargo command in the
+[SQLite workflow][sqlite-ci] so `integration-sqlite` also exercises it.
+
+```sh
+cargo test --locked -p server --test skills_e2e -- --test-threads=1
+```
+
+## Remaining acceptance checks
+
+- [ ] Cover invalid YAML, duplicate paths, malformed URIs, exact and exceeded
+      limits, symlink swaps and hook rewrites. Retest legacy initialization,
+      SSE and tasks with Skills disabled.
 - [ ] Ship an example bundle, minimal read-only and authoring policies,
       updated CLI/config/tool and Nix references, and the service operation
       inventory. Run `cargo test --locked -p server -- --test-threads=1`
@@ -279,3 +322,13 @@ REST and native callers. Leave ordinary workspace labels unchanged.
 [service]: ../../server/src/service_io.rs
 [http]: ../../server/tests/sessionless_http_e2e.rs
 [cluster]: ../../server/tests/fs_cluster.rs
+[approval]: ../../server/tests/support/approval.rs
+[stdio]: ../../server/tests/stdio_e2e.rs
+[s3]: ../../server/tests/support/s3.rs
+[chunker]: ../../server/src/engine/fs_chunker.rs
+[sqlite]: ../../server/tests/sqlite_integration.rs
+[gc-tests]: ../../server/tests/fs_gc.rs
+[jwks]: ../../server/tests/jwks_auth_e2e.rs
+[ci]: ../../.github/workflows/test.yml
+[inventory]: ../../scripts/ci/expected-nix-comparison-tests.json
+[sqlite-ci]: ../../.github/workflows/sqlite-metadata.yml
