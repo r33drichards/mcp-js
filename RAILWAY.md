@@ -39,11 +39,14 @@ service's own Railway domains.
 
 ## Configure service permissions
 
-The Dockerfile installs a published server binary. For releases with explicit
-I/O approval, provision a read-only policy map in the image or mount it at
-`/etc/mcp-v8/policies.json`. Keep the map and its referenced files outside
-guest-writable directories. You can also put the complete JSON in
-`MCP_V8_POLICIES_JSON` with local `inline:rego:` policies.
+The Dockerfile installs a published server binary and bakes a packaged
+default policy map at `/etc/mcp-v8/policies.json` (the loopback/stdio
+development profile plus a wildcard-listener grant), which the entrypoint
+passes unless you supply your own. For a public Railway service, replace it
+with a map scoped to your deployment: mount it over
+`/etc/mcp-v8/policies.json` or put the complete JSON in
+`MCP_V8_POLICIES_JSON` with local `inline:rego:` policies. Keep the map and
+its referenced files outside guest-writable directories.
 
 Start with the [development policy](./policies/service.rego) and save an
 adapted copy at `/etc/mcp-v8/service.rego`. Replace the loopback checks in

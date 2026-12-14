@@ -1,0 +1,339 @@
+diff --git a/src/array_buffer.rs b/src/array_buffer.rs
+index ae267ea..c9398eb 100644
+--- a/src/array_buffer.rs
++++ b/src/array_buffer.rs
+@@ -13,6 +13,7 @@ use crate::Isolate;
+ use crate::Local;
+ use crate::Value;
+ use crate::isolate::RealIsolate;
++use crate::scope::GetIsolate;
+ use crate::scope::PinScope;
+ use crate::support::MaybeBool;
+ use crate::support::Opaque;
+@@ -24,6 +25,19 @@ use crate::support::UniqueRef;
+ use crate::support::long;
+ 
+ unsafe extern "C" {
++  fn v8__V8__HasSandboxReservation() -> bool;
++  fn v8__V8__IsSandboxConfiguredSecurely() -> bool;
++  fn v8__BoundedAllocator__New(limit: usize) -> *mut Allocator;
++  fn v8__BoundedAllocator__Used(this: *const Allocator) -> usize;
++  fn v8__BoundedAllocator__SnapshotBytes(this: *const Allocator) -> usize;
++  fn v8__ArrayBuffer__TryNewBackingStore(
++    isolate: *mut RealIsolate,
++    byte_length: usize,
++  ) -> *mut BackingStore;
++  fn v8__ArrayBuffer__TryNew(
++    isolate: *mut RealIsolate,
++    byte_length: usize,
++  ) -> *const ArrayBuffer;
+   fn v8__ArrayBuffer__Allocator__NewDefaultAllocator() -> *mut Allocator;
+   fn v8__ArrayBuffer__Allocator__DELETE(this: *mut Allocator);
+   fn v8__ArrayBuffer__New__with_byte_length(
+@@ -166,6 +180,50 @@ impl Shared for Allocator {
+   }
+ }
+ 
++/// Whether the initialized V8 runtime has a sandbox reservation.
++pub fn sandbox_enabled() -> bool {
++  crate::V8::assert_initialized();
++  unsafe { v8__V8__HasSandboxReservation() }
++}
++
++/// Whether V8 has a full sandbox reservation, without fallback.
++pub fn sandbox_configured_securely() -> bool {
++  crate::V8::assert_initialized();
++  unsafe { v8__V8__IsSandboxConfiguredSecurely() }
++}
++
++/// A shared, bounded wrapper around V8's own ArrayBuffer allocator.
++/// Construct a separate instance per isolate after initializing V8.
++/// Resizable buffers reserve their maximum length. Wasm memory is separate.
++#[derive(Clone, Debug)]
++pub struct BoundedAllocator(SharedRef<Allocator>);
++
++impl BoundedAllocator {
++  pub fn new(limit: usize) -> Self {
++    crate::V8::assert_initialized();
++    let allocator =
++      unsafe { UniqueRef::from_raw(v8__BoundedAllocator__New(limit)) };
++    Self(allocator.make_shared())
++  }
++
++  /// Supply this reference to CreateParams::array_buffer_allocator. V8
++  /// retains it until the last associated backing store has been freed.
++  pub fn allocator(&self) -> SharedRef<Allocator> {
++    self.0.clone()
++  }
++
++  /// Total bytes currently charged, including outstanding reservations.
++  pub fn used(&self) -> usize {
++    unsafe { v8__BoundedAllocator__Used(&*self.0) }
++  }
++
++  /// Required allocation budget for the last snapshot. Read this after
++  /// create_blob, when the SnapshotCreator has already disposed the isolate.
++  pub fn snapshot_bytes(&self) -> usize {
++    unsafe { v8__BoundedAllocator__SnapshotBytes(&*self.0) }
++  }
++}
++
+ /// malloc/free based convenience allocator.
+ #[inline(always)]
+ pub fn new_default_allocator() -> UniqueRef<Allocator> {
+@@ -446,6 +504,31 @@ impl Shared for BackingStore {
+ }
+ 
+ impl ArrayBuffer {
++  /// Allocate a zeroed buffer, returning None on allocation failure.
++  pub fn try_new<'s>(
++    scope: &PinScope<'s, '_, ()>,
++    byte_length: usize,
++  ) -> Option<Local<'s, ArrayBuffer>> {
++    unsafe {
++      scope.cast_local(|sd| {
++        v8__ArrayBuffer__TryNew(sd.get_isolate_ptr(), byte_length)
++      })
++    }
++  }
++
++  /// Allocate a zeroed backing store without terminating on budget refusal.
++  pub fn try_new_backing_store(
++    scope: &PinScope<'_, '_, ()>,
++    byte_length: usize,
++  ) -> Option<UniqueRef<BackingStore>> {
++    unsafe {
++      UniqueRef::try_from_raw(v8__ArrayBuffer__TryNewBackingStore(
++        scope.get_isolate_ptr(),
++        byte_length,
++      ))
++    }
++  }
++
+   /// Create a new ArrayBuffer. Allocate |byte_length| bytes.
+   /// Allocated memory will be owned by a created ArrayBuffer and
+   /// will be deallocated when it is garbage-collected,
+diff --git a/src/binding.cc b/src/binding.cc
+index bf44a8e..8d804de 100644
+--- a/src/binding.cc
++++ b/src/binding.cc
+@@ -1,5 +1,6 @@
+ // Copyright 2019-2021 the Deno authors. All rights reserved. MIT license.
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
+ #include <cstddef>
+ #include <cstdint>
+@@ -2099,6 +2100,124 @@ memory_span_t v8__ArrayBufferView__GetContents(const v8::ArrayBufferView& self,
+   return {span.data(), span.size()};
+ }
+ 
++bool v8__V8__HasSandboxReservation() {
++#ifdef V8_ENABLE_SANDBOX
++  return v8::V8::GetSandboxReservationSizeInBytes() > 0;
++#else
++  return false;
++#endif
++}
++
++bool v8__V8__IsSandboxConfiguredSecurely() {
++#ifdef V8_ENABLE_SANDBOX
++  return v8::V8::IsSandboxConfiguredSecurely();
++#else
++  return false;
++#endif
++}
++
++class BoundedAllocator final : public v8::ArrayBuffer::Allocator {
++ public:
++  explicit BoundedAllocator(size_t limit)
++      : delegate_(NewDefaultAllocator()), limit_(limit) {}
++
++  void* Allocate(size_t length) override { return AllocateImpl(length, true); }
++
++  void* AllocateUninitialized(size_t length) override {
++    return AllocateImpl(length, false);
++  }
++
++  void Free(void* data, size_t length) override {
++    delegate_->Free(data, length);
++    Release(length);
++  }
++
++  size_t MaxAllocationSize() const override {
++    return std::min(limit_, delegate_->MaxAllocationSize());
++  }
++
++  v8::PageAllocator* GetPageAllocator() override {
++    return delegate_->GetPageAllocator();
++  }
++
++  bool ReserveResizable(size_t max_length) override {
++    return Reserve(max_length);
++  }
++
++  void ReleaseResizable(size_t max_length) override { Release(max_length); }
++
++  void BeginSnapshot() override {
++    snapshot_bytes_.store(0, std::memory_order_relaxed);
++  }
++
++  void RecordSnapshotBackingStore(size_t length) override {
++    // A V8 startup blob has a signed 32-bit size and each store length is
++    // at most uint32_t. Even summing maximum lengths fits in 64 bits.
++    snapshot_bytes_.fetch_add(length, std::memory_order_relaxed);
++  }
++
++  size_t Used() const { return used_.load(std::memory_order_relaxed); }
++
++  size_t SnapshotBytes() const {
++    return snapshot_bytes_.load(std::memory_order_relaxed);
++  }
++
++ private:
++  bool Reserve(size_t length) {
++    size_t used = Used();
++    do {
++      // Subtract before adding so even SIZE_MAX cannot wrap the counter.
++      if (length > limit_ - used) return false;
++    } while (!used_.compare_exchange_weak(used, used + length,
++                                          std::memory_order_relaxed));
++    return true;
++  }
++
++  void Release(size_t length) {
++    used_.fetch_sub(length, std::memory_order_relaxed);
++  }
++
++  void* AllocateImpl(size_t length, bool zeroed) {
++    if (!Reserve(length)) return nullptr;
++    void* data = zeroed ? delegate_->Allocate(length)
++                        : delegate_->AllocateUninitialized(length);
++    if (!data) Release(length);
++    return data;
++  }
++
++  const std::unique_ptr<v8::ArrayBuffer::Allocator> delegate_;
++  const size_t limit_;
++  std::atomic<size_t> used_{0};
++  std::atomic<size_t> snapshot_bytes_{0};
++};
++
++v8::ArrayBuffer::Allocator* v8__BoundedAllocator__New(size_t limit) {
++  return new BoundedAllocator(limit);
++}
++
++size_t v8__BoundedAllocator__Used(const v8::ArrayBuffer::Allocator& self) {
++  return static_cast<const BoundedAllocator&>(self).Used();
++}
++
++size_t v8__BoundedAllocator__SnapshotBytes(
++    const v8::ArrayBuffer::Allocator& self) {
++  return static_cast<const BoundedAllocator&>(self).SnapshotBytes();
++}
++
++v8::BackingStore* v8__ArrayBuffer__TryNewBackingStore(
++    v8::Isolate* isolate, size_t byte_length) {
++  return v8::ArrayBuffer::NewBackingStore(
++             isolate, byte_length,
++             v8::BackingStoreInitializationMode::kZeroInitialized,
++             v8::BackingStoreOnFailureMode::kReturnNull)
++      .release();
++}
++
++const v8::ArrayBuffer* v8__ArrayBuffer__TryNew(v8::Isolate* isolate,
++                                              size_t byte_length) {
++  return maybe_local_to_ptr(v8::ArrayBuffer::MaybeNew(isolate, byte_length));
++}
++
+ struct RustAllocatorVtable {
+   void* (*allocate)(void* handle, size_t length);
+   void* (*allocate_uninitialized)(void* handle, size_t length);
+@@ -3178,6 +3297,7 @@ size_t v8__SnapshotCreator__AddData_to_context(v8::SnapshotCreator* self,
+ v8::StartupData v8__SnapshotCreator__CreateBlob(
+     v8::SnapshotCreator* self,
+     v8::SnapshotCreator::FunctionCodeHandling function_code_handling) {
++  self->GetIsolate()->GetArrayBufferAllocator()->BeginSnapshot();
+   return self->CreateBlob(function_code_handling);
+ }
+ 
+diff --git a/v8/include/v8-array-buffer.h b/v8/include/v8-array-buffer.h
+index 7d87760..1e7fdfa 100644
+--- a/v8/include/v8-array-buffer.h
++++ b/v8/include/v8-array-buffer.h
+@@ -197,6 +197,16 @@ class V8_EXPORT ArrayBuffer : public Object {
+      */
+     virtual PageAllocator* GetPageAllocator() { return nullptr; }
+ 
++    // Resizable stores allocate pages directly. Let a shared embedder
++    // allocator charge the reservation for the lifetime of the store.
++    virtual bool ReserveResizable(size_t max_length) { return true; }
++    virtual void ReleaseResizable(size_t max_length) {}
++
++    // Report exactly the stores the deserializer will allocate. The
++    // serializer has already eliminated duplicate references.
++    virtual void BeginSnapshot() {}
++    virtual void RecordSnapshotBackingStore(size_t length) {}
++
+ #if defined(V8_COMPRESS_POINTERS) && \
+     !defined(V8_COMPRESS_POINTERS_IN_SHARED_CAGE)
+     /**
+diff --git a/v8/src/objects/backing-store.cc b/v8/src/objects/backing-store.cc
+index 839acf1..163eaba 100644
+--- a/v8/src/objects/backing-store.cc
++++ b/v8/src/objects/backing-store.cc
+@@ -208,6 +208,9 @@ BackingStore::~BackingStore() {
+ 
+   if (is_resizable_by_js()) {
+     FreeResizableMemory();
++    if (holds_shared_ptr_to_allocator()) {
++      get_v8_api_array_buffer_allocator()->ReleaseResizable(max_byte_length_);
++    }
+     return;
+   }
+ 
+@@ -365,7 +368,15 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+                                     PageAllocator::kNoAccess);
+     return allocation_base != nullptr;
+   };
++  // Unlike fixed stores these allocations bypass Allocator::Allocate.
++  // Charge the maximum up front so that resize/grow cannot exceed the
++  // limit. Wasm memory and standalone stores have separate lifetimes.
++  auto allocator = isolate && !is_wasm_memory
++                       ? isolate->array_buffer_allocator_shared()
++                       : nullptr;
++  if (allocator && !allocator->ReserveResizable(max_byte_length)) return {};
+   if (!gc_retry(allocate_pages)) {
++    if (allocator) allocator->ReleaseResizable(max_byte_length);
+     // Page allocator could not reserve enough pages.
+     if (isolate != nullptr) {
+       RecordStatus(isolate, AllocationStatus::kOtherFailure);
+@@ -389,6 +400,7 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+     TRACE_BS("BSw:try   failed to set permissions (%p, %zu)\n", buffer_start,
+              committed_byte_length);
+     FreePages(page_allocator, allocation_base, reservation_size);
++    if (allocator) allocator->ReleaseResizable(max_byte_length);
+     // SetPermissions put us over the process memory limit.
+     // We return an empty result so that the caller can throw an exception.
+     return {};
+@@ -406,6 +418,7 @@ std::unique_ptr<BackingStore> BackingStore::TryAllocateAndPartiallyCommitMemory(
+       buffer_start, byte_length, max_byte_length, byte_capacity, shared,
+       resizable, ImmutableFlag{false}, wasm_memory, has_guard_regions,
+       CustomDeleter{false}, EmptyDeleter{false});
++  if (allocator) result->SetAllocatorFromIsolate(isolate);
+ #ifdef V8_ENABLE_SANDBOX
+   if (page_allocator_shared_ptr) {
+     result->set_page_allocator(page_allocator_shared_ptr);
+diff --git a/v8/src/snapshot/serializer.cc b/v8/src/snapshot/serializer.cc
+index 7673cbc..1d5bb1e 100644
+--- a/v8/src/snapshot/serializer.cc
++++ b/v8/src/snapshot/serializer.cc
+@@ -596,6 +596,8 @@ uint32_t Serializer::ObjectSerializer::SerializeBackingStore(
+   } else {
+     sink_->Put(kOffHeapBackingStore, "Off-heap backing store");
+   }
++  isolate()->array_buffer_allocator()->RecordSnapshotBackingStore(
++      max_byte_length.FromMaybe(byte_length));
+   sink_->PutUint32(byte_length, "length");
+   if (max_byte_length.IsJust()) {
+     sink_->PutUint32(max_byte_length.FromJust(), "max length");

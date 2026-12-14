@@ -107,12 +107,22 @@ uv run scripts/test-python-uniffi.py \
   --library target/python-uniffi/release/libmcp_v8_uniffi.so
 ```
 
-The script generates fresh Python bindings and imports the supplied library;
-it does not start an HTTP server. Its no-argument path still requests a V8
-source build, which fails with missing ICU inputs in the current published V8
-crate. Use `--library` with a compatible prebuilt-library build instead. The
+The script generates Python bindings and imports the library in process.
+Without `--library`, it builds the locked default library first. The
 [SDK recipe](native-javascript-sdk.md#build-and-validate-a-package) describes
-the current Linux glibc build and distribution checks.
+the Linux glibc build and distribution checks.
+
+To test the opt-in V8 Sandbox, enter `nix develop .#v8-sandbox` on Linux x64
+and run the following commands from the repository root. This build compiles
+a patched V8 and matching bindings. Its heaps require a compatible sandbox
+build. Keep the original build available for legacy heaps.
+
+```bash
+python3 scripts/prepare-v8-sandbox.py
+(cd .v8-sandbox && cargo build --locked --release -p mcp-v8-uniffi-python --features v8-sandbox)
+python3 scripts/test-python-uniffi.py --require-v8-sandbox \
+  --library .v8-sandbox/target/release/libmcp_v8_uniffi.so
+```
 
 On macOS use `libmcp_v8_uniffi.dylib`. The test creates a native stateless
 engine and checks JavaScript output, Promise awaiting, thrown errors, timeout

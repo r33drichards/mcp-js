@@ -19,7 +19,8 @@
         { "type": "named", "name": "--env", "value": "PORT=" }
       ],
       "packageArguments": [
-        { "type": "named", "name": "--stateless" }
+        { "type": "named", "name": "--heap-store", "value": "none" },
+        { "type": "named", "name": "--policies-json", "value": "/etc/mcp-v8/policies.json" }
       ],
       "transport": { "type": "stdio" }
     }

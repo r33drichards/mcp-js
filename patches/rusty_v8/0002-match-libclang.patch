@@ -1,0 +1,69 @@
+--- a/build.rs
++++ b/build.rs
+@@ -1883,6 +1883,20 @@
+       .success()
+   );
+ 
++  // Use the pinned Chromium toolchain for both compilation and bindgen.
++  // The host libclang (including nixpkgs 25.05) can be too old for libc++.
++  #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++  {
++    let lib = Path::new("third_party/rust-toolchain/lib").canonicalize().unwrap();
++    assert!(lib.join("libclang.so").is_file());
++    let resource_dir =
++      clang_resource_dir(&clang_base_path.join("bin/clang")).unwrap();
++    unsafe {
++      env::set_var("LIBCLANG_PATH", lib);
++      env::set_var("RUSTY_V8_BINDGEN_RESOURCE_DIR", resource_dir);
++    }
++  }
++
+   // Chromium ships libclang separately from the compiler on Windows. Use the
+   // matching pinned package for bindgen instead of whichever libclang happens
+   // to be installed on the host.
+--- a/tools/clang/scripts/update.py
++++ b/tools/clang/scripts/update.py
+@@ -19,6 +19,7 @@
+ 
+ import argparse
+ import glob
++import hashlib
+ import os
+ import platform
+ import shutil
+@@ -186,6 +187,15 @@
+   with tempfile.TemporaryFile() as f:
+     DownloadUrl(url, f)
+     f.seek(0)
++    if sys.platform == "linux" and platform.machine() == "x86_64":
++      # Cargo runs this script from the rusty_v8 crate root.
++      sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
++      from v8_deps import deps
++      objects = deps["third_party/llvm-build/Release+Asserts"]["objects"]
++      pin = next(o for o in objects if url.endswith("/" + o["object_name"]))
++      if hashlib.file_digest(f, "sha256").hexdigest() != pin["sha256sum"]:
++        raise ValueError("Clang checksum differs from v8/DEPS")
++      f.seek(0)
+     EnsureDirExists(output_dir)
+     if url.endswith('.zip') or is_known_zip:
+       assert path_prefixes is None
+--- a/tools/rust_toolchain.py
++++ b/tools/rust_toolchain.py
+@@ -1,6 +1,7 @@
+ from v8_deps import deps
+ from download_file import DownloadUrl
+ import platform
++import hashlib
+ import os
+ import tempfile
+ import tarfile
+@@ -43,6 +44,9 @@
+     with tempfile.TemporaryFile() as f:
+         DownloadUrl(url, f)
+         f.seek(0)
++        if hashlib.file_digest(f, "sha256").hexdigest() != obj["sha256sum"]:
++            raise ValueError("Rust toolchain checksum differs from v8/DEPS")
++        f.seek(0)
+         EnsureDirExists(output_dir)
+         with tarfile.open(mode='r:xz', fileobj=f) as z:
+             z.extractall(path=output_dir)

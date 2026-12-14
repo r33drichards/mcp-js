@@ -1,0 +1,25 @@
+--- a/v8/src/builtins/builtins-array.cc
++++ b/v8/src/builtins/builtins-array.cc
+@@ -417,6 +417,22 @@
+   if (TryFastArrayFill(isolate, &args, receiver, value, start_index,
+                        end_index)) {
+     return *receiver;
++  }
++
++  // An empty sparse array cannot represent a full fill beyond the maximum
++  // fixed backing-store length. Reject it before the generic property loop
++  // repeatedly grows the dictionary and exhausts the isolate heap.
++  if (V8_UNLIKELY(length > FixedArray::kMaxLength) &&
++      start_index == 0 && end_index == length && IsJSArray(*receiver)) {
++    DirectHandle<JSArray> array = Cast<JSArray>(receiver);
++    if (Object::NumberValue(array->length()) == length &&
++        array->map()->is_extensible() &&
++        array->GetElementsKind() == DICTIONARY_ELEMENTS &&
++        array->element_dictionary()->NumberOfElements() == 0 &&
++        IsJSArrayFastElementMovingAllowed(isolate, *array)) {
++      THROW_NEW_ERROR_RETURN_FAILURE(
++          isolate, NewRangeError(MessageTemplate::kInvalidArrayLength));
++    }
+   }
+ 
+   // We have observed `new Array(2**32-1).fill(0)` as a means to cause

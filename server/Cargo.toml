@@ -11,7 +11,12 @@ path = "src/lib.rs"
 name = "server"
 path = "src/main.rs"
 
+[features]
+v8-sandbox = ["v8/v8_enable_sandbox"]
+
 [dependencies]
+# The prepared workspace patches the same v8 version used by deno_core.
+v8 = { version = "=152.2.0", default-features = false, optional = true }
 hex = "0.4"
 mcp-metadata-store = { path = "metadata-store" }
 aws-sdk-dynamodb = "1"
