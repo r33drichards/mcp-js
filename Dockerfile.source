@@ -48,6 +48,16 @@ RUN useradd -m -u 1000 mcpuser
 
 # Copy the binary from builder
 COPY --from=builder --chown=mcpuser:mcpuser /mcp-v8 /usr/local/bin/mcp-v8
+COPY --chmod=0755 scripts/railway-entrypoint.sh /usr/local/bin/mcp-v8-entrypoint
+
+# Bake the packaged default policy map, same as the release Dockerfile: the
+# server refuses to start without an explicit service policy, and the
+# entrypoint passes this map unless the operator supplied their own
+# (--policies-json, MCP_V8_POLICIES_JSON, or --config). The Compose stacks
+# pass their own --policies-json and are unaffected.
+COPY docker/policies.json /etc/mcp-v8/policies.json
+COPY policies/service.rego /etc/mcp-v8/service.rego
+COPY policies/docker-listener.rego /etc/mcp-v8/docker-listener.rego
 
 # Create default data directory for stateful mode (heaps, sessions, etc.)
 RUN mkdir -p /data && chown mcpuser:mcpuser /data
@@ -81,11 +91,11 @@ ENV PORT=8080
 # port is published to a developer machine rather than a deployment.
 ENV MCP_V8_ALLOWED_HOSTS=*
 
-# Use ENTRYPOINT for the binary so arguments can be appended directly.
-# This allows Docker MCP Registry and other orchestrators to override
-# just the arguments without repeating the binary name, e.g.:
+# Use ENTRYPOINT for the deployment guard so arguments can be appended
+# directly. This allows Docker MCP Registry and other orchestrators to
+# override just the arguments without repeating the binary name, e.g.:
 #   docker run <image> --http-port 8080 --fs-store dir --fs-dir /data/fs
-ENTRYPOINT ["mcp-v8"]
+ENTRYPOINT ["mcp-v8-entrypoint"]
 
 # Clear the base image's inherited CMD ("bash"), which would otherwise be
 # appended to the ENTRYPOINT and rejected as an unexpected argument. The
