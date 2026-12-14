@@ -51,6 +51,14 @@ Build a local Docker image, configure the policies and a pre-run script, and
 send JavaScript with `curl` to run Linux. The walkthrough saves a guest and
 reads its file after replacing the container. [Build a Linux VM tool with Docker Compose](./site-docs/tutorials/unkernel-docker-compose.md)
 
+### Skills over MCP
+
+[Read and verify a skill](site-docs/tutorials/first-skill.md) with a local
+stdio client or [serve a catalog](site-docs/how-to/skills.md) from a host
+directory or filesystem snapshot. For optional agent editing, see
+[how revisions work](site-docs/concepts/skills.md) and the
+[Skills protocol reference](site-docs/reference/skills.md).
+
 ## Community
 
 Join the [mcp-js Discord community](https://discord.gg/BqjerAUDzC) for questions,

@@ -20,6 +20,7 @@ policy-gated bridges. Everything else below is a facet of that idea.
 - [Transports: stdio, HTTP, SSE](transports.md) — MCP transports and the REST sidecar.
 - [Network access with fetch](fetch.md) — policy gating and server-side secret injection.
 - [Filesystem access](filesystem.md) — opt-in, per-operation file I/O.
+- [Skill catalogs and revisions](skills.md) — what a URI identifies, what a digest verifies and why edits can conflict.
 - [Subprocess execution](subprocess.md) — the process-spawning security model.
 - [WebAssembly modules](wasm-modules.md) — embedding host WASM as JS globals.
 - [ES module imports](module-imports.md) — why imports are off by default.

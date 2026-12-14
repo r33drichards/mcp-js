@@ -17,6 +17,7 @@ edited by hand:
 
 Hand-written platform reference:
 
+- [Skills over MCP](skills.md) — source configuration, methods, manifests, policy inputs, authoring tools and limits.
 - [Native UniFFI bindings](uniffi-bindings.md) — artifacts, exported API groups, and platform constraints.
 
 For feature-level explanations and behaviour, see the

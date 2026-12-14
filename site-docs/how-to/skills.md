@@ -1,140 +1,138 @@
 # Serve skills over MCP
 
-Use the [Skills extension, Beta](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/specification/beta/skills.mdx)
-with MCP `2026-07-28` over stdio or Streamable HTTP. The server publishes
-files as data. Clients decide whether to load, approve or execute them.
-The server never interprets scripts or grants permissions from `allowed-tools`.
+Choose a [host directory](#serve-a-host-directory), a
+[shared filesystem snapshot](#publish-from-a-shared-snapshot) or an
+[agent's own catalog](#enable-agent-editing). You can
+[combine all three](../reference/skills.md#configuration).
+For a first run with a working client, follow
+[Read and verify your first MCP skill](../tutorials/first-skill.md).
 
-## Try the local examples
+Use a server and client that support MCP `2026-07-28`. The commands below
+assume a repository checkout with `target/debug/server` already built.
+Configure your stdio client to start the command from the repository root.
+The server waits for JSON-RPC messages on stdin.
 
-Build the server and run one example from the repository root. Each command
-starts a dedicated stdio process for one trusted owner.
+## Serve a host directory
+
+Start with the [read-only configuration](https://github.com/r33drichards/mcp-js/blob/6ddc47f5f5314ab92110200ce85e10063382af56/examples/skills-over-mcp/read-only.toml).
+It serves `skill://host/javascript-workflow/SKILL.md` without enabling
+guest filesystem access or requiring a snapshot store.
 
 ```sh
-cargo build --locked -p server --bin server
 target/debug/server --config examples/skills-over-mcp/read-only.toml
 ```
 
-The [read-only example](https://github.com/r33drichards/mcp-js/blob/main/examples/skills-over-mcp/read-only.toml)
-serves `skill://host/javascript-workflow/SKILL.md` and its reference file.
-It needs no filesystem snapshot store or guest filesystem grant.
+To publish your own `daily` skill from `/srv/skills`, copy the example
+configuration and make these changes.
 
-```sh
-target/debug/server --config examples/skills-over-mcp/author.toml --session-db-path ./notebook-data
-```
+1. Put a UTF-8 [`SKILL.md`](../reference/skills.md#bundle-format-and-limits)
+   with `name: daily` and a description in `/srv/skills/daily/`. Place
+   supporting files under the same directory.
+2. Set `host_dir = "/srv/skills"` in `[skills]`. Keep the `skills` policy
+   that allows `discover` and `read` for the `host` source.
+3. In the example's `mcp.service` policy, replace the two rules matching
+   `examples/skills` with the following rules. Keep the startup and
+   transport grants. Allow the same paths in any
+   [OS sandbox](os-sandbox.md).
 
-The [authoring example](https://github.com/r33drichards/mcp-js/blob/main/examples/skills-over-mcp/author.toml)
-uses directory-backed blobs and sled metadata under a private data directory.
-It grants only the managed label to the snapshot policy. To make the same
-skills read-only, set `allow_edits = false` and remove the write grants.
-
-## Choose sources
-
-The following configuration fragment combines all three sources. Supply
-your own transport, authentication, storage and policy settings. Omit
-`skills` to disable the extension. The flag `--skills-config` accepts a JSON
-object or a path to a JSON file. Precedence runs from the flag to
-`MCP_V8_SKILLS_CONFIG` to the [config file](../reference/config-file.md).
-Use `--http-port` for HTTP. Legacy `--sse-port` cannot serve skills.
-
-```toml
-fs_store = "s3"
-s3_bucket = "example-agent-data"
-
-[skills]
-host_dir = "/srv/skills"
-snapshot = { label = "handbook", root = "/work/skills" }
-
-[skills.agent]
-id = "notebook"
-allow_edits = true
-```
-
-| Example URI | Source and refresh behavior |
-| --- | --- |
-| `skill://host/daily/SKILL.md` | The server captures a read-only copy at startup. Restart to refresh. |
-| `skill://fs/daily/SKILL.md` | Each request resolves the configured label once. Replace `label` with `ca_id` to pin a 64-hex snapshot. |
-| `skill://agent/notebook/daily/SKILL.md` | All sessions for this owner and agent share the reserved label `__mcp_skills__/notebook`. |
-
-Keep the full URI and server identity when selecting a skill. Names can
-repeat. Put each bundle in a named directory containing UTF-8 `SKILL.md`
-with YAML frontmatter. Nested skills have separate entries. Their files
-also appear in each enclosing manifest. Keep symbolic links, special files,
-dot segments, percent signs, backslashes and conflicting file and directory
-names out of the tree. Use NFKC-normalized path segments.
-
-Each skill can contain 512 files and 16 MiB in total. Each source allows
-4,096 entries, 64 MiB of file bytes and 8 MiB of serialized manifests.
-Relative paths have at most 32 components and 1,024 bytes. YAML frontmatter
-is bounded to 64 KiB and 16 levels. The server permits four concurrent
-catalog scans or publications. A malformed bundle fails validation as a
-unit. Correct invalid host bundles before restarting.
-
-## Set the policy boundaries
-
-Configure an explicit `skills` policy with the default Rego rule
-`data.mcp.skills.allow`. It receives `operation` (`discover`, `read`,
-`register` or `edit`), `source` (`host`, `fs` or `agent`), `uri`, `label`,
-`principal`, `session_id` and `mcp_headers`. Grant the source URI and its
-members. Discovery and direct access require both discovery and read access
-to the complete skill. Denying any member withholds the bundle. Tool listing
-checks the corresponding operation on the agent source. Calls also check
-the affected members.
-
-- A verified HTTP principal contains `issuer` and `subject`. Unauthenticated
-  HTTP reads have a null principal. Stdio supplies `{"transport":"stdio"}`.
-  HTTP edits require [owner authentication](../concepts/authentication.md).
-  Session IDs and client headers never establish ownership.
-- Use one operator-assigned agent ID per owner. It starts with an ASCII
-  letter or digit and contains up to 64 letters, digits, hyphens or
-  underscores. Isolate mutually untrusted agents in separate deployments.
-- Host startup requires `skills.readdir` and `skills.read` service grants
-  on the configured absolute paths, plus OS sandbox access. A host catalog
-  does not enable guest filesystem access. Cursor creation uses
-  `runtime.entropy`.
-- Snapshot and agent sources also require `filesystem` and `fs_snapshot`
-  policies, a blob store, label metadata and the corresponding
-  [service grants](../concepts/policies.md#service-operations). Reads use
-  `pull`, `lstat`, `readdir` and `readFile`. Authoring adds `writeFile`
-  and a conditional `push`. The snapshot view rejects redirected paths
-  and never falls through to the host, even with `--fs-passthrough`.
-- Control publishers of the shared label independently. A publisher can
-  use `run_js` to write a detached snapshot and `fs_push` to advance
-  `handbook` with the previous ID as `expected`. Only the push publishes
-  it. Generic operations cannot use `__mcp_skills__/` labels.
-
-## Discover and read
-
-Include the following object as `params._meta` in every request. Use
-the same protocol version in the HTTP header and supply the standard
-`Mcp-Method` and applicable `Mcp-Name` headers.
-
-```json
-{
-  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-  "io.modelcontextprotocol/clientInfo": {"name": "notebook", "version": "1"},
-  "io.modelcontextprotocol/clientCapabilities": {}
+```rego
+allow if {
+    input.operation == "skills.readdir"
+    input.metadata.path == "/srv/skills"
+}
+allow if {
+    input.operation in {"skills.readdir", "skills.read"}
+    startswith(input.metadata.path, "/srv/skills/")
 }
 ```
 
-1. Check `server/discover` for `io.modelcontextprotocol/skills` and
-   `directoryRead`. List manifests with `skills/list` or call `skills/get`
-   directly with the entry point URI.
-2. Use `resources/read` on a listed file. Decode `blob` as base64 or
-   encode `text` as UTF-8. Check both the byte length and SHA-256 against
-   the manifest. Compare the parsed frontmatter too. If they differ, discard
-   the bytes and refresh the manifest. Ask for approval again after changes.
-3. Use `resources/directory/read` on a directory URI without a trailing slash
-   to list direct children. `resources/list` includes documentation and
-   visible skill entry points. Follow `nextCursor` as `cursor` with the same
-   caller, method and directory. Restart pagination on a stale cursor
-   (`-32602`). Responses have private cache scope and zero TTL.
+Restart with your edited configuration. Call `skills/get` with
+`{"uri":"skill://host/daily/SKILL.md"}` and check the description.
+Restart again whenever you change the files on disk.
 
-## Publish changes
+## Publish from a shared snapshot
 
-Set `allow_edits = true` and grant the write policies to enable
-[the two authoring tools](../reference/mcp-tools.md#optional-skill-authoring).
-Call `tools/call` with the usual metadata and these parameters.
+Use this recipe when a publisher maintains a collection and readers should
+see new versions without a server restart. Start with a working
+[filesystem snapshot store](fs-snapshots.md#enable-the-feature).
+Keep the same blob store and label metadata across restarts.
+
+Add this section to the server config. If `[skills]` already exists,
+add the `snapshot` field there.
+
+```toml
+[skills]
+snapshot = { label = "handbook", root = "/work/skills" }
+```
+
+Add a rule to the `mcp.skills` policy for the readers of this source. For
+example, in a dedicated stdio process this rule grants access to the `fs`
+source and its members.
+
+```rego
+allow if {
+    input.principal.transport == "stdio"
+    input.source == "fs"
+    input.operation in {"discover", "read"}
+}
+```
+
+Allow `pull` for `handbook` in `fs_snapshot`, and `lstat`, `readdir` and
+`readFile` on the selected subtree in `filesystem`. Keep the corresponding
+[service grants](../concepts/policies.md#service-operations). Restrict
+`writeFile` and `push` to your publisher. Restart the server to load the
+configuration.
+
+To publish a new `daily` skill, use this JavaScript as the `code` argument
+in step 2. It writes the entry point into the snapshot workspace.
+
+```js
+await fs.writeFile(
+  "/work/skills/daily/SKILL.md",
+  "---\nname: daily\ndescription: Summarize the day.\n---\nList decisions.\n"
+);
+```
+
+1. As the publisher, [pull the label](fs-snapshots.md#resolve-a-label-pull)
+   and save the current snapshot ID. For a new label, start with a fresh
+   workspace.
+2. Call `run_js` with `wait: true`. For an existing label, pass the saved ID
+   as `fs`. Save the `fs` value from the completed execution.
+3. [Push the snapshot](fs-snapshots.md#push-advance-a-label) with `fs_push`.
+   Set `label` to `handbook`, `ca_id` to the execution's `fs` value and
+   `expected` to the previous ID. Omit `expected` for first publication.
+   Check for `status: "advanced"`.
+4. As a reader, call `skills/get` for `skill://fs/daily/SKILL.md`. A
+   successful `run_js` alone leaves the published bundle unchanged.
+
+To **pin a version**, replace `label` in the `snapshot` table with `ca_id`
+set to the full 64-digit hexadecimal ID. Update `fs_snapshot` to allow
+`pull` for that `ca_id` and restart. Subsequent moves of `handbook` leave
+the pinned version unchanged.
+
+## Enable agent editing
+
+Use a dedicated stdio process for one trusted owner. The
+[authoring configuration](https://github.com/r33drichards/mcp-js/blob/6ddc47f5f5314ab92110200ce85e10063382af56/examples/skills-over-mcp/author.toml)
+assigns the ID `notebook`, sets `allow_edits = true` and grants the
+necessary operations on its managed label. Use a private data directory
+and reuse it on restart.
+
+```sh
+target/debug/server --config examples/skills-over-mcp/author.toml \
+  --session-db-path ./notebook-data
+```
+
+Check `tools/list` for `register_skill` and `edit_skill`. Changing the
+agent ID also requires changing the `fs_snapshot` policy's label to
+`__mcp_skills__/<id>`. Use a separate owner deployment for each mutually
+untrusted agent.
+
+### Publish changes
+
+Use each JSON object below as the `params` of a `tools/call` request.
+Add the [required `_meta`](../reference/skills.md#request-metadata).
+Start with a new skill name.
 
 ```json
 {
@@ -142,38 +140,106 @@ Call `tools/call` with the usual metadata and these parameters.
   "arguments": {
     "name": "daily",
     "files": [
-      {"path": "SKILL.md", "text": "---\nname: daily\ndescription: Summarize the day.\n---\nList decisions.\n"}
+      {
+        "path": "SKILL.md",
+        "text": "---\nname: daily\ndescription: Summarize the day.\n---\nList decisions.\n"
+      }
     ]
   }
 }
 ```
 
-Use the returned `revision` in place of `r1`. It is also available under
-`skill._meta["io.github.r33drichards.mcp-js/revision"]`.
+Check for a JSON-RPC error or `result.isError: true` first. On success,
+parse `result.content[0].text` as JSON and save `uri` and `revision`.
+Use the returned URI and replace `REVISION_FROM_REGISTER` with that
+revision to change the instructions and add a reference in one publication.
 
 ```json
 {
   "name": "edit_skill",
   "arguments": {
     "uri": "skill://agent/notebook/daily/SKILL.md",
-    "expectedRevision": "r1",
+    "expectedRevision": "REVISION_FROM_REGISTER",
     "files": [
-      {"path": "SKILL.md", "text": "---\nname: daily\ndescription: Summarize the day.\n---\nFollow references/format.md.\n"},
+      {
+        "path": "SKILL.md",
+        "text": "---\nname: daily\ndescription: Summarize the day.\n---\nFollow references/format.md.\n"
+      },
       {"path": "references/format.md", "text": "List decisions and owners.\n"}
     ]
   }
 }
 ```
 
-Each unique relative path takes exactly one of `text` or base64 `blob`.
-Omitted files survive. The tools cannot delete, rename or create nested skills.
-A successful batch advances the managed head and appends one reflog entry.
-Any head change invalidates prior revisions for all skills on that label.
-On a conflict or lost reply, fetch the latest manifest and compare it with
-the intended state before deciding whether to retry. Followers can lag.
+Call `skills/get` with the returned URI. Both files should appear in
+`result.skill.resources`. Read the reference with `resources/read` and
+check its digest. Files omitted from an edit keep their previous contents.
 
-Persist both metadata and blobs. For rollback, an operator can use the
-storage API to conditionally advance the label to a retained reflog root.
-The collector protects configured detached roots and in-flight skill
-operations on the same store. Coordinate collection externally across
-independent processes sharing a blob backend.
+### Recover from a conflict or a lost reply
+
+1. Fetch the current manifest with `skills/get`. After an uncertain
+   registration, use the expected entry point URI, such as
+   `skill://agent/notebook/daily/SKILL.md`. Allow for follower lag in a cluster.
+2. Compare the manifest and the affected files with your intended changes.
+   If the changes are already present, stop. If storage or access failed,
+   restore access and check again before writing.
+3. If an edit is still needed, reconcile any intervening changes. Use
+   `result.skill._meta["io.github.r33drichards.mcp-js/revision"]` as the
+   new `expectedRevision`. Even [an edit to a different skill](../concepts/skills.md#why-editing-one-skill-can-invalidate-another-edit)
+   can invalidate an old revision.
+
+### Keep existing skills read-only
+
+Set `allow_edits = false` and remove the agent's `register`, `edit`,
+`writeFile` and `push` permissions. Keep the same agent ID, storage and
+read grants. Restart and confirm that `skills/get` still works and
+`tools/list` omits both authoring tools.
+
+For operator rollback, use the storage API to conditionally move the
+managed label to a retained reflog root. Generic `fs_push`, `fs_label` and
+`fs_reset` calls reject reserved labels. Coordinate garbage collection
+across processes if they share a blob backend.
+
+## Connect over Streamable HTTP
+
+Use [`--http-port`](transports.md#expose-streamable-http) and the `/mcp`
+endpoint. The bundled examples authorize stdio. For HTTP, grant the HTTP
+transport operations and replace the stdio condition in the `skills`
+policy with checks on the verified `input.principal.issuer` and
+`input.principal.subject`. For edits, configure
+[JWKS owner verification](authentication.md#enable-jwks-verification).
+Keep the source and operation restrictions in place.
+
+With `MCP_URL` set to the server's base URL and `MCP_TOKEN` set to the
+owner's bearer token, check the first page of visible skills.
+
+```sh
+curl --fail-with-body "$MCP_URL/mcp" \
+  -H "Authorization: Bearer $MCP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: skills/list' \
+  --data-binary '{
+    "jsonrpc": "2.0", "id": 1, "method": "skills/list",
+    "params": {"_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": {"name": "skill-reader", "version": "1"},
+      "io.modelcontextprotocol/clientCapabilities": {}
+    }}
+  }'
+```
+
+## Check what a client can read
+
+- If `server/discover` advertises Skills but the list is empty, check
+  [policy inputs](../reference/skills.md#policy-inputs) for the source URI,
+  ancestor directories and every file in the bundle. Confirm the label
+  actually points to the published snapshot.
+- For each `resources/read` result, encode `text` as UTF-8 or decode `blob`
+  from base64. Compare the byte count and SHA-256 with the manifest. Parse
+  the entry point's YAML and compare it with `frontmatter`. On a mismatch,
+  discard the bundle and refresh with `skills/get` before seeking approval.
+- If a cursor expires, restart the same list or directory request without
+  `cursor`. See [methods and pagination](../reference/skills.md#methods)
+  for the response fields.

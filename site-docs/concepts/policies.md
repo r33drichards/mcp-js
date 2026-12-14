@@ -216,7 +216,7 @@ value (including JSON strings, byte arrays or null for void calls).
 | `wasm` | Host-selected module load with name and path | Module bytes, bootstrap and embedded tests |
 | `timers` | Guest sleep with delay_ms | Completion, cancellation tests |
 | `entropy` | Guest get_random_values with byte length or random_uuid | Buffer fill or UUID, crypto |
-| `skills` | [Skill sources and members](../how-to/skills.md) by operation, URI and caller | Gate only |
+| `skills` | [Skill sources and members](../reference/skills.md#policy-inputs) by operation, URI and caller | Gate only |
 | `fs_snapshot` | Engine checks with op, label and content address | Gate only |
 | `oauth` | Fetch header rules acquiring or refreshing tokens with operation client_credentials or refresh_token, issuer origin and header name | HTTP status only, fetch_auth and fetch_header_injection tests |
 | `evaluator` | Host local Rego source deciding each remote POST with operation evaluate and url | Boolean, opa tests |
