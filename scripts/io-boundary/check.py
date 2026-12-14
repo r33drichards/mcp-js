@@ -55,6 +55,7 @@ def check_dependencies():
 def analyze(lines):
     sites = defaultdict(list)
     complete = False
+    saw_registry = False
     raw_extensions = []
     for line in lines:
         event = json.loads(line)
@@ -78,7 +79,9 @@ def analyze(lines):
             # the invocation to its first local site, including imported aliases.
             while span["expansion"] and not span["file_name"].startswith("server/"):
                 span = span["expansion"]["span"]
-            if span["file_name"] != REGISTRY:
+            if span["file_name"] == REGISTRY:
+                saw_registry = True
+            else:
                 raw_extensions.append(message["rendered"])
             continue
         source = " ".join(part["text"].strip() for part in span["text"])
@@ -87,6 +90,8 @@ def analyze(lines):
         sys.exit("Register extensions through the engine inventory.\n" + "".join(raw_extensions))
     if not complete or not sites:
         sys.exit("Incomplete Clippy report or no boundary diagnostics")
+    if not saw_registry:
+        sys.exit("Clippy did not report the registry’s deno_core::extension! expansion")
     return sites
 
 

@@ -12,7 +12,8 @@ type imports.
   production server library, including new modules. It uses resolved Rust
   item names, so renaming an import preserves its identity. The negative
   fixture must fail to compile for the expected method, type and macro
-  diagnostics. The check never executes the fixture.
+  diagnostics. The check never executes the fixture. It also requires a
+  diagnostic for the real Deno macro inside the registry.
 - Review new runtime dependencies by package name and alias. Add approved
   entries to `runtime-dependencies.txt`. The check includes optional and
   target-specific entries and excludes development dependencies.
@@ -21,9 +22,10 @@ type imports.
 
 `reviewed.txt` records the existing I/O sites.
 The file lists the resolved items and counts for each source file.
-A digest covers the corresponding source lines and item names. Changing
-line numbers or leading indentation alone preserves the digest. Changes
-to a reviewed call, even in a file with other allowed calls, require review.
+A digest covers the source lines Clippy highlights and the resolved item
+names. Edits outside those lines, such as changing arguments on a separate
+line, can leave the digest unchanged. Moving a line within the same file
+or changing its indentation also preserves the digest.
 
 When a check fails, inspect the reported locations. A new adapter usually
 needs to route work through the registry. If a backend intentionally adds,
