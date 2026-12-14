@@ -6,15 +6,46 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Default)]
-pub struct IoHooks {
-    pub runtime: Option<Arc<HookChain>>,
-    pub timers: Option<Arc<HookChain>>,
-    pub tcp: Option<Arc<HookChain>>,
-    pub udp: Option<Arc<HookChain>>,
-    pub console: Option<Arc<HookChain>>,
-    pub artifacts: Option<Arc<HookChain>>,
-    pub entropy: Option<Arc<HookChain>>,
+pub use super::inventory::IoHooks;
+use super::inventory::{FIXED_ACTIONS, IoOperation};
+
+/// Capture the chain before borrowing mutable op state or awaiting the backend.
+pub(crate) struct Request {
+    chain: Option<Arc<HookChain>>,
+    key: &'static str,
+    input: Value,
+}
+
+impl Request {
+    pub fn new<O: IoOperation>(state: &OpState, op: O, mut input: Value) -> Self {
+        input["operation"] = Value::from(O::ACTION);
+        Self {
+            chain: state
+                .try_borrow::<IoHooks>()
+                .and_then(|hooks| op.chain(hooks)),
+            key: O::KEY,
+            input,
+        }
+    }
+
+    pub fn run_sync<T: Serialize + DeserializeOwned + Send + Sync>(
+        self,
+        execute: impl FnOnce() -> Result<T, JsErrorBox>,
+    ) -> Result<T, JsErrorBox> {
+        run_sync(self.chain, self.key, self.input, execute)
+    }
+
+    pub async fn begin(self) -> Result<Attempt, JsErrorBox> {
+        Attempt::begin(self.chain, self.key, self.input).await
+    }
+
+    pub async fn run<T: Serialize + DeserializeOwned>(
+        self,
+        execute: impl AsyncFnOnce() -> Result<T, JsErrorBox>,
+    ) -> Result<T, JsErrorBox> {
+        let attempt = self.begin().await?;
+        attempt.finish(execute().await?).await
+    }
 }
 
 impl IoHooks {
@@ -36,19 +67,6 @@ impl IoHooks {
     }
 }
 
-pub(crate) fn configured(state: &OpState, key: &str) -> Option<Arc<HookChain>> {
-    let hooks = state.try_borrow::<IoHooks>()?;
-    match key {
-        "timers" => hooks.timers.clone(),
-        "tcp" => hooks.tcp.clone(),
-        "udp" => hooks.udp.clone(),
-        "console" => hooks.console.clone(),
-        "artifacts" => hooks.artifacts.clone(),
-        "entropy" => hooks.entropy.clone(),
-        _ => None,
-    }
-}
-
 /// Pin the same chain through both phases, without holding OpState across await.
 pub(crate) struct Attempt {
     chain: Arc<HookChain>,
@@ -62,55 +80,9 @@ impl Attempt {
         input: Value,
     ) -> Result<Self, JsErrorBox> {
         let operation = input["operation"].as_str().unwrap_or("unknown");
-        let classified = match key {
-            "runtime" => matches!(
-                operation,
-                "loadHeap"
-                    | "saveHeap"
-                    | "readSession"
-                    | "appendSession"
-                    | "setTags"
-                    | "pushMount"
-                    | "getTags"
-                    | "deleteTags"
-                    | "queryTags"
-                    | "listSessions"
-            ),
-            "tcp" => matches!(
-                operation,
-                "listen"
-                    | "accept"
-                    | "connect"
-                    | "read"
-                    | "write"
-                    | "shutdown"
-                    | "close_stream"
-                    | "close_listener"
-                    | "reset"
-            ),
-            "udp" => matches!(operation, "bind" | "send" | "receive" | "close"),
-            "websocket" => matches!(operation, "send" | "receive" | "close" | "drop" | "connect"),
-            "http2" => matches!(
-                operation,
-                "send_data"
-                    | "response"
-                    | "read"
-                    | "cancel_stream"
-                    | "drop_stream"
-                    | "ping"
-                    | "close_session"
-            ),
-            "filesystem" => matches!(operation, "writeChunk" | "closeWriteStream"),
-            "modules" => operation == "readFile",
-            "timers" => operation == "sleep",
-            "wasm" => operation == "load",
-            "oauth" => matches!(operation, "client_credentials" | "refresh_token"),
-            "console" => operation == "write",
-            "entropy" => matches!(operation, "get_random_values" | "random_uuid"),
-            "artifacts" => matches!(operation, "write" | "list" | "meta" | "read"),
-            "mcp_tools" => matches!(operation, "list_servers" | "list_tools"),
-            _ => false,
-        };
+        let classified = FIXED_ACTIONS
+            .iter()
+            .any(|(category, actions)| *category == key && actions.contains(&operation));
         if !classified {
             return Err(JsErrorBox::generic(format!(
                 "unclassified operation {key}.{operation}"
@@ -255,31 +227,44 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn typed_dispatch_defers_work_and_filters_the_result() {
+        use super::super::inventory::TimerSleep;
+        let mut state = OpState::new(None);
+        let request = Request::new(&state, TimerSleep, json!({}));
+        assert!(
+            request
+                .run::<()>(async || panic!("unapproved work ran"))
+                .await
+                .is_err()
+        );
+
+        let hooks = HookBuilder::new(
+            "timers",
+            HookCaps {
+                input_mutation: false,
+                post: true,
+            },
+        )
+        .pre(Hook::native(|input| {
+            Ok(Some(json!({"allow": input["operation"] == "sleep"})))
+        }))
+        .post(Hook::native(|_| Ok(Some(json!({"output":{"result":42}})))))
+        .build()
+        .unwrap();
+        state.put(IoHooks {
+            timers: Some(Arc::new(hooks)),
+            ..Default::default()
+        });
+        let request = Request::new(&state, TimerSleep, json!({}));
+        assert_eq!(request.run(async || Ok(7)).await.unwrap(), 42);
+    }
+
+    #[tokio::test]
     async fn fixed_operations_require_a_decision_per_attempt() {
-        for (key, operations) in [
-            ("websocket", "connect send receive close drop"),
-            (
-                "http2",
-                "send_data response read cancel_stream drop_stream ping close_session",
-            ),
-            (
-                "tcp",
-                "listen accept connect read write shutdown close_stream close_listener reset",
-            ),
-            ("udp", "bind send receive close"),
-            ("console", "write"),
-            ("timers", "sleep"),
-            ("artifacts", "list read meta write"),
-            ("wasm", "load"),
-            ("entropy", "get_random_values random_uuid"),
-            ("mcp_tools", "list_servers list_tools"),
-            ("filesystem", "writeChunk closeWriteStream"),
-            ("modules", "readFile"),
-            (
-                "runtime",
-                "loadHeap saveHeap readSession appendSession setTags pushMount getTags deleteTags queryTags listSessions",
-            ),
-        ] {
+        for &(key, operations) in FIXED_ACTIONS {
+            if operations.is_empty() {
+                continue;
+            }
             let observer = Arc::new(
                 HookBuilder::new(
                     key,
@@ -297,7 +282,7 @@ mod tests {
                 key,
                 Arc::new(PolicyChain::allow_all()),
             ));
-            for op in operations.split_whitespace() {
+            for op in operations {
                 let input = json!({"operation":op});
                 assert!(Attempt::begin(None, key, input.clone()).await.is_err());
                 assert!(
