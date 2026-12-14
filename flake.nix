@@ -139,12 +139,21 @@
         devShells = {
           # Keep llvm-cov and llvm-profdata matched to the compiler without
           # adding the LLVM tools to the release builds or normal test shell.
-          coverage = import ./shell.nix {
-            inherit pkgs rustyV8Archive;
-            rustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
-              extensions = [ "llvm-tools-preview" ];
-            };
-          };
+          coverage =
+            let
+              toolchain = pkgs.rust-bin.stable.latest.minimal.override {
+                extensions = [ "llvm-tools-preview" ];
+              };
+              llvmBin = "${toolchain}/lib/rustlib/${rustyV8Target}/bin";
+              shell = import ./shell.nix {
+                inherit pkgs rustyV8Archive;
+                rustToolchain = toolchain;
+              };
+            in shell.overrideAttrs (_: {
+              # cargo-llvm-cov cannot infer these paths from the Nix rustc wrapper.
+              LLVM_COV = "${llvmBin}/llvm-cov";
+              LLVM_PROFDATA = "${llvmBin}/llvm-profdata";
+            });
           default = import ./shell.nix { inherit pkgs rustToolchain rustyV8Archive; };
           fuzz = import ./shell.nix { inherit pkgs rustyV8Archive; rustToolchain = rustNightly; };
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
