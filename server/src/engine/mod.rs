@@ -91,6 +91,7 @@ use serde_json::{Value, json};
 use crate::cluster::ClusterNode;
 use crate::engine::fs_merge::Prefer;
 use crate::mcp::{ToolCatalog, built_in_tool_catalog};
+use crate::mcp_proxy::JS_CALLER;
 
 pub const DEFAULT_EXECUTION_TIMEOUT_SECS: u64 = 30;
 /// Default maximum native memory (bytes) a WASM module may declare when no
@@ -1878,9 +1879,6 @@ pub fn execute_stateful(
         if fs_config.is_some() {
             extensions.push(fs::create_extension());
         }
-        if mcp_config.is_some() {
-            extensions.push(mcp_client::create_extension());
-        }
         if artifact_state.is_some() {
             extensions.push(artifacts::create_extension());
         }
@@ -1890,6 +1888,10 @@ pub fn execute_stateful(
         extensions.push(crypto::create_extension());
         extensions.push(compression::create_extension());
         extensions.push(urlpattern_support::create_extension());
+        // Keep the same op layout across grant changes. This extension is
+        // appended so existing heaps without MCP remain prefix-compatible.
+        // No op has authority without this execution's Rust config.
+        extensions.push(mcp_client::create_extension());
         hooks::inventory::validate(&extensions)?;
 
         // Always create a module loader — all code runs as ES modules.
@@ -2000,6 +2002,9 @@ pub fn execute_stateful(
         let has_snapshot = leaked_snapshot.is_some();
 
         let output_result = if has_snapshot {
+            // The heap's old methods must not advertise the previous run's
+            // grants. Rebuild only this wrapper, without changing frozen ops.
+            mcp_client::inject_mcp(&mut runtime)?;
             execute_module(
                 &rt,
                 &mut runtime,
@@ -2121,6 +2126,7 @@ pub fn execute_stateful(
 
         *isolate_handle.lock().unwrap() = None;
 
+        runtime.op_state().borrow_mut().try_take::<mcp_client::McpConfig>();
         // Consume runtime to create snapshot (replaces snapshot_creator.create_blob).
         let snapshot_data = runtime.snapshot();
 
@@ -2220,7 +2226,7 @@ pub struct Engine {
     wasm_modules: Arc<Vec<WasmModule>>,
     /// Controls whether loaded WASM modules are advertised as stub tools on
     /// the MCP surface, and under what name prefix.
-    wasm_stub_config: wasm_stub::WasmStubConfig,
+    pub(crate) wasm_stub_config: wasm_stub::WasmStubConfig,
     /// OPA-gated fetch configuration. When Some, `fetch()` is injected into the JS runtime.
     fetch_config: Option<Arc<fetch::FetchConfig>>,
     websocket_config: Option<Arc<websocket::WebSocketConfig>>,
@@ -2241,7 +2247,7 @@ pub struct Engine {
     mcp_client_manager: Option<Arc<mcp_client::McpClientManager>>,
     /// Hook chain for MCP tool calls (`mcp.callTool()`): pre hooks + policy,
     /// post hooks over the tool result.
-    mcp_tools_hooks: Option<Arc<hooks::HookChain>>,
+    pub(crate) mcp_tools_hooks: Option<Arc<hooks::HookChain>>,
     /// Policy-gated subprocess configuration. When Some, subprocess execution is injected into the JS runtime.
     subprocess_config: Option<Arc<subprocess::SubprocessConfig>>,
     /// Optional override for the MCP server `instructions` field (the "system
@@ -3168,25 +3174,38 @@ impl Engine {
             id: id.clone(),
         });
 
+        // Task-local identity does not follow tokio::spawn. A worker must
+        // always use its supervisor's identity, never its private stdio leg.
+        let caller = if self.is_execution_worker() {
+            execution_worker::WORKER_CALLER.get().cloned()
+        } else if self.mcp_client_manager.as_ref().is_some_and(|manager| {
+            manager.proxy().servers().any(|s| manager.proxy().enabled(s, "javascript"))
+        }) {
+            JS_CALLER.try_with(|caller| caller.for_js(&id)).ok()
+        } else {
+            None
+        };
         tokio::spawn(async move {
-            engine
-                .execute_in_background(
-                    id_bg,
-                    activity,
-                    code,
-                    heap,
-                    fs,
-                    session,
-                    heap_memory_max_bytes,
-                    execution_timeout_secs,
-                    tags,
-                    raw_snapshot,
-                    console_tree,
-                    hcw_bg,
-                    mcp_headers,
-                    host_tools,
-                )
-                .await;
+            let run = engine.execute_in_background(
+                id_bg,
+                activity,
+                code,
+                heap,
+                fs,
+                session,
+                heap_memory_max_bytes,
+                execution_timeout_secs,
+                tags,
+                raw_snapshot,
+                console_tree,
+                hcw_bg,
+                mcp_headers,
+                host_tools,
+            );
+            match caller {
+                Some(caller) => JS_CALLER.scope(caller, run).await,
+                None => run.await,
+            }
         });
 
         Ok(id)
@@ -3487,6 +3506,19 @@ impl Engine {
             }
         };
 
+        let stopped = registry.cancellation(&id);
+        let _cancel_on_exit = stopped.clone().drop_guard();
+        let mc = host_tools
+            .clone()
+            .map(mcp_client::McpToolProvider::Host)
+            .or_else(|| self.mcp_client_manager.as_deref().cloned()
+                .map(mcp_client::McpToolProvider::Upstream))
+            .and_then(|provider| {
+                let grant = JS_CALLER.try_with(|caller| {
+                    mcp_client::ContentGrant::new(caller.clone(), stopped.clone(), max_bytes)
+                }).ok();
+                mcp_client::McpConfig::for_execution(provider, self.mcp_tools_hooks.clone(), grant)
+            });
         match &self.heap_storage {
             None => {
                 // Stateless mode
@@ -3505,21 +3537,6 @@ impl Engine {
                 let ct = console_tree;
                 let hcw = host_console_writer;
                 let mlc = self.module_loader_config.clone();
-                let mc = host_tools
-                    .clone()
-                    .map(mcp_client::McpToolProvider::Host)
-                    .or_else(|| {
-                        self.mcp_client_manager
-                            .as_deref()
-                            .cloned()
-                            .map(mcp_client::McpToolProvider::Upstream)
-                    })
-                    .and_then(|provider| {
-                        mcp_client::McpConfig::for_provider(
-                            provider,
-                            self.mcp_tools_hooks.clone(),
-                        )
-                    });
                 let fm = fs_mount.clone();
                 let ast = artifact_state.clone();
                 let init = self.init_script.clone();
@@ -3583,6 +3600,7 @@ impl Engine {
                         }
                     }
                     _ = tokio::time::sleep(timeout_dur) => {
+                        stopped.cancel();
                         // An isolate can be idle while awaiting the host. Wake
                         // its pending op before waiting for the blocking task.
                         if let Some(tools) = timeout_host_tools {
@@ -3656,16 +3674,6 @@ impl Engine {
                 let sc = self.subprocess_config.clone();
                 let ct = console_tree;
                 let mlc = self.module_loader_config.clone();
-                let mc = self
-                    .mcp_client_manager
-                    .as_ref()
-                    .and_then(|m| {
-                        mcp_client::McpConfig::for_provider(
-                            mcp_client::McpToolProvider::Upstream((**m).clone()),
-                            self.mcp_tools_hooks.clone(),
-                        )
-                    });
-
                 let snap_mutex = self.snapshot_mutex.clone();
                 let fm = fs_mount.clone();
                 let ast = artifact_state.clone();
@@ -3726,6 +3734,7 @@ impl Engine {
                         }
                     }
                     _ = tokio::time::sleep(timeout_dur) => {
+                        stopped.cancel();
                         if let Some(h) = isolate_handle.lock().unwrap().as_ref() {
                             h.terminate_execution();
                         }

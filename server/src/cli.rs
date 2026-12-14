@@ -178,6 +178,11 @@ pub struct Cli {
     )]
     pub sse_port: Option<u16>,
 
+    /// Enable configured MCP proxy features for legacy HTTP+SSE clients.
+    /// Requires `--sse-port` and JWT authentication with `--jwks-url`.
+    #[arg(long, env = "MCP_V8_SSE_PROXY", default_value = "false", help_heading = "Core")]
+    pub sse_proxy: bool,
+
     /// Host/address the HTTP and SSE transports bind to. Defaults to all IPv4
     /// interfaces (0.0.0.0). Set to "::" for a dual-stack IPv6 listener, which is
     /// required to be reachable over IPv6-resolving private networks (e.g. Railway).
@@ -776,7 +781,7 @@ pub struct Cli {
     /// Hook sources: file://*.cedar (Cedar authorization gate), file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] requires separate local hook_filesystem or hook_fetch policies), or http(s):// (OPA-style REST).
     /// A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; undefined and bare true abstain. Each attempt requires explicit approval via {"allow":true} or a policy.
     /// Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; see the hook reference for post results.
-    /// Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed).
+    /// Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/guest mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed).
     /// The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
     #[arg(
         long = "policies-json",
@@ -816,6 +821,16 @@ pub struct Cli {
     /// reconnect without opening a browser. The callback binds to localhost on
     /// redirect_port (or an available port). See the README for headless
     /// authorization and cache-file security.
+    /// Compact and structured sources use the same `policies.mcp_proxy`
+    /// hooks. Every operation needs explicit approval. A pre hook returning
+    /// `{allow: true}` approves all eligible proxy requests. Return
+    /// `{allow: false}` to veto, or check `input.server`, `input.surface`
+    /// and `input.method` to narrow access. With no proxy hook or policy,
+    /// only the existing upstream tool and stub configuration applies.
+    /// Use a lowercase alias. The host service must approve each attempt.
+    /// Direct tools require `policies.mcp_tools`, Apps require `trusted = true`
+    /// and webhooks need explicit callback configuration. The separate
+    /// `compatibility` array accepts `roots`, `sampling` and `logging`.
     #[arg(
         long = "mcp-config",
         env = "MCP_V8_MCP_CONFIG",

@@ -385,6 +385,8 @@ pub struct PoliciesConfig {
     pub fs_snapshot: Option<OperationPolicies>,
     /// Policy chain for MCP tool calls (`mcp.callTool()`).
     pub mcp_tools: Option<OperationPolicies>,
+    /// Fixed-input caller gate for native and JS proxy requests.
+    pub mcp_proxy: Option<OperationPolicies>,
     /// Policy chain for subprocess execution (`Deno.Command`, `child_process.exec`).
     pub subprocess: Option<OperationPolicies>,
     /// Policy chain for `run_js` file-path reads (the `file` parameter). The

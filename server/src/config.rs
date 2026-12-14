@@ -403,6 +403,35 @@ mod tests {
     }
 
     #[test]
+    fn toml_proxy_settings_reach_the_structured_loaders() {
+        let cli = parse_with_config(
+            r#"
+            [[mcp_servers]]
+            name = "east"
+            transport = "http"
+            url = "https://east.example/mcp"
+            compatibility = ["logging"]
+            trusted = true
+
+            [policies.mcp_proxy]
+            pre = [{ url = "inline:js:function pre() { return { allow: true } }" }]
+            "#,
+            &[],
+        );
+        let sources: Vec<crate::bootstrap::McpSourceConfig> =
+            serde_json::from_str(cli.mcp_config.as_deref().unwrap()).unwrap();
+        assert_eq!(sources[0].server.name, "east");
+        assert_eq!(sources[0].compatibility, ["logging"]);
+        assert!(sources[0].trusted);
+        let policies: crate::bootstrap::PolicyBootstrapConfig =
+            serde_json::from_str(cli.policies_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            policies.mcp_proxy.unwrap().pre[0].url,
+            "inline:js:function pre() { return { allow: true } }"
+        );
+    }
+
+    #[test]
     fn toml_mcp_server_oauth_browser_config_parses() {
         let cli = parse_with_config(
             r#"

@@ -8,11 +8,13 @@ on:
     # cannot change the outcome. Every main-target PR runs the required check.
     paths:
       - 'server/**'
+      - 'vendor/rmcp/**'
+      - 'policies/mcp_proxy.rego'
       - 'nix/**'
       - 'flake.nix'
       - 'flake.lock'
       - 'shell.nix'
-      # The OAuth step runs cargo at the workspace root, which parses every
+      # The OAuth and proxy steps run cargo at the workspace root, which parses every
       # member manifest during workspace construction. The server does not
       # depend on these crates, so only their manifests are inputs.
       - 'mcp-v8-client/Cargo.toml'
@@ -68,6 +70,9 @@ jobs:
 
       - name: Run downstream browser OAuth E2E test
         run: nix develop -c cargo test -p server --test mcp_oauth_browser_e2e -- --nocapture
+
+      - name: Run MCP proxy E2E tests
+        run: nix develop -c cargo test --locked -p server --test mcp_proxy_e2e -- --test-threads=1
 
       - name: Run MCP programmatic tool calling E2E test
         run: |

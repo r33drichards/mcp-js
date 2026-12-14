@@ -49,6 +49,28 @@ pub(crate) fn configured(state: &OpState, key: &str) -> Option<Arc<HookChain>> {
     }
 }
 
+/// Fixed proxy operations are classified by their required source grant.
+pub(crate) fn mcp_proxy_feature(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "resources/list" | "resources/templates/list" | "resources/read" => "resources",
+        "resources/directory/read" | "skills/list" | "skills/get" => "skills",
+        "prompts/list" | "prompts/get" => "prompts",
+        "completion/complete" => "completions",
+        "tools/list" | "tools/call" => "direct_tools",
+        "tasks/get" | "tasks/update" | "tasks/cancel" => "tasks",
+        "events/list" | "events/poll" => "events",
+        "events/stream" => "event_streams",
+        "events/subscribe" | "events/unsubscribe" | "notifications/events/webhook" => "event_webhooks",
+        "subscriptions/listen" | "resources/subscribe" | "resources/unsubscribe" => "subscriptions",
+        "notifications/progress" => "progress",
+        "logging/setLevel" | "notifications/message" => "logging",
+        "roots/list" | "notifications/roots/list_changed" => "roots",
+        "sampling/createMessage" => "sampling",
+        "elicitation/create" => "elicitation",
+        _ => return None,
+    })
+}
+
 /// Pin the same chain through both phases, without holding OpState across await.
 pub(crate) struct Attempt {
     chain: Arc<HookChain>,
@@ -109,6 +131,7 @@ impl Attempt {
             "entropy" => matches!(operation, "get_random_values" | "random_uuid"),
             "artifacts" => matches!(operation, "write" | "list" | "meta" | "read"),
             "mcp_tools" => matches!(operation, "list_servers" | "list_tools"),
+            "mcp_proxy" => mcp_proxy_feature(operation).is_some(),
             _ => false,
         };
         if !classified {
@@ -273,6 +296,17 @@ mod tests {
             ("wasm", "load"),
             ("entropy", "get_random_values random_uuid"),
             ("mcp_tools", "list_servers list_tools"),
+            (
+                "mcp_proxy",
+                concat!(
+                    "resources/list resources/templates/list resources/read resources/directory/read ",
+                    "skills/list skills/get prompts/list prompts/get completion/complete ",
+                    "subscriptions/listen resources/subscribe resources/unsubscribe notifications/progress elicitation/create tools/list tools/call ",
+                    "tasks/get tasks/update tasks/cancel events/list events/poll events/stream ",
+                    "events/subscribe events/unsubscribe notifications/events/webhook ",
+                    "logging/setLevel notifications/message roots/list notifications/roots/list_changed sampling/createMessage",
+                ),
+            ),
             ("filesystem", "writeChunk closeWriteStream"),
             ("modules", "readFile"),
             (
