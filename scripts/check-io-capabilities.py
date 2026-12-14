@@ -43,7 +43,10 @@ def check(workspace, original, code, probe):
     prefix = original + "\n#[allow(dead_code)]\nmod compile_probe {\n    use super::*;\n"
     (workspace / SOURCE).write_text(prefix + probe + "\n}\n")
     run = subprocess.run(
-        ["cargo", "check", "-p", "server", "--lib", "--locked", "--message-format=json"],
+        # Give Cargo a distinct fingerprint per probe, even when multiple
+        # disposable copies share a target directory and source timestamps.
+        ["cargo", "rustc", "--profile", "check", "-p", "server", "--lib", "--locked",
+         "--message-format=json", "--", "--cfg", f'io_probe="{code or "control"}"'],
         cwd=workspace, stdout=subprocess.PIPE, text=True,
     )
     errors = [
