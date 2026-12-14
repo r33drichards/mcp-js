@@ -1,2 +1,0 @@
-[patch.crates-io]
-v8 = { git = "https://github.com/denoland/rusty_v8.git", rev = "81a3711cacee3272cdd3c37c1526dc1cf55cd7b7" }

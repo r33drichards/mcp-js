@@ -11,8 +11,6 @@ permissions:
   contents: read
 
 env:
-  # rusty_v8 version must match the deno_core rev in Cargo.toml
-  RUSTY_V8_VERSION: "152.2.0"
   # CLI glibc floor: 2.17 = RHEL7 / CentOS7 era (no V8, reqwest only)
   GLIBC_FLOOR: "2.17"
   # Server glibc floor: 2.27 = Ubuntu 18.04 era
@@ -150,6 +148,7 @@ jobs:
 
       - name: Fetch rusty_v8 static library
         run: |
+          RUSTY_V8_VERSION="$(jq -er '.rusty_v8.version' patches/v8-sandbox.json)"
           URL="https://github.com/denoland/rusty_v8/releases/download/v${RUSTY_V8_VERSION}/librusty_v8_release_${{ matrix.rusty_v8_target }}.a.gz"
           curl -fL "$URL" -o librusty_v8.a.gz && gunzip librusty_v8.a.gz
           echo "RUSTY_V8_ARCHIVE=$(pwd)/librusty_v8.a" >> $GITHUB_ENV

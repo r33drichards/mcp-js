@@ -1,3 +1,9 @@
+mod allocator;
+mod snapshot_profile;
+#[cfg(all(test, feature = "v8-sandbox"))]
+mod embedded_v8_sandbox;
+use allocator::create_params_with_heap_limit;
+
 pub mod artifacts;
 pub mod compression;
 pub mod console;
@@ -48,14 +54,12 @@ use deno_core::{
     JsRuntime, JsRuntimeForSnapshot, ModuleSpecifier, RuntimeOptions as DenoRuntimeOptions,
 };
 use sha2::{Digest, Sha256};
-use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use swc_core::common::{
@@ -158,13 +162,26 @@ fn validate_node_import_attributes(scope: &mut v8::PinScope, attributes: &HashMa
 }
 
 pub fn initialize_v8() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(initialize_platform);
+}
+
+#[cfg(feature = "v8-sandbox")]
+pub fn v8_sandbox_enabled() -> bool {
+    initialize_v8();
+    v8::sandbox_enabled() && v8::sandbox_configured_securely()
+}
+
+fn initialize_platform() {
     // Snapshot creators and live isolates share V8's read-only heap. Keep
     // it sealed when producing a custom snapshot alongside live executions.
     v8::V8::set_flags_from_string("--js-defer-import-eval --no-extensible-ro-snapshot");
 
-    // deno_core initializes V8 automatically on first JsRuntime creation.
-    // Kept as the common process-init hook for callers (main.rs, tests, fuzz).
-    //
+    // The native bounded allocator needs V8's sandbox reservation before
+    // CreateParams can be constructed. Ordinary builds retain lazy startup.
+    #[cfg(feature = "v8-sandbox")]
+    JsRuntime::init_platform(None);
+
     // Note: V8 145 (bundled with deno_core 0.381) does not support
     // --no-harmony-sharedarraybuffer or --regexp-backtrace-limit flags.
     // SharedArrayBuffer is removed via JS in the hardening step instead.
@@ -197,7 +214,7 @@ pub fn initialize_v8() {
 /// sync — e.g., if the snapshot updates but a separately-stored checksum
 /// doesn't, or vice versa.
 ///
-/// Format: [MCPV8SNAP\0 (10 bytes)] [SHA-256 checksum (32 bytes)] [V8 snapshot payload]
+/// Format: [MCPV8SNAP\0 (10 bytes)] [SHA-256 checksum (32 bytes)] [optional sandbox profile + Deno snapshot]
 ///
 /// Defense in depth against invalid data reaching V8:
 ///   1. Magic header — rejects obviously wrong data
@@ -220,16 +237,15 @@ struct WrappedSnapshot {
     content_hash: String,
 }
 
-fn wrap_snapshot(data: &[u8]) -> WrappedSnapshot {
-    let hash = sha256_hash(data);
-    let mut wrapped = Vec::with_capacity(SNAPSHOT_HEADER_LEN + data.len());
+fn wrap_snapshot(header: &[u8], data: &[u8]) -> WrappedSnapshot {
+    let mut wrapped = Vec::with_capacity(SNAPSHOT_HEADER_LEN + header.len() + data.len());
     wrapped.extend_from_slice(SNAPSHOT_MAGIC);
-    wrapped.extend_from_slice(&hash);
+    wrapped.resize(SNAPSHOT_HEADER_LEN, 0);
+    wrapped.extend_from_slice(header);
     wrapped.extend_from_slice(data);
-    let content_hash = hash
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect::<String>();
+    let hash = sha256_hash(&wrapped[SNAPSHOT_HEADER_LEN..]);
+    wrapped[SNAPSHOT_MAGIC.len()..SNAPSHOT_HEADER_LEN].copy_from_slice(&hash);
+    let content_hash = hex::encode(hash);
     WrappedSnapshot {
         data: wrapped,
         content_hash,
@@ -286,100 +302,6 @@ fn snapshot_read_limit(heap_memory_max_bytes: usize) -> Result<usize, String> {
         .ok_or_else(|| "heap snapshot read limit is too large for this platform".to_string())
 }
 
-// ── Bounded ArrayBuffer allocator ────────────────────────────────────────
-//
-// Typed arrays (Uint8Array, etc.) allocate backing stores through V8's
-// ArrayBuffer::Allocator, which lives outside the managed JS heap. The
-// default allocator uses malloc/calloc and has no size limit — when the
-// system runs out of memory V8 calls FatalProcessOutOfMemory → abort().
-//
-// This custom allocator tracks total allocated bytes and returns null when
-// the limit is exceeded. V8 treats a null return as an allocation failure
-// and throws a JS-level RangeError instead of aborting the process.
-
-struct BoundedAllocatorState {
-    allocated: AtomicUsize,
-    limit: usize,
-}
-
-const ARRAY_BUF_ALIGN: usize = 16; // match platform malloc alignment
-
-unsafe extern "C" fn bounded_allocate(state: &BoundedAllocatorState, len: usize) -> *mut c_void {
-    if len == 0 {
-        return std::ptr::null_mut();
-    }
-    // Atomically reserve space; undo if over limit.
-    let prev = state.allocated.fetch_add(len, Ordering::SeqCst);
-    if prev.saturating_add(len) > state.limit {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    }
-    let Ok(layout) = Layout::from_size_align(len, ARRAY_BUF_ALIGN) else {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    };
-    let ptr = unsafe { alloc_zeroed(layout) };
-    if ptr.is_null() {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    }
-    ptr as *mut c_void
-}
-
-unsafe extern "C" fn bounded_allocate_uninitialized(
-    state: &BoundedAllocatorState,
-    len: usize,
-) -> *mut c_void {
-    if len == 0 {
-        return std::ptr::null_mut();
-    }
-    let prev = state.allocated.fetch_add(len, Ordering::SeqCst);
-    if prev.saturating_add(len) > state.limit {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    }
-    let Ok(layout) = Layout::from_size_align(len, ARRAY_BUF_ALIGN) else {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    };
-    let ptr = unsafe { alloc(layout) };
-    if ptr.is_null() {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    }
-    ptr as *mut c_void
-}
-
-unsafe extern "C" fn bounded_free(state: &BoundedAllocatorState, data: *mut c_void, len: usize) {
-    if data.is_null() || len == 0 {
-        return;
-    }
-    let Ok(layout) = Layout::from_size_align(len, ARRAY_BUF_ALIGN) else {
-        return;
-    };
-    unsafe { dealloc(data as *mut u8, layout) };
-    state.allocated.fetch_sub(len, Ordering::SeqCst);
-}
-
-unsafe extern "C" fn bounded_drop(state: *const BoundedAllocatorState) {
-    drop(unsafe { Box::from_raw(state as *mut BoundedAllocatorState) });
-}
-
-static BOUNDED_VTABLE: v8::RustAllocatorVtable<BoundedAllocatorState> = v8::RustAllocatorVtable {
-    allocate: bounded_allocate,
-    allocate_uninitialized: bounded_allocate_uninitialized,
-    free: bounded_free,
-    drop: bounded_drop,
-};
-
-fn create_bounded_allocator(limit: usize) -> v8::UniqueRef<v8::Allocator> {
-    let state = Box::new(BoundedAllocatorState {
-        allocated: AtomicUsize::new(0),
-        limit,
-    });
-    unsafe { v8::new_rust_allocator(Box::into_raw(state), &BOUNDED_VTABLE) }
-}
-
 // ── V8 fatal OOM handler ─────────────────────────────────────────────────
 //
 // When V8 encounters an allocation that exceeds its internal limits (e.g.
@@ -415,14 +337,6 @@ unsafe extern "C" fn oom_error_handler(
 }
 
 // ── V8 heap / timeout helpers ───────────────────────────────────────────
-
-fn create_params_with_heap_limit(heap_memory_max_bytes: usize) -> v8::CreateParams {
-    let min_bytes = MIN_HEAP_MEMORY_MB * 1024 * 1024;
-    let clamped = heap_memory_max_bytes.max(min_bytes);
-    v8::CreateParams::default()
-        .heap_limits(0, clamped)
-        .array_buffer_allocator(create_bounded_allocator(clamped))
-}
 
 struct HeapLimitCallbackData {
     isolate_ptr: *mut v8::Isolate,
@@ -1500,7 +1414,7 @@ pub fn execute_stateless(
     let oom_flag = Arc::new(AtomicBool::new(false));
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let params = create_params_with_heap_limit(heap_memory_max_bytes);
+        let (params, _) = create_params_with_heap_limit(heap_memory_max_bytes);
         let native_io_budget = native_io::NativeIoBudget::default();
         let mut extensions = Vec::new();
         if console_tree.is_some() || host_console_writer.is_some() || process_exit_state.is_some() {
@@ -1822,38 +1736,6 @@ pub fn execute_stateful(
     let _ = compile_module;
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // Box::leak to get &'static [u8] required by RuntimeOptions::startup_snapshot.
-        // We reclaim the memory after the runtime is consumed by snapshot().
-        let leaked_snapshot: Option<(*mut [u8], &'static [u8])> =
-            raw_snapshot.filter(|d| !d.is_empty()).map(|data| {
-                tracing::debug!("creating isolate from snapshot");
-                let ptr = Box::into_raw(data.into_boxed_slice());
-                let static_ref: &'static [u8] = unsafe { &*ptr };
-                (ptr, static_ref)
-            });
-
-        if leaked_snapshot.is_none() {
-            tracing::debug!("creating new isolate");
-        }
-
-        if let Some((ptr, snapshot)) = leaked_snapshot {
-            // V8 aborts on a version mismatch. IsValid checks the embedded
-            // version without deserializing, but requires enough header bytes.
-            let compatible = snapshot.len() >= MIN_SNAPSHOT_PAYLOAD
-                && snapshot.len() <= i32::MAX as usize
-                && v8::StartupData::from(snapshot).is_valid();
-            if !compatible {
-                // The compatibility check has finished and no isolate owns it.
-                unsafe { drop(Box::from_raw(ptr)) };
-                return Err(
-                    "Heap snapshot is incompatible with this V8 runtime; start with a new heap"
-                        .to_string(),
-                );
-            }
-        }
-
-        let startup_snapshot = leaked_snapshot.as_ref().map(|(_, s)| *s);
-        let params = create_params_with_heap_limit(heap_memory_max_bytes);
         let native_io_budget = native_io::NativeIoBudget::default();
 
         let mut extensions = Vec::new();
@@ -1891,6 +1773,33 @@ pub fn execute_stateful(
         extensions.push(compression::create_extension());
         extensions.push(urlpattern_support::create_extension());
         hooks::inventory::validate(&extensions)?;
+
+        #[cfg(feature = "v8-sandbox")]
+        let profile = snapshot_profile::profile(&extensions);
+        #[cfg(feature = "v8-sandbox")]
+        let expected = Some(profile.as_slice());
+        #[cfg(not(feature = "v8-sandbox"))]
+        let expected = None;
+        let limit = heap_memory_max_bytes.max(MIN_HEAP_MEMORY_MB * BYTES_PER_MEGABYTE);
+        // Check the hashed metadata before passing any bytes to V8. The box
+        // lives until after the runtime below, including on early return.
+        let input = raw_snapshot.map(Vec::into_boxed_slice);
+        let startup_snapshot = if let Some(data) = &input {
+            let offset = snapshot_profile::validate(data, expected, limit)?;
+            // SAFETY: Deno requires a static slice. It only uses these bytes
+            // during the lifetime of the runtime, consumed by snapshot() below.
+            let snapshot: &'static [u8] = unsafe { &*(&data[offset..] as *const [u8]) };
+            let blob = snapshot_profile::v8_blob(snapshot)?;
+            if !v8::StartupData::from(blob).is_valid() {
+                return Err(
+                    "Heap snapshot is incompatible with this V8 runtime; start with a new heap".into(),
+                );
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+        let (params, _budget) = create_params_with_heap_limit(limit);
 
         // Always create a module loader — all code runs as ES modules.
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
@@ -1997,7 +1906,7 @@ pub fn execute_stateful(
         // sandbox hardening, WASM globals) is already baked in. Re-running these
         // scripts would fail because the sandbox is locked down (Deno.core is
         // non-configurable, Deno.core.ops is frozen). Only inject on fresh runtimes.
-        let has_snapshot = leaked_snapshot.is_some();
+        let has_snapshot = startup_snapshot.is_some();
 
         let output_result = if has_snapshot {
             execute_module(
@@ -2123,17 +2032,15 @@ pub fn execute_stateful(
 
         // Consume runtime to create snapshot (replaces snapshot_creator.create_blob).
         let snapshot_data = runtime.snapshot();
-
-        // Reclaim leaked snapshot input memory (safe: runtime is consumed).
-        if let Some((ptr, _)) = leaked_snapshot {
-            unsafe {
-                let _ = Box::from_raw(ptr);
-            }
-        }
+        drop(input);
 
         match output_result {
             Ok(output) => {
-                let wrapped = wrap_snapshot(&snapshot_data);
+                #[cfg(feature = "v8-sandbox")]
+                let header = snapshot_profile::header(&profile, _budget.snapshot_bytes());
+                #[cfg(not(feature = "v8-sandbox"))]
+                let header = [];
+                let wrapped = wrap_snapshot(&header, &snapshot_data);
                 Ok((output, wrapped.data, wrapped.content_hash))
             }
             Err(e) => Err(e),
@@ -3989,7 +3896,7 @@ mod snapshot_content_id_tests {
     #[test]
     fn snapshot_payload_must_match_requested_content_id() {
         let payload = vec![0x5a; MIN_SNAPSHOT_PAYLOAD + 1];
-        let wrapped = wrap_snapshot(&payload);
+        let wrapped = wrap_snapshot(&[], &payload);
 
         assert_eq!(
             unwrap_snapshot_for_id(&wrapped.data, &wrapped.content_hash).unwrap(),

@@ -74,7 +74,27 @@ class RunnerTests(unittest.TestCase):
         ):
             self.assertEqual(runner.main(), 1)
 
-    def test_build_uses_shared_v8_flags(self):
+    def test_sandbox_traces_only_the_embedded_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "input.so"
+            library.write_bytes(b"test library")
+            with (
+                patch.object(sys, "platform", "linux"),
+                patch.object(
+                    sys, "argv", ["runner", "--library", str(library), "--require-v8-sandbox"]
+                ),
+                patch.object(runner, "require_tool", return_value="bindgen"),
+                patch.object(subprocess, "check_output", return_value="uniffi-bindgen 0.32.0"),
+                patch.object(subprocess, "run") as run,
+            ):
+                self.assertEqual(runner.main(), 0)
+            generate, execute = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(generate[:2], ["bindgen", "generate"])
+            self.assertEqual(Path(execute[1]).name, "check-no-subprocess.sh")
+            self.assertEqual(execute[2], sys.executable)
+            self.assertEqual(execute[-1], "--require-v8-sandbox")
+
+    def test_build_uses_locked_shared_v8_archive(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             calls = []
@@ -83,11 +103,9 @@ class RunnerTests(unittest.TestCase):
                 calls.append(command)
                 if command[0] == "cargo":
                     env = kwargs["env"]
-                    self.assertNotIn("RUSTY_V8_ARCHIVE", env)
-                    self.assertEqual(env["V8_FROM_SOURCE"], "1")
-                    self.assertIn(
-                        "v8_monolithic_for_shared_library=true", env["GN_ARGS"]
-                    )
+                    self.assertEqual(env["RUSTY_V8_ARCHIVE"], "pinned.a")
+                    self.assertIn("--locked", command)
+                    self.assertNotIn("--config", command)
                     artifact = (
                         Path(env["CARGO_TARGET_DIR"])
                         / "release"
@@ -102,7 +120,7 @@ class RunnerTests(unittest.TestCase):
                 patch.object(sys, "argv", ["runner"]),
                 patch.dict(
                     os.environ,
-                    {"RUSTY_V8_ARCHIVE": "wrong.a", "CARGO_BUILD_TARGET": ""},
+                    {"RUSTY_V8_ARCHIVE": "pinned.a", "CARGO_BUILD_TARGET": ""},
                 ),
                 patch.object(runner, "require_tool", side_effect=lambda name: name),
                 patch.object(

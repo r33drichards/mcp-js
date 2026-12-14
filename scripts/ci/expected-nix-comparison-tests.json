@@ -69,6 +69,15 @@
       "src_path": "server/examples/node_compat_full.rs"
     },
     {
+      "name": "v8_sandbox_bench",
+      "kind": [
+        "example"
+      ],
+      "test": false,
+      "doctest": false,
+      "src_path": "server/examples/v8_sandbox_bench.rs"
+    },
+    {
       "name": "agentic_glue_boundary",
       "kind": [
         "test"
