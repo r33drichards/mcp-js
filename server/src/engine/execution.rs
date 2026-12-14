@@ -102,6 +102,7 @@ pub const MAX_RETAINED_EXECUTIONS: usize = 1_024;
 
 #[derive(Clone)]
 pub struct ExecutionRegistry {
+    policy: crate::owner_storage::StorePolicy,
     executions: Arc<DashMap<ExecutionId, ExecutionRecord>>,
     db: Option<sled::Db>,
     remote: Option<RuntimeStore>,
@@ -114,15 +115,53 @@ pub struct ExecutionRegistry {
 }
 
 impl ExecutionRegistry {
+    /// A stateless engine needs queues and console indexes for pure evaluation,
+    /// but must not open a local directory or contact a backend to obtain them.
+    pub fn in_memory() -> Result<Self, String> {
+        Self::from_store(Arc::new(mcp_metadata_store::SqliteStore::in_memory("runtime")?))
+    }
+
     pub fn new(db_path: &str) -> Result<Self, String> {
+        Self::open(db_path, Default::default())
+    }
+
+    pub fn new_with_service_io(
+        db_path: &str,
+        service: crate::service_io::ServiceIo,
+    ) -> Result<Self, String> {
+        Self::open(db_path, crate::owner_storage::StorePolicy::runtime(service))
+    }
+
+    pub fn with_service_io(mut self, service: crate::service_io::ServiceIo) -> Self {
+        self.policy = crate::owner_storage::StorePolicy::runtime(service);
+        self
+    }
+
+    fn local_metadata(
+        db: sled::Db, policy: &crate::owner_storage::StorePolicy,
+    ) -> Arc<dyn MetadataStore> {
+        let store = Arc::new(mcp_metadata_store::SledStore(db));
+        match policy.service() {
+            Some(service) => super::heap_storage::guard_metadata(store, service.clone(), "sled", "runtime"),
+            None => store,
+        }
+    }
+
+    fn open(db_path: &str, policy: crate::owner_storage::StorePolicy) -> Result<Self, String> {
+        policy.check("storageOpen", serde_json::json!({"backend":"sled","domain":"runtime"}))?;
         let db = sled::open(db_path)
             .map_err(|e| format!("Failed to open execution db at {}: {}", db_path, e))?;
-        let backend = Arc::new(super::heap_storage::FileHeapStorage::new(
+        let backend = super::heap_storage::FileHeapStorage::new(
             std::path::Path::new(db_path).join("runtime-blobs"),
-        ));
-        let payloads = RuntimeStore::new(Arc::new(mcp_metadata_store::SledStore(db.clone())))?
-            .with_blobs(backend);
+        );
+        let backend = match policy.service() {
+            Some(service) => backend.with_service_io(service.clone(), "runtime"),
+            None => backend,
+        };
+        let payloads = RuntimeStore::new(Self::local_metadata(db.clone(), &policy))?
+            .with_blobs(Arc::new(backend));
         Ok(Self {
+            policy,
             executions: Arc::new(DashMap::new()),
             db: Some(db),
             remote: None,
@@ -146,6 +185,7 @@ impl ExecutionRegistry {
         let console_quota =
             RuntimeStore::new(Arc::new(mcp_metadata_store::SledStore(db.clone())))?;
         Ok(Self {
+            policy: Default::default(),
             executions: Arc::new(DashMap::new()),
             db: Some(db),
             remote: None,
@@ -168,6 +208,7 @@ impl ExecutionRegistry {
 
     pub fn from_store(store: Arc<dyn MetadataStore>) -> Result<Self, String> {
         Ok(Self {
+            policy: Default::default(),
             executions: Arc::new(DashMap::new()),
             db: None,
             remote: Some(RuntimeStore::new(store)?),
@@ -182,6 +223,7 @@ impl ExecutionRegistry {
 
     pub fn from_runtime(remote: RuntimeStore) -> Self {
         Self {
+            policy: Default::default(),
             executions: Arc::new(DashMap::new()),
             db: None,
             remote: Some(remote),
@@ -224,12 +266,10 @@ impl ExecutionRegistry {
             .db
             .clone()
             .ok_or("local execution database unavailable")?;
+        let store = Self::local_metadata(db, &self.policy);
         self.payloads = Some(RuntimeStore::from_factory(async move {
             let blobs = factory.await?;
-            Ok((
-                Arc::new(mcp_metadata_store::SledStore(db)) as Arc<dyn MetadataStore>,
-                blobs,
-            ))
+            Ok((store, blobs))
         })?);
         Ok(self)
     }
@@ -240,21 +280,29 @@ impl ExecutionRegistry {
         blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
     ) -> Result<Self, String> {
         if let Some(blobs) = blobs {
-            let db = sled::Config::new()
-                .temporary(true)
-                .open()
-                .map_err(|e| format!("Failed to open temporary artifact metadata: {e}"))?;
-            self.artifact_payloads = Some(
-                RuntimeStore::new(Arc::new(mcp_metadata_store::SledStore(db)))?.with_blobs(blobs),
-            );
+            let db = mcp_metadata_store::SqliteStore::in_memory("artifacts")?;
+            self.artifact_payloads = Some(RuntimeStore::new(Arc::new(db))?.with_blobs(blobs));
         }
         Ok(self)
     }
 
     fn tree(&self, name: &str) -> Result<RuntimeTree, String> {
+        let scoped = |store: &RuntimeStore| {
+            let Some(id) = name.strip_prefix("ex:") else {
+                return store.clone();
+            };
+            let Some(service) = self.policy.service().cloned() else {
+                return store.clone();
+            };
+            let id = id.to_owned();
+            store.clone().with_console_check(move |length| {
+                service.check("console.persist", serde_json::json!({"id": id, "length": length}))
+            })
+        };
         if let Some(store) = &self.remote {
-            return Ok(store.tree(name));
+            return Ok(scoped(store).tree(name));
         }
+        self.policy.check("storageOpen", serde_json::json!({"backend":"sled","domain":"runtime","tree":name}))?;
         let tree = self.db
             .as_ref()
             .ok_or("execution store unavailable")?
@@ -263,10 +311,21 @@ impl ExecutionRegistry {
         if let Some(quota) = self.console_quota.as_ref().filter(|_| name.starts_with("ex:")) {
             return Ok(RuntimeTree::LocalConsole { tree, quota: quota.clone() });
         }
-        let tree = RuntimeTree::from(tree);
+        let tree = if let Some(service) = self.policy.service() {
+            let service = service.clone();
+            let name = name.to_owned();
+            RuntimeTree::GuardedLocal {
+                tree,
+                check: Arc::new(move |operation| {
+                    service.check(operation, serde_json::json!({"backend":"sled","domain":"runtime","tree":name}))
+                }),
+            }
+        } else {
+            RuntimeTree::from(tree)
+        };
         Ok(match &self.payloads {
             Some(store) if name == "artifacts" || name.starts_with("ex:") => {
-                tree.with_payload_store(store.clone())
+                tree.with_payload_store(scoped(store))
             }
             _ => tree,
         })
@@ -276,6 +335,7 @@ impl ExecutionRegistry {
         if self.remote.is_none() {
             return Ok(());
         }
+        self.policy.check("execution.persist", serde_json::json!({"id":id}))?;
         if let Some(info) = self.local_info(id) {
             self.tree("execution_records")?
                 .insert(id, serde_json::to_vec(&info).map_err(|e| e.to_string())?)?;
@@ -287,6 +347,7 @@ impl ExecutionRegistry {
     /// safe to evict. Local console trees left by a prior process are stale;
     /// durable records are eligible only after reaching a terminal state.
     fn retained_executions(&self) -> Result<Vec<(String, String, bool)>, String> {
+        self.policy.check("execution.retention", serde_json::json!({}))?;
         if self.remote.is_some() {
             let mut retained = Vec::new();
             for row in self.tree("execution_records")?.iter() {
@@ -308,6 +369,7 @@ impl ExecutionRegistry {
         }
 
         let db = self.db.as_ref().ok_or("execution store unavailable")?;
+        self.policy.check("metadataTreeNames", serde_json::json!({"backend":"sled","domain":"runtime"}))?;
         db.tree_names()
             .into_iter()
             .filter_map(|name| {
@@ -330,6 +392,7 @@ impl ExecutionRegistry {
     }
 
     fn evict_execution(&self, id: &str) -> Result<(), String> {
+        self.policy.check("execution.evict", serde_json::json!({"id":id}))?;
         let tree_name = format!("ex:{id}");
         let tree = self.tree(&tree_name)?;
         tree.evict_console_pages()?;
@@ -337,9 +400,11 @@ impl ExecutionRegistry {
             self.tree("execution_records")?.remove(id)?;
         }
         if let Some(db) = &self.db {
+            self.policy.check("metadataDelete", serde_json::json!({"backend":"sled","domain":"runtime","id":id}))?;
             db.drop_tree(tree_name.as_bytes())
                 .map_err(|e| format!("failed to remove retained execution tree: {e}"))?;
             let refs_tree = format!("runtime_refs:v1:{}", hex::encode(tree_name.as_bytes()));
+            self.policy.check("metadataDelete", serde_json::json!({"backend":"sled","domain":"runtime","id":id}))?;
             db.drop_tree(refs_tree.as_bytes())
                 .map_err(|e| format!("failed to remove retained execution index: {e}"))?;
         }
@@ -384,6 +449,7 @@ impl ExecutionRegistry {
 
     /// Register a new execution. Returns its backend tree for console output.
     pub fn register(&self, id: &str) -> Result<RuntimeTree, String> {
+        self.policy.check("execution.register", serde_json::json!({"id":id}))?;
         let _retention = self
             .retention_lock
             .lock()
@@ -409,12 +475,18 @@ impl ExecutionRegistry {
         };
         self.executions.insert(id.to_string(), record);
 
-        self.persist(id)?;
+        if let Err(error) = self.persist(id) {
+            // Failed admission must not leave an unjoinable, permanently
+            // running entry consuming a retention slot.
+            self.executions.remove(id);
+            return Err(error);
+        }
         Ok(tree)
     }
 
     /// Open the tree of outstanding artifact upload grants.
     pub fn artifact_uploads_tree(&self) -> Result<RuntimeTree, String> {
+        self.policy.check("artifact.grants", serde_json::json!({}))?;
         self.tree("artifact_uploads")
             .map_err(|e| format!("Failed to open artifact uploads tree: {}", e))
     }
@@ -426,6 +498,7 @@ impl ExecutionRegistry {
 
     /// Open the keyed artifact tree, using the artifact override if configured.
     pub fn artifacts_tree(&self) -> Result<RuntimeTree, String> {
+        self.policy.check("artifact.open", serde_json::json!({}))?;
         if let Some(store) = &self.artifact_payloads {
             return Ok(store.tree("artifacts"));
         }
@@ -575,6 +648,7 @@ impl ExecutionRegistry {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<ExecutionInfo>, String> {
+        self.policy.check("execution.read", serde_json::json!({"id":id}))?;
         if let Some(error) = self.persistence_errors.get(id) {
             return Err(format!(
                 "execution metadata persistence failed: {}",
@@ -595,6 +669,7 @@ impl ExecutionRegistry {
 
     /// List all executions.
     pub fn list(&self) -> Result<Vec<ExecutionSummary>, String> {
+        self.policy.check("execution.list", serde_json::json!({}))?;
         let mut entries = std::collections::BTreeMap::new();
         if self.remote.is_some() {
             for row in self.tree("execution_records")?.iter() {
@@ -633,6 +708,9 @@ impl ExecutionRegistry {
         registries: &[&Self],
         minimum_age: std::time::Duration,
     ) -> Result<usize, String> {
+        for registry in registries {
+            registry.policy.check("execution.collect", serde_json::json!({}))?;
+        }
         let stores = registries
             .iter()
             .map(|r| {
@@ -662,6 +740,7 @@ impl ExecutionRegistry {
         byte_offset: Option<u64>,
         byte_limit: Option<u64>,
     ) -> Result<ConsoleOutputPage, String> {
+        self.policy.check("console.read", serde_json::json!({"id":id}))?;
         let byte_limit = byte_limit.unwrap_or(4096).min(MAX_CONSOLE_OUTPUT_PAGE_BYTES);
         let limit = line_limit.unwrap_or(100).min(MAX_CONSOLE_OUTPUT_PAGE_LINES);
         let tree_name = format!("ex:{}", id);
@@ -866,6 +945,9 @@ pub struct ExecutionInfo {
     /// Artifacts emitted by this execution via `artifact(key, mime, bytes)`.
     pub artifacts: Vec<ArtifactMeta>,
 }
+
+#[cfg(test)]
+mod service_tests;
 
 #[cfg(test)]
 mod tests {

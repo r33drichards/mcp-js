@@ -20,10 +20,15 @@ let
     admission_bearer_env = "NIXOS_TEST_ADMISSION_TOKEN";
     admission_urls = [ "http://127.0.0.1:8081" ];
   });
-  auxiliaryService = name: port: {
+  auxiliaryService = name: port: let
+    policies = pkgs.writeText "${name}-policies.json" (builtins.toJSON (import ./policies.nix {
+      inherit pkgs;
+      scheduled = name == "mcp-js-scheduled";
+    }));
+  in {
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
-      ExecStart = "${mcp-js}/bin/server --heap-store none --http-port ${toString port} --session-db-path /var/lib/${name}/sessions";
+      ExecStart = "${mcp-js}/bin/server --heap-store none --bind-host 127.0.0.1 --policies-json ${policies} --http-port ${toString port} --session-db-path /var/lib/${name}/sessions";
       StateDirectory = name;
       WorkingDirectory = "/var/lib/${name}";
       DynamicUser = true;
@@ -52,7 +57,15 @@ in {
         jwks_audience = "mcp-v8";
         jwks_subject = "nixos-test";
         jwks_algorithm = "HS256";
-        policies.fetch.policies = [{ url = "file://${fetchPolicy}"; }];
+        bind_host = "127.0.0.1";
+        policies = (import ./policies.nix {
+          inherit pkgs;
+          functions = true;
+          jwks = true;
+          console = true;
+        }) // {
+          fetch.policies = [{ url = "file://${fetchPolicy}"; }];
+        };
         fetch_headers = [{
           scheme = "http";
           host = "127.0.0.1";

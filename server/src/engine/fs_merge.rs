@@ -147,6 +147,9 @@ pub async fn merge_trees(
     theirs: Option<[u8; 32]>,
     prefer: Prefer,
 ) -> anyhow::Result<TreeMergeOutcome> {
+    store.policy.check("snapshot.merge", serde_json::json!({
+        "base":base.map(hex::encode), "ours":ours.map(hex::encode), "theirs":theirs.map(hex::encode)
+    })).map_err(anyhow::Error::msg)?;
     let (root, conflicts) = merge_node(store, base, ours, theirs, prefer, Vec::new()).await?;
     let root = match root {
         Some(h) => h,

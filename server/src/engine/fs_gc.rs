@@ -41,6 +41,7 @@ pub async fn collect(
     labels: &LabelStore,
     retention: ReflogRetention,
 ) -> Result<GcStats, String> {
+    store.policy.check("snapshot.collect", serde_json::json!({}))?;
     // ── Roots ────────────────────────────────────────────────────────────
     let mut roots: HashSet<CaId> = HashSet::new();
     for (name, head) in labels.list().await? {

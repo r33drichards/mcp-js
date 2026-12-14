@@ -204,7 +204,8 @@ jobs:
           set -euo pipefail
           target/${{ matrix.target }}/release/server --version
           cli-bins/macos-arm64/mcp-v8-cli --version
-          target/${{ matrix.target }}/release/server --bind-host 127.0.0.1 --http-port 18080 &
+          target/${{ matrix.target }}/release/server --bind-host 127.0.0.1 --http-port 18080 \
+            --policies-json "$(python3 server/tests/fixtures/e2e_policies.py release)" &
           trap 'kill "$!" 2>/dev/null || true' EXIT
           bash scripts/verify-release-cli-downloads.sh http://127.0.0.1:18080 \
             cli-bins/linux-x86_64/mcp-v8-cli cli-bins/linux-arm64/mcp-v8-cli cli-bins/macos-arm64/mcp-v8-cli

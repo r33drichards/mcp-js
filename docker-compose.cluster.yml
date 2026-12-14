@@ -33,6 +33,7 @@ services:
     environment: *raft-environment
     command:
       - --http-port=3000
+      - --policies-json=/examples/cluster.json
       - --heap-store=dir
       - --heap-dir=/data/heaps
       - --session-db-path=/data/sessions
@@ -43,6 +44,8 @@ services:
       - --election-timeout-min=1000
       - --election-timeout-max=2000
     volumes:
+      - ./policies:/policies:ro
+      - ./examples/compose:/examples:ro
       - node1-data:/data
     expose:
       - "3000"
@@ -55,6 +58,7 @@ services:
     environment: *raft-environment
     command:
       - --http-port=3000
+      - --policies-json=/examples/cluster.json
       - --heap-store=dir
       - --heap-dir=/data/heaps
       - --session-db-path=/data/sessions
@@ -65,6 +69,8 @@ services:
       - --election-timeout-min=1000
       - --election-timeout-max=2000
     volumes:
+      - ./policies:/policies:ro
+      - ./examples/compose:/examples:ro
       - node2-data:/data
     expose:
       - "3000"
@@ -77,6 +83,7 @@ services:
     environment: *raft-environment
     command:
       - --http-port=3000
+      - --policies-json=/examples/cluster.json
       - --heap-store=dir
       - --heap-dir=/data/heaps
       - --session-db-path=/data/sessions
@@ -87,6 +94,8 @@ services:
       - --election-timeout-min=1000
       - --election-timeout-max=2000
     volumes:
+      - ./policies:/policies:ro
+      - ./examples/compose:/examples:ro
       - node3-data:/data
     expose:
       - "3000"

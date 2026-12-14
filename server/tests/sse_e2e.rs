@@ -5,6 +5,9 @@
 //! The SSE transport does NOT support MCP tasks (that is the Streamable HTTP
 //! transport, covered by tasks_e2e.rs).
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -20,6 +23,7 @@ impl SseServer {
     async fn start() -> Result<Self, Box<dyn std::error::Error>> {
         let port = find_available_port();
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--policies-json").arg(approval::cli())
             .args(["--sse-port", &port.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

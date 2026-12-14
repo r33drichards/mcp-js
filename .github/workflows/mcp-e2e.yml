@@ -76,8 +76,8 @@ jobs:
           # The MCP server is another mcp-js instance running in stateless
           # stdio MCP mode (the default: no heap/fs persistence), providing
           # the "run_js" tool.
-          policy=$(jq -cn --arg url "file://$PWD/server/tests/fixtures/mcp_e2e.rego" '{mcp_tools:{policies:[{url:$url}]}}')
-          $SERVER_BIN --http-port 8080 --policies-json "$policy" \
+          policy=$(python3 server/tests/fixtures/e2e_policies.py tools)
+          $SERVER_BIN --bind-host 127.0.0.1 --http-port 8080 --policies-json "$policy" \
             --mcp-server "tools=stdio:bash:$PWD/server/tests/fixtures/stdio_upstream.sh:${SERVER_BIN}" &
           SERVER_PID=$!
 

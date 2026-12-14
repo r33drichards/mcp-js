@@ -318,7 +318,7 @@ fn authenticated_nodes(
         .zip(dbs.iter().cloned())
         .zip(material)
         .map(|((config, db), (_, signing_key_pkcs8, _))| {
-            ClusterNode::new_fixed_authenticated(
+            ClusterNode::new_fixed_authenticated_with_io(
                 config,
                 db,
                 std::env::var("PATH").unwrap(),
@@ -326,7 +326,14 @@ fn authenticated_nodes(
                     signing_key_pkcs8,
                     public_keys: public_keys.clone(),
                 },
+                test_cluster_io(),
             )
         })
         .collect()
+}
+
+fn test_cluster_io() -> mcp_js_scheduler_runner::service_io::ServiceIo {
+    mcp_js_scheduler_runner::service_io::ServiceIo::native(|i| {
+        Ok(Some(serde_json::json!({"allow": i["operation"].as_str().is_some_and(|op| op.starts_with("cluster_") || op.starts_with("scheduler_"))})))
+    }).unwrap()
 }

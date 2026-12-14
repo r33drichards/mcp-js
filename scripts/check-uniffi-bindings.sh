@@ -34,6 +34,11 @@ ruby_file="$out_root/ruby/server.rb"
 require_symbol "$ruby_file" 'class Engine'
 require_symbol "$ruby_file" 'class McpRequestHeaders'
 
+# Check the engine-level policy map separately from the existing filesystem setter.
+for binding in "$swift_file" "$kotlin_file" "$python_file" "$ruby_file"; do
+  require_symbol "$binding" 'engineconfigbuilder_policies_json'
+done
+
 if grep -R -Fq 'mcpHeadersJson' "$out_root"; then
   echo "Generated bindings still expose the removed JSON header field" >&2
   exit 1

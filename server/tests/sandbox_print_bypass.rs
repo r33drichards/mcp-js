@@ -22,6 +22,10 @@
 //! exposed. Assertions run inside the JS so a regression surfaces as a thrown
 //! error from `execute_script` (failing the test).
 
+#[path = "support/approval.rs"]
+mod approval;
+
+use server::engine::hooks::io::IoHooks;
 use server::engine::console;
 use server::engine::console::ConsoleLogState;
 
@@ -53,6 +57,11 @@ fn neutralized_runtime() -> JsRuntime {
         .op_state()
         .borrow_mut()
         .put(ConsoleLogState::new(tree));
+
+    runtime.op_state().borrow_mut().put(IoHooks {
+        console: approval::io().console,
+        ..Default::default()
+    });
 
     console::inject_console(&mut runtime)
         .expect("inject_console failed");

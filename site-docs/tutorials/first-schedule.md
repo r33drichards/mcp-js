@@ -25,6 +25,20 @@ python3 - <<'PYTHON'
 import datetime, json, os
 from pathlib import Path
 root = Path(os.environ['MCP_SCHEDULE_LESSON'])
+worker_ops = [
+    'scheduler_reserve', 'scheduler_submit', 'scheduler_admit', 'scheduler_cancel',
+    'scheduler_status', 'scheduler_read', 'scheduler_write', 'scheduler_flush',
+    'scheduler_open', 'scheduler_secret', 'scheduler_entropy'
+]
+service = root / 'service.rego'
+service.write_text(Path('policies/service.rego').read_text() +
+    '\nallow if { input.caller == "service"; input.operation in ' + json.dumps(worker_ops) + ' }\n')
+policies = {
+    'service': {'policies': [{'url': service.as_uri()}]},
+    'console': {'pre': [{'url': 'inline:js:function pre(i){return {allow:i.level===0}}'}]},
+    'runtime': {'pre': [{'url': 'inline:js:function pre(i){return {allow:i.session==="lesson"}}'}]}
+}
+(root / 'policies.json').write_text(json.dumps(policies))
 worker = {
     'namespace': 'lesson', 'worker_id': 'lesson-worker',
     'data_dir': str(root / 'worker-store'),
@@ -33,6 +47,11 @@ worker = {
     'admission_urls': ['http://127.0.0.1:4501']
 }
 runner = {
+    'service_operations': worker_ops + [
+        'cluster_open', 'cluster_read', 'cluster_scan', 'cluster_write', 'cluster_flush',
+        'cluster_bind', 'cluster_accept', 'cluster_receive', 'cluster_respond', 'cluster_rpc',
+        'cluster_entropy', 'scheduler_bind', 'runtime.environment', 'runtime.signal', 'diagnostics.log'
+    ],
     'node_id': 'lesson-runner', 'advertise_addr': '127.0.0.1:4401',
     'cluster_port': 4401, 'peers': [], 'data_dir': str(root / 'runner-store'),
     'cluster_bearer_env': 'MCP_SCHEDULER_CLUSTER_TOKEN',
@@ -60,7 +79,9 @@ for name, value in [('worker', worker), ('runner', runner)]:
     (root / (name + '.json')).write_text(json.dumps(value))
 print(root)
 PYTHON
-MCP_SCHEDULED_WORKER_CONFIG="$MCP_SCHEDULE_LESSON/worker.json"   ./target/debug/server --heap-store none --http-port 8080 --bind-host 127.0.0.1
+MCP_SCHEDULED_WORKER_CONFIG="$MCP_SCHEDULE_LESSON/worker.json" \
+  ./target/debug/server --heap-store none --http-port 8080 --bind-host 127.0.0.1 \
+  --policies-json "$MCP_SCHEDULE_LESSON/policies.json"
 ```
 
 These four bearer values and the generated voter key are disposable lesson
@@ -106,7 +127,7 @@ Creation returns a schedule `id`. The list shows its next calendar due time.
 After the next minute boundary, type `list` again. An occurrence should reach
 `Succeeded`; `Running` is an intermediate state. The worker executes actual
 JavaScript, and the runner observes completion rather than treating HTTP 202 as
-success. No host capabilities are needed for `console.log`.
+success. The worker policy grants `console.log` independently of the runner’s service operations.
 
 ## Inspect the same runner through HTTP and MCP
 

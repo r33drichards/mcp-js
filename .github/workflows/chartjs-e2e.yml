@@ -35,17 +35,10 @@ jobs:
 
           # The example imports chart.js and svgcanvas from esm.sh, and in PNG
           # mode fetches the resvg WASM binary and a font from unpkg.com — hence
-          # --allow-external-modules plus the two policies. Stateless (no heap
-          # store) is the default.
-          POLICIES=$(cat <<EOF
-          {
-            "fetch": {"policies": [{"url": "file://$GITHUB_WORKSPACE/examples/chartjs/policies/fetch.rego"}]},
-            "filesystem": {"policies": [{"url": "file://$GITHUB_WORKSPACE/examples/chartjs/policies/fs.rego"}]}
-          }
-          EOF
-          )
+          # separate module, fetch, output and filesystem grants.
+          POLICIES=$(python3 server/tests/fixtures/e2e_policies.py chartjs)
 
-          $SERVER_BIN --http-port 8080 \
+          $SERVER_BIN --bind-host 127.0.0.1 --http-port 8080 \
             --allow-external-modules \
             --execution-timeout 120 \
             --heap-memory-max 256 \

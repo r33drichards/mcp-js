@@ -14,7 +14,11 @@ const {
   Engine, EngineConfigBuilder, ExecutionLimitsBuilder, RuntimeError,
   ToolCallRequestBuilder, ToolRuntimeBuilder, createToolRuntime,
 } = await import('@wholelottahoopla/mcp-js-node');
-const engine = Engine.createStateless(64n, 5n);
+const grant = { pre: [{ url: 'inline:js:function pre() { return {allow:true} }' }] };
+const engine = Engine.create(new EngineConfigBuilder()
+  .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+  .policiesJson(JSON.stringify({ console: grant, mcp_tools: grant }))
+  .build());
 try {
   const result = JSON.parse(engine.callTool('run_js', JSON.stringify({ code: 'console.log(await Promise.resolve(6 * 7))' }), undefined, undefined));
   assert.equal(result.error, undefined);
@@ -191,6 +195,7 @@ allow if {
 }`);
   const config = new EngineConfigBuilder()
     .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+    .policiesJson(JSON.stringify({ console: grant }))
     .mcpToolsPoliciesJson(JSON.stringify({
       pre: [{ url }],
       policies: [{ url: pathToFileURL(policyFile).href }],

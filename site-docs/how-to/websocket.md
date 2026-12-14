@@ -18,14 +18,24 @@ package mcp.websocket
 default allow = false
 
 allow if {
+    input.operation in {"connect", "attach_credentials"}
     input.url_parsed.host == "stream.example.com"
+    input.url_parsed.scheme == "wss"
+}
+
+allow if {
+    input.operation in {"send", "receive", "close", "drop"}
 }
 ```
 
-Create the policies configuration (`policies.json`):
+Install the [local service policy](policies.md#start-a-local-server) and
+save the following as `policies.json`. The console grant covers the
+`console.log` calls in the example.
 
 ```json
 {
+  "service": {"policies":[{"url":"file:///etc/mcp/service.rego"}]},
+  "console": {"pre":[{"url":"inline:js:function pre(i) { return {allow:i.level===0} }"}]},
   "websocket": {
     "policies": [
       { "url": "file:///path/to/websocket.rego" }
@@ -37,17 +47,19 @@ Create the policies configuration (`policies.json`):
 Start the server:
 
 ```bash
-mcp-v8 --http-port=8080 --policies-json=/path/to/policies.json
+mcp-v8 --bind-host=127.0.0.1 --http-port=8080 --policies-json=/path/to/policies.json
 ```
 
-The policy is evaluated once per connection, at handshake time, with input:
+The handshake receives a `connect` decision. The host checks
+`attach_credentials` separately when a header rule matches. Header
+values stay redacted. A typical connection input looks like this.
 
 ```json
 {
   "operation": "connect",
   "url": "wss://stream.example.com/feed",
   "protocols": ["graphql-ws"],
-  "headers": { "x-api-key": "..." },
+  "headers": { "x-api-key": "[redacted]" },
   "url_parsed": { "scheme": "wss", "host": "stream.example.com", "port": null, "path": "/feed", "query": "" }
 }
 ```
@@ -55,11 +67,11 @@ The policy is evaluated once per connection, at handshake time, with input:
 A denied connect surfaces in JS the way a network failure does: an `error`
 event followed by a `close` event with `wasClean: false` and code 1006.
 
-An empty `policies` list allows every connection:
-
-```json
-{ "websocket": { "policies": [] } }
-```
+An empty `policies` list grants nothing. Every send, receive, close and
+drop needs an independent decision with the socket's `rid`. A send
+includes `kind` and `data_length`. A close includes `code` and
+`reason_length`. Granting only `connect` denies the remaining operations.
+Runtime cleanup can still release the socket.
 
 ## Use it from JS
 
@@ -89,7 +101,7 @@ Fetch header-injection rules (`--fetch-header` /
 origins:
 
 ```bash
-mcp-v8 --http-port=8080 \
+mcp-v8 --bind-host=127.0.0.1 --http-port=8080 \
   --policies-json=/path/to/policies.json \
   --fetch-header "scheme=wss,host=stream.example.com,header=Authorization,value=Bearer my-token"
 ```

@@ -12,6 +12,7 @@ mod common;
 /// Helper structure to manage stdio server process and communication
 struct StdioServer {
     child: Child,
+    _session_dir: tempfile::TempDir,
     stdin: tokio::process::ChildStdin,
     stdout: BufReader<tokio::process::ChildStdout>,
 }
@@ -103,8 +104,24 @@ impl StdioServer {
 
     /// Start a new stdio MCP server for testing
     async fn start(heap_dir: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let grant = json!({"policies":[{"url":"inline:rego:package fixture\ndefault allow = true","rule":"data.fixture.allow"}]});
+        Self::with_policies(
+            &["--heap-store", "dir", "--heap-dir", heap_dir],
+            &json!({"console":grant, "runtime":grant}),
+        ).await
+    }
+
+    async fn with_policies(args: &[&str], policies: &Value) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut policies = policies.clone();
+        policies["service"] = json!({"policies":[{"url":"inline:rego:package mcp.service\ndefault allow = true"}]});
+        let session_dir = tempfile::tempdir()?;
         let mut child = Command::new(env!("CARGO_BIN_EXE_server"))
-            .args(&["--heap-store", "dir", "--heap-dir", heap_dir])
+            .args(args)
+            .arg("--session-db-path")
+            .arg(session_dir.path())
+            .arg("--policies-json")
+            .arg(policies.to_string())
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null()) // Suppress server logs during tests
@@ -119,6 +136,7 @@ impl StdioServer {
 
         Ok(StdioServer {
             child,
+            _session_dir: session_dir,
             stdin,
             stdout,
         })
@@ -533,5 +551,66 @@ async fn test_stdio_graceful_shutdown() -> Result<(), Box<dyn std::error::Error>
     server.stop().await;
 
     common::cleanup_heap_dir(&heap_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_and_embedded_use_the_same_preloaded_grants() -> Result<(), Box<dyn std::error::Error>> {
+    use server::engine::{
+        Engine,
+        ffi_config::{EngineConfigBuilder, ExecutionLimitsBuilder},
+    };
+
+    let observer = json!({"url":"inline:js:function pre() { return true }"});
+    let grant = json!({"url":"inline:js:function pre(i) { return {allow:i.operation==='write'} }"});
+    let veto = json!({"url":"inline:js:function pre() { return false }"});
+    let policy = json!({"url":"inline:rego:package mcp.console\nallow if { input.operation == \"write\" }"});
+    for (policies, approved) in [
+        (json!({}), false),
+        (json!({"console":{"pre":[observer]}}), false),
+        (json!({"console":{"pre":[observer,grant,observer]}}), true),
+        (json!({"console":{"pre":[grant,veto]}}), false),
+        (json!({"console":{"policies":[policy]}}), true),
+    ] {
+        let config = EngineConfigBuilder::new()
+            .limits(ExecutionLimitsBuilder::new()
+                .heap_memory_max_mb(64).execution_timeout_secs(5).build().unwrap())
+            .policies_json(policies.to_string())
+            .build().unwrap();
+        let embedded = Engine::create(config)?;
+        let mut cli = StdioServer::with_policies(&["--heap-store", "none"], &policies).await?;
+        cli.send_message(json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2024-11-05","capabilities":{},
+                "clientInfo":{"name":"approval-test","version":"1"}}
+        })).await?;
+        cli.send_notification(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
+
+        for (id, code, expected) in [
+            (2, "if (6 * 7 !== 42) throw Error('math')", true),
+            (3, "console.log(42)", approved),
+        ] {
+            let response = cli.send_message(json!({
+                "jsonrpc":"2.0", "id":id, "method":"tools/call",
+                "params":{"name":"run_js", "arguments":{"code":code}}
+            })).await?;
+            let result = common::extract_execution_info(&response).expect("stateless run result");
+            assert_eq!(result["error"].is_null(), expected, "{policies}: {result}");
+            if !expected {
+                assert!(result.to_string().contains("denied"), "{policies}: {result}");
+            }
+            let reply = embedded.clone().call_tool_async(
+                "run_js".into(), json!({"code":code}).to_string(), None, None,
+            ).await?;
+            let reply: Value = serde_json::from_str(&reply)?;
+            if expected {
+                assert!(reply["error"].is_null(), "{policies}: {reply}");
+            } else {
+                assert!(reply.to_string().contains("denied"), "{policies}: {reply}");
+            }
+        }
+        cli.stop().await;
+        embedded.shutdown().await;
+    }
     Ok(())
 }

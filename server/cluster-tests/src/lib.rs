@@ -1,3 +1,5 @@
+#[path = "../../../scheduler-runner/src/service_io.rs"]
+pub mod service_io;
 #[path = "../../src/cluster.rs"]
 pub mod cluster;
 
@@ -160,3 +162,9 @@ pub mod raft_metadata;
 #[cfg(test)]
 #[path = "publication_tests.rs"]
 mod publication_tests;
+
+pub fn test_cluster_io() -> crate::service_io::ServiceIo {
+    crate::service_io::ServiceIo::native(|i| {
+        Ok(Some(serde_json::json!({"allow": i["operation"].as_str().is_some_and(|op| op.starts_with("cluster_"))})))
+    }).unwrap()
+}

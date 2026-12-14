@@ -13,13 +13,13 @@ JavaScript code running inside a V8 isolate has no host access by default. Each 
 | `fetch()` | fetch policy present | `fetch` |
 | `fs.*` | filesystem policy present | `filesystem` |
 | `Deno.Command` / `child_process.exec` | subprocess policy present | `subprocess` |
-| ES `import` | `--allow-external-modules` + optional policy | `modules` |
+| ES `import` | `--allow-external-modules` + policy | `modules` |
 | `mcp.callTool()` | `--mcp-server` + MCP tools policy | `mcp_tools` |
-| `run_js` `file` parameter | `--allow-run-js-file` or run_js_file policy | `run_js_file` |
+| `run_js` `file` parameter | run_js_file policy | `run_js_file` |
 
-Absent a policy for a category, the capability is unavailable. The JS globals (`fetch`, `fs`, `Deno.Command`, etc.) are not injected into the isolate at all when the corresponding policy chain is not configured. This means a capability cannot be reached even if malicious code attempts to access it by name.
+Some APIs are omitted when unconfigured. Others remain visible and deny calls without an explicit pre-hook grant. The [operation inventory](#operation-inventory) lists the gates and their limits.
 
-The `run_js_file` category is slightly different from the others: rather than gating a JS global inside the isolate, it gates a **host-side file read** that happens *before* execution — when a `run_js` call supplies a `file` path instead of inline `code`, the server reads that path from its own filesystem. It is off by default; `--allow-run-js-file` allows any path, while a `run_js_file` policy authorizes paths individually (the path is canonicalized first, so `..` cannot escape an allowed directory).
+The `run_js_file` category is slightly different from the others: rather than gating a JS global inside the isolate, it gates a **host-side file read** that happens *before* execution — when a `run_js` call supplies a `file` path instead of inline `code`, the server reads that path from its own filesystem. The legacy flag alone is insufficient. A `run_js_file` policy authorizes paths individually (the path is canonicalized first, so `..` cannot escape an allowed directory).
 
 ## Default-deny within a category
 
@@ -44,7 +44,7 @@ Two modes control how the chain's results are combined:
 | `"all"` (default) | Every evaluator in the chain must return `allow = true`. The first denial short-circuits the check. |
 | `"any"` | The call is allowed if at least one evaluator returns `allow = true`. The first approval short-circuits. |
 
-An empty policy chain (no evaluators) always allows, consistent with the principle that loading the capability at all is a deliberate act.
+An empty chain grants nothing. A nonempty policy chain must allow the request even when an earlier hook explicitly approved it.
 
 ### Decision flow
 
@@ -191,3 +191,99 @@ The `headers` map reflects all headers sent to the upstream server, including th
 - [Concepts: Subprocess execution](../concepts/subprocess.md)
 - [Concepts: ES module imports](../concepts/module-imports.md)
 - [Concepts: Calling upstream MCP servers](../concepts/mcp-client.md)
+
+## Operation inventory
+
+Guest and embedded calls through these gates default to denial. Every row
+needs explicit approval on each invocation. The [hook contract](hooks.md)
+describes effective inputs and output filtering. A fixed input rejects edits.
+For fixed operations the post document contains `result`, the native return
+value (including JSON strings, byte arrays or null for void calls).
+
+| Policy key | Caller and input | Result and test area |
+|---|---|---|
+| `filesystem` | Guest fs and embedded FsService operations carry operation, path and optional destination. Stream open uses openWriteStream, writeChunk takes id and length, closeWriteStream takes id. | Result, fs tests |
+| `run_js_file` | Server resolve on the supplied path, then read on its canonical path | UTF-8 code, run_js_file tests |
+| `modules` | External resolve, load, dns, connect, tls, send and read_response with specifier and resolved_url. Local resolveFile and readFile | HTTP status per hop or builtin name, module_loader tests |
+| `fetch` | Guest request with URL, method, headers and parsed URL | HTTP response, fetch tests |
+| `websocket` | connect with URL and protocols, send, receive, close and drop with rid | Protocol then operation results, registry tests |
+| `http2` | connect and request with origin or headers, ping and close_session with session_rid, send_data, response, read, cancel_stream and drop_stream with stream_rid | Connection or request status then operation results |
+| `tcp`, `udp` | Embedded loopback harness only. Listen, connect and bind use host and port. Accept, read, write, shutdown, reset, close_stream, close_listener, send, receive and close use rid where applicable. | Fixed operations, net_tcp |
+| `subprocess` | Guest command_output or exec with command and args. Separate cwd, env, stdin, stdout, stderr and status checks identify parent_operation | Exit and captured streams, subprocess tests |
+| `mcp_tools` | Guest list_servers, list_tools or mcp_call_tool on upstream or host provider | Lists or tool result, mcp_client tests |
+| `console`, `artifacts` | Console write level and message length, artifact write, list, meta or read with key where applicable | Fixed operations, console and artifacts |
+| `runtime` | Engine and embedded session and heap operations loadHeap, saveHeap, readSession, appendSession, listSessions, getTags, setTags, deleteTags, queryTags and pushMount | Completion metadata, embedded engine tests |
+| `wasm` | Host-selected module load with name and path | Module bytes, bootstrap and embedded tests |
+| `timers` | Guest sleep with delay_ms | Completion, cancellation tests |
+| `entropy` | Guest get_random_values with byte length or random_uuid | Buffer fill or UUID, crypto |
+| `fs_snapshot` | Engine checks with op, label and content address | Gate only |
+| `oauth` | Fetch header rules acquiring or refreshing tokens with operation client_credentials or refresh_token, issuer origin and header name | HTTP status only, fetch_auth and fetch_header_injection tests |
+| `evaluator` | Host local Rego source deciding each remote POST with operation evaluate and url | Boolean, opa tests |
+
+Native callbacks run with host privileges. Hook source acquisition is a host
+action. Credentials injected into HTTP/2 and WebSocket headers are redacted
+in hook inputs. The guest process executable path is simulated.
+
+### Coverage limits
+
+The fetch chain evaluates the request and separately checks dns for domain
+names, connect, tls for HTTPS, send, attach_credentials when applicable
+and read_response. Transport inputs are fixed. Their post hooks see status,
+attachment confirmation or byte length. Scope request transformers to
+`input.operation === "fetch"`. The HTTP client handles connection pooling
+and negotiation internally, so transport checks cover requested steps
+before dispatch and cannot count individual packets or pooled connections.
+
+The unit of authorization is the effect requested by mcp-js. A database
+transaction covers the database engine’s internal bookkeeping. Libraries can
+pool connections and perform internal protocol work. The checks cannot
+enumerate system calls made inside V8, an SDK credential provider or a remote
+service. Use OS sandboxing and deployment-level egress controls as well.
+
+## Service operations
+
+The CLI requires a `service` policy even when guest JavaScript only computes
+a value. The service must open its own transport. An embedded, stateless
+engine can keep execution records in memory without opening a persistent
+database. A guest hook, capability flag, or storage selection grants no
+service permissions.
+
+Service inputs have a fixed shape. For example, a local HTTP listener checks
+
+```json
+{"caller":"service","operation":"transport.bind","metadata":{"protocol":"http","address":"127.0.0.1:8080"}}
+```
+
+Use local `pre` hooks or `policies` with default rule `data.mcp.service.allow`.
+A missing grant, an observer alone, a veto, a rewrite or an unknown operation
+denies the attempt. Service checks run at the call site, including background
+tasks. The evaluator accepts local, capability-free definitions to avoid
+dependency cycles. It rejects remote evaluators, middleware stacks and post
+hooks for this category. Guest hooks can independently filter returned data.
+An optional diagnostic denied by policy is discarded. Dropping a resource
+after denial remains possible.
+
+The table lists the host-side checks by caller and executor. The
+`service_inventory_requires_independent_grants` test exercises denial,
+abstention and approval for every listed operation. Additional tests in the
+last column exercise each subsystem.
+
+| Caller and executor | Operations under `service` | Metadata and tests |
+|---|---|---|
+| MCP stdio, HTTP and SSE | `transport.resolve`, `transport.bind`, `transport.accept`, `transport.read`, `transport.write`, `transport.flush`, `transport.close`, `transport.request`, `transport.respond` | Protocol, address, byte count, route template and method. transport, stdio_e2e |
+| Diagnostics | `diagnostics.log`, `diagnostics.status` | Byte count or route. transport, cli_endpoints_e2e |
+| Runtime | `runtime.environment`, `runtime.executable`, `runtime.signal`, `runtime.entropy` | Variable name, purpose or signal. bootstrap, http_functions |
+| HTTP function registry | `functions.open`, `functions.read`, `functions.write`, `functions.flush` | Registry operations. http_functions |
+| Identity and OAuth | `identity.jwks`, `identity.discover`, `identity.register`, `identity.exchange`, `identity.refresh`, `identity.readCredential`, `identity.writeCredential`, `identity.clearCredential`, `identity.cachePath`, `identity.listen`, `identity.accept`, `identity.readCallback`, `identity.writeCallback`, `identity.launch`, `identity.prompt`, `identity.nonce` | Origin, grant purpose or credential store reference. session, mcp_oauth |
+| Upstream MCP | `mcp.connect`, `mcp.attachCredential`, `mcp.discover`, `mcp.call`, `mcp.receive`, `mcp.listStubs`, `mcp.stub`, `mcp.send` | Server, transport or tool name. mcp_client, mcp_stub_e2e |
+| Cluster and Raft | `cluster_open`, `cluster_read`, `cluster_scan`, `cluster_write`, `cluster_flush`, `cluster_bind`, `cluster_accept`, `cluster_receive`, `cluster_respond`, `cluster_rpc`, `cluster_entropy` | Peer, node or tree. cluster_regressions |
+| Scheduling | `scheduler_reserve`, `scheduler_submit`, `scheduler_admit`, `scheduler_cancel`, `scheduler_status`, `scheduler_read`, `scheduler_write`, `scheduler_flush`, `scheduler_open`, `scheduler_secret`, `scheduler_entropy` | Worker, job or store. scheduled_worker |
+| Execution workers | `worker_prepare`, `worker_launch`, `worker_request`, `worker_response`, `worker_read`, `worker_write` | Operation, endpoint or purpose. execution_worker |
+| Blob stores and caches | `blobRead`, `blobWrite`, `blobDelete`, `blobList`, `blobScope`, `blobCollect`, `blobLease` | Backend, domain and key hash. heap_storage |
+| Metadata and SDKs | `metadataGet`, `metadataPut`, `metadataDelete`, `metadataScan`, `metadataCompareAndSwap`, `metadataGenerateId`, `metadataTreeNames`, `metadataFlush`, `storageOpen`, `storageCredentials`, `storageRequest` | Backend, domain, key and tree hashes or method and origin. heap_storage::guard |
+| Execution registry | `execution.register`, `execution.read`, `execution.persist`, `execution.list`, `execution.retention`, `execution.evict`, `execution.collect` | Execution ID or retention scope. execution::service_tests |
+| Console and artifacts | `console.persist`, `console.read`, `artifact.open`, `artifact.grants` | Execution ID and page length or store scope. artifacts_e2e |
+| Session log | `session.append`, `session.list`, `session.read`, `session.fork`, `session.retention`, `session.flush` | Session or retention scope. session_log |
+| Heap tags | `tags.read`, `tags.write`, `tags.merge`, `tags.delete`, `tags.query` | Heap or query scope. heap_tags |
+| Filesystem snapshots | `snapshot.create`, `snapshot.resolve`, `snapshot.push`, `snapshot.reset`, `snapshot.log`, `snapshot.list`, `snapshot.pull`, `snapshot.warm`, `snapshot.commit`, `snapshot.merge`, `snapshot.collect` | Label or snapshot ID. fs_labels, fs_snapshot_e2e |
+| Owner binding | `ownerRead`, `ownerClaim`, `ownerFlush` | Backend. owner_binding |

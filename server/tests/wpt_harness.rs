@@ -24,6 +24,9 @@
 //! Set WPT_REPORT=/path/to/wptreport.json to also emit a wpt.fyi-style
 //! report (one {test, status, subtests} record per file).
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +34,6 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use server::engine::opa::{EvalMode, PolicyChain};
 use server::engine::{fetch::FetchConfig, initialize_v8, ExecutionConfig};
 
 static INIT: Once = Once::new();
@@ -261,12 +263,9 @@ fn run_file(vendor: &Path, test_rel: &Path) -> FileOutcome {
     };
 
     let (tree, tmp) = console_tree();
-    let fetch_config = FetchConfig::new_with_chain(Arc::new(PolicyChain::new(
-        vec![],
-        EvalMode::All,
-    )));
+    let fetch_config = FetchConfig::new_with_chain(approval::policy());
 
-    let config = ExecutionConfig::new(256 * 1024 * 1024)
+    let config = ExecutionConfig::new(256 * 1024 * 1024).io_hooks(approval::io())
         .console_tree(tree.clone())
         .fetch_config(&fetch_config);
     let isolate_handle = config.isolate_handle.clone();

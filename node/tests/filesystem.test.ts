@@ -39,7 +39,9 @@ test("native filesystem constructor enforces policy across calls", async () => {
   const run = runner(engine);
   try {
     assert.equal((await run(`await fs.writeFile(${JSON.stringify(target)}, "hello")`)).error, undefined);
-    assert.equal((await run(`console.log(await fs.readFile(${JSON.stringify(target)}, "utf8"))`)).output?.trim(), "hello");
+    assert.equal((await run(`
+      if (await fs.readFile(${JSON.stringify(target)}, "utf8") !== "hello") throw Error("mismatched text")
+    `)).error, undefined);
     assert.match((await run(`await fs.readFile(${JSON.stringify(policy)}, "utf8")`)).error ?? "", /denied by policy/);
     assert.throws(() => Engine.createWithFilesystem(64n, 5n, '{"policies":[]}'));
     assert.throws(() => Engine.createWithFilesystem(64n, 5n, "{}"));
@@ -59,7 +61,7 @@ test("native filesystem constructor accepts hook-only configuration and applies 
     hook,
     [
       "package mcp.filesystem",
-      `pre := {"input": object.union(input, {"path": ${JSON.stringify(redirected)}})} if { input.path == ${JSON.stringify(alias)} }`,
+      `pre := {"allow": true, "input": object.union(input, {"path": ${JSON.stringify(redirected)}})} if { input.path == ${JSON.stringify(alias)} }`,
       `pre := {"allow": false, "reason": "outside sandbox"} if { not startswith(input.path, ${JSON.stringify(dir)}) }`,
       "",
     ].join("\n"),
@@ -89,7 +91,8 @@ test("native fs_* methods share the guest hook chain and report typed failures",
     hook,
     [
       "package mcp.filesystem",
-      `pre := {"input": object.union(input, {"path": ${JSON.stringify(redirected)}})} if { input.path == ${JSON.stringify(alias)} }`,
+      `pre := {"allow": true, "input": object.union(input, {"path": ${JSON.stringify(redirected)}})} if { input.path == ${JSON.stringify(alias)} }`,
+      `pre := {"allow": true} if { startswith(input.path, ${JSON.stringify(dir)}); input.path != ${JSON.stringify(alias)}; input.path != ${JSON.stringify(denied)} }`,
       `pre := {"allow": false, "reason": "denied path"} if { input.path == ${JSON.stringify(denied)} }`,
       `pre := {"allow": false, "reason": "outside sandbox"} if { not startswith(input.path, ${JSON.stringify(dir)}) }`,
       "",
@@ -106,10 +109,10 @@ test("native fs_* methods share the guest hook chain and report typed failures",
     assert.equal(existsSync(alias), false);
     assert.deepEqual(new Uint8Array(readFileSync(redirected)), bytes);
     assert.deepEqual(new Uint8Array(await engine.fsReadFile(alias)), bytes);
-    assert.equal(
-      (await run(`console.log(JSON.stringify(Array.from(await fs.readFile(${JSON.stringify(alias)}))))`)).output?.trim(),
-      JSON.stringify(Array.from(bytes)),
-    );
+    assert.equal((await run(`
+      const bytes = Array.from(await fs.readFile(${JSON.stringify(alias)}));
+      if (bytes.join(",") !== "${bytes.join(",")}") throw Error("mismatched bytes");
+    `)).error, undefined);
 
     // Text, append, metadata, listing, rename, remove.
     const text = join(dir, "notes.txt");

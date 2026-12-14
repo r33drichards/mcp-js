@@ -229,6 +229,9 @@ fn oauth_rule_for_host(
         },
     )
     .expect("rule should be valid")
+    .with_oauth_hooks(Some(Arc::new(server::engine::hooks::HookChain::from_policy(
+        "oauth", allow_all_chain(),
+    ))))
     .with_origin(parsed.scheme().to_string(), parsed.port())
     .expect("test origin should be valid")
 }

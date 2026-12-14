@@ -103,6 +103,8 @@ pub struct EngineConfig {
     /// JSON operation policies and hooks for guest MCP calls. Accepts the
     /// same object as the server's `mcp_tools` policy configuration.
     pub mcp_tools_policies_json: Option<String>,
+    /// Host-supplied policy map using the same schema as --policies-json.
+    pub policies_json: Option<String>,
     /// Heap persistence: V8 heap snapshots between `run_js` calls, addressed
     /// by content hash and resumed with the `heap` argument.
     pub heap_store: Option<BlobStore>,

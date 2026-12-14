@@ -106,7 +106,7 @@ async fn test_follower_write_forwarding() {
         let config = make_config_3(i, &ports);
         let db = temp_sled(&format!("fwd-node{}", i + 1));
         let node =
-            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
+            ClusterNode::new_authenticated_with_io(config, db, "cluster-test-only".into(), test_cluster_io()).unwrap();
         node.start().await;
         nodes.push(node);
     }
@@ -173,7 +173,7 @@ async fn test_writes_fail_when_leader_down() {
         let config = make_config_3(i, &ports);
         let db = temp_sled(&format!("down-node{}", i + 1));
         let node =
-            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
+            ClusterNode::new_authenticated_with_io(config, db, "cluster-test-only".into(), test_cluster_io()).unwrap();
         node.start().await;
         nodes.push(node);
     }
@@ -239,7 +239,7 @@ async fn test_writes_resume_after_reelection() {
         let config = make_config_3(i, &ports);
         let db = temp_sled(&format!("reelect-node{}", i + 1));
         let node =
-            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
+            ClusterNode::new_authenticated_with_io(config, db, "cluster-test-only".into(), test_cluster_io()).unwrap();
         node.start().await;
         nodes.push(node);
     }
@@ -326,7 +326,7 @@ async fn test_session_log_replication_through_raft() {
         let config = make_config_3(i, &ports);
         let db = temp_sled(&format!("sesslog-node{}", i + 1));
         let node =
-            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
+            ClusterNode::new_authenticated_with_io(config, db, "cluster-test-only".into(), test_cluster_io()).unwrap();
         node.start().await;
         nodes.push(node);
     }
@@ -469,9 +469,9 @@ async fn test_dynamic_peer_join() {
     let db2 = temp_sled("dyn-join-node2");
 
     let node1 =
-        ClusterNode::new_authenticated(config1, db1, "cluster-test-only".into()).unwrap();
+        ClusterNode::new_authenticated_with_io(config1, db1, "cluster-test-only".into(), test_cluster_io()).unwrap();
     let node2 =
-        ClusterNode::new_authenticated(config2, db2, "cluster-test-only".into()).unwrap();
+        ClusterNode::new_authenticated_with_io(config2, db2, "cluster-test-only".into(), test_cluster_io()).unwrap();
     node1.start().await;
     node2.start().await;
 
@@ -505,7 +505,7 @@ async fn test_dynamic_peer_join() {
     };
     let db3 = temp_sled("dyn-join-node3");
     let node3 =
-        ClusterNode::new_authenticated(config3, db3, "cluster-test-only".into()).unwrap();
+        ClusterNode::new_authenticated_with_io(config3, db3, "cluster-test-only".into(), test_cluster_io()).unwrap();
     node3.start().await;
 
     // Send join request to the leader
@@ -583,7 +583,7 @@ async fn test_dynamic_peer_leave() {
         let config = make_config_3(i, &ports);
         let db = temp_sled(&format!("dyn-leave-node{}", i + 1));
         let node =
-            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
+            ClusterNode::new_authenticated_with_io(config, db, "cluster-test-only".into(), test_cluster_io()).unwrap();
         node.start().await;
         nodes.push(node);
     }
@@ -652,3 +652,7 @@ async fn test_dynamic_peer_leave() {
     }
     sleep(Duration::from_millis(200)).await;
 }
+
+#[path = "support/cluster.rs"]
+mod cluster_io_fixture;
+use cluster_io_fixture::test_cluster_io;

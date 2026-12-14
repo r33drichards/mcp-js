@@ -7,8 +7,23 @@ use std::sync::Barrier;
 
 #[test]
 fn embedded_engine_survives_daybreak_structural_allocation() {
+    use super::ffi_config::{EngineConfigBuilder, ExecutionLimitsBuilder};
     use super::{Engine, execution_worker::ExecutionProcess};
-    let engine = Engine::create_stateless(16, 10).unwrap();
+    let policies = serde_json::json!({
+        "console": {"pre": [{"url": "inline:js:function pre(i) { return {allow:true} }"}]}
+    });
+    let config = EngineConfigBuilder::new()
+        .limits(
+            ExecutionLimitsBuilder::new()
+                .heap_memory_max_mb(16)
+                .execution_timeout_secs(10)
+                .build()
+                .unwrap(),
+        )
+        .policies_json(policies.to_string())
+        .build()
+        .unwrap();
+    let engine = Engine::create(config).unwrap();
     assert!(super::v8_sandbox_enabled());
     assert!(matches!(
         engine.execution_process,

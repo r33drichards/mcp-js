@@ -66,10 +66,11 @@ async fn two_followers_race_a_push_exactly_one_wins() {
     let ports = [19540u16, 19541, 19542];
     let mut nodes: Vec<Arc<ClusterNode>> = Vec::new();
     for i in 0..3 {
-        let node = ClusterNode::new_authenticated(
+        let node = ClusterNode::new_authenticated_with_io(
             make_config_3(i, &ports),
             temp_sled(&format!("n{i}")),
             "cluster-test-only".into(),
+            test_cluster_io(),
         )
         .unwrap();
         node.start().await;
@@ -158,10 +159,11 @@ async fn head_and_reflog_commit_together_across_nodes() {
     let ports = [19543u16, 19544, 19545];
     let mut nodes: Vec<Arc<ClusterNode>> = Vec::new();
     for i in 0..3 {
-        let node = ClusterNode::new_authenticated(
+        let node = ClusterNode::new_authenticated_with_io(
             make_config_3(i, &ports),
             temp_sled(&format!("r{i}")),
             "cluster-test-only".into(),
+            test_cluster_io(),
         )
         .unwrap();
         node.start().await;
@@ -207,3 +209,7 @@ async fn head_and_reflog_commit_together_across_nodes() {
         n.shutdown();
     }
 }
+
+#[path = "support/cluster.rs"]
+mod cluster_io_fixture;
+use cluster_io_fixture::test_cluster_io;

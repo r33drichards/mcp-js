@@ -87,11 +87,20 @@ admission credential; the worker shares it for callback authentication. The
 scheduled-worker credential is used only at the dedicated worker port. This work
 creates no credentials and changes no deployed security settings.
 
+Configure the worker's `service` pre-hook or policy in `policies.json` for HTTP,
+storage, [scheduled worker and execution process operations](../site-docs/how-to/clustering.md).
+Grant guest operations such as `fetch` and `timers` separately for the scheduled code.
+
 ```sh
 cargo build --locked -p server
-MCP_SCHEDULED_WORKER_CONFIG=/path/to/worker.json target/debug/server --http-port 8080
+MCP_SCHEDULED_WORKER_CONFIG=/path/to/worker.json target/debug/server \
+  --http-port 8080 --policies-json /path/to/policies.json
 cargo build --manifest-path scheduler-runner/Cargo.toml --locked
 ```
+
+The standalone runner reads `service_operations` from its own configuration.
+Each operation requires an exact match in that list. Omitting the list denies
+all operations, including reading the admission credential.
 
 Adapt [example.json](example.json). For three replicas use node IDs `runner-1..3`,
 cluster ports `4401..4403`, admission addresses `127.0.0.1:4501..4503`, unique data

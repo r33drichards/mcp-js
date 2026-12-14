@@ -13,12 +13,23 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require-v8-sandbox", action="store_true")
     args = parser.parse_args()
-    engine = mcp_v8.Engine.create_stateless(64, 2)
+    limits = (
+        mcp_v8.ExecutionLimitsBuilder()
+        .heap_memory_max_mb(64)
+        .execution_timeout_secs(2)
+        .build()
+    )
+    policies = {
+        "console": {"pre": [{"url": "inline:js:function pre(i) { return {allow:i.level===0} }"}]}
+    }
+    config = mcp_v8.EngineConfigBuilder().limits(limits).policies_json(json.dumps(policies))
+    engine = mcp_v8.Engine.create(config.build())
 
     def run(code: str) -> dict:
         return json.loads(engine.call_tool("run_js", json.dumps({"code": code}), None, None))
 
     try:
+        assert "denied" in run('console.error("private")')["error"]
         assert "42" in run("console.log(6 * 7)")["output"]
         if args.require_v8_sandbox:
             # Resolve the symbol on the exact library already initialized by UniFFI.

@@ -19,10 +19,25 @@ allow if { startswith(input.path, "/data/") }
 allow if { startswith(input.path, "/work/") }
 ```
 
-Reference that policy from `/etc/mcp-v8/policies.json`:
+Install the [local service policy](policies.md#start-a-local-server) and add the following rule to its `mcp.service` package for the local snapshot store. Restrict the set to the operations this installation needs.
+
+```rego
+allow if {
+    input.caller == "service"
+    input.operation in {
+        "snapshot.create", "snapshot.resolve", "snapshot.push", "snapshot.reset",
+        "snapshot.log", "snapshot.list", "snapshot.pull", "snapshot.warm",
+        "snapshot.commit", "snapshot.merge", "snapshot.collect",
+    }
+}
+```
+
+Reference the policies from `/etc/mcp-v8/policies.json`. The `fs_snapshot` entry below permits a pull. Extend it with the required label operations and limits before using the management examples. Session history also requires the [runtime grants](sessions-and-heaps.md).
 
 ```json
 {
+  "service": {"policies":[{"url":"file:///etc/mcp/service.rego"}]},
+  "fs_snapshot": {"policies":[{"url":"inline:rego:package mcp.fs_snapshot\nallow if { input.op == \"pull\" }"}]},
   "filesystem": {
     "policies": [{"url": "file:///etc/mcp-v8/filesystem.rego"}]
   }
@@ -32,7 +47,7 @@ Reference that policy from `/etc/mcp-v8/policies.json`:
 Then turn snapshots on with `--fs-store dir`:
 
 ```bash
-mcp-v8 --http-port=3000 --fs-store dir \
+mcp-v8 --bind-host=127.0.0.1 --http-port=3000 --fs-store dir \
        --policies-json=/etc/mcp-v8/policies.json
 ```
 
@@ -48,13 +63,15 @@ Two stores are created. Both default under `--session-db-path` and can be overri
 | Label / reflog database (sled by default) | `--fs-labels-db PATH` | `<session-db-path>/fs-labels` |
 
 ```bash
-mcp-v8 --http-port=3000 --fs-store dir \
+mcp-v8 --bind-host=127.0.0.1 --http-port=3000 --fs-store dir \
        --fs-dir=/var/lib/mcp-v8/fs-blobs \
        --fs-labels-db=/var/lib/mcp-v8/fs-labels \
        --policies-json=/etc/mcp-v8/policies.json
 ```
 
 ### Cluster storage requirement
+
+Before switching to a cluster, update the [service policy](../concepts/policies.md#service-operations) for the cluster peers, S3 and cache operations. The local-only profile denies remote storage.
 
 The node-local blob store is **single-node only**. In a cluster, labels replicate cluster-wide but node-local blobs do not, so a label advanced on one node would resolve on another to a manifest that node is missing. The server therefore **rejects** `--fs-store dir` in cluster mode. Select `--fs-store s3` instead. Use `--fs-store s3 --s3-bucket BUCKET` (optionally with `--cache-dir` for a write-through cache):
 

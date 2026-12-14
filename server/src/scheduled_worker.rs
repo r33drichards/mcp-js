@@ -1,5 +1,6 @@
 //! Dedicated scheduled-only worker router. No legacy execution or MCP fallback.
 use crate::scheduled_protocol::{Admission, Dispatch, Payload, Permit};
+use crate::service_io::ServiceIo;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -53,6 +54,7 @@ pub fn secret(reference: &str) -> Result<String, String> {
         .ok_or_else(|| "credential reference unavailable".into())
 }
 pub struct Worker {
+    io: ServiceIo,
     config: Config,
     db: sled::Db,
     incarnation: String,
@@ -68,19 +70,31 @@ pub struct Worker {
 
 /// An owned, non-cloneable launch capability. No reconstruction from a receipt.
 pub struct Launch {
+    io: ServiceIo,
     payload: Payload,
 }
 impl Launch {
     pub async fn run(self, runtime: &dyn Runtime) -> Result<String, String> {
+        self.io.check("scheduler_submit", json!({"heap_mb": self.payload.heap_mb, "timeout_seconds": self.payload.timeout_seconds}))?;
         runtime.submit(self.payload).await
     }
 }
 impl Worker {
+    #[cfg(test)]
     pub fn new(config: Config) -> Result<Arc<Self>, String> {
         Self::new_for_owner(config, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_for_owner(config: Config, owner: Option<&str>) -> Result<Arc<Self>, String> {
+        Self::new_with_io(config, owner, ServiceIo::for_tests())
+    }
+
+    pub fn new_with_io(
+        config: Config,
+        owner: Option<&str>,
+        io: ServiceIo,
+    ) -> Result<Arc<Self>, String> {
         if config.namespace.is_empty()
             || config.worker_id.is_empty()
             || config.admission_urls.is_empty()
@@ -90,9 +104,15 @@ impl Worker {
         for url in &config.admission_urls {
             validate_origin(url)?;
         }
+        io.check("scheduler_secret", json!({"reference":config.bearer_env}))?;
         let bearer = secret(&config.bearer_env)?;
+        io.check(
+            "scheduler_secret",
+            json!({"reference":config.admission_bearer_env}),
+        )?;
         let admission_bearer = secret(&config.admission_bearer_env)?;
         let path = std::path::Path::new(&config.data_dir);
+        io.check("scheduler_read", json!({"store":"data_directory"}))?;
         if path.exists()
             && std::fs::read_dir(path)
                 .map_err(|e| e.to_string())?
@@ -102,6 +122,7 @@ impl Worker {
         {
             return Err("worker requires a fresh directory or bound sled store".into());
         }
+        io.check("scheduler_open", json!({"worker":config.worker_id}))?;
         let db = sled::open(&config.data_dir).map_err(|e| e.to_string())?;
         // Keep the scheduler's replay ledger tied to its original identity.
         // Restarting with another owner must never forget an existing receipt.
@@ -111,22 +132,29 @@ impl Worker {
             serde_json::to_vec(&(1, &config.namespace, &config.worker_id))
         }
         .map_err(|error| error.to_string())?;
+        io.check("scheduler_read", json!({"store":"binding"}))?;
         match db.get("binding").map_err(|e| e.to_string())? {
             Some(old) if old.as_ref() != binding => {
                 return Err("worker store identity/version mismatch".into());
             }
             None => {
+                io.check("scheduler_read", json!({"store":"trees"}))?;
                 for name in db.tree_names() {
+                    io.check("scheduler_read", json!({"store":"tree_empty"}))?;
                     if !db.open_tree(name).map_err(|e| e.to_string())?.is_empty() {
                         return Err("worker requires a fresh or bound store".into());
                     }
                 }
+                io.check("scheduler_write", json!({"store":"binding"}))?;
                 db.insert("binding", binding).map_err(|e| e.to_string())?;
+                io.check("scheduler_flush", json!({"store":"binding"}))?;
                 db.flush().map_err(|e| e.to_string())?;
             }
             _ => (),
         }
+        io.check("scheduler_entropy", json!({"purpose":"incarnation"}))?;
         Ok(Arc::new(Self {
+            io,
             execution_gate: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             fail_flush: std::sync::atomic::AtomicBool::new(false),
@@ -148,6 +176,8 @@ impl Worker {
         if self.fail_flush.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("injected worker flush failure".to_string());
         }
+        self.io
+            .check("scheduler_flush", json!({"store":"replay_ledger"}))?;
         self.db.flush().map(|_| ()).map_err(|e| e.to_string())
     }
 
@@ -166,16 +196,21 @@ impl Worker {
         {
             return Err("wrong worker/namespace or expired authority".into());
         }
+        self.io.check("scheduler_reserve", json!({"worker":dispatch.worker_id, "schedule_id":dispatch.schedule_id, "attempt":dispatch.attempt}))?;
         let admission = Admission {
             dispatch,
             worker_incarnation: self.incarnation.clone(),
         };
         let key = format!("invocation/{}", admission.dispatch.key());
         let bytes = serde_json::to_vec(&admission).unwrap();
+        self.io
+            .check("scheduler_write", json!({"store":"reservation"}))?;
         self.db
             .compare_and_swap(key, None as Option<&[u8]>, Some(bytes))
             .map_err(|e| e.to_string())?
             .map_err(|_| "invocation already reserved; no replay".to_string())?;
+        self.io
+            .check("scheduler_write", json!({"store":"dispatch"}))?;
         self.db
             .insert(
                 format!("dispatch/{}", admission.dispatch.key()),
@@ -192,6 +227,10 @@ impl Worker {
     }
     pub async fn admit_decision(&self, admission: &Admission) -> Result<Option<Permit>, String> {
         for origin in &self.config.admission_urls {
+            self.io.check(
+                "scheduler_admit",
+                json!({"origin":origin, "worker":self.config.worker_id}),
+            )?;
             let response = match self
                 .client
                 .post(format!(
@@ -213,6 +252,10 @@ impl Worker {
                 continue;
             }
             if response.status() == reqwest::StatusCode::GONE {
+                self.io.check(
+                    "scheduler_read",
+                    json!({"store":"rejection", "origin":origin}),
+                )?;
                 let value: Value = response.json().await.map_err(|_| "invalid rejection ACK")?;
                 if value["not_launched"] == true && value["invocation"] == admission.dispatch.key()
                 {
@@ -223,6 +266,8 @@ impl Worker {
             if response.status() != reqwest::StatusCode::CREATED {
                 return Err("admission unavailable or uncertain".into());
             }
+            self.io
+                .check("scheduler_read", json!({"store":"permit", "origin":origin}))?;
             let permit: Permit = response.json().await.map_err(|_| "invalid admission ACK")?;
             if permit != admission.permit() {
                 return Err("admission ACK binding mismatch".into());
@@ -232,6 +277,7 @@ impl Worker {
         Err("no current owner admitted invocation".into())
     }
     pub fn consume(&self, admission: Admission, permit: Permit) -> Result<Launch, String> {
+        self.io.check("scheduler_read", json!({"store":"cancel"}))?;
         if self
             .db
             .contains_key(format!("cancel/{}", admission.dispatch.key()))
@@ -244,12 +290,15 @@ impl Worker {
         }
         let key = format!("invocation/{}", admission.dispatch.key());
         let reservation = serde_json::to_vec(&admission).unwrap();
+        self.io
+            .check("scheduler_write", json!({"store":"consumed"}))?;
         self.db
             .compare_and_swap(key, Some(reservation), Some(b"consumed".as_slice()))
             .map_err(|e| e.to_string())?
             .map_err(|_| "launch permission already consumed".to_string())?;
         self.flush()?;
         Ok(Launch {
+            io: self.io.clone(),
             payload: admission.dispatch.payload,
         })
     }
@@ -294,6 +343,9 @@ async fn execute(
         let key = admission.dispatch.key();
         let launch = worker.consume(admission, permit)?;
         let execution_id = launch.run(runtime.as_ref()).await?;
+        worker
+            .io
+            .check("scheduler_write", json!({"store":"execution"}))?;
         worker
             .db
             .insert(
@@ -341,6 +393,9 @@ async fn cancel(
         }
         let _gate = worker.execution_gate.lock().await;
         let key = dispatch.key();
+        worker
+            .io
+            .check("scheduler_read", json!({"store":"dispatch"}))?;
         if let Some(bound) = worker
             .db
             .get(format!("dispatch/{key}"))
@@ -351,10 +406,16 @@ async fn cancel(
         }
         // Durable intent is retained even if a runtime/status call fails.
         worker
+            .io
+            .check("scheduler_write", json!({"store":"cancel"}))?;
+        worker
             .db
             .insert(format!("cancel/{key}"), b"cancelled")
             .map_err(|e| e.to_string())?;
         worker.flush()?;
+        worker
+            .io
+            .check("scheduler_read", json!({"store":"execution"}))?;
         if let Some(receipt) = worker
             .db
             .get(format!("execution/{key}"))
@@ -367,13 +428,24 @@ async fn cancel(
             }
             // Completion may have won. The runtime status below is authoritative;
             // a cancellation request/acknowledgement alone never releases capacity.
+            worker.io.check(
+                "scheduler_cancel",
+                json!({"worker":worker.config.worker_id}),
+            )?;
             let _ = runtime.cancel(id.clone());
+            worker.io.check(
+                "scheduler_status",
+                json!({"worker":worker.config.worker_id}),
+            )?;
             let status = runtime.status(id)?;
             if status.get("stopped").and_then(Value::as_bool) != Some(true) {
                 return Ok(json!({"status":"cancelling"}));
             }
             return Ok(status);
         }
+        worker
+            .io
+            .check("scheduler_read", json!({"store":"invocation"}))?;
         let record = worker
             .db
             .get(format!("invocation/{key}"))
@@ -405,6 +477,12 @@ async fn status(
             Json(json!({"error":"unauthorized"})),
         );
     }
+    if let Err(error) = worker.io.check(
+        "scheduler_status",
+        json!({"worker":worker.config.worker_id}),
+    ) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":error})));
+    }
     match runtime.status(id) {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::NOT_FOUND, Json(json!({"error":error}))),
@@ -415,13 +493,39 @@ async fn status(
 pub fn configured() -> bool {
     std::env::var_os("MCP_SCHEDULED_WORKER_CONFIG").is_some()
 }
-pub fn from_environment() -> Result<Arc<Worker>, String> {
-    from_environment_for_owner(None)
+pub fn from_environment(io: ServiceIo) -> Result<Arc<Worker>, String> {
+    from_environment_for_owner(None, io)
 }
 
-pub(crate) fn from_environment_for_owner(owner: Option<&str>) -> Result<Arc<Worker>, String> {
+pub(crate) fn from_environment_for_owner(
+    owner: Option<&str>,
+    io: ServiceIo,
+) -> Result<Arc<Worker>, String> {
+    io.check(
+        "runtime.environment",
+        json!({"reference":"MCP_SCHEDULED_WORKER_CONFIG"}),
+    )?;
     let path = std::env::var_os("MCP_SCHEDULED_WORKER_CONFIG").ok_or("worker config missing")?;
+    io.check("scheduler_read", json!({"store":"config"}))?;
     let config = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    Worker::new_for_owner(config, owner)
+    Worker::new_with_io(config, owner, io)
+}
+
+#[cfg(test)]
+#[test]
+fn unapproved_worker_never_reads_credentials_or_creates_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker");
+    let config = Config {
+        namespace: "test".into(),
+        worker_id: "local".into(),
+        data_dir: path.display().to_string(),
+        bearer_env: "TEST_WORKER".into(),
+        admission_bearer_env: "TEST_ADMISSION".into(),
+        admission_urls: vec!["http://127.0.0.1:1".into()],
+    };
+    let result = Worker::new_with_io(config, None, ServiceIo::default());
+    assert!(matches!(result, Err(error) if error.contains("scheduler_secret")));
+    assert!(!path.exists());
 }
