@@ -57,6 +57,7 @@ macro_rules! register_io {
     (
         fixed { $( $key:ident { $( $ty:ident: $op:ident => $action:literal, )+ } )+ }
         specialized { $( $name:ident: $caps:ident [$($handler:ident),*] => [$($step:literal),*], )+ }
+        classified { $( $kind:ident: [$($other:ident),+ $(,)?], )+ }
     ) => {
         #[derive(Default, serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -106,11 +107,29 @@ macro_rules! register_io {
             }
         )+)+
 
-        #[deny(unreachable_patterns)]
-        fn registered_category(op: &str) -> Option<&'static str> {
+        // One enum across all groups makes duplicate handler names a compiler error.
+        #[allow(non_camel_case_types)]
+        pub(crate) enum Handler {
+            $($($op,)+)+
+            $($($handler,)*)+
+            $($($other,)+)+
+        }
+
+        impl Handler {
+            pub(crate) const fn name(self) -> &'static str {
+                match self {
+                    $($(Self::$op => stringify!($op),)+)+
+                    $($(Self::$handler => stringify!($handler),)*)+
+                    $($(Self::$other => stringify!($other),)+)+
+                }
+            }
+        }
+
+        fn category(op: &str) -> Option<&'static str> {
             match op {
                 $($(stringify!($op) => Some(stringify!($key)),)+)+
                 $($(stringify!($handler) => Some(stringify!($name)),)*)+
+                $($(stringify!($other) => Some(stringify!($kind)),)+)+
                 _ => None,
             }
         }
@@ -137,7 +156,11 @@ macro_rules! register_io {
         }
 
         #[cfg(test)]
-        const HANDLERS: &[&str] = &[$($(stringify!($op),)+)+ $($(stringify!($handler),)*)+];
+        const HANDLERS: &[&str] = &[
+            $($(stringify!($op),)+)+
+            $($(stringify!($handler),)*)+
+            $($(stringify!($other),)+)+
+        ];
     };
 }
 
@@ -195,63 +218,90 @@ register_io! {
         run_js_file: FULL [] => [],
         oauth: FIXED [] => ["client_credentials", "refresh_token"],
     }
-}
-
-fn category(name: &str) -> Option<&'static str> {
-    match name {
-        "op_compression_finish"
-        | "op_compression_has_junk"
-        | "op_compression_new"
-        | "op_compression_write"
-        | "op_crypto_digest"
-        | "op_crypto_hmac_sign"
-        | "op_encoding_close_decoder"
-        | "op_encoding_decode_oneshot"
-        | "op_encoding_decode_stream"
-        | "op_encoding_new_decoder"
-        | "op_encoding_normalize"
-        | "op_node_zlib_new"
-        | "op_process_exec_path"
-        | "op_process_exit"
-        | "op_process_set_exit_code"
-        | "op_url_parse"
-        | "op_url_reparse"
-        | "op_urlpattern_parse"
-        | "op_urlpattern_process_match_input" => Some("pure"),
-        "op_hook_next" => Some("next"),
-        "op_fs_append_file"
-        | "op_fs_copy_file"
-        | "op_fs_copy_file_sync"
-        | "op_fs_exists"
-        | "op_fs_lstat"
-        | "op_fs_mkdir"
-        | "op_fs_mkdir_sync"
-        | "op_fs_read_file_buffer"
-        | "op_fs_read_file_sync"
-        | "op_fs_read_file_text"
-        | "op_fs_readdir"
-        | "op_fs_readdir_sync"
-        | "op_fs_readlink"
-        | "op_fs_readlink_sync"
-        | "op_fs_rename"
-        | "op_fs_rename_sync"
-        | "op_fs_rm"
-        | "op_fs_rm_sync"
-        | "op_fs_stat"
-        | "op_fs_stat_sync"
-        | "op_fs_symlink"
-        | "op_fs_symlink_sync"
-        | "op_fs_write_file_buffer"
-        | "op_fs_write_file_buffer_sync"
-        | "op_fs_write_file_text"
-        | "op_fs_write_file_text_sync"
-        | "op_fs_write_stream_chunk_buffer"
-        | "op_fs_write_stream_chunk_text"
-        | "op_fs_write_stream_close"
-        | "op_fs_write_stream_open" => Some("filesystem"),
-        _ => registered_category(name),
+    // These use dedicated validation or have no external effects.
+    classified {
+        pure: [
+            op_compression_finish,
+            op_compression_has_junk,
+            op_compression_new,
+            op_compression_write,
+            op_crypto_digest,
+            op_crypto_hmac_sign,
+            op_encoding_close_decoder,
+            op_encoding_decode_oneshot,
+            op_encoding_decode_stream,
+            op_encoding_new_decoder,
+            op_encoding_normalize,
+            op_node_zlib_new,
+            op_process_exec_path,
+            op_process_exit,
+            op_process_set_exit_code,
+            op_url_parse,
+            op_url_reparse,
+            op_urlpattern_parse,
+            op_urlpattern_process_match_input,
+        ],
+        next: [op_hook_next],
+        filesystem: [
+            op_fs_append_file,
+            op_fs_copy_file,
+            op_fs_copy_file_sync,
+            op_fs_exists,
+            op_fs_lstat,
+            op_fs_mkdir,
+            op_fs_mkdir_sync,
+            op_fs_read_file_buffer,
+            op_fs_read_file_sync,
+            op_fs_read_file_text,
+            op_fs_readdir,
+            op_fs_readdir_sync,
+            op_fs_readlink,
+            op_fs_readlink_sync,
+            op_fs_rename,
+            op_fs_rename_sync,
+            op_fs_rm,
+            op_fs_rm_sync,
+            op_fs_stat,
+            op_fs_stat_sync,
+            op_fs_symlink,
+            op_fs_symlink_sync,
+            op_fs_write_file_buffer,
+            op_fs_write_file_buffer_sync,
+            op_fs_write_file_text,
+            op_fs_write_file_text_sync,
+            op_fs_write_stream_chunk_buffer,
+            op_fs_write_stream_chunk_text,
+            op_fs_write_stream_close,
+            op_fs_write_stream_open,
+        ],
     }
 }
+
+// op2 emits const functions returning OpDecl. Check the exported name too,
+// so an alias cannot accidentally bind one marker to a different handler.
+pub(crate) const fn check_name(handler: Handler, actual: &str) {
+    let expected = handler.name().as_bytes();
+    let actual = actual.as_bytes();
+    assert!(expected.len() == actual.len(), "Deno operation name mismatch");
+    let mut i = 0;
+    while i < expected.len() {
+        assert!(expected[i] == actual[i], "Deno operation name mismatch");
+        i += 1;
+    }
+}
+
+/// Require a registry entry for each statically declared Deno operation.
+/// Keep the original order and optional state initializer for snapshots.
+macro_rules! registered_extension {
+    ($name:ident, ops = [$($op:ident),+ $(,)?] $(, state = $state:expr)? $(,)?) => {
+        const _: () = {
+            use $crate::engine::hooks::inventory;
+            $(inventory::check_name(inventory::Handler::$op, $op().name);)+
+        };
+        deno_core::extension!($name, ops = [$($op),+] $(, state = $state)?);
+    };
+}
+pub(crate) use registered_extension;
 
 pub(crate) fn validate(extensions: &[deno_core::Extension]) -> Result<(), String> {
     for extension in extensions {
@@ -290,15 +340,15 @@ fn inventory_matches_registered_ops() {
         super::hook_layer_ext::init(),
     ];
     validate(&extensions).unwrap();
-    for &name in HANDLERS {
+    let mut registered = std::collections::BTreeSet::new();
+    for op in extensions.iter().flat_map(|ext| ext.ops.iter()) {
         assert!(
-            extensions
-                .iter()
-                .flat_map(|ext| ext.ops.iter())
-                .any(|op| op.name == name),
-            "registered handler {name} missing from extensions"
+            registered.insert(op.name),
+            "duplicate Deno handler {}",
+            op.name
         );
     }
+    assert_eq!(registered, HANDLERS.iter().copied().collect());
     assert_eq!(category("op_new_unknown_io"), None);
 }
 

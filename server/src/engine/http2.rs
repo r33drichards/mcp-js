@@ -826,7 +826,7 @@ fn describe_h2_error(error: &h2::Error) -> String {
 
 // ── Extension registration / JS injection ───────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     http2_ext,
     ops = [
         op_h2_connect,

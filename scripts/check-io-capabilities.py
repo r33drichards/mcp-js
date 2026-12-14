@@ -27,6 +27,15 @@ PROBES = {
             let _ = random_uuid(grant);
         }
     """,
+    "E0599": """
+        #[deno_core::op2(fast)]
+        fn op_unclassified() {}
+        crate::engine::hooks::inventory::registered_extension!(unknown_ext, ops = [op_unclassified]);
+    """,
+    "E0080": """
+        use super::op_crypto_digest as op_crypto_random_uuid;
+        crate::engine::hooks::inventory::registered_extension!(alias_ext, ops = [op_crypto_random_uuid]);
+    """,
 }
 
 

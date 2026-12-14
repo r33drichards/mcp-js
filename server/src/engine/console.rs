@@ -432,7 +432,7 @@ fn op_process_exit(scope: &mut v8::PinScope<'_, '_>, state: &mut OpState, #[smi]
 
 // ── Extension registration ───────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     console_ext,
     ops = [
         op_console_write,

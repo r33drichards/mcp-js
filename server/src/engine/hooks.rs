@@ -544,7 +544,7 @@ async fn op_hook_next(
     Ok(output.to_string())
 }
 
-deno_core::extension!(hook_layer_ext, ops = [op_hook_next]);
+crate::engine::hooks::inventory::registered_extension!(hook_layer_ext, ops = [op_hook_next]);
 
 /// Capabilities a JS hook isolate can be granted.
 const JS_HOOK_CAPABILITIES: &[&str] = &["fs", "fetch"];
