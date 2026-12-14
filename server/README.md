@@ -54,6 +54,33 @@ Or download a pre-built binary directly from the [GitHub Releases](https://githu
 
 *Advanced users: If you prefer to build from source, see the [Build from Source](#build-from-source) section at the end of this document.*
 
+## Required startup policy
+
+Before running the local examples, follow the [policy setup](../README.md#connect-an-mcp-client).
+The [development policy](../policies/service.rego) grants the CLI permission
+to use stdio or an IPv4 loopback listener, local persistence and a worker.
+Use the following environment for these examples.
+
+```bash
+export MCP_V8_BIND_HOST=127.0.0.1
+export MCP_V8_POLICIES_JSON=/etc/mcp-v8/policies.json
+```
+
+`--policies-json` replaces the entire environment-provided map. Include
+`service` in every map. Its pre-hooks or policies must be local and run
+without I/O capabilities. Keep config and policy files read-only and outside
+guest-writable paths. For containers, mount the files inside the container
+and adapt the listener, authentication and storage grants to the deployment.
+See [Railway setup](../RAILWAY.md#configure-service-permissions).
+
+Guest effects also need grants. Add `runtime` for session or heap operations,
+`modules` alongside `--allow-external-modules` for external imports, and
+`wasm` for loading configured WASM files. For the remote OPA examples, copy
+the complete map to `/etc/mcp-v8/fetch-policies.json`. Add a `fetch` policy
+with URL `http://localhost:8181` and a local `evaluator` policy limited to
+POST requests to `http://localhost:8181/v1/data/mcp/fetch`. Dynamic token
+requests additionally need `oauth` approval.
+
 ## HTTP API & OpenAPI
 
 When running with `--http-port` or `--sse-port`, the server exposes a plain REST API alongside the MCP transport:
@@ -231,7 +258,7 @@ through `MCP_V8_CLUSTER_TOKEN` rather than a command-line argument.
 
 ### OPA / Fetch Options
 
-These options enable a policy-gated `fetch()` function in the JavaScript runtime. When fetch policies are configured via `--policies-json`, a `fetch(url, opts?)` global becomes available. `fetch()` follows the web standard Fetch API — it returns a Promise that resolves to a Response object. If fetch-header rules are configured, matching headers are applied first, then the resulting request is evaluated by policy.
+These options enable a policy-gated `fetch()` function in the JavaScript runtime. When fetch policies are configured via `--policies-json`, a `fetch(url, opts?)` global becomes available. `fetch()` follows the web standard Fetch API — it returns a Promise that resolves to a Response object. Configured credentials are attached only after approval.
 
 - `--fetch-header <RULE>`: Inject static headers or dynamic OAuth client-credentials tokens into matching fetch requests. Rules default to HTTPS port 443; use optional `scheme` and `port` keys for another explicit origin. Static format: `host=<host>,header=<name>,value=<val>[,scheme=https][,port=443][,methods=GET;POST]`. Dynamic format: `host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[,scope=<scope>][,refresh_buffer_secs=30][,scheme=https][,port=443][,methods=GET;POST]`. Can be specified multiple times. Requires fetch to be enabled via `--policies-json`. See [Fetch Header Injection](#fetch-header-injection) for details.
 - `--fetch-header-config <PATH>`: Path to a JSON file with fetch header injection rules. Each rule uses either a static `headers` object or a dynamic `auth` block. Requires fetch to be enabled via `--policies-json`. See [Fetch Header Injection](#fetch-header-injection) for details.
@@ -239,7 +266,7 @@ These options enable a policy-gated `fetch()` function in the JavaScript runtime
 **Example:**
 ```bash
 mcp-v8 --heap-store none --http-port 3000 \
-  --policies-json '{"fetch":{"policies":[{"url":"http://localhost:8181"}]}}'
+  --policies-json /etc/mcp-v8/fetch-policies.json
 ```
 
 ### WASM Module Options
@@ -287,7 +314,7 @@ See the [SQLite WASM example](examples/sqlite-wasm/) for a complete working exam
 
 ## Quick Start
 
-After installation, you can run the server directly. Choose one of the following options:
+After [configuring the startup policy](#required-startup-policy), select a transport and storage backend.
 
 ### Stdio Transport (Default)
 
@@ -555,7 +582,7 @@ authorization again.
   "mcpServers": {
     "js": {
       "command": "mcp-v8",
-      "args": ["--heap-store", "dir", "--heap-store dir --heap-dir", "/tmp/mcp-v8-heaps"]
+      "args": ["--policies-json", "/etc/mcp-v8/policies.json", "--heap-store", "dir", "--heap-dir", "/tmp/mcp-v8-heaps"]
     }
   }
 }
@@ -567,7 +594,7 @@ authorization again.
   "mcpServers": {
     "js": {
       "command": "mcp-v8",
-      "args": ["--heap-store", "none"]
+      "args": ["--policies-json", "/etc/mcp-v8/policies.json", "--heap-store", "none"]
     }
   }
 }
@@ -582,10 +609,10 @@ Add the MCP server to Claude Code using the `claude mcp add` command:
 **Stdio transport (local):**
 ```bash
 # Stateful mode with local filesystem
-claude mcp add mcp-v8 -- mcp-v8 --heap-store dir --heap-dir /tmp/mcp-v8-heaps
+claude mcp add mcp-v8 -- mcp-v8 --policies-json /etc/mcp-v8/policies.json --heap-store dir --heap-dir /tmp/mcp-v8-heaps
 
 # Stateless mode
-claude mcp add mcp-v8 -- mcp-v8 --heap-store none
+claude mcp add mcp-v8 -- mcp-v8 --policies-json /etc/mcp-v8/policies.json --heap-store none
 ```
 
 **SSE transport (remote):**
@@ -606,7 +633,7 @@ Then test by running `claude` and asking: "Run this JavaScript: `console.log([1,
   "mcpServers": {
     "js": {
       "command": "mcp-v8",
-      "args": ["--heap-store", "dir", "--heap-store dir --heap-dir", "/tmp/mcp-v8-heaps"]
+      "args": ["--policies-json", "/etc/mcp-v8/policies.json", "--heap-store", "dir", "--heap-dir", "/tmp/mcp-v8-heaps"]
     }
   }
 }
@@ -618,7 +645,7 @@ Then test by running `claude` and asking: "Run this JavaScript: `console.log([1,
   "mcpServers": {
     "js": {
       "command": "mcp-v8",
-      "args": ["--heap-store", "none"]
+      "args": ["--policies-json", "/etc/mcp-v8/policies.json", "--heap-store", "none"]
     }
   }
 }
@@ -750,7 +777,7 @@ See [`examples/sqlite-wasm/`](examples/sqlite-wasm/) for the full example includ
 
 ### OPA-Gated Fetch
 
-When the server is started with fetch policies configured via `--policies-json`, JavaScript code can use a `fetch(url, opts?)` function following the web standard Fetch API. If fetch-header rules are configured, they are applied before policy evaluation, and the policy sees the final request headers before the HTTP call is made.
+When the server is started with fetch policies configured via `--policies-json`, JavaScript code can use a `fetch(url, opts?)` function following the web standard Fetch API. Policy receives redacted credential references before any configured credentials are attached.
 
 **1. Write an OPA policy**
 
@@ -770,7 +797,7 @@ allow if {
 ```
 
 The policy input includes:
-- `operation`: always `"fetch"`
+- `operation` starts with `fetch` and can include `dns`, `connect`, `tls`, `attach_credentials`, `send` and `read_response`
 - `url`: the full URL string
 - `method`: HTTP method (e.g. `"GET"`, `"POST"`)
 - `headers`: request headers (keys normalized to lowercase)
@@ -780,7 +807,7 @@ The policy input includes:
 
 ```bash
 mcp-v8 --heap-store none --http-port 3000 \
-  --policies-json '{"fetch":{"policies":[{"url":"http://localhost:8181"}]}}'
+  --policies-json /etc/mcp-v8/fetch-policies.json
 ```
 
 **3. Use `fetch()` in JavaScript**
@@ -851,14 +878,14 @@ host=<host>,header=<name>,token_url=<url>,client_id=<id>,client_secret=<secret>[
 Can be specified multiple times for multiple rules:
 
 ```bash
-mcp-v8 --heap-store none --policies-json '{"fetch":{"policies":[{"url":"http://localhost:8181"}]}}' \
+mcp-v8 --heap-store none --policies-json /etc/mcp-v8/fetch-policies.json \
   --fetch-header "host=api.github.com,header=Authorization,value=Bearer ghp_xxxx" \
   --fetch-header "host=api.example.com,header=X-API-Key,value=secret123"
 ```
 
 ```bash
 mcp-v8 --heap-store none \
-  --policies-json '{"fetch":{"policies":[{"url":"http://localhost:8181"}]}}' \
+  --policies-json /etc/mcp-v8/fetch-policies.json \
   --fetch-header "host=api.example.com,header=Authorization,token_url=https://issuer.example.com/oauth2/token,client_id=my-client,client_secret=${CLIENT_SECRET},scope=read:all,refresh_buffer_secs=45"
 ```
 
@@ -897,7 +924,7 @@ For managing many rules, use a JSON config file. Each rule uses either a static 
 ```
 
 ```bash
-mcp-v8 --heap-store none --policies-json '{"fetch":{"policies":[{"url":"http://localhost:8181"}]}}' \
+mcp-v8 --heap-store none --policies-json /etc/mcp-v8/fetch-policies.json \
   --fetch-header-config headers.json
 ```
 

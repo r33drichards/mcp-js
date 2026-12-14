@@ -27,13 +27,14 @@ fn cluster_status_recovers_after_network_partition() {
         .simulation_duration(Duration::from_secs(5))
         .build();
     sim.host("node", || async {
-        let node = ClusterNode::new_authenticated(
+        let node = ClusterNode::new_authenticated_with_io(
             ClusterConfig {
                 node_id: "node".into(),
                 ..ClusterConfig::default()
             },
             sled::Config::new().temporary(true).open()?,
             CLUSTER_TOKEN.into(),
+            scheduler_raft_audit::test_cluster_io(),
         )
         .unwrap();
         let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;

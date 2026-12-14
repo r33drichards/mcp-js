@@ -4,7 +4,7 @@ let
   # ── Rego policy ──────────────────────────────────────────────────────
   #
   # Deno.Command (command_output): allow "echo" and "cat".
-  # child_process.exec (exec):    allow commands starting with "echo" or "cat".
+  # child_process.exec (exec):    allow the exact echo and cat commands below.
   # Everything else is denied.
 
   regoPolicy = pkgs.writeText "subprocess-policy.rego" ''
@@ -12,21 +12,30 @@ let
 
     default allow = false
 
+    # Recheck each pipe, status and working-directory grant against
+    # the same command as the launch.
+    launch := input.operation if { input.operation in {"command_output", "exec"} }
+    launch := input.parent_operation if { input.operation in {"stdout", "stderr", "status"} }
+    launch := input.parent_operation if {
+        input.operation == "cwd"
+        input.cwd == "/tmp"
+    }
+
     # ── Deno.Command (command_output) ─────────────────────────────────
     allowed_commands := {"echo", "cat"}
 
     allow if {
-        input.operation == "command_output"
-        allowed_commands[input.command]
+        launch == "command_output"
+        input.command in allowed_commands
     }
 
     # ── child_process.exec ────────────────────────────────────────────
-    allowed_exec_patterns := {"echo", "cat"}
+    allowed_exec_commands := {"echo hello from exec", "cat /etc/hostname", "echo from-cwd"}
 
     allow if {
-        input.operation == "exec"
-        some pattern in allowed_exec_patterns
-        startswith(input.args[1], pattern)
+        launch == "exec"
+        input.command == "/bin/sh"
+        input.args[1] in allowed_exec_commands
     }
   '';
 in
@@ -45,7 +54,8 @@ in
         settings = {
           node_id = "test";
           http_port = 3000;
-          policies = {
+          bind_host = "127.0.0.1";
+          policies = (import ./policies.nix { inherit pkgs; console = true; }) // {
             subprocess = {
               policies = [{
                 url = "file://${regoPolicy}";

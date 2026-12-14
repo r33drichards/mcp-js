@@ -1,4 +1,7 @@
 //! Request-scoped hosts must not freeze V8 before snapshot persistence finishes.
+#[path = "support/approval.rs"]
+mod approval;
+
 use serde_json::{Value, json};
 use server::engine::ffi_config::{
     BlobStoreBuilder, EngineConfigBuilder, ExecutionLimitsBuilder, FilesystemAccessBuilder,
@@ -12,6 +15,9 @@ fn engine(dir: &Path) -> Arc<Engine> {
     std::fs::write(&policy, "package mcp.filesystem\ndefault allow = false\nallow if { startswith(input.path, \"/workspace/\") }\n").unwrap();
     Engine::create(
         EngineConfigBuilder::new()
+            .policies_json(approval::merge(json!({
+                "fs_snapshot":{"policies":[{"url":"inline:rego:package mcp.fs_snapshot\ndefault allow = true"}]}
+            })))
             .limits(
                 ExecutionLimitsBuilder::new()
                     .heap_memory_max_mb(64)
@@ -142,10 +148,9 @@ async fn explicit_wait_stays_inline_for_task_capable_http_clients() {
         "package mcp.filesystem\ndefault allow = false\n",
     )
     .unwrap();
-    let policies = json!({
+    let policies = approval::merge(json!({
         "filesystem": {"policies": [{"url": format!("file://{}", policy.display())}]}
-    })
-    .to_string();
+    }));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -242,7 +247,22 @@ async fn dropping_invocation_closes_pending_host_consumer() {
     use std::time::Duration;
 
     initialize_v8();
-    let engine = Engine::create_stateless(64, 10).unwrap();
+    let engine = Engine::create(
+        EngineConfigBuilder::new()
+            .limits(
+                server::engine::ffi_config::ExecutionLimitsBuilder::new()
+                    .heap_memory_max_mb(64)
+                    .execution_timeout_secs(10)
+                    .build()
+                    .unwrap(),
+            )
+            .policies_json(approval::merge(json!({
+                "mcp_tools":{"policies":[{"url":"inline:rego:package mcp.tools\ndefault allow = true"}]}
+            })))
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
     let channel = HostToolRun::create(
         "host".into(),
         vec![ToolDefinition {

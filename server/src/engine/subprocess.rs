@@ -87,7 +87,7 @@ async fn await_with_timeout<T>(
 
 #[derive(Serialize)]
 struct SubprocessPolicyInput {
-    /// The type of operation: "command_output", "command_spawn", or "exec".
+    /// The launch operation is "command_output" or "exec".
     operation: String,
     /// The command to execute.
     command: String,
@@ -132,7 +132,7 @@ async fn op_subprocess_output(
 
             let (eff, eff_input) =
                 run_pre_hooks(&hooks, "command_output", &command, &args, &options).await?;
-            let result = execute_subprocess_effective(eff_input.clone(), None).await?;
+            let result = execute_subprocess_effective(&hooks, eff_input.clone(), None).await?;
             run_post_hooks(&hooks, "command_output", &eff.command, &eff_input, result).await
         })
         .await
@@ -183,7 +183,7 @@ fn op_subprocess_output_sync(
                 }
                 let (eff, input) =
                     run_pre_hooks(&hooks, "command_output", &command, &args, &options).await?;
-                let result = execute_subprocess_effective(input.clone(), None).await?;
+                let result = execute_subprocess_effective(&hooks, input.clone(), None).await?;
                 run_post_hooks(&hooks, "command_output", &eff.command, &input, result).await
             },
         ))
@@ -247,7 +247,8 @@ async fn op_subprocess_exec(
             )
             .await?;
             let encoding = options.encoding.as_deref().unwrap_or("utf8").to_string();
-            let result = execute_subprocess_effective(eff_input.clone(), Some(&encoding)).await?;
+            let result =
+                execute_subprocess_effective(&hooks, eff_input.clone(), Some(&encoding)).await?;
 
             // Post-hook messages name what actually ran: the effective shell
             // command a pre hook may have rewritten, not the original string.
@@ -587,11 +588,35 @@ async fn collect_output_limited(
 /// In layered-stack mode this is the innermost layer and may run more than
 /// once (a layer may retry).
 async fn execute_subprocess_effective(
+    hooks: &HookChain,
     effective: serde_json::Value,
     encoding: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let eff: EffectiveSubprocess = serde_json::from_value(effective)
+    let eff: EffectiveSubprocess = serde_json::from_value(effective.clone())
         .map_err(|e| format!("subprocess: invalid effective input: {}", e))?;
+
+    // The public APIs return a single buffered result. Authorize every
+    // requested pipe, cwd and environment before launching so even a veto
+    // on the last sub-operation leaves the command unstarted. Retry paths
+    // call this executor again and therefore acquire their own decisions.
+    let mut request = effective;
+    request["parent_operation"] = request["operation"].clone();
+    let mut attempts = Vec::new();
+    for (op, required) in [
+        ("cwd", eff.cwd.is_some()),
+        ("env", eff.env.is_some()),
+        ("stdin", eff.stdin.is_some()),
+        ("stdout", true),
+        ("stderr", true),
+        ("status", true),
+    ] {
+        if required {
+            hooks.transport_gate(&request, op).await?;
+            if hooks.has_post() {
+                attempts.push(op);
+            }
+        }
+    }
 
     let mut cmd = tokio::process::Command::new(&eff.command);
     cmd.args(&eff.args);
@@ -606,7 +631,25 @@ async fn execute_subprocess_effective(
         cmd.envs(env);
     }
 
+    let stdin_bytes = eff.stdin.as_ref().map_or(0, Vec::len);
     let output = collect_output_limited(cmd, eff.stdin, &eff.command).await?;
+    for op in attempts {
+        // This request is fixed. Reuse its buffer instead of retaining a
+        // whole copy of stdin and the environment for each pipe.
+        request["operation"] = serde_json::json!(op);
+        let metadata = match op {
+            "cwd" | "env" => serde_json::json!({"applied": true}),
+            "stdin" => serde_json::json!({"bytes": stdin_bytes}),
+            "stdout" => serde_json::json!({"bytes": output.stdout.len()}),
+            "stderr" => serde_json::json!({"bytes": output.stderr.len()}),
+            "status" => serde_json::json!({
+                "code": output.status.code().unwrap_or(-1),
+                "success": output.status.success(),
+            }),
+            _ => return Err("subprocess: unclassified operation".into()),
+        };
+        hooks.check_post(&request, metadata).await?;
+    }
 
     let mut result = match encoding {
         // exec: honor the caller's encoding and echo it for the JS wrapper.
@@ -636,7 +679,7 @@ async fn execute_subprocess_effective(
 /// rewrite the command, short-circuit with a synthetic result, retry, or
 /// transform the result document.
 async fn run_stack_mode(
-    hooks: &HookChain,
+    hooks: &Arc<HookChain>,
     operation: &str,
     command: &str,
     args: &[String],
@@ -663,10 +706,13 @@ async fn run_stack_mode(
     } else {
         None
     };
+    let attempts = hooks.clone();
     let executor: super::hooks::StackExecutor = std::sync::Arc::new(move |effective| {
+        let hooks = attempts.clone();
         let encoding = encoding.clone();
-        Box::pin(async move { execute_subprocess_effective(effective, encoding.as_deref()).await })
-            as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+        Box::pin(async move {
+            execute_subprocess_effective(&hooks, effective, encoding.as_deref()).await
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
     });
     let output = hooks
         .run_stack_full(input_value, |_| Ok(()), executor)
@@ -775,6 +821,49 @@ fn base64_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn veto_on_any_buffered_suboperation_prevents_launch() {
+        use crate::engine::hooks::{Hook, HookBuilder, HookCaps};
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("started");
+        for denied in ["cwd", "env", "stdin", "stdout", "stderr", "status"] {
+            let chain = HookBuilder::new(
+                "subprocess",
+                HookCaps {
+                    input_mutation: true,
+                    post: true,
+                },
+            )
+            .pre(Hook::native(move |input| {
+                if input["operation"] != "command_output" {
+                    assert_eq!(input["parent_operation"], "command_output");
+                }
+                Ok(Some(
+                    serde_json::json!({"allow":input["operation"] != denied}),
+                ))
+            }))
+            .build()
+            .unwrap();
+            let options = SubprocessOptions {
+                stdin: Some(vec![1]),
+                env: Some(HashMap::new()),
+                cwd: Some(directory.path().to_string_lossy().into_owned()),
+                timeout: None,
+                encoding: None,
+            };
+            let args = vec!["-c".into(), ": >started".into()];
+            let (_, input) = run_pre_hooks(&chain, "command_output", "/bin/sh", &args, &options)
+                .await
+                .unwrap();
+            let err = execute_subprocess_effective(&chain, input, None)
+                .await
+                .unwrap_err();
+            assert!(err.contains(denied), "{err}");
+            assert!(!marker.exists());
+        }
+    }
 
     #[test]
     fn test_subprocess_policy_input_serialization() {

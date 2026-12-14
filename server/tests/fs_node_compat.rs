@@ -13,6 +13,9 @@
 //! Driven through `execute_stateless` against the real filesystem (a temp dir),
 //! with assertions read back from captured `console.log` output.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::Once;
 
 use server::engine::fs::{FsConfig, FsMountHandle};
@@ -78,7 +81,7 @@ fn run_fs(code: &str) -> String {
 fn run_fs_hardened(code: &str, hardening: HardeningConfig) -> String {
     let (tree, tmp) = console_tree();
     let fsc = allow_all_fs();
-    let config = ExecutionConfig::new(32 * 1024 * 1024)
+    let config = ExecutionConfig::new(32 * 1024 * 1024).io_hooks(approval::io())
         .console_tree(tree.clone())
         .maybe_fs_config(Some(&fsc))
         .hardening(hardening);
@@ -260,7 +263,7 @@ fn node_fs_write_file_sync_writes_to_mounted_filesystem() {
     let (tree, console_tmp) = console_tree();
     let fs_config = allow_all_fs();
     let mount = FsMountHandle::new(SessionMount::empty(FsStore::in_memory()));
-    let config = ExecutionConfig::new(32 * 1024 * 1024)
+    let config = ExecutionConfig::new(32 * 1024 * 1024).io_hooks(approval::io())
         .console_tree(tree)
         .maybe_fs_config(Some(&fs_config))
         .maybe_fs_mount(Some(mount.clone()));

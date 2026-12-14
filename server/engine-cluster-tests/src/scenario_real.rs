@@ -174,10 +174,11 @@ pub(super) fn run_scenario(sc: &Scenario) -> ScenarioResult {
                 let db = sled::Config::new().path("/scenario-db")
                     .flush_every_ms(None).simulated_power_loss(crash_flag).open()?;
                 let generation = opened.fetch_add(1, Ordering::SeqCst) + 1;
-                let node = ClusterNode::new_authenticated(
+                let node = ClusterNode::new_authenticated_with_io(
                     cfg,
                     db.clone(),
                     CLUSTER_TOKEN.into(),
+                    test_cluster_io(),
                 )
                 .unwrap()
                 .with_peer_rpc(Arc::new(SimRpc));
@@ -657,3 +658,7 @@ async fn run_client(sc: &Scenario, control: Rc<RefCell<Control>>) -> ScenarioRes
         artifact_dir: None,
     }
 }
+
+#[path = "../../tests/support/cluster.rs"]
+mod cluster_io_fixture;
+use cluster_io_fixture::test_cluster_io;

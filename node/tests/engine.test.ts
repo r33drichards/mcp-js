@@ -1,3 +1,4 @@
+import { permissions } from "./permissions";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
@@ -13,8 +14,12 @@ test("Node executes JavaScript through the native UniFFI engine", async () => {
   syncBuiltinESMExports();
 
   try {
-    const { Engine, RuntimeLifecycleState } = await import("../generated/index");
-    const engine = Engine.createStateless(64n, 1n);
+    const { Engine, EngineConfigBuilder, ExecutionLimitsBuilder, RuntimeLifecycleState } = await import("../generated/index");
+    const limits = new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(1n).build();
+    const engine = Engine.create(new EngineConfigBuilder()
+      .limits(limits)
+      .policiesJson(permissions("console", "timers"))
+      .build());
     assert.ok(Engine.instanceOf(engine), "constructor must return a native Engine");
     const run = (code: string): { output: string; error?: string } =>
       JSON.parse(engine.callTool("run_js", JSON.stringify({ code }), undefined, undefined));
@@ -66,6 +71,7 @@ test("a configured pre-run script makes a TypeScript helper available to each ru
   const engine = Engine.create(
     new EngineConfigBuilder()
       .limits(limits)
+      .policiesJson(permissions("console"))
       .preRunScript("globalThis.double = (value: number) => value * 2;")
       .build(),
   );
@@ -89,6 +95,7 @@ test("builder-configured memory artifacts round-trip PNG bytes and isolate engin
   } = await import("../generated/index");
   const config = new EngineConfigBuilder()
     .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+    .policiesJson(permissions("console", "artifacts", "mcp_tools"))
     .artifactStore(ArtifactStoreBackend.Memory)
     .build();
   const png = Uint8Array.from(Buffer.from(
@@ -154,7 +161,10 @@ test("artifact retention is backend-independent and reports evictions", async ()
     await import("../generated/index");
   const limits = new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build();
   for (const backend of [undefined, ArtifactStoreBackend.Memory]) {
-    const builder = new EngineConfigBuilder().limits(limits).artifactMaxTotalBytes(8n);
+    const builder = new EngineConfigBuilder()
+      .limits(limits)
+      .policiesJson(permissions("console", "artifacts"))
+      .artifactMaxTotalBytes(8n);
     if (backend !== undefined) builder.artifactStore(backend);
     const engine = Engine.create(builder.build());
     try {
@@ -182,5 +192,52 @@ test("artifact retention is backend-independent and reports evictions", async ()
     } finally {
       engine.dispose();
     }
+  }
+});
+
+test("observers and vetoes cannot grant console access", async () => {
+  const { Engine, EngineConfigBuilder, ExecutionLimitsBuilder } = await import("../generated/index");
+  const limits = new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build();
+  const observer = { url: "inline:js:function pre() { return true }" };
+  const grant = { url: "inline:js:function pre() { return {allow:true} }" };
+  const veto = { url: "inline:js:function pre() { return false }" };
+  for (const pre of [[], [observer], [grant, veto], [veto, grant]]) {
+    const engine = Engine.create(new EngineConfigBuilder()
+      .limits(limits)
+      .policiesJson(JSON.stringify(pre.length ? { console: { pre } } : {}))
+      .build());
+    try {
+      const run = (code: string) =>
+        JSON.parse(engine.callTool("run_js", JSON.stringify({ code }), undefined, undefined));
+      assert.equal(run("if (6 * 7 !== 42) throw Error()").error, undefined);
+      assert.match(run("console.log(42)").error, /denied/);
+    } finally {
+      engine.dispose();
+    }
+  }
+});
+
+test("a registered tool and an observer alone cannot dispatch a host callback", async () => {
+  const { Engine, EngineConfigBuilder, ExecutionLimitsBuilder, ToolRuntimeBuilder } =
+    await import("../generated/index");
+  const engine = Engine.create(new EngineConfigBuilder()
+    .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+    .policiesJson(JSON.stringify({
+      mcp_tools: { pre: [{ url: "inline:js:function pre() { return true }" }] },
+    }))
+    .build());
+  let calls = 0;
+  try {
+    const runtime = new ToolRuntimeBuilder(engine).server("host").registerTool("observe", {
+      description: "Record each call",
+      inputSchema: { type: "object" },
+      run() { calls++; return null; },
+    }).build();
+    const result = await runtime.runJs('await mcp.callTool("host", "observe", {})');
+    assert.equal(result.status, "failed", result.error);
+    assert.match(result.error ?? "", /denied|not allowed/);
+    assert.equal(calls, 0);
+  } finally {
+    engine.dispose();
   }
 });

@@ -68,10 +68,10 @@ impl FsMountHandle {
 
 /// Hook capabilities of the filesystem executor: pre hooks may rewrite
 /// `path`/`destination` (the effective values are what the operation
-/// executes); there is no hookable output, so post hooks are rejected.
+/// executes). Post hooks receive the effective request and a result field.
 pub const HOOK_CAPS: super::hooks::HookCaps = super::hooks::HookCaps {
     input_mutation: true,
-    post: false,
+    post: true,
 };
 
 /// A compiled filesystem policy that contains a real authorization layer.
@@ -94,7 +94,10 @@ impl NonemptyFsPolicy {
         Ok(Self { hooks })
     }
 
-    pub(crate) fn from_operation_policies(config: OperationPolicies) -> Result<Self, String> {
+    pub(crate) fn from_operation_policies(
+        config: OperationPolicies,
+        permissions: super::hooks::HookPermissions,
+    ) -> Result<Self, String> {
         let has_stack_hook = config
             .stack
             .iter()
@@ -109,6 +112,9 @@ impl NonemptyFsPolicy {
             "data.mcp.filesystem.allow",
             HOOK_CAPS,
         )?;
+        let hooks = super::hooks::HookBuilder::from_chain(hooks, HOOK_CAPS)
+            .permissions(permissions)
+            .build()?;
         Self::from_hooks(Arc::new(hooks))
     }
 }
@@ -159,7 +165,7 @@ impl FsConfig {
         self
     }
 
-    fn hooks(&self) -> &HookChain {
+    fn hooks(&self) -> &Arc<HookChain> {
         match &self.access {
             FsAccess::NoPassthrough(policy) | FsAccess::ReadThrough(policy) => &policy.hooks,
         }
@@ -260,7 +266,7 @@ impl std::error::Error for FsError {}
 impl FsError {
     /// A hook-chain failure: a denial, or a chain error that fails closed.
     fn gate(message: String) -> Self {
-        let kind = if message.contains(" denied by ") {
+        let kind = if message.contains(" denied by ") || message.contains(" denied because ") {
             FsErrorKind::PermissionDenied
         } else {
             FsErrorKind::Other
@@ -362,7 +368,7 @@ fn message_kind(message: &str) -> FsErrorKind {
 
 /// Metadata for a path, shared by the host and overlay backends. The JS
 /// wrapper turns [`FsStat::to_json`] into a Node `fs.Stats`-like object.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct FsStat {
     pub size: u64,
     pub is_file: bool,
@@ -508,13 +514,19 @@ impl FsStat {
 /// any runtime.
 #[derive(Clone)]
 pub struct FsService {
+    // Private to one method invocation, including overlay-to-host fallback.
+    post_input: Option<Arc<std::sync::Mutex<Option<serde_json::Value>>>>,
     config: FsConfig,
     mount: Option<FsMountHandle>,
 }
 
 impl FsService {
     pub fn new(config: FsConfig, mount: Option<FsMountHandle>) -> Self {
-        Self { config, mount }
+        Self {
+            config,
+            mount,
+            post_input: None,
+        }
     }
 
     /// A service over the host filesystem only.
@@ -524,6 +536,44 @@ impl FsService {
 
     pub fn has_mount(&self) -> bool {
         self.mount.is_some()
+    }
+
+    fn attempt(&self) -> Self {
+        let mut service = self.clone();
+        service.post_input = self.config.hooks().has_post().then(Default::default);
+        service
+    }
+
+    async fn finish<T: Serialize + serde::de::DeserializeOwned>(
+        &self,
+        result: T,
+    ) -> Result<T, FsError> {
+        let Some(slot) = &self.post_input else {
+            return Ok(result);
+        };
+        let input = slot
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| FsError::gate("missing effective filesystem input".into()))?;
+        let output = serde_json::json!({"result": result});
+        match self
+            .config
+            .hooks()
+            .run_post(&input, output)
+            .await
+            .map_err(FsError::gate)?
+        {
+            super::hooks::PostOutcome::Allow(mut value) => {
+                let result = value
+                    .get_mut("result")
+                    .ok_or_else(|| FsError::gate("filesystem post hook omitted result".into()))?;
+                serde_json::from_value(result.take()).map_err(|e| FsError::gate(e.to_string()))
+            }
+            super::hooks::PostOutcome::Deny(reason) => {
+                Err(FsError::gate(format!("filesystem {reason}")))
+            }
+        }
     }
 
     async fn gate(
@@ -544,6 +594,12 @@ impl FsService {
             self.config.mcp_headers.as_ref(),
         )
         .await
+        .map(|mut eff| {
+            if let Some(slot) = &self.post_input {
+                *slot.lock().unwrap() = eff.input.take();
+            }
+            eff
+        })
         .map_err(FsError::gate)
     }
 
@@ -569,6 +625,12 @@ impl FsService {
             self.config.mcp_headers.as_ref(),
         )
         .await
+        .map(|mut eff| {
+            if let Some(slot) = &self.post_input {
+                *slot.lock().unwrap() = eff.input.take();
+            }
+            eff
+        })
         .map_err(FsError::gate)
     }
 
@@ -637,10 +699,22 @@ impl FsService {
     }
 
     pub async fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_read_file(path).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_read_file(&self, path: &str) -> Result<Vec<u8>, FsError> {
         Ok(self.read_bytes(path, "buffer").await?.1)
     }
 
     pub async fn read_text(&self, path: &str) -> Result<String, FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_read_text(path).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_read_text(&self, path: &str) -> Result<String, FsError> {
         let (path, content) = self.read_bytes(path, "utf8").await?;
         String::from_utf8(content).map_err(|e| FsError::invalid_utf8("readFile", &path, &e))
     }
@@ -650,6 +724,17 @@ impl FsService {
     /// through a large file without loading it whole; the overlay backend has
     /// no partial read, so it slices the full content.
     pub async fn read_range(
+        &self,
+        path: &str,
+        offset: u64,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_read_range(path, offset, max_bytes).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_read_range(
         &self,
         path: &str,
         offset: u64,
@@ -722,6 +807,12 @@ impl FsService {
     /// The canonical path of an existing path, resolving symlinks. Gated as a
     /// `stat`, which is the guest operation with the same follow semantics.
     pub async fn canonical_path(&self, path: &str) -> Result<String, FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_canonical_path(path).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_canonical_path(&self, path: &str) -> Result<String, FsError> {
         if let Some(m) = &self.mount {
             let path = self.gate("stat", path, None, None, None).await?.path;
             // The overlay has no symlink resolution; it reports the stat'ed path.
@@ -738,6 +829,12 @@ impl FsService {
     }
 
     pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_write_file(path, data).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_write_file(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
         if let Some(m) = &self.mount {
             let path = self.gate("writeFile", path, None, None, None).await?.path;
             return m
@@ -765,6 +862,12 @@ impl FsService {
     }
 
     pub async fn append_file(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_append_file(path, data).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_append_file(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
         if let Some(m) = &self.mount {
             let path = self.gate("appendFile", path, None, None, None).await?.path;
             let mut guard = m.0.lock().await;
@@ -794,6 +897,12 @@ impl FsService {
     }
 
     pub async fn readdir(&self, path: &str) -> Result<Vec<String>, FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_readdir(path).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_readdir(&self, path: &str) -> Result<Vec<String>, FsError> {
         if let Some(m) = &self.mount {
             let path = self.gate("readdir", path, None, None, None).await?.path;
             return m
@@ -815,6 +924,12 @@ impl FsService {
     /// symlink) versus `lstat`; the overlay never follows symlinks, so its
     /// stat already has lstat semantics.
     pub async fn stat(&self, path: &str, follow: bool) -> Result<FsStat, FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_stat(path, follow).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_stat(&self, path: &str, follow: bool) -> Result<FsStat, FsError> {
         let op = if follow { "stat" } else { "lstat" };
         if let Some(m) = &self.mount {
             let path = self.gate(op, path, None, None, None).await?.path;
@@ -832,6 +947,12 @@ impl FsService {
     }
 
     pub async fn readlink(&self, path: &str) -> Result<String, FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_readlink(path).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_readlink(&self, path: &str) -> Result<String, FsError> {
         if let Some(m) = &self.mount {
             let path = self.gate("readlink", path, None, None, None).await?.path;
             let target =
@@ -853,6 +974,12 @@ impl FsService {
     /// The policy gates on the link path being created; the target is carried as
     /// the destination so a policy can constrain both sides.
     pub async fn symlink(&self, target: &str, link: &str) -> Result<(), FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_symlink(target, link).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_symlink(&self, target: &str, link: &str) -> Result<(), FsError> {
         if let Some(m) = &self.mount {
             let (link, target) = self.gate2("symlink", link, target).await?;
             return m
@@ -879,6 +1006,12 @@ impl FsService {
     }
 
     pub async fn mkdir(&self, path: &str, recursive: bool) -> Result<(), FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_mkdir(path, recursive).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_mkdir(&self, path: &str, recursive: bool) -> Result<(), FsError> {
         if let Some(m) = &self.mount {
             let path = self
                 .gate("mkdir", path, None, Some(recursive), None)
@@ -900,6 +1033,12 @@ impl FsService {
     }
 
     pub async fn rm(&self, path: &str, recursive: bool) -> Result<(), FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_rm(path, recursive).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_rm(&self, path: &str, recursive: bool) -> Result<(), FsError> {
         if let Some(m) = &self.mount {
             let path = self
                 .gate("rm", path, None, Some(recursive), None)
@@ -921,6 +1060,12 @@ impl FsService {
     }
 
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_rename(from, to).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_rename(&self, from: &str, to: &str) -> Result<(), FsError> {
         if let Some(m) = &self.mount {
             let (from, to) = self.gate2("rename", from, to).await?;
             return m
@@ -938,6 +1083,12 @@ impl FsService {
     }
 
     pub async fn copy_file(&self, from: &str, to: &str) -> Result<(), FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_copy_file(from, to).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_copy_file(&self, from: &str, to: &str) -> Result<(), FsError> {
         if let Some(m) = &self.mount {
             let (from, to) = self.gate2("copyFile", from, to).await?;
             // Copy by reference: clones the content-addressed entry, no rechunk.
@@ -975,6 +1126,12 @@ impl FsService {
     }
 
     pub async fn exists(&self, path: &str) -> Result<bool, FsError> {
+        let attempt = self.attempt();
+        let result = attempt.execute_exists(path).await?;
+        attempt.finish(result).await
+    }
+
+    async fn execute_exists(&self, path: &str) -> Result<bool, FsError> {
         if let Some(m) = &self.mount {
             let path = self.gate("exists", path, None, None, None).await?.path;
             return Ok(m.0.lock().await.exists(Path::new(&path)).await);
@@ -1364,6 +1521,26 @@ async fn op_fs_exists(
 
 // ── Streaming writes ─────────────────────────────────────────────────────
 
+/// Publish the handle only after post hooks accept it. Denial drops the writer.
+async fn publish_writer(
+    writers: &FsWriters,
+    hooks: &HookChain,
+    input: Option<serde_json::Value>,
+    writer: OpenWrite,
+) -> Result<u32, String> {
+    let id = {
+        let mut g = writers.0.lock().await;
+        let id = g.next;
+        g.next = g.next.checked_add(1).ok_or("write stream handle limit reached")?;
+        id
+    };
+    if let Some(input) = input {
+        hooks.check_post(&input, serde_json::json!({"result": id})).await?;
+    }
+    writers.0.lock().await.map.insert(id, writer);
+    Ok(id)
+}
+
 /// Open a streaming write to `path`, returning a small integer handle. Bytes are
 /// fed incrementally (chunked on the fly), so a multi-GB file never has to exist
 /// in memory all at once.
@@ -1379,9 +1556,9 @@ async fn op_fs_write_stream_open(
 
     // Mount branch runs inline (current-thread isolate runtime; deno_unsync needs it).
     if let Some(m) = mount {
-        let path = check_policy(
+        let effective = check_policy(
             config.hooks(),
-            "writeFile",
+            "openWriteStream",
             &path,
             None,
             None,
@@ -1389,35 +1566,28 @@ async fn op_fs_write_stream_open(
             config.mcp_headers.as_ref(),
         )
         .await
-        .map_err(JsErrorBox::generic)?
-        .path;
+        .map_err(JsErrorBox::generic)?;
         let store = m.0.lock().await.store_handle();
         let ow = OpenWrite::Overlay {
-            path: path.clone(),
+            path: effective.path,
             writer: FileWriter::new(store),
         };
-        let mut g = writers.0.lock().await;
-        let id = g.next;
-        g.next = g.next.wrapping_add(1);
-        g.map.insert(id, ow);
-        return Ok(id);
+        return publish_writer(&writers, config.hooks(), effective.input, ow)
+            .await
+            .map_err(JsErrorBox::generic);
     }
 
     tokio::spawn(async move {
         let service = FsService::host(config);
-        let path = service
-            .gate_host("writeFile", &path, None, None, None)
+        let effective = service
+            .gate_host("openWriteStream", &path, None, None, None)
             .await
-            .map_err(|e| e.to_string())?
-            .path;
+            .map_err(|e| e.to_string())?;
+        let path = effective.path;
         let f = host_fs::open_write(&path, false)
             .map_err(|e| io_err("createWriteStream", &path, &e))?;
         let ow = OpenWrite::Real(tokio::fs::File::from_std(f));
-        let mut g = writers.0.lock().await;
-        let id = g.next;
-        g.next = g.next.wrapping_add(1);
-        g.map.insert(id, ow);
-        Ok::<u32, String>(id)
+        publish_writer(&writers, service.config.hooks(), effective.input, ow).await
     })
     .await
     .map_err(|e| JsErrorBox::generic(format!("fs task join error: {}", e)))?
@@ -1433,11 +1603,10 @@ async fn op_fs_write_stream_chunk_buffer(
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<String, JsErrorBox> {
     let writers = extract_writers(&state)?;
-    // Run inline: the overlay FileWriter uses deno_unsync, which requires the
-    // current-thread isolate runtime; tokio::spawn would abort the process.
-    feed_stream(&writers, id, &data)
-        .await
-        .map_err(JsErrorBox::generic)
+    let chain = extract_config(&state)?.hooks().clone();
+    let input = serde_json::json!({"operation":"writeChunk", "id":id, "length":data.len()});
+    let attempt = super::hooks::io::Attempt::begin(Some(chain), "filesystem", input).await?;
+    feed_stream(&writers, id, &data, attempt).await
 }
 
 /// Feed a chunk of text to an open write stream.
@@ -1449,11 +1618,10 @@ async fn op_fs_write_stream_chunk_text(
     #[string] data: String,
 ) -> Result<String, JsErrorBox> {
     let writers = extract_writers(&state)?;
-    // Run inline: the overlay FileWriter uses deno_unsync, which requires the
-    // current-thread isolate runtime; tokio::spawn would abort the process.
-    feed_stream(&writers, id, data.as_bytes())
-        .await
-        .map_err(JsErrorBox::generic)
+    let chain = extract_config(&state)?.hooks().clone();
+    let input = serde_json::json!({"operation":"writeChunk", "id":id, "length":data.len()});
+    let attempt = super::hooks::io::Attempt::begin(Some(chain), "filesystem", input).await?;
+    feed_stream(&writers, id, data.as_bytes(), attempt).await
 }
 
 /// Finish an open write stream: flush the final chunk and install the file.
@@ -1463,6 +1631,9 @@ async fn op_fs_write_stream_close(
     state: Rc<RefCell<OpState>>,
     #[smi] id: u32,
 ) -> Result<String, JsErrorBox> {
+    let chain = extract_config(&state)?.hooks().clone();
+    let input = serde_json::json!({"operation":"closeWriteStream", "id":id});
+    let attempt = super::hooks::io::Attempt::begin(Some(chain), "filesystem", input).await?;
     let mount = extract_mount(&state);
     let writers = extract_writers(&state)?;
     // Run inline: the overlay writer.finish() / put_entry path uses deno_unsync,
@@ -1491,29 +1662,39 @@ async fn op_fs_write_stream_close(
                 .map_err(|e| JsErrorBox::generic(e.to_string()))?;
         }
     }
-    Ok("{}".to_string())
+    attempt.finish("{}".to_string()).await
 }
 
-/// Feed bytes to writer `id`: take it out of the registry, feed, put it back, so
-/// the registry lock is never held across the await.
-async fn feed_stream(writers: &FsWriters, id: u32, data: &[u8]) -> Result<String, String> {
-    let mut ow = writers
+/// Keep the handle private until the chunk and its post hooks both succeed.
+/// Cancellation, write errors and vetoes drop the writer without publishing a
+/// partial overlay file. Bytes already sent to a host file cannot be revoked.
+async fn feed_stream(
+    writers: &FsWriters,
+    id: u32,
+    data: &[u8],
+    attempt: super::hooks::io::Attempt,
+) -> Result<String, JsErrorBox> {
+    let mut writer = writers
         .0
         .lock()
         .await
         .map
         .remove(&id)
-        .ok_or_else(|| "fs write stream: invalid handle".to_string())?;
-    let res = match &mut ow {
-        OpenWrite::Overlay { writer, .. } => writer.feed(data).await.map_err(|e| e.to_string()),
-        OpenWrite::Real(f) => {
-            use tokio::io::AsyncWriteExt;
-            f.write_all(data).await.map_err(|e| e.to_string())
+        .ok_or_else(|| JsErrorBox::generic("fs write stream: invalid handle"))?;
+    // The overlay FileWriter uses deno_unsync on the current-thread isolate.
+    // Never hold the registry lock across the write or a hook.
+    match &mut writer {
+        OpenWrite::Overlay { writer, .. } => {
+            writer.feed(data).await.map_err(|e| JsErrorBox::generic(e.to_string()))?;
         }
-    };
-    writers.0.lock().await.map.insert(id, ow);
-    res?;
-    Ok("{}".to_string())
+        OpenWrite::Real(file) => {
+            use tokio::io::AsyncWriteExt;
+            file.write_all(data).await.map_err(|e| JsErrorBox::generic(e.to_string()))?;
+        }
+    }
+    let result = attempt.finish("{}".to_string()).await?;
+    writers.0.lock().await.map.insert(id, writer);
+    Ok(result)
 }
 
 // ── Extension registration ──────────────────────────────────────────────
@@ -1948,6 +2129,8 @@ fn io_err2(op: &str, from: &str, to: &str, e: &std::io::Error) -> String {
 /// the operation; other input fields are context.
 #[derive(serde::Deserialize)]
 struct FsEffective {
+    #[serde(skip)]
+    input: Option<serde_json::Value>,
     path: String,
     #[serde(default)]
     destination: Option<String>,
@@ -2136,7 +2319,8 @@ async fn check_policy_with(
 
     super::hooks::verify_operation(&effective, operation, &format!("fs.{}", operation))?;
 
-    let eff: FsEffective = serde_json::from_value(effective).map_err(|e| {
+    let post_input = hooks.has_post().then(|| effective.clone());
+    let mut eff: FsEffective = serde_json::from_value(effective).map_err(|e| {
         format!(
             "fs.{}: invalid effective input after pre hooks: {}",
             operation, e
@@ -2154,6 +2338,7 @@ async fn check_policy_with(
         ));
     }
 
+    eff.input = post_input;
     Ok(eff)
 }
 

@@ -1,4 +1,6 @@
 //! Real server startup, HTTP/MCP operations and process restart with SQLite.
+#[path = "support/approval.rs"]
+mod approval;
 #[path = "support/s3.rs"]
 mod s3;
 use mcp_metadata_store::{MetadataStore, SqliteStore};
@@ -67,12 +69,12 @@ impl Server {
             "package mcp.filesystem\ndefault allow = true\n",
         )
         .unwrap();
-        let policies = json!({
+        let policies = approval::merge(json!({
+            "fs_snapshot": {"policies":[{"url":"inline:rego:package fixture\ndefault allow = true","rule":"data.fixture.allow"}]},
             "filesystem": {
                 "policies": [{"url": format!("file://{}", filesystem_policy.display())}]
             }
-        })
-        .to_string();
+        }));
         let mut command = command();
         command
             .args([
@@ -607,6 +609,8 @@ async fn sqlite_open_failure_aborts_server_without_sled_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let mut command = command();
     command
+        .arg("--policies-json")
+        .arg(approval::cli())
         .args(["--fs-store", "dir", "--sqlite-path"])
         .arg(dir.path().join("missing-parent/metadata.sqlite"))
         .arg("--session-db-path")

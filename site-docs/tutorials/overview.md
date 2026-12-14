@@ -8,6 +8,10 @@ For task-focused recipes ("how do I do X?") see the
 [Concepts](../concepts/overview.md). If you haven't installed the server yet,
 start with [Install](../install/overview.md).
 
+Current server builds need a [service policy](../install/overview.md#start-a-local-server)
+for startup, and independent grants for guest actions such as console output.
+Tutorials pinned to older releases describe the behavior of those versions.
+
 ## Available tutorials
 
 - Install the embedded engine with npm and call a Node.js host tool from guest

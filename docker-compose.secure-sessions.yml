@@ -38,13 +38,16 @@ services:
       - JWKS_AUDIENCE=mcp-client
       - JWKS_ALGORITHM=RS256
     network_mode: "service:keycloak"
+    volumes:
+      - ./policies:/policies:ro
+      - ./examples/compose:/examples:ro
     command:
       - --http-port=3000
       - --jwks-subject=b58a0271-1732-43b4-a640-1227a1b205a1
       - --heap-store=dir
       - --heap-dir=/data/heaps
       - --session-db-path=/data/sessions
-      - --policies-json={"fetch":{"policies":[{"url":"http://opa:8181"}]},"filesystem":{"policies":[{"url":"http://opa:8181"}]}}
+      - --policies-json=/examples/secure-sessions.json
       - --fetch-header=scheme=http,host=host.docker.internal,port=4010,header=Authorization,token_url=http://keycloak:8080/realms/mcp/protocol/openid-connect/token,client_id=mcp-client,client_secret=${MCP_CLIENT_SECRET:?set MCP_CLIENT_SECRET}
     tmpfs:
       - /data:uid=1000,gid=1000

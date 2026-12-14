@@ -19,6 +19,19 @@ import urllib.error
 import urllib.request
 
 
+# These grants belong to the native runner. The worker's service and guest
+# policies below are evaluated independently.
+RUNNER_OPERATIONS = [
+    "runtime.signal", "diagnostics.log",
+    "cluster_open", "cluster_read", "cluster_scan", "cluster_write",
+    "cluster_flush", "cluster_bind", "cluster_accept", "cluster_receive",
+    "cluster_respond", "cluster_rpc", "cluster_entropy",
+    "scheduler_read", "scheduler_write", "scheduler_reserve", "scheduler_secret",
+    "scheduler_bind", "scheduler_submit", "scheduler_status", "scheduler_cancel",
+    "scheduler_admit",
+]
+
+
 def eventually(check, timeout=30):
     deadline = time.monotonic() + timeout
     last = None
@@ -169,6 +182,24 @@ allow if {
 }
 ''')
         policies = self.write("policies.json", {
+            "service": {"policies": [{"url": """inline:rego:package mcp.service
+default allow = false
+allow if { input.caller == "service" }
+"""}]},
+            "runtime": {"policies": [{"url": """inline:rego:package mcp.runtime
+default allow = false
+allow if {
+    input.operation in {"readSession", "appendSession"}
+    input.session == "nixos-scheduler"
+}
+"""}]},
+            "timers": {"policies": [{"url": """inline:rego:package mcp.timers
+default allow = false
+allow if {
+    input.operation == "sleep"
+    input.delay_ms == 100
+}
+"""}]},
             "fetch": {"policies": [{"url": policy.as_uri()}]},
         })
         worker_env = dict(self.env, MCP_SCHEDULED_WORKER_CONFIG=str(self.root / "worker.json"))
@@ -179,6 +210,7 @@ allow if {
         eventually(lambda: self.http_status("/api/scheduled/v1/executions/not-found") == 404)
         for i in range(1, 4):
             config = {
+                "service_operations": RUNNER_OPERATIONS,
                 "node_id": f"r{i}", "advertise_addr": f"127.0.0.1:{4400+i}",
                 "cluster_port": 4400+i,
                 "peers": [f"r{j}@127.0.0.1:{4400+j}" for j in range(1, 4) if j != i],

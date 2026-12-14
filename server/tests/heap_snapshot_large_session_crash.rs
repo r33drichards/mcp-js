@@ -39,6 +39,9 @@
 //! Override the repo with `SNAPSHOT_CRASH_REPO_URL` (default: the confirmed
 //! trigger `https://github.com/trycua/cua`).
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -107,13 +110,14 @@ fn write_policies(ws: &Workspace) -> std::path::PathBuf {
         "policies/filesystem.rego",
         "package mcp.filesystem\ndefault allow = true\n",
     );
-    let config = json!({
-        "policies": {
+    let policies = approval::merge(json!({
             "fetch": { "policies": [{ "url": format!("file://{}", fetch.display()) }] },
             "modules": { "policies": [{ "url": format!("file://{}", modules.display()) }] },
             "filesystem": { "policies": [{ "url": format!("file://{}", fs.display()) }] },
-        }
-    });
+            "fs_snapshot": { "policies": [{ "url": "inline:rego:package mcp.fs_snapshot\ndefault allow = true" }] },
+    }));
+    let config = json!({"policies": serde_json::from_str::<serde_json::Value>(&policies).unwrap()});
+
     ws.write(
         "config.json",
         &serde_json::to_string_pretty(&config).unwrap(),

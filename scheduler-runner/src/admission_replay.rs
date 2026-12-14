@@ -881,7 +881,11 @@ async fn only_bound_definite_rejection_crosses_both_http_hops_as_not_launched() 
             payload_digest: digest(&payload),
             payload,
         };
-        let executor = crate::RemoteExecutor::new(authority).unwrap();
+        let executor = crate::RemoteExecutor::new_with_io(
+            authority,
+            crate::service_io::ServiceIo::for_tests(),
+        )
+        .unwrap();
         let result = executor.execute_authorized(dispatch.clone()).await;
         if bound {
             assert!(matches!(result, Outcome::Failed(_)))

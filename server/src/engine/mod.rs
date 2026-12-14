@@ -733,7 +733,7 @@ pub fn strip_typescript_types(code: &str) -> Result<String, String> {
 
     // Report non-fatal parse errors but don't fail on them
     for e in parser.take_errors() {
-        eprintln!("TypeScript parse warning: {:?}", e);
+        tracing::warn!("TypeScript parse warning: {:?}", e);
     }
 
     let globals = Globals::default();
@@ -947,7 +947,7 @@ pub fn inject_wasm_modules(
             // Module requires imports — skip auto-instantiation.
             // The compiled WebAssembly.Module is available as __wasm_<name>
             // for manual instantiation in JavaScript.
-            eprintln!(
+            tracing::debug!(
                 "WASM module '{}' has imports — available as '{}' for manual instantiation in JS",
                 m.name, module_global_name
             );
@@ -1085,6 +1085,7 @@ fn isolate_runtime() -> Result<tokio::runtime::Runtime, String> {
 }
 
 struct OperatorScripts<'a> {
+    module_namespace: String,
     init_script: Option<&'a str>,
     pre_run_script: Option<&'a str>,
 }
@@ -1093,17 +1094,17 @@ async fn evaluate_module(
     runtime: &mut JsRuntime,
     code: &str,
     name: &str,
+    module_namespace: &str,
     main_module_specifier: Option<&str>,
 ) -> Result<deno_core::ModuleId, String> {
     let main_url = if let Some(specifier) = main_module_specifier {
         ModuleSpecifier::parse(specifier)
             .map_err(|e| format!("invalid main module specifier: {}", e))?
     } else {
-        // Snapshots retain the module map across process restarts and hosts.
-        // A process-local counter can reuse a saved entry's URL, corrupting
-        // deno_core's name/handle mapping when the next snapshot is taken.
-        let id = uuid::Uuid::new_v4();
-        ModuleSpecifier::parse(&format!("file:///{name}_{id}.js"))
+        // A fresh isolate has no previous module URLs. Restored isolates use
+        // the input snapshot's digest so concurrent branches and restarts
+        // never reuse an entry in the saved module map or request OS entropy.
+        ModuleSpecifier::parse(&format!("file:///{name}_{module_namespace}.js"))
             .map_err(|e| format!("internal specifier error: {}", e))?
     };
 
@@ -1157,18 +1158,18 @@ fn execute_module(
         if let Some(script) = operator_scripts.init_script
             && !init_marker_present(runtime)?
         {
-            evaluate_module(runtime, script, "init_script", None)
+            evaluate_module(runtime, script, "init_script", &operator_scripts.module_namespace, None)
                 .await
                 .map_err(|e| format!("init script failed: {e}"))?;
             set_init_marker(runtime)?;
         }
         if let Some(script) = operator_scripts.pre_run_script {
-            evaluate_module(runtime, script, "pre_run_script", None)
+            evaluate_module(runtime, script, "pre_run_script", &operator_scripts.module_namespace, None)
                 .await
                 .map_err(|e| format!("pre-run script failed: {e}"))?;
         }
 
-        let mod_id = evaluate_module(runtime, code, "main", main_module_specifier).await?;
+        let mod_id = evaluate_module(runtime, code, "main", &operator_scripts.module_namespace, main_module_specifier).await?;
         if let Some((specifier, source, mode)) = compile_module {
             compile_source(runtime, specifier, source, mode)?;
         }
@@ -1245,6 +1246,7 @@ pub struct ExecutionConfig<'a> {
     pub fetch_config: Option<&'a fetch::FetchConfig>,
     pub websocket_config: Option<&'a websocket::WebSocketConfig>,
     pub http2_config: Option<&'a http2::Http2Config>,
+    pub io_hooks: hooks::io::IoHooks,
     /// Loopback-only TCP for `node:net` servers/clients (Node-compat
     /// harnesses). Off unless explicitly set.
     pub net_tcp_config: Option<net_tcp::NetTcpConfig>,
@@ -1288,6 +1290,7 @@ impl<'a> ExecutionConfig<'a> {
             fetch_config: None,
             websocket_config: None,
             http2_config: None,
+            io_hooks: Default::default(),
             net_tcp_config: None,
             fs_config: None,
             fs_mount: None,
@@ -1413,6 +1416,11 @@ impl<'a> ExecutionConfig<'a> {
         self
     }
 
+    pub fn io_hooks(mut self, hooks: hooks::io::IoHooks) -> Self {
+        self.io_hooks = hooks;
+        self
+    }
+
     pub fn maybe_net_tcp_config(mut self, config: Option<net_tcp::NetTcpConfig>) -> Self {
         self.net_tcp_config = config;
         self
@@ -1464,6 +1472,7 @@ pub fn execute_stateless(
         fetch_config,
         websocket_config,
         http2_config,
+        io_hooks,
         net_tcp_config,
         fs_config,
         fs_mount,
@@ -1484,6 +1493,7 @@ pub fn execute_stateless(
         pre_run_script,
     } = config;
     let operator_scripts = OperatorScripts {
+        module_namespace: "fresh".to_string(),
         init_script,
         pre_run_script,
     };
@@ -1526,6 +1536,7 @@ pub fn execute_stateless(
         extensions.push(crypto::create_extension());
         extensions.push(compression::create_extension());
         extensions.push(urlpattern_support::create_extension());
+        hooks::inventory::validate(&extensions)?;
 
         // Always create a module loader — all code runs as ES modules.
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
@@ -1586,6 +1597,8 @@ pub fn execute_stateless(
         if let Some(h2c) = http2_config {
             runtime.op_state().borrow_mut().put(h2c.clone());
         }
+
+        runtime.op_state().borrow_mut().put(io_hooks);
 
         // Put net config in OpState if loopback TCP is enabled.
         if let Some(ntc) = net_tcp_config.clone() {
@@ -1778,6 +1791,7 @@ pub fn execute_stateful(
         fetch_config,
         websocket_config,
         http2_config,
+        io_hooks,
         net_tcp_config,
         fs_config,
         fs_mount,
@@ -1798,6 +1812,9 @@ pub fn execute_stateful(
         pre_run_script,
     } = config;
     let operator_scripts = OperatorScripts {
+        module_namespace: raw_snapshot.as_deref()
+            .map(|snapshot| blake3::hash(snapshot).to_hex().to_string())
+            .unwrap_or_else(|| "fresh".to_string()),
         init_script,
         pre_run_script,
     };
@@ -1809,14 +1826,14 @@ pub fn execute_stateful(
         // We reclaim the memory after the runtime is consumed by snapshot().
         let leaked_snapshot: Option<(*mut [u8], &'static [u8])> =
             raw_snapshot.filter(|d| !d.is_empty()).map(|data| {
-                eprintln!("creating isolate from snapshot...");
+                tracing::debug!("creating isolate from snapshot");
                 let ptr = Box::into_raw(data.into_boxed_slice());
                 let static_ref: &'static [u8] = unsafe { &*ptr };
                 (ptr, static_ref)
             });
 
         if leaked_snapshot.is_none() {
-            eprintln!("snapshot not found, creating new isolate...");
+            tracing::debug!("creating new isolate");
         }
 
         if let Some((ptr, snapshot)) = leaked_snapshot {
@@ -1873,6 +1890,7 @@ pub fn execute_stateful(
         extensions.push(crypto::create_extension());
         extensions.push(compression::create_extension());
         extensions.push(urlpattern_support::create_extension());
+        hooks::inventory::validate(&extensions)?;
 
         // Always create a module loader — all code runs as ES modules.
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
@@ -1934,6 +1952,8 @@ pub fn execute_stateful(
         if let Some(h2c) = http2_config {
             runtime.op_state().borrow_mut().put(h2c.clone());
         }
+
+        runtime.op_state().borrow_mut().put(io_hooks);
 
         // Put net config in OpState if loopback TCP is enabled.
         if let Some(ntc) = net_tcp_config.clone() {
@@ -2176,6 +2196,7 @@ impl Drop for ExecutionActivity {
 
 #[derive(Clone, uniffi::Object)]
 pub struct Engine {
+    pub(crate) service_io: crate::service_io::ServiceIo,
     pub(crate) storage_owner: crate::owner_storage::OwnerStorage,
     pub(crate) http_functions: Arc<std::sync::OnceLock<crate::http_functions::Management>>,
     heap_storage: Option<AnyHeapStorage>,
@@ -2203,6 +2224,7 @@ pub struct Engine {
     /// OPA-gated fetch configuration. When Some, `fetch()` is injected into the JS runtime.
     fetch_config: Option<Arc<fetch::FetchConfig>>,
     websocket_config: Option<Arc<websocket::WebSocketConfig>>,
+    io_hooks: hooks::io::IoHooks,
     net_tcp_config: Option<net_tcp::NetTcpConfig>,
     http2_config: Option<Arc<http2::Http2Config>>,
     /// Policy-gated filesystem configuration. When Some, `fs` is injected into the JS runtime.
@@ -2376,6 +2398,11 @@ impl<'a> RunJsRequest<'a> {
 }
 
 impl Engine {
+    pub fn service_io(&self) -> &crate::service_io::ServiceIo {
+        &self.service_io
+    }
+
+
     /// Deployment ceilings for HTTP-function per-invocation limits.
     pub fn http_functions_limits(&self) -> (u64, u64) {
         ((self.heap_memory_max_bytes / (1024 * 1024)) as u64, self.execution_timeout_secs)
@@ -2442,6 +2469,7 @@ impl Engine {
             fetch_config: None,
             websocket_config: None,
             http2_config: None,
+            io_hooks: Default::default(),
             net_tcp_config: None,
             fs_config: None,
             execution_registry: None,
@@ -2458,6 +2486,7 @@ impl Engine {
             }),
             mcp_client_manager: None,
             mcp_tools_hooks: None,
+            service_io: Default::default(),
             storage_owner: Default::default(),
             http_functions: Arc::new(std::sync::OnceLock::new()),
             subprocess_config: None,
@@ -2502,6 +2531,7 @@ impl Engine {
             fetch_config: None,
             websocket_config: None,
             http2_config: None,
+            io_hooks: Default::default(),
             net_tcp_config: None,
             fs_config: None,
             execution_registry: None,
@@ -2518,6 +2548,7 @@ impl Engine {
             }),
             mcp_client_manager: None,
             mcp_tools_hooks: None,
+            service_io: Default::default(),
             storage_owner: Default::default(),
             http_functions: Arc::new(std::sync::OnceLock::new()),
             subprocess_config: None,
@@ -2592,6 +2623,23 @@ impl Engine {
     /// Enable the policy-gated WebSocket client in the JS runtime.
     pub fn with_websocket_config(mut self, config: websocket::WebSocketConfig) -> Self {
         self.websocket_config = Some(Arc::new(config));
+        self
+    }
+
+    pub(crate) fn clear_policy_config(&mut self) {
+        self.io_hooks = Default::default();
+        self.fetch_config = None;
+        self.websocket_config = None;
+        self.http2_config = None;
+        self.fs_config = None;
+        self.fs_snapshot_hooks = None;
+        self.run_js_file_policy = None;
+        self.subprocess_config = None;
+        self.mcp_tools_hooks = None;
+    }
+
+    pub fn with_io_hooks(mut self, hooks: hooks::io::IoHooks) -> Self {
+        self.io_hooks = hooks;
         self
     }
 
@@ -2798,7 +2846,7 @@ impl Engine {
         input: &FsSnapshotPolicyInput<'_>,
     ) -> Result<bool, String> {
         let Some(chain) = &self.fs_snapshot_hooks else {
-            return Ok(true);
+            return Ok(false);
         };
         let input = serde_json::to_value(input)
             .map_err(|error| format!("fs_snapshot policy input error: {error}"))?;
@@ -2930,8 +2978,8 @@ impl Engine {
         mcp_headers: Option<&serde_json::Value>,
     ) -> Result<String, String> {
         match &self.run_js_file_policy {
-            None => Err("run_js file-path execution is disabled. Enable it with \
-                 --allow-run-js-file or configure a `run_js_file` policy in \
+            None => Err("run_js file-path execution is disabled. Please \
+                 configure a `run_js_file` policy in \
                  --policies-json."
                 .to_string()),
             Some(policy) => policy.read(path, mcp_headers).await,
@@ -3009,7 +3057,14 @@ impl Engine {
         let heap = match &heap {
             Some(h) if !h.is_empty() => heap,
             _ => match (session.as_ref(), self.session_log.as_ref()) {
-                (Some(session_name), Some(log)) => match log.get_latest(session_name).await {
+                (Some(session_name), Some(log)) => match self
+                    .io_hooks
+                    .runtime(
+                        serde_json::json!({"operation":"readSession","session":session_name}),
+                        log.get_latest(session_name),
+                    )
+                    .await
+                {
                     Ok(Some(entry)) => Some(entry.output_heap),
                     Ok(None) => None,
                     Err(e) => {
@@ -3037,7 +3092,14 @@ impl Engine {
         let fs = match &fs {
             Some(f) if !f.is_empty() => fs,
             _ if self.fs_store.is_some() => match (session.as_ref(), self.session_log.as_ref()) {
-                (Some(session_name), Some(log)) => match log.get_latest(session_name).await {
+                (Some(session_name), Some(log)) => match self
+                    .io_hooks
+                    .runtime(
+                        serde_json::json!({"operation":"readSession","session":session_name}),
+                        log.get_latest(session_name),
+                    )
+                    .await
+                {
                     Ok(Some(entry)) if entry.output_fs.is_some() => entry.output_fs,
                     Ok(_) => Some(session_name.clone()),
                     Err(e) => {
@@ -3067,8 +3129,12 @@ impl Engine {
                     // paths never reach a filesystem-backed store.
                     parse_heap_snapshot_key(h)?;
                     let max_bytes = snapshot_read_limit(heap_memory_max_bytes)?;
-                    let data = storage
-                        .get_bounded(h, max_bytes)
+                    let data = self
+                        .io_hooks
+                        .runtime(
+                            serde_json::json!({"operation":"loadHeap","heap":h}),
+                            storage.get_bounded(h, max_bytes),
+                        )
                         .await
                         .map_err(|error| format!("Failed to restore heap snapshot: {error}"))?;
                     Some(unwrap_snapshot_for_id(&data, h)?)
@@ -3079,7 +3145,15 @@ impl Engine {
             None
         };
 
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = if self.service_io.is_configured() {
+            self.service_io.check("runtime.entropy", serde_json::json!({"purpose":"executionId"}))?;
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            // Local, process-scoped handles are not credentials. There is no
+            // network listener or shared persistent namespace in this mode.
+            static LOCAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            uuid::Uuid::from_u128(LOCAL_ID.fetch_add(1, Ordering::Relaxed) as u128).to_string()
+        };
         let console_tree = registry.register(&id)?;
         let host_console_writer = self
             .host_console_bridge
@@ -3151,10 +3225,14 @@ impl Engine {
         let Some(fm) = fm.as_ref() else {
             return Ok(None);
         };
-        match fm.0.lock().await.push().await {
-            Ok(h) => Ok(Some(ca_to_hex(h.as_bytes()))),
-            Err(e) => Err(format!("fs snapshot flush failed: {e}")),
-        }
+        self.io_hooks
+            .runtime(serde_json::json!({"operation":"pushMount"}), async {
+                match fm.0.lock().await.push().await {
+                    Ok(h) => Ok(Some(ca_to_hex(h.as_bytes()))),
+                    Err(e) => Err(format!("fs snapshot flush failed: {e}")),
+                }
+            })
+            .await
     }
 
     /// Background execution task — runs V8 on the blocking pool with timeout.
@@ -3340,14 +3418,14 @@ impl Engine {
                                     code,
                                     timestamp: chrono::Utc::now().to_rfc3339(),
                                 };
-                                if let Err(error) = log.append(session_name, entry).await {
+                                if let Err(error) = self.io_hooks.runtime(serde_json::json!({"operation":"appendSession","session":session_name}), log.append(session_name, entry)).await {
                                     tracing::warn!("Failed to log session entry: {}", error);
                                 }
                             }
                             if let (Some(tags), Some(output_heap), Some(tag_store)) =
                                 (tags, outcome.heap.as_ref(), &self.heap_tag_store)
                             {
-                                if let Err(error) = tag_store.set_tags(output_heap, tags).await {
+                                if let Err(error) = self.io_hooks.runtime(serde_json::json!({"operation":"setTags","heap":output_heap}), tag_store.set_tags(output_heap, tags)).await {
                                     tracing::warn!("Failed to store heap tags: {}", error);
                                 }
                             }
@@ -3419,6 +3497,7 @@ impl Engine {
                 let fc = self.fetch_config.clone();
                 let wsc = self.websocket_config.clone();
                 let h2c = self.http2_config.clone();
+                let io_hooks = self.io_hooks.clone();
                 let ntc = self.net_tcp_config.clone();
                 let fsc = self.fs_config.clone();
                 let mh = mcp_headers.clone();
@@ -3463,6 +3542,7 @@ impl Engine {
                             .maybe_fetch_config(fc.as_deref())
                             .maybe_websocket_config(wsc.as_deref())
                             .maybe_http2_config(h2c.as_deref())
+                            .io_hooks(io_hooks)
                             .maybe_net_tcp_config(ntc.clone())
                             .maybe_fs_config(fsc.as_deref())
                             .mcp_headers(mh)
@@ -3546,7 +3626,7 @@ impl Engine {
                                         code: code_for_log,
                                         timestamp: chrono::Utc::now().to_rfc3339(),
                                     };
-                                    if let Err(e) = log.append(session_name, entry).await {
+                                    if let Err(e) = self.io_hooks.runtime(serde_json::json!({"operation":"appendSession","session":session_name}), log.append(session_name, entry)).await {
                                         tracing::warn!("Failed to log session entry: {}", e);
                                     }
                                 }
@@ -3569,6 +3649,7 @@ impl Engine {
                 let fc = self.fetch_config.clone();
                 let wsc = self.websocket_config.clone();
                 let h2c = self.http2_config.clone();
+                let io_hooks = self.io_hooks.clone();
                 let ntc = self.net_tcp_config.clone();
                 let fsc = self.fs_config.clone();
                 let mh = mcp_headers.clone();
@@ -3606,6 +3687,7 @@ impl Engine {
                             .maybe_fetch_config(fc.as_deref())
                             .maybe_websocket_config(wsc.as_deref())
                             .maybe_http2_config(h2c.as_deref())
+                            .io_hooks(io_hooks)
                             .maybe_net_tcp_config(ntc.clone())
                             .maybe_fs_config(fsc.as_deref())
                             .mcp_headers(mh)
@@ -3661,8 +3743,9 @@ impl Engine {
 
                 match v8_result {
                     Ok((output, startup_data, content_hash)) => {
-                        if let Err(e) = storage
-                            .put_immutable(&content_hash, &startup_data)
+                        if let Err(e) = self.io_hooks.runtime(
+                            serde_json::json!({"operation":"saveHeap","heap":content_hash,"length":startup_data.len()}),
+                            storage.put_immutable(&content_hash, &startup_data))
                             .await
                         {
                             registry.fail(&id, format!("Error saving heap: {}", e));
@@ -3690,13 +3773,20 @@ impl Engine {
                                 code: code_for_log,
                                 timestamp: chrono::Utc::now().to_rfc3339(),
                             };
-                            if let Err(e) = log.append(session_name, entry).await {
+                            if let Err(e) = self.io_hooks.runtime(serde_json::json!({"operation":"appendSession","session":session_name}), log.append(session_name, entry)).await {
                                 tracing::warn!("Failed to log session entry: {}", e);
                             }
                         }
 
                         if let (Some(t), Some(tag_store)) = (tags, &self.heap_tag_store) {
-                            if let Err(e) = tag_store.set_tags(&content_hash, t).await {
+                            if let Err(e) = self
+                                .io_hooks
+                                .runtime(
+                                    serde_json::json!({"operation":"setTags","heap":&content_hash}),
+                                    tag_store.set_tags(&content_hash, t),
+                                )
+                                .await
+                            {
                                 tracing::warn!("Failed to store heap tags: {}", e);
                             }
                         }
@@ -3744,9 +3834,11 @@ impl Engine {
 
     /// Fetch an artifact stored via the `artifact(key, mime, bytes)` global.
     pub fn get_artifact(&self, key: &str) -> Result<Artifact, String> {
-        self.artifact_store()?
-            .get(key)?
-            .ok_or_else(|| format!("artifact '{}' not found", key))
+        self.artifact_operation(serde_json::json!({"operation":"read","key":key}), || {
+            self.artifact_store()?
+                .get(key)?
+                .ok_or_else(|| format!("artifact '{}' not found", key))
+        })
     }
 
     /// Store (or overwrite) an artifact from outside a script — the upload
@@ -3758,7 +3850,9 @@ impl Engine {
         mime_type: &str,
         bytes: &[u8],
     ) -> Result<ArtifactMeta, String> {
-        self.artifact_store()?.put(key, mime_type, bytes, None)
+        self.artifact_operation(serde_json::json!({"operation":"write","key":key,"mime":mime_type,"data_length":bytes.len()}), || {
+            self.artifact_store()?.put(key, mime_type, bytes, None)
+        })
     }
 
     fn upload_grants(&self) -> Result<UploadGrants, String> {
@@ -3777,6 +3871,7 @@ impl Engine {
         mime_type: Option<&str>,
         ttl_secs: u64,
     ) -> Result<(String, UploadGrant), String> {
+        self.service_io.check("runtime.entropy", serde_json::json!({"purpose":"uploadToken"}))?;
         self.upload_grants()?.issue(key, mime_type, ttl_secs)
     }
 
@@ -3791,7 +3886,21 @@ impl Engine {
 
     /// List metadata for all stored artifacts.
     pub fn list_artifacts(&self) -> Result<Vec<ArtifactMeta>, String> {
-        self.artifact_store()?.list()
+        self.artifact_operation(serde_json::json!({"operation":"list"}), || {
+            self.artifact_store()?.list()
+        })
+    }
+
+    fn artifact_operation<T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync>(
+        &self,
+        mut input: serde_json::Value,
+        execute: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        input["origin"] = serde_json::json!("host");
+        hooks::io::run_sync(self.io_hooks.artifacts.clone(), "artifacts", input, || {
+            execute().map_err(deno_error::JsErrorBox::generic)
+        })
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -3813,6 +3922,13 @@ mod snapshot_content_id_tests {
         let engine = Engine::new_stateful(
             AnyHeapStorage::File(heap), None, None, 16 * 1024 * 1024, 10, 1,
         )
+        .with_io_hooks(hooks::io::IoHooks {
+            runtime: Some(Arc::new(hooks::HookChain::from_policy(
+                "runtime",
+                Arc::new(opa::PolicyChain::allow_all()),
+            ))),
+            ..Default::default()
+        })
         .with_execution_registry(registry.clone());
 
         for (key, expected) in [
@@ -4019,6 +4135,7 @@ mod execution_activity_tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::create(
             EngineConfigBuilder::new()
+            .policies_json(r#"{"service":{"policies":[{"url":"inline:rego:package mcp.service\ndefault allow = true"}]}}"#.into())
                 .limits(
                     ExecutionLimitsBuilder::new()
                         .heap_memory_max_mb(64)
@@ -4057,6 +4174,7 @@ mod execution_activity_tests {
         use ffi_config::{BlobStoreBuilder, EngineConfigBuilder, ExecutionLimitsBuilder, StoreBackend};
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::create(EngineConfigBuilder::new()
+            .policies_json(r#"{"service":{"policies":[{"url":"inline:rego:package mcp.service\ndefault allow = true"}]}}"#.into())
             .limits(ExecutionLimitsBuilder::new().heap_memory_max_mb(64).execution_timeout_secs(2).build().unwrap())
             .data_dir(dir.path().to_string_lossy().to_string())
             .filesystem(deny_all_filesystem_access(dir.path()))

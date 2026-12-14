@@ -2,9 +2,15 @@
 
 Focused recipes for common execution tasks. These assume the server is running with an HTTP or SSE transport. For the execution model, see [Concepts](../concepts/js-execution.md).
 
+The examples assume the server has a `service` grant and scripts that write
+output have a `console` grant. For a local development server install
+`policies/service.rego` as `/etc/mcp/service.rego`. It grants stdio, IPv4
+loopback listeners, workers and local service storage. Review the listed
+operations and restrict access to the server's data directory.
+
 ## How to run TypeScript
 
-Pass TypeScript code as the `code` parameter. The server strips type annotations with the SWC transpiler before handing the code to V8. No flag or config is required:
+Pass TypeScript code as the `code` parameter. The server strips type annotations with the SWC transpiler before handing the code to V8. Type stripping needs no extra permissions.
 
 ```bash
 curl -s -X POST http://localhost:3000/api/exec \
@@ -23,15 +29,15 @@ server's own filesystem** via the `file` parameter. This is handy when the
 server and the agent share a filesystem (e.g. a local stdio server, or scripts
 baked into a container).
 
-It is **off by default**. Enable it one of two ways:
+It is **off by default**. Configure an approving policy for the script path.
 
 ```bash
-# Easy "allow all": read any path the server process can access.
-mcp-v8 --heap-store none --http-port 3000 --allow-run-js-file
-
-# Or gate it with a policy that only permits a directory:
-mcp-v8 --heap-store none --http-port 3000 \
-  --policies-json '{"run_js_file":{"policies":[{"url":"file:///etc/mcp/run_js_file.rego"}]}}'
+mcp-v8 --heap-store none --bind-host 127.0.0.1 --http-port 3000 \
+  --policies-json '{
+    "service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},
+    "console":{"pre":[{"url":"inline:js:function pre(i){return {allow:i.level===0}}"}]},
+    "run_js_file":{"policies":[{"url":"file:///etc/mcp/run_js_file.rego"}]}
+  }'
 ```
 
 `/etc/mcp/run_js_file.rego`:
@@ -39,7 +45,10 @@ mcp-v8 --heap-store none --http-port 3000 \
 ```rego
 package mcp.run_js_file
 default allow = false
-allow if { startswith(input.path, "/srv/scripts/") }
+allow if {
+    input.operation in {"resolve", "read"}
+    input.path == "/srv/scripts/report.js"
+}
 ```
 
 Then call `run_js` with `file` instead of `code`:
@@ -51,10 +60,12 @@ Then call `run_js` with `file` instead of `code`:
 }
 ```
 
-Provide either `code` or `file`, not both. The path is canonicalized before the
-policy sees it, so `../` cannot escape an allowed directory. If the feature is
-disabled, or the policy denies the path, the call fails with a descriptive
-error. See the [`run_js` tool reference](../reference/mcp-tools.md#run_js) and
+Provide exactly one of `code` and `file`. The `resolve` decision sees the
+requested path before any filesystem lookup. The `read` decision sees the
+canonical path. A pre-hook changing the path triggers a fresh resolution
+decision. The reader checks the opened descriptor against the effective path.
+A post hook on `resolve` receives `{path}`, and a post hook on `read` can
+filter `{code}` before execution. See the [`run_js` tool reference](../reference/mcp-tools.md#run_js) and
 the [Run JS File flags](../reference/cli-flags.md#run-js-file).
 
 ## How to upload a script file to the REST endpoint
@@ -63,7 +74,7 @@ the [Run JS File flags](../reference/cli-flags.md#run-js-file).
 upload a script file instead of embedding it in a JSON string: send the file as
 the request body with any non-JSON `Content-Type`. Unlike the `run_js` `file`
 parameter above, the script **content comes from the client**, so no server
-flag or policy is needed.
+`run_js_file` grant is needed.
 
 ```bash
 # Upload a file as the raw body

@@ -31,6 +31,7 @@ fn tmp(tag: &str) -> String {
 fn engine() -> Arc<Engine> {
     let registry = ExecutionRegistry::new(&tmp("reg")).unwrap();
     Engine::from_engine(Engine::new_stateless(32 * 1024 * 1024, 30, 2)
+        .with_fs_snapshot_policy(Arc::new(PolicyChain::allow_all()))
         .with_fs_config(FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy"))
         .with_execution_registry(Arc::new(registry))
         .with_fs_snapshots(

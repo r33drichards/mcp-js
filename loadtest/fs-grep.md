@@ -72,22 +72,28 @@ node loadtest/fs-grep.mjs --s3-bucket fs-grep-benchmark \
   --mdn-files 100 --wiki-shards 1 --wiki-articles 1000
 ```
 
-## Run from a pull request
+## Run on a pull request branch
 
-With the workflow from PR #337 available, add the `fs-benchmark` label to a pull request whose branch is in this repository.
-The workflow builds the PR's server and searches all MDN Markdown files and all
-Wikipedia shards. It distributes Wikipedia across 24 GitHub-hosted runners and
-uses a local Moto S3 endpoint on each runner. The PR comment combines the slice
-timings and match counts. Wikipedia timings are sums of the individual slice
-timings. The workflow removes the label after completion, including failed
-benchmarks. Apply it again to benchmark the latest commit.
+In GitHub Actions, select **Filesystem grep benchmark**, choose **Run workflow**,
+and select the branch in this repository. You can also start it with the CLI.
+
+```sh
+gh workflow run fs-grep-benchmark.yml --ref YOUR_BRANCH
+```
+
+This workflow runs only on manual dispatch. The `fs-benchmark` label does not
+start it. The workflow builds the selected branch's server and searches all
+MDN Markdown files and all Wikipedia shards. It distributes Wikipedia across
+24 slices and uses a local Moto S3 endpoint on each runner. The workflow
+summary combines the slice timings and match counts. Wikipedia timings are
+sums of the individual slice timings.
 
 ### Simulate S3 latency
 
-The PR workflow adds a log-normal delay independently to each S3 HTTP request
+The workflow adds a log-normal delay independently to each S3 HTTP request
 during the timed scans. Its default median is 20 ms and its 95th percentile is
 60 ms. Individual delays are capped at 30 seconds. Set the repository Actions variable `FS_GREP_S3_LATENCY` to a
-`MEDIAN/P95` pair in milliseconds, or to `off`. The PR comment records the
+`MEDIAN/P95` pair in milliseconds, or to `off`. The workflow summary records the
 profile. For a local run against Moto, use `--s3-latency 20/60` with the same
 loopback endpoint from the example above.
 

@@ -13,7 +13,7 @@ nix run github:r33drichards/mcp-js -- --help
 
 # Or build it into ./result/bin/server
 nix build github:r33drichards/mcp-js
-./result/bin/server --http-port=8080 --heap-store none
+./result/bin/server --help
 ```
 
 For local development, enter the dev shell (provides the Rust toolchain and the
@@ -44,6 +44,25 @@ curl -fsSL https://raw.githubusercontent.com/r33drichards/mcp-js/main/install-cl
 Set `MCP_V8_VERSION` to pin a specific release. Supported platforms: Linux x86_64,
 Linux arm64, and macOS Apple Silicon (arm64).
 
+## Start a local server
+
+From a matching repository checkout, review `policies/service.rego`. The
+development profile allows loopback listeners, worker processes and local
+service storage. The separate console rule below allows `console.log`.
+For a Nix build, substitute `./result/bin/server` for `mcp-v8`.
+
+```bash
+mcp-v8 --bind-host 127.0.0.1 --http-port 8080 --heap-store none \
+  --policies-json "{
+    \"service\":{\"policies\":[{\"url\":\"file://$PWD/policies/service.rego\"}]},
+    \"console\":{\"pre\":[{\"url\":\"inline:js:function pre(i){return {allow:i.level===0}}\"}]}
+  }"
+```
+
+Other guest capabilities require [their own grants](../how-to/policies.md).
+For a different bind address or remote storage, review the
+[service operations](../concepts/policies.md#service-operations) first.
+
 ## Download from a running server
 
 A running HTTP/SSE server serves CLI binaries that exactly match its own version:
@@ -58,7 +77,7 @@ not embed binaries; those endpoints then return 404.)
 
 ## Docker / Docker Compose
 
-The repo includes ready-made Compose stacks for common topologies:
+The repository includes Compose stacks for common topologies. When using a current build, configure service grants for the container listener, workers and selected storage before launch.
 
 | File | Topology |
 |------|----------|

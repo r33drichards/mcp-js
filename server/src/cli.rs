@@ -548,9 +548,8 @@ pub struct Cli {
     pub cluster_bind_host: std::net::IpAddr,
 
     /// Run as a metadata-only cluster node: serve Raft replication of session
-    /// metadata (session log, heap tags, fs labels) and nothing else. No V8
-    /// engine is created, no MCP transport or REST sidecar is started, and no
-    /// policies are needed — the node's only surface is the Raft HTTP server
+    /// metadata (session log, heap tags, fs labels) without guest execution.
+    /// The service policy must authorize the node’s Raft HTTP server
     /// on --cluster-port, where it acts purely as a leader or replica for the
     /// replicated metadata store. Requires --cluster-port and conflicts with
     /// the MCP transports and all JS-execution configuration.
@@ -569,7 +568,6 @@ pub struct Cli {
             "jwks_algorithm",
             "wasm_modules",
             "wasm_config",
-            "policies_json",
             "mcp_servers",
             "mcp_config",
             "allow_run_js_file",
@@ -756,13 +754,7 @@ pub struct Cli {
     )]
     pub allow_external_modules: bool,
 
-    /// Allow the `run_js` tool to read its code from a file on the server's own
-    /// filesystem (the `file` parameter). OFF by default. When set, ANY path the
-    /// server process can read is allowed — this is the easy "allow all" switch.
-    /// For finer control, leave this off and configure a `run_js_file` policy in
-    /// --policies-json instead (a Rego/OPA chain decides which paths are allowed);
-    /// the policy input is `{ "operation": "read", "path": "<canonical path>" }`.
-    /// This flag takes precedence over a configured run_js_file policy.
+    /// The legacy flag requires a run_js_file policy. It never overrides the decision.
     #[arg(
         long = "allow-run-js-file",
         env = "MCP_V8_ALLOW_RUN_JS_FILE",
@@ -781,9 +773,9 @@ pub struct Cli {
     /// Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}'
     ///
     /// Schema per operation: { "mode": "all"|"any", "policies": [{"url": "...", "policy_path": "...", "rule": "..."}], "pre": [{"url": "...", ...}], "post": [{"url": "...", ...}] }.
-    /// Hook sources: file://*.cedar (Cedar authorization gate), file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST).
-    /// A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; an undefined result abstains.
-    /// Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools.
+    /// Hook sources: file://*.cedar (Cedar authorization gate), file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] requires separate local hook_filesystem or hook_fetch policies), or http(s):// (OPA-style REST).
+    /// A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; undefined and bare true abstain. Each attempt requires explicit approval via {"allow":true} or a policy.
+    /// Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; see the hook reference for post results.
     /// Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed).
     /// The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
     #[arg(

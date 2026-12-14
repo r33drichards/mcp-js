@@ -9,7 +9,7 @@ External ES modules can require network requests to external hosts. Embedded `no
 - **Data exfiltration**: a crafted `import` URL can be used to send data to an attacker-controlled host via the URL itself or the HTTP headers of the request.
 - **Supply-chain compromise**: a typosquatted or malicious package fetched live can execute arbitrary code inside the V8 isolate.
 
-Setting `allow_external` to `false` by default means the server is safe out of the box. An operator who needs module imports explicitly opts in with `--allow-external-modules`, and can immediately further restrict what can be imported with a policy.
+Setting `allow_external` to `false` by default means the server is safe out of the box. An operator who needs module imports explicitly opts in with `--allow-external-modules`, and supplies a `modules` chain approving each external operation.
 
 ## Specifier resolution
 
@@ -20,16 +20,20 @@ The module loader resolves these public specifier forms:
 | `npm:<rest>` | yes — blocked if disabled | `https://esm.sh/<rest>` |
 | `jsr:<rest>` | yes — blocked if disabled | `https://esm.sh/jsr/<rest>` |
 | `https://…` or `http://…` | yes — blocked if disabled | URL as-is |
-| Relative (`./foo.js`) | checked when an HTTP/HTTPS module is loaded | resolved against referrer URL |
+| Relative (`./foo.js`) | checked for HTTP/HTTPS resolution and loading | resolved against referrer URL |
 | `node:<name>` | no external gate | supported embedded Node builtin |
 
 `npm:` and `jsr:` specifiers are a developer-convenience layer: they are translated to `https://esm.sh/…` before any network activity occurs. The `esm.sh` CDN serves ES-module-compatible builds of npm and JSR packages. Package specifiers appear to the module policy as `https://esm.sh/…` URLs. Explicit HTTP/HTTPS URLs retain their original host.
 
-Relative specifiers are resolved using standard URL-relative resolution (`resolve_import` from `deno_core`) against the URL of the importing module. Resolution itself does not apply the external gate. Loading the resolved HTTP/HTTPS URL checks `allow_external` and the module hook/policy chain, including dependencies in the same module graph.
+Relative specifiers are resolved using standard URL-relative resolution (`resolve_import` from `deno_core`) against the URL of the importing module. Each external resolution checks `allow_external` and the module chain. This includes static, dynamic and transitive imports and resolutions satisfied by an existing module in V8.
 
 ## Module loading and fetch
 
-After resolution, the loader's `load` phase fetches the module source over HTTP. External network loading supports `https` and `http`. Supported `node:` builtins are loaded from embedded source; `file://` imports are rejected.
+After resolution, the loader's `load` phase fetches the module source over HTTP. External network loading supports `https` and `http`. Embedded `node:` builtins, supplied in-memory modules and `data:` URLs use
+bytes already provided to V8. Host file imports require an explicit embedding
+mapping and independent `modules.resolveFile` and `modules.readFile` checks.
+The first receives the requested host path in `path`, the second the canonical
+path. Post hooks see `{path}` and `{result}` (file bytes), respectively.
 
 Fetch parameters are fixed:
 
@@ -49,11 +53,11 @@ sequenceDiagram
     JS->>Loader: import "npm:lodash-es"
     Loader->>Loader: resolve → https://esm.sh/lodash-es
     Note over Loader: allow_external check (deny if false)
-    Loader->>Policy: evaluate(input)
+    Loader->>Policy: authorize resolve, load and transport steps
     alt policy denies
         Policy-->>Loader: false
         Loader-->>JS: Error: denied by policy
-    else policy allows (or no policy)
+    else explicitly allowed
         Policy-->>Loader: true
         Loader->>CDN: GET https://esm.sh/lodash-es
         CDN-->>Loader: redirect or 200 JS source
@@ -77,7 +81,12 @@ This enables packages such as `npm:pngjs@7.0.0` to use the embedded stream and z
 
 ## Policy gating
 
-When a `modules` policy chain is configured, it is evaluated inside the `load` phase, after `allow_external` has already been confirmed but before each HTTP request is sent. This means:
+Each `resolve` decision approves returning the resolved URL. Each HTTP
+hop has a fresh `load` decision. The loader separately checks `dns` for a
+domain name, `connect`, `tls` for HTTPS, `send` and `read_response` for the
+final body. Post hooks see `resolved_url` for resolution, `status` for
+dispatch or `bytes` for reading. The embedded bridge returns `builtin`.
+The HTTP client manages connection reuse internally.
 
 1. The `allow_external` flag acts as a binary kill switch — no policy can override it.
 2. The policy acts as a fine-grained allowlist on top of the flag.
@@ -87,6 +96,7 @@ The policy receives an `input` document with the following shape:
 
 ```json
 {
+  "operation": "load",
   "specifier": "https://esm.sh/lodash-es",
   "specifier_type": "npm",
   "resolved_url": "https://esm.sh/lodash-es",

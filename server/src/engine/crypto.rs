@@ -2,7 +2,7 @@
 //! HMAC sign/verify. Randomness comes from the OS CSPRNG (rand::rngs::OsRng);
 //! digests from the RustCrypto sha1/sha2 crates.
 
-use deno_core::{JsRuntime, op2};
+use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
 use hmac::Mac;
 use rand::RngCore;
@@ -10,30 +10,41 @@ use sha1::{Digest, Sha1};
 use sha2::{Sha256, Sha384, Sha512};
 
 #[op2(fast)]
-fn op_crypto_get_random_values(#[buffer] out: &mut [u8]) -> Result<(), JsErrorBox> {
-    rand::rngs::OsRng
-        .try_fill_bytes(out)
-        .map_err(|e| JsErrorBox::generic(format!("OS RNG failure: {}", e)))
+fn op_crypto_get_random_values(
+    state: &mut OpState,
+    #[buffer] out: &mut [u8],
+) -> Result<(), JsErrorBox> {
+    let chain = super::hooks::io::configured(state, "entropy");
+    let input = serde_json::json!({"operation": "get_random_values", "out_length": out.len()});
+    super::hooks::io::run_sync(chain, "entropy", input, || {
+        rand::rngs::OsRng
+            .try_fill_bytes(out)
+            .map_err(|e| JsErrorBox::generic(format!("OS RNG failure: {}", e)))
+    })
 }
 
 #[op2]
 #[string]
-fn op_crypto_random_uuid() -> Result<String, JsErrorBox> {
-    let mut bytes = [0u8; 16];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut bytes)
-        .map_err(|e| JsErrorBox::generic(format!("OS RNG failure: {}", e)))?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
-    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
-    let h = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        h(&bytes[0..4]),
-        h(&bytes[4..6]),
-        h(&bytes[6..8]),
-        h(&bytes[8..10]),
-        h(&bytes[10..16]),
-    ))
+fn op_crypto_random_uuid(state: &mut OpState) -> Result<String, JsErrorBox> {
+    let chain = super::hooks::io::configured(state, "entropy");
+    let input = serde_json::json!({"operation": "random_uuid"});
+    super::hooks::io::run_sync(chain, "entropy", input, || {
+        let mut bytes = [0u8; 16];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|e| JsErrorBox::generic(format!("OS RNG failure: {}", e)))?;
+        bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+        bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+        let h = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+        Ok(format!(
+            "{}-{}-{}-{}-{}",
+            h(&bytes[0..4]),
+            h(&bytes[4..6]),
+            h(&bytes[6..8]),
+            h(&bytes[8..10]),
+            h(&bytes[10..16]),
+        ))
+    })
 }
 
 fn digest_bytes(algorithm: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {

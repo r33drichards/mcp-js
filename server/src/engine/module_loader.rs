@@ -22,7 +22,9 @@ use reqwest::{StatusCode, header::LOCATION};
 use serde::Serialize;
 
 use super::hooks::{HookChain, PreOutcome};
-use super::native_io::{MAX_NETWORK_BODY_BYTES, NativeIoBudget, NativeIoPermit, read_response_limited};
+use super::native_io::{
+    MAX_NETWORK_BODY_BYTES, NativeIoBudget, NativeIoPermit, read_response_limited,
+};
 
 /// Per-request timeout for module fetches. Limits how long a single HTTP
 /// request (DNS + connect + transfer) can take. Prevents hanging on
@@ -160,7 +162,12 @@ pub fn virtual_file_mapping(specifier: &ModuleSpecifier, path: &Path) -> String 
     )
 }
 
-fn allowed_file_path(config: &ModuleLoaderConfig, specifier: &ModuleSpecifier) -> Option<PathBuf> {
+/// Looking up a host-supplied mapping is pure. Canonicalization is separate
+/// because even a missing file would reveal metadata before authorization.
+fn mapped_file(
+    config: &ModuleLoaderConfig,
+    specifier: &ModuleSpecifier,
+) -> Option<(PathBuf, Option<PathBuf>)> {
     let roots = config.virtual_files.as_deref()?;
     for marker in roots {
         let Some(mapping) = marker.strip_prefix(FILE_MAP_PREFIX) else {
@@ -171,7 +178,7 @@ fn allowed_file_path(config: &ModuleLoaderConfig, specifier: &ModuleSpecifier) -
             continue;
         };
         if virtual_specifier == specifier.as_str() {
-            return std::fs::canonicalize(host_path).ok();
+            return Some((host_path, None));
         }
     }
     let path = specifier.to_file_path().ok()?;
@@ -180,21 +187,61 @@ fn allowed_file_path(config: &ModuleLoaderConfig, specifier: &ModuleSpecifier) -
             continue;
         };
         let root = ModuleSpecifier::parse(root).ok()?.to_file_path().ok()?;
-        if !path.starts_with(&root) {
-            continue;
+        if path.starts_with(&root) {
+            return Some((path, Some(root)));
         }
-        return match std::fs::canonicalize(&path) {
-            Ok(canonical) if canonical.starts_with(&root) => Some(canonical),
-            Ok(_) => None,
-            Err(_) => Some(path),
-        };
     }
     None
+}
+
+fn read_mapped_file(
+    config: &ModuleLoaderConfig,
+    specifier: &ModuleSpecifier,
+    requested: PathBuf,
+    root: Option<PathBuf>,
+) -> Result<(PathBuf, Vec<u8>), JsErrorBox> {
+    use std::io::Read;
+    let hooks = config.hooks.as_deref().ok_or_else(|| {
+        JsErrorBox::generic("modules.resolveFile denied because no pre-hook approved the operation")
+    })?;
+    let mut input = module_input(specifier, "resolveFile")?;
+    input["path"] = serde_json::json!(
+        requested
+            .to_str()
+            .ok_or_else(|| JsErrorBox::generic("module path must be UTF-8"))?
+    );
+    let canonical = super::hooks::io::resolve_sync(
+        hooks,
+        input.clone(),
+        "resolveFile",
+        || {
+            let path = std::fs::canonicalize(&requested).map_err(|e| e.to_string())?;
+            if root.as_ref().is_some_and(|root| !path.starts_with(root)) {
+                return Err("module resolved outside the mapped root".into());
+            }
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "module path must be UTF-8".into())
+        },
+        |path| serde_json::json!({"path":path}),
+    )
+    .map_err(JsErrorBox::generic)?;
+    input["path"] = serde_json::json!(canonical);
+    input["operation"] = serde_json::json!("readFile");
+    let bytes = super::hooks::io::run_sync(config.hooks.clone(), "modules", input, || {
+        let mut body = Vec::new();
+        super::host_fs::open_read(&canonical)
+            .and_then(|mut f| f.read_to_end(&mut body))
+            .map_err(JsErrorBox::from_err)?;
+        Ok(body)
+    })?;
+    Ok((canonical.into(), bytes))
 }
 
 /// Input sent to OPA for module import auditing.
 #[derive(Serialize)]
 struct ModulePolicyInput {
+    operation: &'static str,
     /// The normalized URL currently being authorized. On redirects this is
     /// the new destination, not the initial module URL.
     specifier: String,
@@ -214,23 +261,35 @@ struct ModuleUrlParsed {
 }
 
 fn module_specifier_type(url: &ModuleSpecifier) -> &'static str {
-    if url.scheme() != "https" || url.host_str() != Some("esm.sh") || url.port().is_some()
-        || !url.username().is_empty() || url.password().is_some()
+    if url.scheme() == "file" {
+        return "file";
+    }
+    if url.scheme() != "https"
+        || url.host_str() != Some("esm.sh")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
     {
         return "url";
     }
-    if url.path().starts_with("/jsr/") { "jsr" } else { "npm" }
+    if url.path().starts_with("/jsr/") {
+        "jsr"
+    } else {
+        "npm"
+    }
 }
 
-async fn authorize_module_url(
-    hooks: Option<&HookChain>,
+fn module_input(
     url: &ModuleSpecifier,
-) -> Result<(), JsErrorBox> {
-    let Some(hooks) = hooks else {
-        return Ok(());
-    };
-
+    operation: &'static str,
+) -> Result<serde_json::Value, JsErrorBox> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(JsErrorBox::generic(
+            "module URLs cannot contain credentials",
+        ));
+    }
     let chain_input = ModulePolicyInput {
+        operation,
         specifier: url.to_string(),
         specifier_type: module_specifier_type(url).to_string(),
         resolved_url: url.to_string(),
@@ -240,31 +299,58 @@ async fn authorize_module_url(
             path: url.path().to_string(),
         },
     };
-    let input_value = serde_json::to_value(&chain_input).map_err(|error| {
-        JsErrorBox::generic(format!("Failed to serialize module policy input: {error}"))
-    })?;
+    serde_json::to_value(&chain_input).map_err(|error| JsErrorBox::generic(error.to_string()))
+}
 
-    if hooks.has_stack() {
+async fn authorize_module_url(
+    hooks: Option<&HookChain>,
+    url: &ModuleSpecifier,
+) -> Result<serde_json::Value, JsErrorBox> {
+    let Some(hooks) = hooks else {
+        return Err(JsErrorBox::generic(
+            "modules denied because no pre-hook approved the operation",
+        ));
+    };
+
+    let input_value = module_input(url, "load")?;
+    let effective = if hooks.has_stack() {
         hooks
-            .run_stack_gate(input_value, |_| Ok(()))
+            .run_stack_gate(input_value.clone(), |_| Ok(()))
             .await
-            .map_err(|error| JsErrorBox::generic(format!("Module import '{url}': {error}")))?;
+            .map_err(|error| JsErrorBox::generic(format!("Module import '{url}': {error}")))?
     } else {
-        match hooks.run_pre(input_value).await.map_err(|error| {
+        match hooks.run_pre(input_value.clone()).await.map_err(|error| {
             JsErrorBox::generic(format!(
                 "Module hook chain check failed for '{url}': {error}"
             ))
         })? {
-            PreOutcome::Allow(_) => {}
+            PreOutcome::Allow(value) => value,
             PreOutcome::Deny(deny) => {
                 return Err(JsErrorBox::generic(format!(
                     "Module import {deny}: '{url}' is not allowed"
                 )));
             }
         }
+    };
+    if effective != input_value {
+        return Err(JsErrorBox::generic(
+            "modules.load: cannot rewrite fixed inputs",
+        ));
     }
 
-    Ok(())
+    Ok(input_value)
+}
+
+async fn authorize_module_read(
+    hooks: Option<&HookChain>,
+    url: &ModuleSpecifier,
+) -> Result<serde_json::Value, JsErrorBox> {
+    let input = module_input(url, "read_response")?;
+    hooks
+        .ok_or_else(|| JsErrorBox::generic("missing module policy"))?
+        .transport_gate(&input, "read_response")
+        .await
+        .map_err(JsErrorBox::generic)
 }
 
 fn resolve_module_redirect(
@@ -301,10 +387,33 @@ async fn fetch_module_response(
 
     loop {
         // Authorize the normalized destination immediately before every send.
-        authorize_module_url(hooks, &current_url).await?;
+        let input = authorize_module_url(hooks, &current_url).await?;
+        let chain = hooks.ok_or_else(|| JsErrorBox::generic("missing module policy"))?;
+        let mut steps = Vec::new();
+        for (step, needed) in [
+            (
+                "dns",
+                matches!(current_url.host(), Some(url::Host::Domain(_))),
+            ),
+            ("connect", true),
+            ("tls", current_url.scheme() == "https"),
+            ("send", true),
+        ] {
+            if needed {
+                steps.push(
+                    chain
+                        .transport_gate(&input, step)
+                        .await
+                        .map_err(JsErrorBox::generic)?,
+                );
+            }
+        }
         // A policy hook may need native I/O of its own. Reserve only for this
         // authorized hop and keep the final permit through body consumption.
-        let permit = budget.reserve_operation("module loader").await.map_err(JsErrorBox::generic)?;
+        let permit = budget
+            .reserve_operation("module loader")
+            .await
+            .map_err(JsErrorBox::generic)?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(JsErrorBox::generic(format!(
@@ -320,10 +429,22 @@ async fn fetch_module_response(
                 JsErrorBox::generic(format!("Failed to fetch module '{current_url}': {error}"))
             })?;
 
+        for attempt in steps.iter().chain(std::iter::once(&input)) {
+            chain
+                .check_post(
+                    attempt,
+                    serde_json::json!({"status":response.status().as_u16()}),
+                )
+                .await
+                .map_err(JsErrorBox::generic)?;
+        }
         if !matches!(
             response.status(),
-            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
-                | StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
         ) {
             return Ok((response, current_url, permit));
         }
@@ -973,8 +1094,8 @@ impl NetworkModuleLoader {
     }
 }
 
-impl ModuleLoader for NetworkModuleLoader {
-    fn resolve(
+impl NetworkModuleLoader {
+    fn resolve_specifier(
         &self,
         specifier: &str,
         referrer: &str,
@@ -1079,6 +1200,37 @@ impl ModuleLoader for NetworkModuleLoader {
 
         // Relative specifiers (./foo, ../bar) resolve against the referrer.
         resolve_import(specifier, referrer).map_err(JsErrorBox::from_err)
+    }
+}
+
+impl ModuleLoader for NetworkModuleLoader {
+    fn resolve(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        kind: ResolutionKind,
+    ) -> Result<ModuleSpecifier, JsErrorBox> {
+        let url = self.resolve_specifier(specifier, referrer, kind)?;
+        // Embedded source, builtins and data URLs are supplied bytes. External
+        // identities require a decision even if V8 has cached the module.
+        if !matches!(url.scheme(), "http" | "https") {
+            return Ok(url);
+        }
+        if !self.config.allow_external {
+            return Err(JsErrorBox::generic("External module imports are disabled"));
+        }
+        let hooks = self.config.hooks.as_deref().ok_or_else(|| {
+            JsErrorBox::generic("modules.resolve denied because no pre-hook approved the operation")
+        })?;
+        let input = module_input(&url, "resolve")?;
+        super::hooks::io::resolve_sync(
+            hooks,
+            input,
+            "resolve",
+            || Ok(url),
+            |resolved| serde_json::json!({"resolved_url":resolved.as_str()}),
+        )
+        .map_err(JsErrorBox::generic)
     }
 
     fn load(
@@ -1247,19 +1399,13 @@ impl ModuleLoader for NetworkModuleLoader {
             )));
         }
         if scheme == "file"
-            && let Some(path) = allowed_file_path(&self.config, module_specifier)
+            && let Some((requested, root)) = mapped_file(&self.config, module_specifier)
         {
-            let body = match std::fs::read(&path) {
-                Ok(body) => body,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return ModuleLoadResponse::Sync(Err(node_module_error(
-                        "Error",
-                        "ERR_MODULE_NOT_FOUND",
-                        format!("Cannot find module '{}'", module_specifier),
-                    )));
-                }
-                Err(error) => return ModuleLoadResponse::Sync(Err(JsErrorBox::from_err(error))),
-            };
+            let (path, body) =
+                match read_mapped_file(&self.config, module_specifier, requested, root) {
+                    Ok(result) => result,
+                    Err(error) => return ModuleLoadResponse::Sync(Err(error)),
+                };
             let (format, module_type) = match path.extension().and_then(|value| value.to_str()) {
                 Some("json") => ("json", ModuleType::Json),
                 Some("wasm") => ("wasm", ModuleType::Wasm),
@@ -1385,7 +1531,13 @@ impl ModuleLoader for NetworkModuleLoader {
                             .any(|(n, _)| n == name)
                     })
                 {
-                    authorize_module_url(hooks.as_deref(), &specifier).await?;
+                    let input = authorize_module_url(hooks.as_deref(), &specifier).await?;
+                    if let Some(chain) = &hooks {
+                        chain
+                            .check_post(&input, serde_json::json!({"builtin":name}))
+                            .await
+                            .map_err(JsErrorBox::generic)?;
+                    }
                     return Ok(ModuleSource::new(
                         ModuleType::JavaScript,
                         ModuleSourceCode::String(FastString::from(format!(
@@ -1398,7 +1550,8 @@ impl ModuleLoader for NetworkModuleLoader {
             }
 
             let (resp, final_url, _native_io_permit) =
-                fetch_module_response(&client, hooks.as_deref(), &specifier, &native_io_budget).await?;
+                fetch_module_response(&client, hooks.as_deref(), &specifier, &native_io_budget)
+                    .await?;
 
             if !resp.status().is_success() {
                 return Err(JsErrorBox::generic(format!(
@@ -1408,11 +1561,18 @@ impl ModuleLoader for NetworkModuleLoader {
                 )));
             }
 
+            let input = authorize_module_read(hooks.as_deref(), &final_url).await?;
             let body = read_response_limited(resp, MAX_NETWORK_BODY_BYTES, "network module body")
                 .await
                 .map_err(|e| {
                     JsErrorBox::generic(format!("Failed to read module '{}': {}", specifier, e))
                 })?;
+            if let Some(chain) = &hooks {
+                chain
+                    .check_post(&input, serde_json::json!({"bytes":body.len()}))
+                    .await
+                    .map_err(JsErrorBox::generic)?;
+            }
             let text = match String::from_utf8(body) {
                 Ok(text) => text,
                 Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
@@ -1458,9 +1618,7 @@ impl ModuleLoader for NetworkModuleLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::opa::{
-        EvalMode, LocalPolicyEvaluator, PolicyChain, PolicyEvaluatorKind,
-    };
+    use crate::engine::opa::{EvalMode, LocalPolicyEvaluator, PolicyChain, PolicyEvaluatorKind};
 
     fn module_policy_allowing_urls(urls: &[&str]) -> HookChain {
         let allowed_urls = urls
@@ -1477,11 +1635,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let evaluator = LocalPolicyEvaluator::from_file(
-            &policy_path,
-            "data.mcp.modules.allow".to_string(),
-        )
-        .unwrap();
+        let evaluator =
+            LocalPolicyEvaluator::from_file(&policy_path, "data.mcp.modules.allow".to_string())
+                .unwrap();
         HookChain::from_policy(
             "modules",
             Arc::new(PolicyChain::new(
@@ -1489,6 +1645,90 @@ mod tests {
                 EvalMode::All,
             )),
         )
+    }
+
+    #[test]
+    fn mapped_source_requires_both_resolve_and_read() {
+        use crate::engine::hooks::{Hook, HookBuilder, HookCaps};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("module.mjs");
+        std::fs::write(&path, "export default 1").unwrap();
+        let specifier = ModuleSpecifier::parse("file:///app/module.mjs").unwrap();
+        let mut config = ModuleLoaderConfig {
+            allow_external: false,
+            hooks: None,
+            virtual_files: Some(Arc::new(HashSet::from([virtual_file_mapping(
+                &specifier, &path,
+            )]))),
+            virtual_modules: None,
+            virtual_commonjs_modules: None,
+        };
+        let read = |config: &ModuleLoaderConfig| {
+            let (requested, root) = mapped_file(config, &specifier).unwrap();
+            read_mapped_file(config, &specifier, requested, root)
+        };
+        assert!(
+            read(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("resolveFile denied")
+        );
+        let chain = HookBuilder::new(
+            "modules",
+            HookCaps {
+                input_mutation: false,
+                post: true,
+            },
+        )
+        .pre(Hook::native(|input| {
+            Ok(Some(serde_json::json!({
+                "allow": input["operation"] == "resolveFile"
+            })))
+        }))
+        .build()
+        .unwrap();
+        config.hooks = Some(Arc::new(chain));
+        assert!(read(&config).unwrap_err().to_string().contains("readFile"));
+        config.hooks = Some(Arc::new(HookChain::from_policy(
+            "modules",
+            Arc::new(PolicyChain::allow_all()),
+        )));
+        assert_eq!(read(&config).unwrap().1, b"export default 1");
+    }
+
+    #[tokio::test]
+    async fn load_grant_alone_cannot_send_or_read_module_data() {
+        use crate::engine::hooks::{Hook, HookBuilder, HookCaps};
+        let chain = HookBuilder::new(
+            "modules",
+            HookCaps {
+                input_mutation: false,
+                post: true,
+            },
+        )
+        .pre(Hook::native(|input| {
+            Ok(Some(serde_json::json!({
+                "allow": input["operation"] == "load"
+            })))
+        }))
+        .build()
+        .unwrap();
+        let url = ModuleSpecifier::parse("http://127.0.0.1:1/mod.js").unwrap();
+        let denied = fetch_module_response(
+            &NetworkModuleLoader::build_client(),
+            Some(&chain),
+            &url,
+            &NativeIoBudget::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(denied.to_string().contains("connect denied"), "{denied}");
+        let denied = authorize_module_read(Some(&chain), &url).await.unwrap_err();
+        assert!(
+            denied.to_string().contains("read_response denied"),
+            "{denied}"
+        );
     }
 
     #[tokio::test]
@@ -1618,8 +1858,16 @@ mod tests {
         let url = ModuleSpecifier::parse(&format!("http://{}/cached", listener.local_addr().unwrap())).unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (response, final_url, _permit) = fetch_module_response(
-            &NetworkModuleLoader::build_client(), None, &url, &NativeIoBudget::default(),
-        ).await.unwrap();
+            &NetworkModuleLoader::build_client(),
+            Some(&HookChain::from_policy(
+                "modules",
+                Arc::new(crate::engine::opa::PolicyChain::allow_all()),
+            )),
+            &url,
+            &NativeIoBudget::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(final_url, url);
     }

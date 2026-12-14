@@ -112,10 +112,11 @@ fn run_seed(seed: u64) {
     sim.host("node", move || {
         let shared = server_shared.clone();
         async move {
-            let node = ClusterNode::new_authenticated(
+            let node = ClusterNode::new_authenticated_with_io(
                 ClusterConfig { node_id: "node".into(), ..ClusterConfig::default() },
                 sled::Config::new().temporary(true).open()?,
                 CLUSTER_TOKEN.into(),
+                scheduler_raft_audit::test_cluster_io(),
             )
             .unwrap();
             // Establish a committed prefix that arbitrary later RPCs may not rewrite.

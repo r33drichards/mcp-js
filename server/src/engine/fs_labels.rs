@@ -86,6 +86,7 @@ pub struct RefLogEntry {
 
 #[derive(Clone)]
 pub struct LabelStore {
+    pub(crate) policy: crate::owner_storage::StorePolicy,
     db: Arc<dyn MetadataStore>,
     /// When set, label pointer moves are coordinated through the Raft leader so
     /// CAS is linearizable cluster-wide; otherwise they are single-node.
@@ -93,10 +94,21 @@ pub struct LabelStore {
 }
 
 impl LabelStore {
+    pub fn with_service_io(mut self, service: crate::service_io::ServiceIo) -> Self {
+        self.policy = crate::owner_storage::StorePolicy::runtime(service);
+        self
+    }
+
+    pub(crate) fn with_sled_service_io(mut self, service: crate::service_io::ServiceIo) -> Self {
+        self.db = super::heap_storage::guard_metadata(self.db, service.clone(), "sled", "labels");
+        self.with_service_io(service)
+    }
+
     pub fn new(path: &str) -> Result<Self, String> {
         let db = sled::open(path).map_err(|e| format!("Failed to open sled db: {e}"))?;
         Ok(Self {
             db: Arc::new(SledStore(db)),
+            policy: Default::default(),
             cluster_node: None,
         })
     }
@@ -104,6 +116,7 @@ impl LabelStore {
     pub fn from_db(db: sled::Db) -> Self {
         Self {
             db: Arc::new(SledStore(db)),
+            policy: Default::default(),
             cluster_node: None,
         }
     }
@@ -120,7 +133,7 @@ impl LabelStore {
 
     /// Construct a label store with an explicitly selected persistence backend.
     pub fn from_store(db: Arc<dyn MetadataStore>) -> Self {
-        Self { db, cluster_node: None }
+        Self { db, policy: Default::default(), cluster_node: None }
     }
 
     pub fn with_cluster(self, node: Arc<ClusterNode>) -> Self {
@@ -155,7 +168,8 @@ impl LabelStore {
     /// companion write so the reflog append commits atomically with the head
     /// move it records, never as a separate write (see the
     /// `specs/FsLabelAtomicWrite` TLA+ model).
-    fn cl_log_kv(label: &str, entry: &RefLogEntry) -> Result<(String, String), String> {
+    fn cl_log_kv(&self, label: &str, entry: &RefLogEntry) -> Result<(String, String), String> {
+        self.policy.check("runtime.entropy", serde_json::json!({"purpose":"reflog"}))?;
         let key = Self::cl_log_key(label, entry.at);
         let val = serde_json::to_string(entry).map_err(|e| e.to_string())?;
         Ok((key, val))
@@ -187,6 +201,7 @@ impl LabelStore {
         head: CaId,
         message: Option<String>,
     ) -> Result<(), String> {
+        self.policy.check("snapshot.create", serde_json::json!({"label":label,"head":to_hex(&head)}))?;
         let message = check_message(message)?;
         if let Some(cluster) = &self.cluster_node {
             // CAS from "absent" (expected None) creates exclusively cluster-wide.
@@ -199,7 +214,7 @@ impl LabelStore {
                     Self::cl_head_key(label),
                     None,
                     to_hex(&head),
-                    vec![Self::cl_log_kv(label, &entry)?],
+                    vec![self.cl_log_kv(label, &entry)?],
                 )
                 .await?;
             if !applied {
@@ -214,6 +229,7 @@ impl LabelStore {
     }
 
     pub async fn resolve(&self, label: &str) -> Result<Option<CaId>, String> {
+        self.policy.check("snapshot.resolve", serde_json::json!({"label":label}))?;
         if let Some(cluster) = &self.cluster_node {
             return match cluster.get(&Self::cl_head_key(label)).await? {
                 Some(hex) => from_hex(&hex).map(Some),
@@ -233,6 +249,7 @@ impl LabelStore {
         new: CaId,
         message: Option<String>,
     ) -> Result<bool, String> {
+        self.policy.check("snapshot.push", serde_json::json!({"label":label,"new":to_hex(&new),"expect":expect.as_ref().map(to_hex)}))?;
         let message = check_message(message)?;
         if let Some(cluster) = &self.cluster_node {
             // The reflog append is an atomic companion of the head CAS: it is
@@ -244,7 +261,7 @@ impl LabelStore {
                     Self::cl_head_key(label),
                     expect.as_ref().map(to_hex),
                     to_hex(&new),
-                    vec![Self::cl_log_kv(label, &entry)?],
+                    vec![self.cl_log_kv(label, &entry)?],
                 )
                 .await?;
             return Ok(applied);
@@ -261,6 +278,7 @@ impl LabelStore {
         target: CaId,
         message: Option<String>,
     ) -> Result<(), String> {
+        self.policy.check("snapshot.reset", serde_json::json!({"label":label,"target":to_hex(&target)}))?;
         let message = check_message(message)?;
         if let Some(cluster) = &self.cluster_node {
             let current = self.resolve(label).await?;
@@ -278,7 +296,7 @@ impl LabelStore {
                 .put_with_or_forward(
                     Self::cl_head_key(label),
                     to_hex(&target),
-                    vec![Self::cl_log_kv(label, &entry)?],
+                    vec![self.cl_log_kv(label, &entry)?],
                 )
                 .await?;
             return Ok(());
@@ -293,6 +311,7 @@ impl LabelStore {
     }
 
     pub async fn log(&self, label: &str) -> Result<Vec<RefLogEntry>, String> {
+        self.policy.check("snapshot.log", serde_json::json!({"label":label}))?;
         if let Some(cluster) = &self.cluster_node {
             let mut out = Vec::new();
             // scan_prefix returns entries sorted by key, i.e. by timestamp.
@@ -314,6 +333,7 @@ impl LabelStore {
         label: &str,
         limit: usize,
     ) -> Result<Vec<RefLogEntry>, String> {
+        self.policy.check("snapshot.log", serde_json::json!({"label":label,"limit":limit}))?;
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -335,6 +355,7 @@ impl LabelStore {
     }
 
     pub async fn list(&self) -> Result<Vec<(String, CaId)>, String> {
+        self.policy.check("snapshot.list", serde_json::json!({}))?;
         if let Some(cluster) = &self.cluster_node {
             let mut out = Vec::new();
             for (k, v) in cluster.scan_prefix(CL_HEAD_PREFIX)? {

@@ -204,6 +204,7 @@ impl MetadataStore for RaftMetadataStore {
             .map(|trees| trees.into_iter().collect())
     }
     fn flush(&self) -> Result<()> {
+        self.node.io.check("cluster_flush", serde_json::json!({"store":"metadata"}))?;
         self.node.db.flush().map(|_| ()).map_err(|e| e.to_string())
     }
 }

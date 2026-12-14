@@ -10,15 +10,14 @@ Heap and filesystem persistence are independent, disabled-by-default axes.
 |---|---|---|
 | V8 heap snapshots | `--heap-store none|dir|s3` | `none` |
 | Content-addressed filesystem snapshots | `--fs-store none|dir|s3` | `none` |
-| Session/tag/label and runtime metadata | `--sqlite-path` or `--dynamodb-table` | sled |
+| Session/tag/label and runtime metadata | `--sqlite-path` or `--dynamodb-table` | sled when authorized, in-memory for stateless execution without storage grants |
 | Artifact and console payloads | `--s3-bucket`, otherwise local files | `<session-db-path>/runtime-blobs` |
 
 `--heap-dir` applies when `--heap-store dir`; its default is
 `/tmp/mcp-v8-heaps`. `--fs-dir` applies when `--fs-store dir`; its default is
 `<session-db-path>/fs-blobs`. Setting a directory or bucket alone does not enable
 heap or filesystem persistence. Enabling filesystem snapshots also requires a
-validated nonempty `filesystem` policy. Runtime payloads still need storage
-when both snapshot axes are `none`.
+validated nonempty `filesystem` policy. A stateless embedded engine without a data directory keeps runtime records and payloads in memory.
 
 ```mermaid
 flowchart TD
@@ -31,6 +30,34 @@ flowchart TD
     D --> Y[DynamoDB table]
     C[Cluster routes] --> L[Existing sled-backed Raft state]
 ```
+
+## Storage permissions
+
+The host selects the storage locations. A guest operation such as an artifact
+write and its backing store operations require separate approvals. The
+[`service` policy](policies.md) receives `caller: "service"`, the operation
+name and a `metadata` object. The worker retains the policy supplied when
+its runtime was built. No decision is cached across backend calls.
+
+| Service operations | Effect |
+|---|---|
+| `storageOpen` | Open a metadata database or runtime tree |
+| `metadataGet`, `metadataScan`, `metadataTreeNames` | Read a row, scan a prefix or enumerate trees |
+| `metadataPut`, `metadataDelete`, `metadataCompareAndSwap`, `metadataGenerateId`, `metadataFlush` | Mutate or flush metadata. A compare-and-swap checks all companion writes before committing |
+| `blobRead`, `blobWrite`, `blobList`, `blobDelete` | Access file, cache or S3 objects. Verification reads and cache fills require independent grants |
+| `blobScope`, `blobLease`, `blobCollect` | Register a runtime owner, acquire a lease or collect unreachable objects |
+| `storageCredentials`, `storageRequest` | Initialize AWS clients, sign and transmit requests. The SDK interceptor checks retries and each page of a query |
+
+Storage metadata includes `backend` and `domain`, for example `sqlite` and
+`sessions`. Row checks carry BLAKE3 references `tree_hash` and `key_hash`.
+Blob checks carry `key_hash`. The AWS request check receives `method` and
+`origin` without query parameters, credential values or payloads. A cache read
+does not imply a primary read, cache write or eviction grant.
+
+The protected boundaries are store operations and AWS SDK attempts. Database
+internals such as physical page reads and WAL writes run within the corresponding
+database operation. System credential providers can perform their own work
+while obtaining credentials.
 
 ## Shared blob interface
 

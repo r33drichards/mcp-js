@@ -1,3 +1,6 @@
+mod guard;
+pub(crate) use guard::{StorageGuard, dynamo_client, guard_metadata};
+use crate::service_io::ServiceIo;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
 use std::io::Read;
@@ -419,6 +422,7 @@ pub struct FileHeapStorage {
     dir: PathBuf,
     creation: Arc<Mutex<()>>,
     runtime_owner: Option<String>,
+    guard: Option<StorageGuard>,
 }
 
 impl FileHeapStorage {
@@ -427,7 +431,20 @@ impl FileHeapStorage {
             dir: dir.into(),
             creation: Arc::new(Mutex::new(())),
             runtime_owner: None,
+            guard: None,
         }
+    }
+
+    pub(crate) fn with_service_io(mut self, service: ServiceIo, domain: &'static str) -> Self {
+        self.guard = Some(StorageGuard::new(service, "file", domain));
+        self
+    }
+
+    fn check(&self, operation: &'static str, key: &str) -> Result<(), String> {
+        if let Some(guard) = &self.guard {
+            guard.blob(operation, key)?;
+        }
+        Ok(())
     }
 
     fn ensure_directory(path: &std::path::Path) -> Result<(), String> {
@@ -470,6 +487,7 @@ impl FileHeapStorage {
     #[cfg(unix)]
     fn runtime_lock(&self, exclusive: bool) -> Result<std::fs::File, String> {
         use std::os::fd::AsRawFd;
+        self.check("blobLease", ".runtime.lock")?;
         Self::ensure_directory(&self.dir)?;
         let path = self.dir.join(".runtime.lock");
         let file = match std::fs::File::open(&path) {
@@ -506,6 +524,7 @@ impl FileHeapStorage {
         Ok(())
     }
     fn runtime_files(&self) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+        self.check("blobList", "runtime")?;
         fn visit(
             root: &std::path::Path,
             path: &std::path::Path,
@@ -552,6 +571,7 @@ impl FileHeapStorage {
         Ok(out)
     }
     fn atomic_write(&self, name: &str, data: &[u8], immutable: bool) -> Result<(), String> {
+        self.check("blobWrite", name)?;
         self.publish_blob(name, data, immutable, true)
     }
 
@@ -603,6 +623,7 @@ impl FileHeapStorage {
             // publish atomically without syncing the local cache to disk.
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        self.check("runtime.entropy", name)?;
         let temp = parent.join(format!(".object-{}", uuid::Uuid::new_v4()));
         let result = (|| {
             let mut file = std::fs::OpenOptions::new()
@@ -618,6 +639,7 @@ impl FileHeapStorage {
                 match std::fs::hard_link(&temp, &path) {
                     Ok(()) => (),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        self.check("blobRead", name)?;
                         if read_blob_file(name, &path)? != data {
                             return Err("immutable object conflict".into());
                         }
@@ -645,6 +667,11 @@ impl HeapStorage for FileHeapStorage {
     fn runtime_gc_identity(&self) -> Option<Vec<u8>> {
         #[cfg(unix)]
         {
+            // Use the configured root for the identity probe. Canonicalizing
+            // would issue a filesystem read outside the scope decision.
+            if self.guard.is_some() {
+                return Some(self.dir.as_os_str().as_encoded_bytes().to_vec());
+            }
             Some(
                 self.dir
                     .canonicalize()
@@ -667,6 +694,7 @@ impl HeapStorage for FileHeapStorage {
                 return Err("invalid runtime owner".into());
             }
             let owner_key = format!(".runtime-owners/{owner}");
+            self.check("blobScope", &owner_key)?;
             if !self.dir.join(&owner_key).exists() {
                 let _exclusive = self.runtime_lock(true)?;
                 if !self.dir.join(".runtime-owners").exists()
@@ -709,6 +737,7 @@ impl HeapStorage for FileHeapStorage {
     ) -> Result<usize, String> {
         #[cfg(unix)]
         {
+            self.check("blobCollect", "runtime")?;
             let _exclusive = self.runtime_lock(true)?;
             if self.dir.join(".runtime-unmanaged").exists() {
                 return Err(
@@ -755,6 +784,7 @@ impl HeapStorage for FileHeapStorage {
                     return Err("runtime object is dated in the future; collection is incomplete".into());
                 }
                 if age.is_ok_and(|age| age >= minimum_age) {
+                    self.check("blobDelete", &key)?;
                     std::fs::remove_file(&path).map_err(|e| e.to_string())?;
                     Self::sync_directory(path.parent().ok_or("invalid runtime object parent")?)?;
                     removed += 1;
@@ -771,26 +801,29 @@ impl HeapStorage for FileHeapStorage {
 
     async fn put_immutable(&self, name: &str, data: &[u8]) -> Result<(), String> {
         validate_blob_key(name)?;
+        self.check("blobWrite", name)?;
         let _lease = if name.starts_with("runtime/v2/") {
             Some(self.runtime_read_lease()?)
         } else {
             None
         };
         self.mark_unmanaged_runtime(name)?;
-        self.atomic_write(name, data, true)
+        self.publish_blob(name, data, true, true)
     }
     async fn put(&self, name: &str, data: &[u8]) -> Result<(), String> {
         validate_blob_key(name)?;
+        self.check("blobWrite", name)?;
         let _lease = if name.starts_with("runtime/v2/") {
             Some(self.runtime_read_lease()?)
         } else {
             None
         };
         self.mark_unmanaged_runtime(name)?;
-        self.atomic_write(name, data, false)
+        self.publish_blob(name, data, false, true)
     }
     async fn get(&self, name: &str) -> Result<Vec<u8>, String> {
         validate_blob_key(name)?;
+        self.check("blobRead", name)?;
         let _lease = if name.starts_with("runtime/v2/") {
             Some(self.runtime_read_lease()?)
         } else {
@@ -801,6 +834,7 @@ impl HeapStorage for FileHeapStorage {
     }
     async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         validate_blob_key(name)?;
+        self.check("blobRead", name)?;
         let _lease = if name.starts_with("runtime/v2/") {
             Some(self.runtime_read_lease()?)
         } else {
@@ -810,6 +844,7 @@ impl HeapStorage for FileHeapStorage {
         read_blob_file_with_limit(name, &path, Some(max_bytes))
     }
     async fn list(&self) -> Result<Vec<String>, String> {
+        self.check("blobList", "")?;
         let mut out = Vec::new();
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
@@ -833,6 +868,7 @@ impl HeapStorage for FileHeapStorage {
     }
     async fn delete(&self, name: &str) -> Result<(), String> {
         validate_blob_key(name)?;
+        self.check("blobDelete", name)?;
         let path = self.dir.join(name);
         match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -842,6 +878,7 @@ impl HeapStorage for FileHeapStorage {
     }
     async fn contains(&self, name: &str) -> Result<bool, String> {
         validate_blob_key(name)?;
+        self.check("blobRead", name)?;
         Ok(self.dir.join(name).exists())
     }
     async fn warm(&self, name: &str) -> Result<(), String> {
@@ -855,6 +892,7 @@ pub struct S3HeapStorage {
     bucket: String,
     owner: crate::owner_storage::OwnerStorage,
     client: Arc<S3Client>,
+    guard: Option<StorageGuard>,
     // The runtime the S3 client (and its hyper connection pool / IO reactor)
     // was created on. S3 calls are dispatched here even when invoked from
     // another runtime — e.g. the isolate's current-thread runtime during an
@@ -872,6 +910,20 @@ pub(crate) enum S3DeploymentMarker {
 
 impl S3HeapStorage {
     pub async fn new(bucket: impl Into<String>) -> Self {
+        Self::build_client(bucket, None).await
+    }
+
+    pub(crate) async fn new_guarded(
+        bucket: impl Into<String>,
+        service: &ServiceIo,
+        domain: &'static str,
+    ) -> Result<Self, String> {
+        let guard = StorageGuard::new(service.clone(), "s3", domain);
+        guard.check("storageCredentials")?;
+        Ok(Self::build_client(bucket, Some(guard)).await)
+    }
+
+    async fn build_client(bucket: impl Into<String>, guard: Option<StorageGuard>) -> Self {
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .load()
             .await;
@@ -896,7 +948,12 @@ impl S3HeapStorage {
             s3_builder = s3_builder.force_path_style(true);
         }
 
-        Self::from_client(bucket, S3Client::from_conf(s3_builder.build()))
+        if let Some(guard) = &guard {
+            s3_builder = s3_builder.interceptor(guard.clone());
+        }
+        let mut storage = Self::from_client(bucket, S3Client::from_conf(s3_builder.build()));
+        storage.guard = guard;
+        storage
     }
 
     /// Explicit clients support embedders and isolated endpoint contract tests.
@@ -905,6 +962,7 @@ impl S3HeapStorage {
             bucket: bucket.into(),
             owner: Default::default(),
             client: Arc::new(client),
+            guard: None,
             runtime: tokio::runtime::Handle::current(),
         }
     }
@@ -914,6 +972,9 @@ impl S3HeapStorage {
         key: &str,
         max_bytes: usize,
     ) -> Result<S3DeploymentMarker, String> {
+        if let Some(guard) = &self.guard {
+            guard.blob("blobRead", key)?;
+        }
         match self
             .client
             .get_object()
@@ -942,6 +1003,9 @@ impl S3HeapStorage {
         value: &[u8],
         unbound_etag: Option<String>,
     ) -> Result<(), String> {
+        if let Some(guard) = &self.guard {
+            guard.blob("blobWrite", key)?;
+        }
         let put = self
             .client
             .put_object()
@@ -997,6 +1061,9 @@ impl S3HeapStorage {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
         let key = self.object_key(name)?;
+        if let Some(guard) = &self.guard {
+            guard.blob("blobWrite", &key)?;
+        }
         let data = data.to_vec();
         // Run on the S3 client's own runtime (see `runtime` field), awaiting the
         // JoinHandle — which is safe to poll from any runtime.
@@ -1018,6 +1085,9 @@ impl S3HeapStorage {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
         let key = self.object_key(name)?;
+        if let Some(guard) = &self.guard {
+            guard.blob("blobRead", &key)?;
+        }
         let name = name.to_string();
         self.on_runtime(async move {
             let output = client
@@ -1040,6 +1110,10 @@ impl HeapStorage for S3HeapStorage {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
         let key = self.object_key(name)?;
+        let guard = self.guard.clone();
+        if let Some(guard) = &guard {
+            guard.blob("blobWrite", &key)?;
+        }
         let name = name.to_owned();
         let data = data.to_vec();
         self.on_runtime(async move {
@@ -1058,6 +1132,9 @@ impl HeapStorage for S3HeapStorage {
                         .raw_response()
                         .is_some_and(|r| r.status().as_u16() == 412) =>
                 {
+                    if let Some(guard) = &guard {
+                        guard.blob("blobRead", &key)?;
+                    }
                     let existing = client
                         .get_object()
                         .bucket(&bucket)
@@ -1103,6 +1180,8 @@ pub const DEFAULT_CACHE_CAPACITY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 #[derive(Default)]
 struct CacheBound {
     entries: HashMap<String, (u64, u64)>,
+    // A denied removal must not silently turn into unbounded disk growth.
+    pending_evictions: Vec<String>,
     evictable: BTreeMap<u64, String>,
     reserved: BTreeMap<u64, String>,
     total: u64,
@@ -1253,28 +1332,46 @@ impl<P: HeapStorage + Clone> WriteThroughCacheHeapStorage<P> {
     }
 
     fn write_cache(&self, bound: &mut CacheBound, name: &str, data: &[u8]) -> Result<(), String> {
+        self.finish_evictions(bound)?;
+        self.cache.check("blobWrite", name)?;
         self.cache.publish_blob(name, data, false, false)?;
-        self.record_cached(bound, name, data.len() as u64);
-        Ok(())
+        self.record_cached(bound, name, data.len() as u64)
     }
 
-    fn record_cached(&self, bound: &mut CacheBound, name: &str, size: u64) {
-        for key in bound.record(name, size) {
-            let _ = std::fs::remove_file(self.cache.dir.join(key));
+    fn record_cached(&self, bound: &mut CacheBound, name: &str, size: u64) -> Result<(), String> {
+        debug_assert!(bound.pending_evictions.is_empty());
+        bound.pending_evictions = bound.record(name, size);
+        self.finish_evictions(bound)
+    }
+
+    // Recheck failed evictions before accepting another fill. Hold the cache
+    // lock through removal so the retry cannot race a replacement of the key.
+    fn finish_evictions(&self, bound: &mut CacheBound) -> Result<(), String> {
+        while let Some(key) = bound.pending_evictions.last() {
+            self.cache.check("blobDelete", key)?;
+            match std::fs::remove_file(self.cache.dir.join(key)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
+            }
+            bound.pending_evictions.pop();
         }
+        Ok(())
     }
 
     async fn warm_reserved(&self, name: &str, owner: Option<u64>) -> Result<(), String> {
         validate_blob_key(name)?;
         {
             let mut bound = self.bound.lock().unwrap();
+            self.finish_evictions(&mut bound)?;
             if let Some(owner) = owner {
                 bound.pin(owner, name);
             }
+            self.cache.check("blobRead", name)?;
             if let Ok(meta) = std::fs::metadata(self.cache.dir.join(name)) {
                 ensure_blob_size(name, meta.len())?;
                 if owner.is_some() && !bound.entries.contains_key(name) {
-                    self.record_cached(&mut bound, name, meta.len());
+                    self.record_cached(&mut bound, name, meta.len())?;
                 }
                 return Ok(());
             }
@@ -1308,12 +1405,17 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
         validate_blob_key(name)?;
         // Check FS cache first
         {
+            self.cache.check("blobRead", name)?;
             let _bound = self.bound.lock().unwrap();
             let path = self.cache.dir.join(name);
             match read_blob_file(name, &path) {
                 Ok(data) => return Ok(data),
-                Err(error) if path.exists() => return Err(error),
-                Err(_) => (),
+                Err(error) => {
+                    self.cache.check("blobRead", name)?;
+                    if path.exists() {
+                        return Err(error);
+                    }
+                }
             }
         }
         // Cache miss: fetch from primary and populate cache
@@ -1327,14 +1429,19 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
     async fn get_bounded(&self, name: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         validate_blob_key(name)?;
         {
+            self.cache.check("blobRead", name)?;
             let _bound = self.bound.lock().unwrap();
             let path = self.cache.dir.join(name);
             match read_blob_file_with_limit(name, &path, Some(max_bytes)) {
                 Ok(data) => {
                     return Ok(data);
                 }
-                Err(error) if path.exists() => return Err(error),
-                Err(_) => (),
+                Err(error) => {
+                    self.cache.check("blobRead", name)?;
+                    if path.exists() {
+                        return Err(error);
+                    }
+                }
             }
         }
         let data = self.primary.get_bounded(name, max_bytes).await?;
@@ -1351,7 +1458,9 @@ impl<P: HeapStorage + Clone> HeapStorage for WriteThroughCacheHeapStorage<P> {
         // Remove from both layers; the cache delete is best-effort.
         {
             let mut bound = self.bound.lock().unwrap();
+            self.cache.check("blobDelete", name)?;
             bound.forget(name);
+            bound.pending_evictions.retain(|key| key != name);
             let _ = std::fs::remove_file(self.cache.dir.join(name));
         }
         self.primary.delete(name).await
@@ -1490,6 +1599,31 @@ pub enum BlobBackendConfig {
 impl BlobBackendConfig {
     pub async fn build(self) -> AnyHeapStorage {
         self.build_for_owner(&crate::owner_storage::OwnerStorage::default()).await
+    }
+
+    /// Engine construction always installs a policy, even for a local cache.
+    pub(crate) async fn build_guarded(
+        self,
+        owner: &crate::owner_storage::OwnerStorage,
+        service: &ServiceIo,
+        domain: &'static str,
+    ) -> Result<AnyHeapStorage, String> {
+        match self {
+            Self::Directory { path } => {
+                Ok(AnyHeapStorage::File(FileHeapStorage::new(path)
+                    .with_service_io(service.clone(), domain)))
+            }
+            Self::S3 { bucket, cache_dir } => {
+                let primary = S3HeapStorage::new_guarded(bucket, service, domain).await?.with_owner(owner);
+                if let Some(path) = cache_dir {
+                    let mut storage = WriteThroughCacheHeapStorage::new(primary, path);
+                    storage.cache.guard = Some(StorageGuard::new(service.clone(), "cache", domain));
+                    Ok(AnyHeapStorage::S3WithFsCache(storage))
+                } else {
+                    Ok(AnyHeapStorage::S3(primary))
+                }
+            }
+        }
     }
 
     pub(crate) async fn build_for_owner(self, owner: &crate::owner_storage::OwnerStorage) -> AnyHeapStorage {

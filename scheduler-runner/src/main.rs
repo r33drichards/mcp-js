@@ -1,11 +1,13 @@
 use chrono::Utc;
 use mcp_js_scheduler_core::{Definition, Limits, PulseSource};
+use mcp_js_scheduler_runner::service_io::{OPERATIONS, ServiceIo};
 use mcp_js_scheduler_runner::{
     RemoteConfig, RemoteExecutor, Replicated,
     cluster::{ClusterConfig, ClusterNode, Role},
     management::{self, Command},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::io::BufRead;
 use std::sync::Arc;
 use tokio::task::JoinSet;
@@ -13,6 +15,8 @@ use tokio::task::JoinSet;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    service_operations: std::collections::BTreeSet<String>,
     node_id: String,
     advertise_addr: String,
     cluster_port: u16,
@@ -44,9 +48,30 @@ async fn main() -> Result<(), String> {
         .ok_or("usage: mcp-js-scheduler-runner CONFIG.json")?;
     let config: Config = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    let admission_token =
-        mcp_js_scheduler_runner::scheduled_worker::secret(&config.admission_bearer_env)?;
+    let allowed = config.service_operations;
+    if allowed.iter().any(|op| !OPERATIONS.contains(&op.as_str())) {
+        return Err("unknown scheduler service operation".into());
+    }
+    let io = ServiceIo::native(move |input| {
+        let approved = input["operation"]
+            .as_str()
+            .is_some_and(|op| allowed.contains(op));
+        Ok(Some(json!({"allow":approved})))
+    })?;
+    macro_rules! report {
+        ($($arg:tt)*) => {
+            if io.check("diagnostics.log", json!({"sink":"stderr"})).is_ok() {
+                eprintln!($($arg)*);
+            }
+        };
+    }
+    let credential = |name: &str| {
+        io.check("scheduler_secret", json!({"reference":name}))?;
+        mcp_js_scheduler_runner::scheduled_worker::secret(name)
+    };
+    let admission_token = credential(&config.admission_bearer_env)?;
     let (admission_tx, mut admission_rx) = tokio::sync::mpsc::channel::<AdmissionCall>(64);
+    io.check("scheduler_bind", json!({"router":"admission"}))?;
     let admission_listener = tokio::net::TcpListener::bind(&config.admission_addr)
         .await
         .map_err(|e| e.to_string())?;
@@ -59,16 +84,19 @@ async fn main() -> Result<(), String> {
             mcp_js_scheduler_runner::scheduled_protocol::MAX_SCHEDULED_BODY_BYTES,
         ))
         .with_state((admission_token, admission_tx));
+    let admission_router = guarded_router(admission_router, io.clone(), "admission");
     let admission_server =
         tokio::spawn(async move { axum::serve(admission_listener, admission_router).await });
     let (management_tx, mut management_rx) = tokio::sync::mpsc::channel::<management::Call>(64);
     let management_server = if let Some(settings) = &config.management {
-        let worker_token =
-            mcp_js_scheduler_runner::scheduled_worker::secret(&config.remote.bearer_env)?;
-        let admission_token =
-            mcp_js_scheduler_runner::scheduled_worker::secret(&config.admission_bearer_env)?;
-        let cluster_token =
-            mcp_js_scheduler_runner::scheduled_worker::secret(&config.cluster_bearer_env)?;
+        let worker_token = credential(&config.remote.bearer_env)?;
+        let admission_token = credential(&config.admission_bearer_env)?;
+        let cluster_token = credential(&config.cluster_bearer_env)?;
+        io.check("scheduler_secret", json!({"reference":settings.bearer_env}))?;
+        if let Some(reference) = &settings.recovery_bearer_env {
+            io.check("scheduler_secret", json!({"reference":reference}))?;
+        }
+        io.check("scheduler_bind", json!({"router":"management"}))?;
         let router = management::Transport::new(
             settings,
             &admission_token,
@@ -77,6 +105,7 @@ async fn main() -> Result<(), String> {
             management_tx,
         )?
         .router();
+        let router = guarded_router(router, io.clone(), "management");
         let listener = tokio::net::TcpListener::bind(settings.addr)
             .await
             .map_err(|e| e.to_string())?;
@@ -86,7 +115,10 @@ async fn main() -> Result<(), String> {
     } else {
         None
     };
-    let executor = Arc::new(RemoteExecutor::new(config.remote.clone())?);
+    let executor = Arc::new(RemoteExecutor::new_with_io(
+        config.remote.clone(),
+        io.clone(),
+    )?);
     // All replicas must use the same grant reference/expiry, limits and initial definitions.
     let contract = serde_json::to_string(&Contract {
         limits: &config.limits,
@@ -95,21 +127,18 @@ async fn main() -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
     let (peers, peer_addrs) = ClusterConfig::parse_peers(&config.peers);
-    let signing_key =
-        mcp_js_scheduler_runner::scheduled_worker::secret(&config.cluster_signing_key_env)?;
+    let signing_key = credential(&config.cluster_signing_key_env)?;
     let public_keys = config
         .cluster_public_key_envs
         .iter()
-        .map(|(node_id, reference)| {
-            mcp_js_scheduler_runner::scheduled_worker::secret(reference)
-                .map(|key| (node_id.clone(), key))
-        })
+        .map(|(node_id, reference)| credential(reference).map(|key| (node_id.clone(), key)))
         .collect::<Result<_, _>>()?;
     let cluster_identity = mcp_js_scheduler_runner::cluster::FixedPeerIdentity::from_base64(
         &signing_key,
         public_keys,
     )?;
     let path = std::path::Path::new(&config.data_dir);
+    io.check("cluster_read", json!({"store":"data_directory"}))?;
     let existing = path.exists()
         && std::fs::read_dir(path)
             .map_err(|e| e.to_string())?
@@ -118,7 +147,11 @@ async fn main() -> Result<(), String> {
     if existing && !path.join("conf").is_file() {
         return Err("existing data directory is not a supported sealed Raft store; explicit migration required".into());
     }
+    io.check("cluster_open", json!({"node":config.node_id}))?;
     let db = sled::open(path).map_err(|e| e.to_string())?;
+    if existing {
+        io.check("cluster_read", json!({"store":"raft_fixed_voters"}))?;
+    }
     if existing
         && db
             .get("raft_fixed_voters")
@@ -129,7 +162,7 @@ async fn main() -> Result<(), String> {
             "existing store is not sealed for fixed voters; explicit migration required".into(),
         );
     }
-    let node = ClusterNode::new_fixed_authenticated(
+    let node = ClusterNode::new_fixed_authenticated_with_io(
         ClusterConfig {
             node_id: config.node_id,
             peers,
@@ -139,8 +172,9 @@ async fn main() -> Result<(), String> {
             ..Default::default()
         },
         db,
-        mcp_js_scheduler_runner::scheduled_worker::secret(&config.cluster_bearer_env)?,
+        credential(&config.cluster_bearer_env)?,
         cluster_identity,
+        io.clone(),
     )?;
     node.start().await;
     let mut source = PulseSource::start().await?;
@@ -159,9 +193,17 @@ async fn main() -> Result<(), String> {
     // prevents runtime shutdown while an operator pipe stays open. A detached
     // OS reader can wait for input without holding the Tokio runtime alive.
     let (input_tx, mut input) = tokio::sync::mpsc::channel(64);
+    let input_io = io.clone();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
+        let mut lines = stdin.lock().lines();
+        while input_io
+            .check("scheduler_read", json!({"store":"stdin"}))
+            .is_ok()
+        {
+            let Some(line) = lines.next() else {
+                break;
+            };
             if input_tx.blocking_send(line).is_err() {
                 break;
             }
@@ -169,6 +211,7 @@ async fn main() -> Result<(), String> {
     });
     let mut input_open = true;
     let mut stopping = false;
+    io.check("runtime.signal", json!({"signal":"interrupt"}))?;
     let shutdown_signal = tokio::signal::ctrl_c();
     tokio::pin!(shutdown_signal);
     loop {
@@ -181,7 +224,7 @@ async fn main() -> Result<(), String> {
                     cancellation_pending.remove(&dispatch.occurrence_id);
                     if let Some(active) = owner.as_mut()
                         && let Err(error) = active.finish_cancellation(&dispatch, outcome, Utc::now()).await {
-                        eprintln!("cancellation result uncertain: {error}"); owner = None;
+                        report!("cancellation result uncertain: {error}"); owner = None;
                     }
                 }
             }
@@ -197,7 +240,7 @@ async fn main() -> Result<(), String> {
                 let result = management::execute(command, &node, &mut owner).await;
                 let _ = reply.send(result);
             }
-            _ = &mut shutdown_signal, if !stopping => { stopping = true; eprintln!("draining accepted dispatches and cancellations"); }
+            _ = &mut shutdown_signal, if !stopping => { stopping = true; report!("draining accepted dispatches and cancellations"); }
             completed = running.join_next(), if !running.is_empty() => {
                 if let Some(Ok((term, invocation, outcome))) = completed
                     && let Some(active) = owner.as_mut().filter(|active| active.term() == term)
@@ -205,7 +248,7 @@ async fn main() -> Result<(), String> {
                         && matches!(o.status, mcp_js_scheduler_core::Status::Running { attempt }
                             | mcp_js_scheduler_core::Status::Cancelling { attempt } if attempt == invocation.attempt))
                     && let Err(error) = active.finish(&invocation, outcome, Utc::now()).await {
-                    eprintln!("completion uncertain: {error}"); owner = None;
+                    report!("completion uncertain: {error}"); owner = None;
                 }
             }
             line = input.recv(), if input_open && !stopping => {
@@ -216,6 +259,7 @@ async fn main() -> Result<(), String> {
                             Err(error) => Err(error.to_string()),
                             Ok(command) => management::execute(command, &node, &mut owner).await,
                         };
+                        io.check("scheduler_write", json!({"store":"stdout"}))?;
                         println!("{}", match response { Ok(value) => value, Err(error) => serde_json::json!({"error":error}) });
                     }
                 }
@@ -227,7 +271,7 @@ async fn main() -> Result<(), String> {
                 if owner.as_ref().is_none_or(|active| active.term() != status.term) {
                     match Replicated::acquire(node.clone(), config.limits.clone(), &config.schedules, contract.clone(), Utc::now()).await {
                         Ok(active) => owner = Some(active),
-                        Err(error) => { eprintln!("acquisition unavailable: {error}"); continue; }
+                        Err(error) => { report!("acquisition unavailable: {error}"); continue; }
                     }
                 }
                 let active = owner.as_mut().unwrap();
@@ -243,7 +287,7 @@ async fn main() -> Result<(), String> {
                     }
                 }
                 if Utc::now() >= config.remote.expires_at { continue; }
-                if let Err(error) = active.observe(Utc::now()).await { eprintln!("observation uncertain: {error}"); owner = None; continue; }
+                if let Err(error) = active.observe(Utc::now()).await { report!("observation uncertain: {error}"); owner = None; continue; }
                 loop {
                     match active.claim_for_worker(Utc::now(), &config.remote).await {
                         Ok(Some((invocation,dispatch))) => {
@@ -251,7 +295,7 @@ async fn main() -> Result<(), String> {
                             running.spawn(async move { let outcome = executor.execute_authorized(dispatch).await; (term, invocation, outcome) });
                         }
                         Ok(None) => break,
-                        Err(error) => { eprintln!("claim unavailable: {error}"); owner = None; break; }
+                        Err(error) => { report!("claim unavailable: {error}"); owner = None; break; }
                     }
                 }
             }
@@ -313,4 +357,23 @@ async fn admission_handler(
             axum::Json(serde_json::json!({"error":"admission uncertain"})),
         ),
     }
+}
+
+/// HTTP requests are checked independently, even on a persistent connection.
+fn guarded_router(router: axum::Router, io: ServiceIo, resource: &'static str) -> axum::Router {
+    router.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let io = io.clone();
+            async move {
+                use axum::response::IntoResponse;
+                let metadata = json!({"store":resource});
+                if io.check("scheduler_read", metadata.clone()).is_err()
+                    || io.check("scheduler_write", metadata).is_err()
+                {
+                    return axum::http::StatusCode::FORBIDDEN.into_response();
+                }
+                next.run(request).await
+            }
+        },
+    ))
 }

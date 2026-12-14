@@ -14,13 +14,15 @@
 /// official case list. Network-dependent tests are `#[ignore]`d, matching
 /// this repo's convention (see module_imports.rs); run them with
 /// `cargo test --test grpc_interop -- --ignored`.
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::{Arc, Once};
 
 use bytes::Bytes;
 use server::engine::execution::ExecutionRegistry;
 use server::engine::http2::Http2Config;
 use server::engine::module_loader::ModuleLoaderConfig;
-use server::engine::opa::{EvalMode, PolicyChain};
 use server::engine::{Engine, initialize_v8};
 
 static INIT: Once = Once::new();
@@ -456,7 +458,7 @@ async fn handle_stream(
 // ── Engine plumbing ─────────────────────────────────────────────────────
 
 fn build_engine(allow_external_modules: bool) -> Engine {
-    let chain = Arc::new(PolicyChain::new(vec![], EvalMode::All));
+    let chain = approval::policy();
     let tmp = std::env::temp_dir().join(format!(
         "mcp-grpc-interop-{}-{}",
         std::process::id(),
@@ -477,6 +479,7 @@ fn build_engine(allow_external_modules: bool) -> Engine {
             virtual_commonjs_modules: None,
             virtual_files: None,
         })
+        .with_io_hooks(approval::network())
         .with_execution_registry(Arc::new(registry))
 }
 

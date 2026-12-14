@@ -2,6 +2,10 @@
 
 Practical recipes for enabling subprocess support, restricting what commands can run, and working with process output.
 
+For a local server, install `policies/service.rego` as
+`/etc/mcp/service.rego`. It authorizes the loopback listener, workers and local
+runtime storage. Use a separate `console` grant for scripts that log results.
+
 ## Enable subprocess
 
 Subprocess is **disabled by default**.  To enable it, supply a `subprocess` key in the policies JSON passed to `--policies-json`.  Without it, any call to `Deno.Command` or `child_process.exec` throws immediately.
@@ -10,6 +14,7 @@ Create a minimal `policies.json`:
 
 ```json
 {
+  "service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},
   "subprocess": {
     "policies": [
       { "url": "file:///path/to/subprocess.rego" }
@@ -21,7 +26,7 @@ Create a minimal `policies.json`:
 Start the server:
 
 ```bash
-mcp-v8 --http-port 8080 --policies-json /path/to/policies.json
+mcp-v8 --bind-host 127.0.0.1 --http-port 8080 --policies-json /path/to/policies.json
 ```
 
 ## Allow only specific commands via Rego
@@ -38,12 +43,13 @@ default allow = false
 allowed_commands := {"echo", "date", "uname"}
 
 allow if {
-    input.operation == "command_output"
-    allowed_commands[input.command]
+    input.operation in {"command_output", "stdout", "stderr", "status"}
+    object.get(input, "parent_operation", "command_output") == "command_output"
+    input.command in allowed_commands
 }
 ```
 
-### Allow specific shell-command prefixes (`child_process.exec`)
+### Allow a specific shell command (`child_process.exec`)
 
 `child_process.exec` uses `operation == "exec"`.  The command string passed to the shell is in `input.args[1]` (because the actual binary is `/bin/sh` with `-c` as `args[0]`).
 
@@ -53,13 +59,10 @@ package mcp.subprocess
 default allow = false
 
 allow if {
-    input.operation == "exec"
-    startswith(input.args[1], "echo ")
-}
-
-allow if {
-    input.operation == "exec"
-    startswith(input.args[1], "ls ")
+    input.operation in {"exec", "stdout", "stderr", "status"}
+    object.get(input, "parent_operation", "exec") == "exec"
+    input.command == "/bin/sh"
+    input.args == ["-c", "hostname"]
 }
 ```
 
@@ -73,10 +76,17 @@ package mcp.subprocess
 default allow = false
 
 allow if {
-    input.cwd != null
-    startswith(input.cwd, "/tmp/sandbox/")
+    input.command == "/bin/pwd"
+    input.args == []
+    input.operation in {"command_output", "cwd", "stdout", "stderr", "status"}
+    input.cwd == "/tmp/sandbox"
 }
 ```
+
+The launch needs its own grant. For the buffered APIs, `stdout`, `stderr`
+and `status` are required too. Supplied `cwd`, `env` and `stdin` trigger
+additional decisions. Check the actual arguments and any supplied environment
+values before approving these calls. All checks run before launching the process.
 
 ### Combine multiple rules
 
@@ -163,6 +173,8 @@ Point the policy URL at a running OPA instance:
 
 ```json
 {
+  "service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},
+  "evaluator":{"url":"file:///etc/mcp/evaluator.rego"},
   "subprocess": {
     "policies": [
       { "url": "http://opa.internal:8181", "policy_path": "mcp/subprocess" }
@@ -171,7 +183,9 @@ Point the policy URL at a running OPA instance:
 }
 ```
 
-The server posts the input document to OPA and checks `data.mcp.subprocess.allow`.
+The local `evaluator.rego` must approve the POST to
+`http://opa.internal:8181/v1/data/mcp/subprocess` on each attempt. The remote
+server evaluates `data.mcp.subprocess.allow`.
 
 ## See also
 

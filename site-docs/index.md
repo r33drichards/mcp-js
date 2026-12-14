@@ -10,9 +10,14 @@ stores default to `none`.
 
 Code can be granted carefully scoped host capabilities — network (`fetch`),
 filesystem, subprocess, WebAssembly, ES-module imports, and calls to *other* MCP
-servers — each gated by **OPA/Rego policies**. The server speaks stdio, Streamable
+servers — each requiring explicit approval from **hooks or OPA/Rego policies**. The server speaks stdio, Streamable
 HTTP, or SSE, can authenticate requests with JWT/JWKS, and can form a **Raft
 cluster** that replicates session metadata.
+
+Start with the [local service policy](how-to/policies.md#start-a-local-server).
+The CLI needs authority for its own transport and storage. Grant guest
+operations separately, including console output. Embedded applications
+can run pure computation without a policy.
 
 <figure class="docs-video" markdown="span">
   <video controls preload="none" playsinline

@@ -5,6 +5,9 @@
 /// externally-visible effect of a config value. Precedence under test:
 /// explicit CLI flag > MCP_V8_* env var > config file > built-in default.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -61,7 +64,7 @@ async fn refuses_connections(port: u16) -> bool {
 
 fn base_config(dir: &tempfile::TempDir, port: u16) -> String {
     format!(
-        "http_port = {port}\nsession_db_path = \"{}\"\n",
+        "http_port = {port}\nsession_db_path = \"{}\"\npolicies.service.pre = [{{url = 'inline:js:function pre(){{return {{allow:true}}}}'}}]\n",
         dir.path().join("sessions").display()
     )
 }
@@ -105,6 +108,7 @@ async fn json_config_file_configures_the_server() {
     let config = serde_json::json!({
         "http_port": port,
         "session_db_path": dir.path().join("sessions").to_string_lossy(),
+        "policies": serde_json::from_str::<serde_json::Value>(&approval::cli()).unwrap(),
     });
     let config_path = write_config(&dir, "server.json", &config.to_string());
 
@@ -121,7 +125,7 @@ async fn cedar_hook_file_is_validated_at_server_startup() {
     let config = serde_json::json!({
         "http_port": port,
         "session_db_path": dir.path().join("sessions").to_string_lossy(),
-        "policies": {"fetch": {"pre": [{"url": format!("file://{cedar_path}")}]}},
+        "policies": {"service":{"pre":[{"url":"inline:js:function pre(){return {allow:true}}"}]},"fetch": {"pre": [{"url": format!("file://{cedar_path}")}]}},
     });
     let config_path = write_config(&dir, "server.json", &config.to_string());
 

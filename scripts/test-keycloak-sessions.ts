@@ -76,39 +76,19 @@ async function createMcpClient(sessionId: string): Promise<{ client: Client; pro
 }
 
 async function runCode(client: Client, code: string): Promise<string> {
+  // Worker startup and policy checks have no fixed latency. Wait for
+  // persistence and output to settle before inspecting the next session.
   const result = await client.callTool({
     name: "run_js",
-    arguments: { code },
+    arguments: { code, wait: true },
   });
   const content = result.content as Array<{ type: string; text?: string }>;
   const text = content.map((c) => c.text ?? JSON.stringify(c)).join("\n");
-
-  // Parse execution_id from result
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed.execution_id && !parsed.execution_id.startsWith("error")) {
-      // Wait for completion and get output
-      await new Promise((r) => setTimeout(r, 500));
-      const execResult = await client.callTool({
-        name: "get_execution",
-        arguments: { execution_id: parsed.execution_id },
-      });
-      const execContent = execResult.content as Array<{ type: string; text?: string }>;
-      const execText = execContent.map((c) => c.text ?? JSON.stringify(c)).join("\n");
-
-      const outputResult = await client.callTool({
-        name: "get_execution_output",
-        arguments: { execution_id: parsed.execution_id },
-      });
-      const outputContent = outputResult.content as Array<{ type: string; text?: string }>;
-      const outputText = outputContent.map((c) => c.text ?? JSON.stringify(c)).join("\n");
-
-      return JSON.stringify({ exec: JSON.parse(execText), output: JSON.parse(outputText) });
-    }
-    return text;
-  } catch {
-    return text;
+  const execution = JSON.parse(text);
+  if (execution.status !== "completed" || execution.error || execution.wait_timed_out) {
+    throw new Error(`Execution failed: ${execution.error ?? execution.status}`);
   }
+  return execution.output.trim();
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +159,7 @@ const { client: clientB } = await createMcpClient("session-beta");
 console.log("--- Session A: store globalThis.secret = 42 ---");
 const resultA1 = await runCode(clientA, "globalThis.secret = 42; console.log('stored');");
 console.log(`  Result: ${resultA1.slice(0, 200)}`);
-report("session A store succeeds", resultA1.includes("stored") || !resultA1.includes("error"));
+report("session A store succeeds", resultA1 === "stored");
 
 // Get session A's latest heap for chaining
 const snapsA = await clientA.callTool({
@@ -187,28 +167,18 @@ const snapsA = await clientA.callTool({
   arguments: {},
 });
 const snapsAText = (snapsA.content as Array<{ text?: string }>).map(c => c.text ?? "").join("");
-let heapA: string | undefined;
-try {
-  const snapsAData = JSON.parse(snapsAText);
-  if (snapsAData.entries?.length > 0) {
-    heapA = snapsAData.entries[snapsAData.entries.length - 1].output_heap;
-  }
-} catch { /* ignore */ }
+const latest = JSON.parse(snapsAText).entries?.at(-1);
+report("session A saved a heap", typeof latest?.output_heap === "string" && latest.output_heap.length > 0);
 
-// Session A: read it back
-if (heapA) {
-  console.log(`--- Session A: read secret via heap ${heapA.slice(0, 12)}... ---`);
-  const resultA2 = await runCode(clientA, `console.log("secret=" + globalThis.secret);`);
-  // Note: without chaining the heap, the value won't persist in a new isolate
-  // But in secure session mode, consecutive run_js calls within the same session
-  // should share the session's heap chain
-}
+// Leave the heap argument unset to check automatic session restoration.
+const resultA2 = await runCode(clientA, 'console.log("secret=" + globalThis.secret);');
+report("session A restores its own heap", resultA2 === "secret=42");
 
 // Session B: should NOT see the variable (different session)
 console.log("--- Session B: check isolation ---");
 const resultB = await runCode(clientB, "console.log('type=' + typeof globalThis.secret);");
 console.log(`  Result: ${resultB.slice(0, 200)}`);
-report("session B isolation (secret not visible)", resultB.includes("undefined") || !resultB.includes("secret=42"));
+report("session B isolation (secret not visible)", resultB === "type=undefined");
 console.log();
 
 // ===========================================================================

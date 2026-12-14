@@ -4,6 +4,20 @@ This guide describes the current `main` implementation. Check the selected
 release's notes and assets before upgrading; a merged feature is not proof that
 a particular platform artifact has finished publishing.
 
+## Explicit approval required
+
+Add a [service policy](../concepts/policies.md#service-operations) before
+upgrading any server, including a metadata-only replica. Each transport,
+persistent store and worker needs its own grants. Supply these in the same
+policy map as the guest rules. Validate the [local server example](../how-to/policies.md#start-a-local-server)
+before rollout. Update clients that rely on implicit console output, timers,
+entropy, or credential refresh.
+
+Observer-only configurations now deny I/O. Follow the [migration](../how-to/policies.md#observer-migration)
+to add a final policy and authorize audit writes separately. The legacy
+`--allow-run-js-file` flag requires a policy. External modules still require
+`--allow-external-modules`. Rebuild native bindings for the new configuration field.
+
 ## Persistence is opt-in
 
 Heap and filesystem snapshots are separate selectors, both defaulting to `none`.

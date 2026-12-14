@@ -116,14 +116,20 @@ import { Engine } from '@wholelottahoopla/mcp-js-node';
 const engine = Engine.createStateless(64n, 1n);
 try {
   const result = JSON.parse(await engine.callToolAsync(
-    "run_js", JSON.stringify({ code: "console.log(6 * 7)" }),
+    "run_js", JSON.stringify({ code: "if (6 * 7 !== 42) throw Error('unexpected product')" }),
     undefined, undefined,
   ));
-  console.log(result.output); // 42
+  console.log(result.error ?? "Calculation passed");
 } finally {
   engine.dispose();
 }
 ```
+
+The engine permits pure computation with an empty policy map. Use
+`EngineConfigBuilder.policiesJson(JSON.stringify(policies))` to configure
+[per-operation hooks](https://r33drichards.github.io/mcp-js/concepts/hooks/).
+Keep the policy map under host control. A pre hook must return
+`{ allow: true }` to grant permission. Returning `true` only observes.
 
 `engine.dispose()` shuts down the runtime and releases the native handle.
 Call it when your application is finished with the engine. Repeated calls are safe.
@@ -158,9 +164,18 @@ second argument to `runJs` to cancel the execution. Validate arguments and
 enforce permissions in the handler.
 
 ```js
-import { Engine, ToolRuntimeBuilder } from '@wholelottahoopla/mcp-js-node';
+import {
+  Engine, EngineConfigBuilder, ExecutionLimitsBuilder, ToolRuntimeBuilder,
+} from '@wholelottahoopla/mcp-js-node';
 
-const engine = Engine.createStateless(64n, 5n);
+const config = new EngineConfigBuilder()
+  .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+  .policiesJson(JSON.stringify({
+    console: { pre: [{ url: 'inline:js:function pre(i){return {allow:i.operation==="write"}}' }] },
+    mcp_tools: { pre: [{ url: 'inline:js:function pre(i){return {allow:i.server==="host" && i.tool==="echo"}}' }] },
+  }))
+  .build();
+const engine = Engine.create(config);
 try {
   const runtime = new ToolRuntimeBuilder(engine)
     .server("host")
@@ -193,7 +208,8 @@ try {
 }
 ```
 
-Guest code can also discover tools with `mcp.listTools("host")`. The stub
+Guest discovery with `mcp.listTools("host")` needs a separate grant for
+`list_tools` with `server_name` set to `host`. The stub
 definitions use the server's stub format and default `runjs__` prefix. Call
 `.stubs(false)` to hide them, or call `.stubPrefix(prefix)` to change the prefix.
 `runtime.stubInstructions(name, args)` returns the server-style redirect for a
@@ -237,6 +253,11 @@ import {
 async function imageForModel(png: ArrayBuffer) {
   const config = new EngineConfigBuilder()
     .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(30n).build())
+    .policiesJson(JSON.stringify({
+      console: { pre: [{ url: 'inline:js:function pre(i){return {allow:i.operation==="write"}}' }] },
+      mcp_tools: { pre: [{ url: 'inline:js:function pre(i){return {allow:i.server==="images" && i.tool==="chart"}}' }] },
+      artifacts: { pre: [{ url: 'inline:js:function pre(i){return {allow:["read","write","meta"].includes(i.operation)}}' }] },
+    }))
     .artifactStore(ArtifactStoreBackend.Memory)
     .build();
   const engine = Engine.create(config);
@@ -308,6 +329,11 @@ unset required field, the same shape in every generated language:
 ```ts
 const config = new EngineConfigBuilder()
   .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+  .policiesJson(JSON.stringify({
+    service: { policies: [{ url: "file:///etc/mcp/service.rego" }] },
+    runtime: { policies: [{ url: "file:///etc/mcp/runtime.rego" }] },
+    fs_snapshot: { policies: [{ url: "file:///etc/mcp/fs_snapshot.rego" }] },
+  }))
   .dataDir("/var/lib/pi/mcp-js")                         // omit for a temporary directory
   .filesystem(new FilesystemAccessBuilder().policiesJson(policies).build())
   .heapStore(new BlobStoreBuilder().backend(StoreBackend.Directory).build())
@@ -315,6 +341,11 @@ const config = new EngineConfigBuilder()
   .build();
 const engine = Engine.create(config);
 ```
+
+The persistent example needs separate approvals for backend access
+(`service`), session and heap operations (`runtime`), and snapshot operations
+(`fs_snapshot`). Configure each category once. For example, omit
+`filesystem` from the JSON map when using `FilesystemAccessBuilder`.
 
 The axes are independent, as they are for the server: limits are required;
 `filesystem` enables hook-gated `fs.*` and the native `fs*` methods; `heapStore`

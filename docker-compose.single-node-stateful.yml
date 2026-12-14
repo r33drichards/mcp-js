@@ -26,10 +26,13 @@ services:
       dockerfile: Dockerfile.source
     command:
       - --http-port=3000
+      - --policies-json=/examples/local.json
       - --heap-store=dir
       - --heap-dir=/data/heaps
       - --session-db-path=/data/sessions
     volumes:
+      - ./policies:/policies:ro
+      - ./examples/compose:/examples:ro
       - node1-data:/data
     expose:
       - "3000"

@@ -10,6 +10,16 @@ A JSON Web Key Set endpoint publishes public keys. The server never holds a shar
 - Key rotation is handled automatically: if a token arrives with a `kid` not in the cache, mcp-v8 re-fetches the JWKS endpoint before failing.
 - The mcp-v8 process itself never issues tokens.
 
+## Key retrieval authority
+
+The server calls the local `service` chain for `identity.jwks` before
+the initial fetch and every refresh. Its metadata contains the endpoint
+`origin`. The hook receives neither the incoming token nor the key data.
+An initial denial stops startup. A denied refresh leaves the existing
+keys intact and the unknown key unverified. Rust hosts supply the same
+authority to `JwksKeyStore::with_service`. The convenience constructors
+supply no permission. See the [JWKS setup guide](../how-to/authentication.md).
+
 ## Where verification happens
 
 When `--jwks-url` is set, a bearer-auth middleware wraps the HTTP transports
@@ -29,7 +39,7 @@ sequenceDiagram
     participant S as mcp-v8
     participant K as JWKS Endpoint
 
-    note over S: startup: fetch keys
+    note over S: startup requires identity.jwks approval
     S->>K: GET /realms/mcp/protocol/openid-connect/certs
     K-->>S: JWK Set (keys by kid)
 
@@ -39,6 +49,7 @@ sequenceDiagram
     alt kid in cache
         S->>S: verify signature with cached key
     else kid not in cache
+        S->>S: require identity.jwks approval
         S->>K: GET /certs (refresh)
         K-->>S: updated JWK Set
         S->>S: verify signature with new key

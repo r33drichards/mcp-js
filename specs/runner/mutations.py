@@ -28,7 +28,15 @@ for name, old, new, test in mutations:
         # Preserve the audit crate's complete source and its local dependency.
         for crate in ['server/cluster-tests', 'server/metadata-store']:
             shutil.copytree(ROOT/crate, target/crate, ignore=shutil.ignore_patterns('target', '.git'))
-        for file in ['server/src/cluster.rs','server/src/cluster_regressions.rs','server/src/raft_metadata.rs','server/tests/cluster_learner.rs','server/tests/cluster_simulation.rs']:
+        for file in [
+            'scheduler-runner/src/service_io.rs',
+            'server/src/cluster.rs',
+            'server/src/cluster_regressions.rs',
+            'server/src/raft_metadata.rs',
+            'server/tests/cluster_learner.rs',
+            'server/tests/cluster_simulation.rs',
+            'server/tests/support/cluster.rs',
+        ]:
             dest=target/file; dest.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(ROOT/file,dest)
         (target/'server/src/cluster.rs').write_text(source.replace(old,new))
         result=subprocess.run(['cargo','test','--locked','--manifest-path',str(target/'server/cluster-tests/Cargo.toml'),test,'--','--nocapture'],capture_output=True,text=True,timeout=180)
