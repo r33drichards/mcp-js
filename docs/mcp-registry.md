@@ -48,11 +48,13 @@ there is no need to rebuild the image.
 Substitute the newly published image version:
 
 ```bash
-docker run --rm -i --env PORT= docker.io/wholelottahoopla/mcp-js:0.20.1 --stateless
+docker run --rm -i --env PORT= docker.io/wholelottahoopla/mcp-js:0.20.1 --heap-store none --policies-json /etc/mcp-v8/policies.json
 ```
 
 The empty `PORT` overrides the image's HTTP default and selects stdio. Do not
 allocate a TTY (`-t`), which can interfere with the MCP protocol. The registry
-entry uses stateless mode to avoid requiring a persistent volume; policy-gated
-host capabilities remain disabled by default. A Docker-capable client is
-required. This listing does not advertise a shared hosted HTTP endpoint.
+entry uses `--heap-store none` to avoid requiring a persistent volume and the
+image's baked default policy map (`/etc/mcp-v8/policies.json`); policy-gated
+host capabilities beyond that default remain disabled. A Docker-capable
+client is required. This listing does not advertise a shared hosted HTTP
+endpoint.
