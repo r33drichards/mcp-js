@@ -184,10 +184,14 @@ policies = [{ url = "file:///etc/mcp/proxy.rego", rule = "data.mcp.proxy.allow" 
   existing transport checks. Update the operation inventory, reference and
   denial tests. An existing tool discovery grant alone cannot authorize
   a resource read.
-- **Caller policy.** Check server and method before dispatch, filter individual
-  list entries and check every direct lookup again. Include the verified
-  caller when available, surface (MCP or JS), server alias, method, original
-  URI or name, and relevant arguments. Explicitly distinguish local stdio
+- **Caller policy.** Build a per-request caller context before routing.
+  Today `list_resources` and `read_resource` ignore their request context,
+  and sessionless header capture happens in `call_tool`. A resource read
+  or task poll can be the first operation on a fresh HTTP service. Resolve
+  the verified identity there too. Check server and method before dispatch,
+  filter individual list entries and check every direct lookup again.
+  Include the verified caller when available, surface (MCP or JS), server
+  alias, method, original URI or name, and relevant arguments. Distinguish local stdio
   and anonymous HTTP. Use the configured source credentials. Never relay
   caller bearer tokens or treat a session header as authorization. Require
   both caller and service approval before sending a proxied request.
@@ -401,11 +405,12 @@ Implement progress and elicitation as independent switches. A content read
 can need input even when direct tool execution is off.
 
 1. Give each in-flight operation a record containing its authenticated
-   caller or local execution scope, transport instance, outer request ID, selected
-   source and generation, child ID, deadlines and cancellation token.
-   Never key a global map by JSON-RPC ID alone. Allocate child progress
-   tokens only when requested. Map `notifications/progress` back to the
-   original string or integer token. Require increasing values, preserve
+   caller or local execution scope, transport instance, outer request ID,
+   selected source and generation, child ID, deadlines and cancellation
+   token. Never key a global map by JSON-RPC ID alone. When the caller
+   supplies `_meta.progressToken`, allocate a unique token per child
+   request. Map `notifications/progress` back to the original string or
+   integer token. Require increasing values, preserve
    optional totals and safe messages, rate-limit delivery and stop at
    completion. For parallel guest calls, expose progress to the owning
    callback or aggregate it monotonically for the outer execution.
@@ -436,7 +441,9 @@ can need input even when direct tool execution is off.
    matching operation and current approvals. Atomically claim the handle,
    validate `inputResponses` against the outstanding requests and forward
    only this round's responses. Echo source state only when it was supplied.
-   Rotate the handle on another round. Bound rounds, storage and time.
+   Rotate the handle on another round. Store the record outside the
+   request-scoped service so a new HTTP request can resume it. Bound rounds,
+   storage and time.
    Reject expired, reused or mismatched handles before I/O.
 6. For legacy bidirectional peers, dispatch callbacks only to the live
    parent request on an isolated channel. If a legacy peer must stay open
@@ -604,8 +611,10 @@ modes work end to end.
 4. Validate each occurrence against the chosen descriptor. Rewrite the
    event name and cursor, preserve stable `eventId`, timestamp and data,
    and keep source order within a poll or push subscription. Treat payloads
-   as untrusted data. Deduplicate retries within a subscription only.
-   Never invoke a tool, script or schedule in response to delivery.
+   as untrusted data. Let clients deduplicate by subscription and event ID.
+   Reusing a valid cursor must allow replay after a lost response while
+   the source retains that history. Never invoke a tool, script or schedule
+   upon delivery.
 
 **10b. Stream events.** Implement `events/stream` as one long-lived request
 per subscription. Its traffic is separate from the catalog listener.
