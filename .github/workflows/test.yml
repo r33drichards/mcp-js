@@ -3,16 +3,59 @@ name: Test
 on:
   push:
     branches: [ main ]
+    # The job runs the Railway entrypoint check and `cargo test -p server`
+    # in the Nix dev shell. Pushes that touch none of those inputs cannot
+    # change the outcome. Every main-target PR runs the check unfiltered.
+    paths:
+      - 'server/**'
+      # Shipped-example tests read these from the repo root.
+      - 'policies/**'
+      # include_str! in server/tests/compat_surface.rs.
+      - 'tools/compat/**'
+      # include_str! in server/tests/service_io.rs.
+      - 'site-docs/concepts/policies.md'
+      # The workflow's first step and the script it exercises.
+      - 'tests/railway-entrypoint.sh'
+      - 'scripts/railway-entrypoint.sh'
+      # Cargo runs at the workspace root, which parses every member
+      # manifest during workspace construction. The server does not
+      # depend on these crates, so only their manifests are inputs.
+      - 'mcp-v8-client/Cargo.toml'
+      - 'mcp-v8-uniffi/Cargo.toml'
+      - 'mcp-v8-uniffi-python/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'nix/**'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'shell.nix'
+      - '.github/actions/setup-nix-shell/**'
+      - '.github/actions/use-nix-cache/**'
+      - '.github/actions/rust-cache/**'
+      - '.github/workflows/test.yml'
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+  # Weekly full run regardless of paths, so a long stretch of unrelated
+  # pushes cannot leave these tests unverified.
+  schedule:
+    - cron: '29 6 * * 3'
 
 permissions:
   contents: read
 
+# A newer run supersedes an in-flight run of the same kind; the group is
+# scoped by event so a push can never cancel the weekly scheduled run or
+# a manual dispatch.
+concurrency:
+  group: test-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Run Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
