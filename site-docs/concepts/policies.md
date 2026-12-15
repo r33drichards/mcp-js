@@ -299,6 +299,7 @@ value (including JSON strings, byte arrays or null for void calls).
 | `wasm` | Host-selected module load with name and path | Module bytes, bootstrap and embedded tests |
 | `timers` | Guest sleep with delay_ms | Completion, cancellation tests |
 | `entropy` | Guest get_random_values with byte length or random_uuid | Buffer fill or UUID, crypto |
+| `skills` | [Discovery, reads, registration and edits](../reference/skills.md#policy-inputs) by source, URI and caller | Gate only |
 | `fs_snapshot` | Engine checks with op, label and content address | Gate only |
 | `oauth` | Fetch header rules acquiring or refreshing tokens with operation client_credentials or refresh_token, issuer origin and header name | HTTP status only, fetch_auth and fetch_header_injection tests |
 | `evaluator` | Host local Rego source deciding each remote POST with operation evaluate and url | Boolean, opa tests |
@@ -306,6 +307,92 @@ value (including JSON strings, byte arrays or null for void calls).
 Native callbacks run with host privileges. Hook source acquisition is a host
 action. Credentials injected into HTTP/2 and WebSocket headers are redacted
 in hook inputs. The guest process executable path is simulated.
+
+### Adding a fixed-input I/O operation
+
+Register the handler in the `fixed` section of
+`server/src/engine/hooks/inventory.rs`. For example, the timer entry is
+
+```rust
+timers {
+    TimerSleep: op_timer_sleep => "sleep",
+}
+```
+
+This associates the Rust marker `TimerSleep` and the Deno handler
+`op_timer_sleep` with the `timers` policy key and the `sleep` action.
+Adding a category here creates its configuration field and hook storage,
+uses the shared startup and reload validator, and includes it in the
+operation tests. The default policy paths are `mcp/timers` and
+`data.mcp.timers.allow` for this example.
+
+List the handler in its extension through the registry macro.
+
+```rust
+crate::engine::hooks::inventory::registered_extension!(
+    timers_ext, ops = [op_timer_sleep],
+);
+```
+
+The macro checks both the Rust identifier and Deno's exported name at
+compile time. A missing entry, duplicate registry name or mismatched
+alias fails the build. Use the same macro for specialized handlers and
+for operations that have no external effects. Each needs a classification.
+
+Pass the metadata and the
+registered operation to `Request::new`. The runtime selects the chain,
+supplies the action name and issues an `Authorized<Op>` grant only after
+the policy approves the operation. The backend consumes that grant.
+
+```rust
+use super::hooks::{inventory as ops, io::{Authorized, Request}};
+
+// Inside op_timer_sleep
+let input = serde_json::json!({"delay_ms": delay_ms});
+let request = Request::new(&state.borrow(), ops::TimerSleep, input);
+request.run(sleep).await
+```
+
+```rust
+async fn sleep(grant: Authorized<ops::TimerSleep>) -> Result<(), JsErrorBox> {
+    #[derive(serde::Deserialize)]
+    struct Delay { delay_ms: u64 }
+
+    let delay: Delay = grant.into_input()?;
+    tokio::time::sleep(std::time::Duration::from_millis(delay.delay_ms)).await;
+    Ok(())
+}
+```
+
+Only the authorization module can construct a grant. Rust rejects reuse
+and passing a grant to a backend for a different operation. Read targets
+from the approved metadata. When payloads stay outside the policy
+document, check their lengths against that metadata before doing I/O.
+For sockets, ports must fit in a `u16`. Values above 65535 are rejected.
+
+Use `run_sync` for synchronous work. Both paths run post-hooks on success.
+For live handles, `begin()` returns the grant and a pending attempt.
+Call `attempt.finish()` before publishing the result and release any
+pending handle on failure. Embedded artifact reads, writes and listings
+use the same grant types as JavaScript and retain the host origin field.
+
+Run `python3 scripts/check-io-capabilities.py` from the repository root to
+compile the real backend with valid and invalid calls in a temporary copy.
+
+Update the table above and test the real handler. The inventory test checks
+extension names in both directions for registered handlers. The shared
+tests exercise missing approval, valid registration and unknown actions.
+Run `python3 scripts/io-boundary/check.py` in the development shell
+before opening the PR. CI checks the server library for new direct calls
+to listed I/O APIs, raw Deno extension registrations and new runtime
+dependencies. See `scripts/io-boundary/README.md` for the review process.
+This check covers the configured APIs on the active target. Rust cannot
+prove that every native library or third-party dependency uses the registry.
+
+The `specialized` entries retain their own execution paths for features
+such as request rewriting, virtual executors and protocol-specific checks.
+Filesystem, Wasm, nested hook permissions and service startup retain their
+dedicated validation. Service operations use the separate service inventory.
 
 ### Coverage limits
 

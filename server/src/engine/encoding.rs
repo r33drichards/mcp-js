@@ -145,7 +145,7 @@ fn op_encoding_close_decoder(state: &mut OpState, rid: u32) {
     let _ = state.resource_table.close(rid);
 }
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     encoding_ext,
     ops = [
         op_encoding_normalize,

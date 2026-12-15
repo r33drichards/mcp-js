@@ -79,6 +79,12 @@ Every label move appends a `RefLogEntry` to that label's append-only reflog: whe
 
 This interacts directly with garbage collection. GC is a **reflog-rooted mark-and-sweep**: the roots are every label's current head *plus* every CA id still named by a `to` in any retained reflog entry. From each root, GC walks the snapshot tree — marking every tree node and the chunk blobs of every file, and visiting a shared subtree only once — so the mark phase is O(reachable nodes), not O(snapshots × tree). Any fs blob (and only fs-prefixed blobs, so a shared backend's heap snapshots are never touched) that ends up unmarked is swept. The consequence is the safety property that makes reset trustworthy: **a snapshot you reset past stays reachable through its reflog entry**, so you can always roll forward to it — right up until that reflog entry ages out of the retention window. Only then does the orphaned snapshot become collectable.
 
+A [skill catalog](skills.md) can pin a detached snapshot by its content
+address. The collector also retains those configured roots and waits for
+in-flight skill reads and publications on the same store. This coordination
+is local to one store instance. Separate processes sharing a blob backend
+need external coordination.
+
 ## Merging snapshots
 
 Two snapshots that diverged from a common point can be merged into a new one. The merge is a **recursive tree-diff**: it walks the three trees together and **prunes equal subtrees by hash** — where two sides' subtree hashes match, or one side equals the base, that whole subtree is taken wholesale without being loaded — descending only where all three differ. The per-path rule is the familiar three-way one (a path is clean when both sides agree, or only one side changed from the base; otherwise it conflicts), so the *decisions* match Mercurial's `manifestmerge`, but the *cost* is O(differing paths), not O(tree). The merged result is written as a new tree that shares every unchanged subtree node with its inputs.

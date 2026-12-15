@@ -31,8 +31,8 @@ separate sandbox build.
 
 ## Prebuilt binary (install scripts)
 
-The install scripts download the matching release binary from GitHub and drop it in
-`/usr/local/bin`:
+The install scripts download the matching release binary from GitHub and
+install it in `/usr/local/bin`.
 
 ```bash
 # Server
@@ -42,8 +42,10 @@ curl -fsSL https://raw.githubusercontent.com/r33drichards/mcp-js/main/install.sh
 curl -fsSL https://raw.githubusercontent.com/r33drichards/mcp-js/main/install-cli.sh | bash
 ```
 
-Set `MCP_V8_VERSION` to pin a specific release. Supported platforms: Linux x86_64,
-Linux arm64, and macOS Apple Silicon (arm64).
+Set `MCP_V8_VERSION` to pin a specific release. The server installer also
+accepts `MCP_V8_INSTALL_DIR` for an existing writable directory on your
+`PATH`. Both installers support Linux x86_64, Linux arm64 and macOS
+Apple Silicon (arm64).
 
 ## Start a local server
 

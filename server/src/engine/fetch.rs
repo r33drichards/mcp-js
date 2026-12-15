@@ -797,7 +797,7 @@ async fn op_fetch(
 
 // ── Extension registration ──────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     fetch_ext,
     ops = [op_fetch],
 );

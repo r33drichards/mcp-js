@@ -268,7 +268,7 @@ async fn op_subprocess_exec(
 
 // ── Extension registration ──────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     subprocess_ext,
     ops = [
         op_subprocess_output,

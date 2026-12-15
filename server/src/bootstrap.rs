@@ -21,7 +21,7 @@ use crate::engine::heap_tags::HeapTagStore;
 use crate::engine::session_log::{ForkOutcome, SessionLog};
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
+pub use crate::engine::hooks::inventory::PolicyBootstrapConfig;
 
 use crate::engine::fetch::{HeaderInjection, HeaderRule, OAuthClientCredentialsConfig};
 use crate::engine::mcp_client::{McpServerConfig, McpServerTransport, StubConfig};
@@ -60,38 +60,6 @@ impl Default for FeatureBootstrapConfig {
             public_url: None,
         }
     }
-}
-
-/// Per-operation OPA policy chains, in the engine's native policy types.
-/// Deserializes the same JSON shape `--policies-json` always used.
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PolicyBootstrapConfig {
-    pub service: Option<OperationPolicies>,
-    pub wasm: Option<OperationPolicies>,
-    pub runtime: Option<OperationPolicies>,
-    pub hook_filesystem: Option<OperationPolicies>,
-    pub hook_fetch: Option<OperationPolicies>,
-    pub evaluator: Option<crate::engine::opa::PolicySource>,
-    pub timers: Option<OperationPolicies>,
-    pub tcp: Option<OperationPolicies>,
-    pub udp: Option<OperationPolicies>,
-    pub console: Option<OperationPolicies>,
-    pub artifacts: Option<OperationPolicies>,
-    pub entropy: Option<OperationPolicies>,
-    pub oauth: Option<OperationPolicies>,
-
-    pub fetch: Option<OperationPolicies>,
-    pub websocket: Option<OperationPolicies>,
-    pub http2: Option<OperationPolicies>,
-    pub modules: Option<OperationPolicies>,
-    pub filesystem: Option<OperationPolicies>,
-    pub fs_snapshot: Option<OperationPolicies>,
-    pub skills: Option<OperationPolicies>,
-    pub mcp_tools: Option<OperationPolicies>,
-    pub mcp_proxy: Option<OperationPolicies>,
-    pub subprocess: Option<OperationPolicies>,
-    pub run_js_file: Option<OperationPolicies>,
 }
 
 /// Validate the final clap value after CLI, environment and file resolution.
@@ -291,10 +259,10 @@ impl RuntimeBootstrap {
 
     pub fn with_policy_config(
         mut self,
-        policies: PolicyBootstrapConfig,
+        mut policies: PolicyBootstrapConfig,
         capabilities: CapabilityBootstrapConfig,
     ) -> Result<Self, RuntimeError> {
-        use crate::engine::hooks::HookCaps;
+        use crate::engine::hooks::inventory::Compiled;
 
         if policies.service.is_some() {
             return Err(RuntimeError::InvalidConfig {
@@ -313,18 +281,6 @@ impl RuntimeBootstrap {
         }
         // Missing categories in a replacement revoke the old authority.
         self.engine.clear_policy_config();
-
-        // Per-operation capabilities: which executors apply a hook-mutated
-        // input, and which produce a hookable output. Gate-only operations
-        // still run pre hooks but fail closed if a hook attempts a mutation.
-        const CAPS_GATE_ONLY: HookCaps = HookCaps {
-            input_mutation: false,
-            post: false,
-        };
-        const CAPS_FULL: HookCaps = HookCaps {
-            input_mutation: true,
-            post: true,
-        };
 
         // Nested effects use local policies only, so they cannot recurse through
         // the user hook being evaluated or authorize their own network request.
@@ -353,7 +309,7 @@ impl RuntimeBootstrap {
                 .map_err(|message| RuntimeError::InvalidConfig { message })
         }
         let evaluator = policies
-            .evaluator
+            .evaluator.take()
             .map(|source| {
                 use crate::engine::opa::LocalPolicyEvaluator;
                 let rule = source.rule.unwrap_or_else(|| "data.mcp.evaluator.allow".into());
@@ -371,106 +327,27 @@ impl RuntimeBootstrap {
             })
             .transpose()?;
         let permissions = crate::engine::hooks::HookPermissions {
-            filesystem: local(policies.hook_filesystem, "hook_filesystem")?,
-            fetch: local(policies.hook_fetch, "hook_fetch")?,
+            filesystem: local(policies.hook_filesystem.take(), "hook_filesystem")?,
+            fetch: local(policies.hook_fetch.take(), "hook_fetch")?,
             evaluator,
         };
-        const CAPS_FIXED: HookCaps = HookCaps {
-            input_mutation: false,
-            post: true,
-        };
-        self.engine = self
-            .engine
-            .with_io_hooks(crate::engine::hooks::io::IoHooks {
-                runtime: build_op_hooks(
-                    &permissions,
-                    policies.runtime,
-                    "runtime",
-                    "mcp/runtime",
-                    "data.mcp.runtime.allow",
-                    CAPS_FIXED,
-                )?,
-                timers: build_op_hooks(
-                    &permissions,
-                    policies.timers,
-                    "timers",
-                    "mcp/timers",
-                    "data.mcp.timers.allow",
-                    CAPS_FIXED,
-                )?,
-                tcp: build_op_hooks(
-                    &permissions,
-                    policies.tcp,
-                    "tcp",
-                    "mcp/tcp",
-                    "data.mcp.tcp.allow",
-                    CAPS_FIXED,
-                )?,
-                udp: build_op_hooks(
-                    &permissions,
-                    policies.udp,
-                    "udp",
-                    "mcp/udp",
-                    "data.mcp.udp.allow",
-                    CAPS_FIXED,
-                )?,
-                console: build_op_hooks(
-                    &permissions,
-                    policies.console,
-                    "console",
-                    "mcp/console",
-                    "data.mcp.console.allow",
-                    CAPS_FIXED,
-                )?,
-                artifacts: build_op_hooks(
-                    &permissions,
-                    policies.artifacts,
-                    "artifacts",
-                    "mcp/artifacts",
-                    "data.mcp.artifacts.allow",
-                    CAPS_FIXED,
-                )?,
-                entropy: build_op_hooks(
-                    &permissions,
-                    policies.entropy,
-                    "entropy",
-                    "mcp/entropy",
-                    "data.mcp.entropy.allow",
-                    CAPS_FIXED,
-                )?,
-            });
-        let fetch_hooks = build_op_hooks(
-            &permissions,
-            policies.fetch,
-            "fetch",
-            "mcp/fetch",
-            "data.mcp.fetch.allow",
-            CAPS_FULL,
-        )?;
-        let websocket_hooks = build_op_hooks(
-            &permissions,
-            policies.websocket,
-            "websocket",
-            "mcp/websocket",
-            "data.mcp.websocket.allow",
-            CAPS_FIXED,
-        )?;
-        let http2_hooks = build_op_hooks(
-            &permissions,
-            policies.http2,
-            "http2",
-            "mcp/http2",
-            "data.mcp.http2.allow",
-            CAPS_FIXED,
-        )?;
-        let modules_hooks = build_op_hooks(
-            &permissions,
-            policies.modules,
-            "modules",
-            "mcp/modules",
-            "data.mcp.modules.allow",
-            CAPS_FIXED,
-        )?;
+        let Compiled {
+            io, fetch: fetch_hooks, websocket: websocket_hooks, http2: http2_hooks,
+            modules: modules_hooks, fs_snapshot: fs_snapshot_hooks, skills,
+            mcp_tools: mcp_tools_hooks, mcp_proxy,
+            subprocess: subprocess_hooks, run_js_file: run_js_file_hooks, oauth,
+        } = policies.compile_io(&permissions)?;
+        self.engine = self.engine.with_io_hooks(io);
+        self.engine.skills_hooks = skills;
+        self.mcp_proxy_hooks = mcp_proxy;
+        // A registry reload must not retain old proxy grants in the new
+        // snapshot, even when the caller removed the policy altogether.
+        if let Some(manager) = self.engine.mcp_client_manager() {
+            let mut manager = (*manager).clone();
+            manager.proxy.replace_hooks(self.mcp_proxy_hooks.clone(), mcp_tools_hooks.is_some());
+            manager.proxy.validate_skill_aliases(self.engine.skills_hooks.is_some())?;
+            self.engine = self.engine.with_mcp_client_manager(manager);
+        }
         let fs_policy = policies
             .filesystem
             .map(|config| -> Result<_, String> {
@@ -497,56 +374,6 @@ impl RuntimeBootstrap {
             .map_err(|message| RuntimeError::InvalidConfig {
                 message: format!("failed to build filesystem hook chain: {message}"),
             })?;
-        self.engine.skills_hooks = build_op_hooks(
-            &permissions,
-            policies.skills,
-            "skills",
-            "mcp/skills",
-            "data.mcp.skills.allow",
-            CAPS_GATE_ONLY,
-        )?;
-        let fs_snapshot_hooks = build_op_hooks(
-            &permissions,
-            policies.fs_snapshot,
-            "fs_snapshot",
-            "mcp/fs_snapshot",
-            "data.mcp.fs_snapshot.allow",
-            CAPS_GATE_ONLY,
-        )?;
-        let mcp_tools_hooks = build_mcp_tools_hooks(&permissions, policies.mcp_tools)?;
-        self.mcp_proxy_hooks = mcp::build_proxy_hooks(&permissions, policies.mcp_proxy)?;
-        // A registry reload must not retain old proxy grants in the new
-        // snapshot, even when the caller removed the policy altogether.
-        if let Some(manager) = self.engine.mcp_client_manager() {
-            let mut manager = (*manager).clone();
-            manager.proxy.replace_hooks(self.mcp_proxy_hooks.clone(), mcp_tools_hooks.is_some());
-            manager.proxy.validate_skill_aliases(self.engine.skills_hooks.is_some())?;
-            self.engine = self.engine.with_mcp_client_manager(manager);
-        }
-        let subprocess_hooks = build_op_hooks(
-            &permissions,
-            policies.subprocess,
-            "subprocess",
-            "mcp/subprocess",
-            "data.mcp.subprocess.allow",
-            CAPS_FULL,
-        )?;
-        let run_js_file_hooks = build_op_hooks(
-            &permissions,
-            policies.run_js_file,
-            "run_js_file",
-            "mcp/run_js_file",
-            "data.mcp.run_js_file.allow",
-            CAPS_FULL,
-        )?;
-        let oauth = build_op_hooks(
-            &permissions,
-            policies.oauth,
-            "oauth",
-            "mcp/oauth",
-            "data.mcp.oauth.allow",
-            CAPS_FIXED,
-        )?;
         let header_rules: Vec<_> = capabilities.fetch_header_rules.into_iter()
             .map(|rule| rule.with_oauth_hooks(oauth.clone()))
             .collect();
@@ -725,20 +552,6 @@ impl RuntimeBootstrap {
     pub(crate) fn build_with_runtime(self, tokio_runtime: tokio::runtime::Runtime) -> Arc<Engine> {
         Engine::from_engine_with_tokio_runtime(self.engine, tokio_runtime, self.cluster_node)
     }
-}
-
-fn build_mcp_tools_hooks(
-    permissions: &crate::engine::hooks::HookPermissions,
-    config: Option<OperationPolicies>,
-) -> Result<Option<Arc<crate::engine::hooks::HookChain>>, RuntimeError> {
-    build_op_hooks(
-        permissions,
-        config,
-        "mcp_tools",
-        "mcp/tools",
-        "data.mcp.tools.allow",
-        crate::engine::hooks::HookCaps { input_mutation: true, post: true },
-    )
 }
 
 /// Build a hook chain (pre hooks → policies-as-final-pre-hook → post hooks,
@@ -1502,27 +1315,7 @@ mod tests {
             .unwrap();
         let registry = RuntimeRegistry::new(base, Default::default(), Default::default()).unwrap();
         let original = registry.snapshot();
-        for op in [
-            "runtime",
-            "timers",
-            "tcp",
-            "udp",
-            "console",
-            "artifacts",
-            "entropy",
-            "oauth",
-            "fetch",
-            "websocket",
-            "http2",
-            "modules",
-            "filesystem",
-            "fs_snapshot",
-            "mcp_tools",
-            "subprocess",
-            "run_js_file",
-            "hook_filesystem",
-            "hook_fetch",
-        ] {
+        for &op in crate::engine::hooks::inventory::RUNTIME_KEYS {
             for invalid in [
                 serde_json::json!({}),
                 serde_json::json!({"policies": [], "pre": []}),
@@ -1557,8 +1350,13 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_tools_requires_pre_dispatch_authority() {
+        let build = |mcp_tools| {
+            PolicyBootstrapConfig { mcp_tools, ..Default::default() }
+                .compile_io(&Default::default())
+                .map(|chains| chains.mcp_tools)
+        };
         assert!(
-            build_mcp_tools_hooks(&Default::default(), None)
+            build(None)
                 .unwrap()
                 .is_none()
         );
@@ -1568,7 +1366,7 @@ mod tests {
             r#"{"stack":["@execute"]}"#,
         ] {
             let config = serde_json::from_str(config).unwrap();
-            assert!(build_mcp_tools_hooks(&Default::default(), Some(config)).is_err());
+            assert!(build(Some(config)).is_err());
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -1577,7 +1375,7 @@ mod tests {
         let virtual_only = serde_json::from_value(serde_json::json!({
             "stack": [{"execute": {"url": format!("file://{}", executor.display())}}]
         })).unwrap();
-        assert!(build_mcp_tools_hooks(&Default::default(), Some(virtual_only)).is_err());
+        assert!(build(Some(virtual_only)).is_err());
 
         for config in [
             r#"{"pre":[{"url":"https://policy.example/mcp/pre"}]}"#,
@@ -1586,7 +1384,7 @@ mod tests {
         ] {
             let config = serde_json::from_str(config).unwrap();
             assert!(
-                build_mcp_tools_hooks(&Default::default(), Some(config))
+                build(Some(config))
                     .unwrap()
                     .is_some()
             );

@@ -24,6 +24,8 @@ Use the [library comparison](../install/embedded-libraries.md) to pick a host.
 
 ## Available server tutorials
 
+- [Read and verify your first MCP skill](first-skill.md) with a local Python
+  client. Check the instructions and a reference file against their manifest.
 - [Deploy on Lambda with DynamoDB and S3](lambda-dynamodb.md) — package the
   HTTP server with Lambda Web Adapter, configure durable metadata and virtual
   filesystem storage, and verify recovery in another function.

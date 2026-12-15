@@ -6,15 +6,85 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Default)]
-pub struct IoHooks {
-    pub runtime: Option<Arc<HookChain>>,
-    pub timers: Option<Arc<HookChain>>,
-    pub tcp: Option<Arc<HookChain>>,
-    pub udp: Option<Arc<HookChain>>,
-    pub console: Option<Arc<HookChain>>,
-    pub artifacts: Option<Arc<HookChain>>,
-    pub entropy: Option<Arc<HookChain>>,
+pub use super::inventory::IoHooks;
+pub(crate) use super::inventory::mcp_proxy_feature;
+use super::inventory::{FIXED_ACTIONS, IoOperation};
+
+/// One approval of one registered operation. Only this module can issue
+/// a grant. A backend consumes it and reads targets from the approved
+/// metadata, keeping payload bytes out of the policy document.
+#[must_use]
+pub(crate) struct Authorized<O: IoOperation> {
+    input: Value,
+    operation: std::marker::PhantomData<fn(O) -> O>,
+}
+
+impl<O: IoOperation> Authorized<O> {
+    pub(crate) fn into_input<T: DeserializeOwned>(self) -> Result<T, JsErrorBox> {
+        serde_json::from_value(self.input).map_err(|error| {
+            JsErrorBox::generic(format!(
+                "{}.{}: invalid approved input: {error}",
+                O::KEY,
+                O::ACTION
+            ))
+        })
+    }
+}
+
+/// Capture the chain before borrowing mutable op state or awaiting the backend.
+#[must_use]
+pub(crate) struct Request<O: IoOperation> {
+    chain: Option<Arc<HookChain>>,
+    input: Value,
+    operation: std::marker::PhantomData<fn(O) -> O>,
+}
+
+impl<O: IoOperation> Request<O> {
+    pub fn new(state: &OpState, op: O, input: Value) -> Self {
+        Self::from_hooks(state.try_borrow::<IoHooks>(), op, input)
+    }
+
+    pub fn from_hooks(hooks: Option<&IoHooks>, op: O, mut input: Value) -> Self {
+        input["operation"] = Value::from(O::ACTION);
+        Self {
+            chain: hooks.and_then(|hooks| op.chain(hooks)),
+            input,
+            operation: std::marker::PhantomData,
+        }
+    }
+
+    pub fn run_sync<T: Serialize + DeserializeOwned + Send + Sync>(
+        self,
+        execute: impl FnOnce(Authorized<O>) -> Result<T, JsErrorBox>,
+    ) -> Result<T, JsErrorBox> {
+        // Avoid starting a sync policy worker for a disabled operation.
+        if self.chain.is_none() {
+            return Err(missing_approval(O::KEY, O::ACTION));
+        }
+        let (grant, attempt) = wait(self.begin())?;
+        let result = execute(grant)?;
+        if !attempt.chain.has_post() {
+            return Ok(result);
+        }
+        wait(attempt.finish(result))
+    }
+
+    pub async fn begin(self) -> Result<(Authorized<O>, Attempt), JsErrorBox> {
+        let attempt = Attempt::begin(self.chain, O::KEY, self.input).await?;
+        let grant = Authorized {
+            input: attempt.input.clone(),
+            operation: self.operation,
+        };
+        Ok((grant, attempt))
+    }
+
+    pub async fn run<T: Serialize + DeserializeOwned>(
+        self,
+        execute: impl AsyncFnOnce(Authorized<O>) -> Result<T, JsErrorBox>,
+    ) -> Result<T, JsErrorBox> {
+        let (grant, attempt) = self.begin().await?;
+        attempt.finish(execute(grant).await?).await
+    }
 }
 
 impl IoHooks {
@@ -36,39 +106,10 @@ impl IoHooks {
     }
 }
 
-pub(crate) fn configured(state: &OpState, key: &str) -> Option<Arc<HookChain>> {
-    let hooks = state.try_borrow::<IoHooks>()?;
-    match key {
-        "timers" => hooks.timers.clone(),
-        "tcp" => hooks.tcp.clone(),
-        "udp" => hooks.udp.clone(),
-        "console" => hooks.console.clone(),
-        "artifacts" => hooks.artifacts.clone(),
-        "entropy" => hooks.entropy.clone(),
-        _ => None,
-    }
-}
-
-/// Fixed proxy operations are classified by their required source grant.
-pub(crate) fn mcp_proxy_feature(method: &str) -> Option<&'static str> {
-    Some(match method {
-        "resources/list" | "resources/templates/list" | "resources/read" => "resources",
-        "resources/directory/read" | "skills/list" | "skills/get" => "skills",
-        "prompts/list" | "prompts/get" => "prompts",
-        "completion/complete" => "completions",
-        "tools/list" | "tools/call" => "direct_tools",
-        "tasks/get" | "tasks/update" | "tasks/cancel" => "tasks",
-        "events/list" | "events/poll" => "events",
-        "events/stream" => "event_streams",
-        "events/subscribe" | "events/unsubscribe" | "notifications/events/webhook" => "event_webhooks",
-        "subscriptions/listen" | "resources/subscribe" | "resources/unsubscribe" => "subscriptions",
-        "notifications/progress" => "progress",
-        "logging/setLevel" | "notifications/message" => "logging",
-        "roots/list" | "notifications/roots/list_changed" => "roots",
-        "sampling/createMessage" => "sampling",
-        "elicitation/create" => "elicitation",
-        _ => return None,
-    })
+fn missing_approval(key: &str, action: &str) -> JsErrorBox {
+    JsErrorBox::generic(format!(
+        "{key}.{action} denied because no pre-hook approved the operation"
+    ))
 }
 
 /// Pin the same chain through both phases, without holding OpState across await.
@@ -84,66 +125,15 @@ impl Attempt {
         input: Value,
     ) -> Result<Self, JsErrorBox> {
         let operation = input["operation"].as_str().unwrap_or("unknown");
-        let classified = match key {
-            "runtime" => matches!(
-                operation,
-                "loadHeap"
-                    | "saveHeap"
-                    | "readSession"
-                    | "appendSession"
-                    | "setTags"
-                    | "pushMount"
-                    | "getTags"
-                    | "deleteTags"
-                    | "queryTags"
-                    | "listSessions"
-            ),
-            "tcp" => matches!(
-                operation,
-                "listen"
-                    | "accept"
-                    | "connect"
-                    | "read"
-                    | "write"
-                    | "shutdown"
-                    | "close_stream"
-                    | "close_listener"
-                    | "reset"
-            ),
-            "udp" => matches!(operation, "bind" | "send" | "receive" | "close"),
-            "websocket" => matches!(operation, "send" | "receive" | "close" | "drop" | "connect"),
-            "http2" => matches!(
-                operation,
-                "send_data"
-                    | "response"
-                    | "read"
-                    | "cancel_stream"
-                    | "drop_stream"
-                    | "ping"
-                    | "close_session"
-            ),
-            "filesystem" => matches!(operation, "writeChunk" | "closeWriteStream"),
-            "modules" => operation == "readFile",
-            "timers" => operation == "sleep",
-            "wasm" => operation == "load",
-            "oauth" => matches!(operation, "client_credentials" | "refresh_token"),
-            "console" => operation == "write",
-            "entropy" => matches!(operation, "get_random_values" | "random_uuid"),
-            "artifacts" => matches!(operation, "write" | "list" | "meta" | "read"),
-            "mcp_tools" => matches!(operation, "list_servers" | "list_tools"),
-            "mcp_proxy" => mcp_proxy_feature(operation).is_some(),
-            _ => false,
-        };
+        let classified = FIXED_ACTIONS
+            .iter()
+            .any(|(category, actions)| *category == key && actions.contains(&operation));
         if !classified {
             return Err(JsErrorBox::generic(format!(
                 "unclassified operation {key}.{operation}"
             )));
         }
-        let chain = chain.ok_or_else(|| {
-            JsErrorBox::generic(format!(
-                "{key}.{operation} denied because no pre-hook approved the operation"
-            ))
-        })?;
+        let chain = chain.ok_or_else(|| missing_approval(key, operation))?;
         let effective = if chain.has_stack() {
             chain
                 .run_stack_gate(input.clone(), |_| Ok(()))
@@ -256,10 +246,10 @@ pub(crate) fn run_sync<T: Serialize + DeserializeOwned + Send + Sync>(
     execute: impl FnOnce() -> Result<T, JsErrorBox>,
 ) -> Result<T, JsErrorBox> {
     if chain.is_none() {
-        return Err(JsErrorBox::generic(format!(
-            "{key}.{} denied because no pre-hook approved the operation",
-            input["operation"].as_str().unwrap_or("unknown")
-        )));
+        return Err(missing_approval(
+            key,
+            input["operation"].as_str().unwrap_or("unknown"),
+        ));
     }
     let attempt = wait(Attempt::begin(chain, key, input))?;
     let result = execute()?;
@@ -278,42 +268,44 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn typed_dispatch_defers_work_and_filters_the_result() {
+        use super::super::inventory::TimerSleep;
+        let mut state = OpState::new(None);
+        let request = Request::new(&state, TimerSleep, json!({}));
+        assert!(
+            request
+                .run::<()>(async |_| panic!("unapproved work ran"))
+                .await
+                .is_err()
+        );
+
+        let hooks = HookBuilder::new(
+            "timers",
+            HookCaps {
+                input_mutation: false,
+                post: true,
+            },
+        )
+        .pre(Hook::native(|input| {
+            Ok(Some(json!({"allow": input["operation"] == "sleep"})))
+        }))
+        .post(Hook::native(|_| Ok(Some(json!({"output":{"result":42}})))))
+        .build()
+        .unwrap();
+        state.put(IoHooks {
+            timers: Some(Arc::new(hooks)),
+            ..Default::default()
+        });
+        let request = Request::new(&state, TimerSleep, json!({}));
+        assert_eq!(request.run(async |_| Ok(7)).await.unwrap(), 42);
+    }
+
+    #[tokio::test]
     async fn fixed_operations_require_a_decision_per_attempt() {
-        for (key, operations) in [
-            ("websocket", "connect send receive close drop"),
-            (
-                "http2",
-                "send_data response read cancel_stream drop_stream ping close_session",
-            ),
-            (
-                "tcp",
-                "listen accept connect read write shutdown close_stream close_listener reset",
-            ),
-            ("udp", "bind send receive close"),
-            ("console", "write"),
-            ("timers", "sleep"),
-            ("artifacts", "list read meta write"),
-            ("wasm", "load"),
-            ("entropy", "get_random_values random_uuid"),
-            ("mcp_tools", "list_servers list_tools"),
-            (
-                "mcp_proxy",
-                concat!(
-                    "resources/list resources/templates/list resources/read resources/directory/read ",
-                    "skills/list skills/get prompts/list prompts/get completion/complete ",
-                    "subscriptions/listen resources/subscribe resources/unsubscribe notifications/progress elicitation/create tools/list tools/call ",
-                    "tasks/get tasks/update tasks/cancel events/list events/poll events/stream ",
-                    "events/subscribe events/unsubscribe notifications/events/webhook ",
-                    "logging/setLevel notifications/message roots/list notifications/roots/list_changed sampling/createMessage",
-                ),
-            ),
-            ("filesystem", "writeChunk closeWriteStream"),
-            ("modules", "readFile"),
-            (
-                "runtime",
-                "loadHeap saveHeap readSession appendSession setTags pushMount getTags deleteTags queryTags listSessions",
-            ),
-        ] {
+        for &(key, operations) in FIXED_ACTIONS {
+            if operations.is_empty() {
+                continue;
+            }
             let observer = Arc::new(
                 HookBuilder::new(
                     key,
@@ -331,7 +323,7 @@ mod tests {
                 key,
                 Arc::new(PolicyChain::allow_all()),
             ));
-            for op in operations.split_whitespace() {
+            for op in operations {
                 let input = json!({"operation":op});
                 assert!(Attempt::begin(None, key, input.clone()).await.is_err());
                 assert!(

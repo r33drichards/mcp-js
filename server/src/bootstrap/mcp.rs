@@ -2,11 +2,10 @@
 
 use crate::engine::RuntimeError;
 use crate::engine::hooks::{
-    HookCaps, HookChain, HookPermissions,
+    HookChain,
     io::{Attempt, mcp_proxy_feature},
 };
 use crate::engine::mcp_client::McpServerConfig;
-use crate::engine::opa::OperationPolicies;
 use crate::mcp_proxy::events::webhooks::WebhookConfig;
 use crate::service_io::ServiceIo;
 use serde::Deserialize;
@@ -78,32 +77,6 @@ pub(crate) fn valid_alias(alias: &str) -> bool {
         && alias
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-}
-
-pub(super) fn build_proxy_hooks(
-    permissions: &HookPermissions,
-    config: Option<OperationPolicies>,
-) -> Result<Option<Arc<HookChain>>, RuntimeError> {
-    let hooks = super::build_op_hooks(
-        permissions,
-        config,
-        "mcp_proxy",
-        "mcp/proxy",
-        "data.mcp.proxy.allow",
-        HookCaps {
-            input_mutation: false,
-            post: false,
-        },
-    )?;
-    if hooks
-        .as_ref()
-        .is_some_and(|chain| !chain.has_pre_authorizer())
-    {
-        return Err(RuntimeError::InvalidConfig {
-            message: "mcp_proxy requires policies, pre hooks, or an authorizing stack layer".into(),
-        });
-    }
-    Ok(hooks)
 }
 
 /// Connection prerequisites only. A matching source never grants access
@@ -397,13 +370,24 @@ fn test_source(alias: &str) -> McpSourceConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bootstrap::PolicyBootstrapConfig;
+    use crate::engine::opa::OperationPolicies;
+
+    fn build_proxy_hooks(config: OperationPolicies) -> Result<Option<Arc<HookChain>>, RuntimeError> {
+        PolicyBootstrapConfig {
+            mcp_proxy: Some(config),
+            ..Default::default()
+        }
+        .compile_io(&Default::default())
+        .map(|chains| chains.mcp_proxy)
+    }
 
     fn example_hooks() -> Arc<HookChain> {
         let config = serde_json::from_value(json!({"policies": [{
             "url": format!("inline:rego:{}", include_str!("../../../policies/mcp_proxy.rego")),
         }]}))
         .unwrap();
-        build_proxy_hooks(&Default::default(), Some(config))
+        build_proxy_hooks(config)
             .unwrap()
             .unwrap()
     }
@@ -502,7 +486,7 @@ mod tests {
             "url":format!("inline:js:function pre(input) {{ {code} }}")
         }]}))
         .unwrap();
-        build_proxy_hooks(&Default::default(), Some(config))
+        build_proxy_hooks(config)
             .unwrap()
             .unwrap()
     }
@@ -715,7 +699,7 @@ mod tests {
             json!({"stack": ["@execute"]}),
         ] {
             let policy = serde_json::from_value(config).unwrap();
-            assert!(build_proxy_hooks(&Default::default(), Some(policy)).is_err());
+            assert!(build_proxy_hooks(policy).is_err());
         }
     }
 

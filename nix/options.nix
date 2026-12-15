@@ -18,7 +18,7 @@
   allow_external_modules = lib.mkOption {
     type = lib.types.nullOr lib.types.bool;
     default = null;
-    description = "Allow external module imports (npm:, jsr:, and URL imports). When disabled (the default), code using import declarations for external packages will be rejected. Enable with --allow-external-modules. Config-file key for the `--allow-external-modules` flag. Environment variable: `MCP_V8_ALLOW_EXTERNAL_MODULES`. Server default: `false`.";
+    description = "Allow external module imports (npm:, jsr:, and URL imports). Enabling imports requires a modules policy or pre-hook at startup. Config-file key for the `--allow-external-modules` flag. Environment variable: `MCP_V8_ALLOW_EXTERNAL_MODULES`. Server default: `false`.";
   };
   allow_insecure_loopback_jwks = lib.mkOption {
     type = lib.types.nullOr lib.types.bool;

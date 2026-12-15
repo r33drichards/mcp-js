@@ -1737,7 +1737,7 @@ async fn feed_stream(
 
 // ── Extension registration ──────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     fs_ext,
     ops = [
         op_fs_read_file_text,

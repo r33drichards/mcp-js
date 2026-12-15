@@ -12,8 +12,10 @@ edited by hand:
 - [HTTP API](http-api.md) — the REST surface (from `openapi.json` via Widdershins).
 - [MCP tools](mcp-tools.md) — the built-in MCP tools (from the tool registry).
 
-- [Release upgrade notes](release-upgrade.md) — selectors, format compatibility, SDK targets, and experimental boundaries.
+## Platform
 
+- [Release upgrade notes](release-upgrade.md) — selectors, format compatibility, SDK targets, and experimental boundaries.
+- [Skills over MCP](skills.md) — source configuration, methods, manifests, policy inputs, authoring tools and limits.
 
 ## Embedded libraries
 
