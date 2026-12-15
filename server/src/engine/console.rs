@@ -13,6 +13,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use deno_error::JsErrorBox;
+use super::hooks::{inventory as ops, io::Request};
 use deno_core::{JsRuntime, OpState, op2, v8};
 use tokio::sync::mpsc;
 
@@ -381,9 +382,8 @@ fn op_console_write(
     #[string] msg: &str,
     #[smi] level: i32,
 ) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "console");
-    let input = serde_json::json!({"operation": "write", "msg_length": msg.len(), "level": level});
-    super::hooks::io::run_sync(chain, "console", input, || {
+    let input = serde_json::json!({"msg_length": msg.len(), "level": level});
+    Request::new(state, ops::ConsoleWrite, input).run_sync(|| {
         state.borrow::<ConsoleLogState>().write_message(msg, level);
         Ok(())
     })

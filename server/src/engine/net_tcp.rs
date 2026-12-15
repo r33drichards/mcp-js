@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::hooks::{inventory as ops, io::Request};
 use deno_core::{OpState, op2};
 use deno_error::JsErrorBox;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -97,13 +98,12 @@ fn ensure_enabled(state: &mut OpState) -> Result<&mut TcpRegistry, JsErrorBox> {
 // error or attempted substitution drops it without ever exposing its id.
 fn bind_socket<S>(
     state: &mut OpState,
-    protocol: &str,
+    op: impl ops::IoOperation,
     input: serde_json::Value,
     bind: impl FnOnce() -> Result<(S, SocketAddr), JsErrorBox>,
 ) -> Result<(u32, S, String), JsErrorBox> {
-    let chain = super::hooks::io::configured(state, protocol);
     let mut pending = None;
-    let output = super::hooks::io::run_sync(chain, protocol, input, || {
+    let output = Request::new(state, op, input).run_sync(|| {
         let registry = ensure_enabled(state)?;
         let (socket, local) = bind()?;
         let rid = registry.reserve_id()?;
@@ -236,8 +236,8 @@ fn op_tcp_listen(
     #[string] host: String,
     #[smi] port: u32,
 ) -> Result<String, JsErrorBox> {
-    let input = serde_json::json!({"operation": "listen", "host": host, "port": port});
-    let (rid, listener, output) = bind_socket(state, "tcp", input, || {
+    let input = serde_json::json!({"host": host, "port": port});
+    let (rid, listener, output) = bind_socket(state, ops::TcpListen, input, || {
         let ip = loopback_host(&host, host.contains(':'))?;
         let addr = SocketAddr::new(ip, port as u16);
         let std_listener = std::net::TcpListener::bind(addr).map_err(|e| {
@@ -276,9 +276,9 @@ fn op_tcp_listen(
 #[op2]
 #[string]
 async fn op_tcp_accept(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
-    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
-    let input = serde_json::json!({"operation": "accept", "rid": rid});
-    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let input = serde_json::json!({"rid": rid});
+    let request = Request::new(&state.borrow(), ops::TcpAccept, input);
+    let attempt = request.begin().await?;
     let (
         ListenerHandle {
             listener, cancel, ..
@@ -317,9 +317,9 @@ async fn op_tcp_connect(
     #[string] local_host: String,
     #[smi] local_port: u32,
 ) -> Result<String, JsErrorBox> {
-    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
-    let input = serde_json::json!({"operation": "connect", "host": host, "port": port, "local_host": local_host, "local_port": local_port});
-    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let input = serde_json::json!({"host": host, "port": port, "local_host": local_host, "local_port": local_port});
+    let request = Request::new(&state.borrow(), ops::TcpConnect, input);
+    let attempt = request.begin().await?;
     let shutdown = {
         let mut st = state.borrow_mut();
         ensure_enabled(&mut st)?;
@@ -384,9 +384,9 @@ async fn op_tcp_connect(
 #[op2]
 #[string]
 async fn op_tcp_read(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
-    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
-    let input = serde_json::json!({"operation": "read", "rid": rid});
-    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let input = serde_json::json!({"rid": rid});
+    let request = Request::new(&state.borrow(), ops::TcpRead, input);
+    let attempt = request.begin().await?;
     let result: Result<_, JsErrorBox> = async {
         let (StreamHandle { read, cancel, .. }, shutdown) = get_stream(&state, rid)?;
         let result = tokio::spawn(async move {
@@ -426,9 +426,9 @@ async fn op_tcp_write(
     #[smi] rid: u32,
     #[string] data: String,
 ) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
-    let input = serde_json::json!({"operation": "write", "rid": rid, "data_length": data.len()});
-    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let input = serde_json::json!({"rid": rid, "data_length": data.len()});
+    let request = Request::new(&state.borrow(), ops::TcpWrite, input);
+    let attempt = request.begin().await?;
     let result: Result<_, JsErrorBox> = async {
         let (StreamHandle { write, .. }, shutdown) = get_stream(&state, rid)?;
         let bytes = b64_decode(&data).map_err(JsErrorBox::generic)?;
@@ -457,9 +457,9 @@ async fn op_tcp_write(
 /// Async op: half-close the write side (FIN), as `socket.end()` does.
 #[op2]
 async fn op_tcp_shutdown(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
-    let input = serde_json::json!({"operation": "shutdown", "rid": rid});
-    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let input = serde_json::json!({"rid": rid});
+    let request = Request::new(&state.borrow(), ops::TcpShutdown, input);
+    let attempt = request.begin().await?;
     let result: Result<_, JsErrorBox> = async {
         let (StreamHandle { write, .. }, _) = get_stream(&state, rid)?;
         tokio::spawn(async move { write.lock().await.shutdown().await })
@@ -475,9 +475,8 @@ async fn op_tcp_shutdown(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result
 /// Fast op: drop a stream, waking any pending read.
 #[op2(fast)]
 fn op_tcp_close_stream(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "tcp");
-    let input = serde_json::json!({"operation": "close_stream", "rid": rid});
-    super::hooks::io::run_sync(chain, "tcp", input, || {
+    let input = serde_json::json!({"rid": rid});
+    Request::new(state, ops::TcpCloseStream, input).run_sync(|| {
         if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
             if let Some(handle) = registry.streams.remove(&rid) {
                 handle.cancel.cancel();
@@ -490,9 +489,8 @@ fn op_tcp_close_stream(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErr
 /// Fast op: drop a listener, waking any pending accept.
 #[op2(fast)]
 fn op_tcp_close_listener(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "tcp");
-    let input = serde_json::json!({"operation": "close_listener", "rid": rid});
-    super::hooks::io::run_sync(chain, "tcp", input, || {
+    let input = serde_json::json!({"rid": rid});
+    Request::new(state, ops::TcpCloseListener, input).run_sync(|| {
         if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
             if let Some(handle) = registry.listeners.remove(&rid) {
                 handle.cancel.cancel();
@@ -525,8 +523,8 @@ fn op_udp_bind(
     #[string] host: String,
     #[smi] port: u32,
 ) -> Result<String, JsErrorBox> {
-    let input = serde_json::json!({"operation": "bind", "host": host, "port": port});
-    let (rid, socket, output) = bind_socket(state, "udp", input, || {
+    let input = serde_json::json!({"host": host, "port": port});
+    let (rid, socket, output) = bind_socket(state, ops::UdpBind, input, || {
         let ip = loopback_host(&host, host.contains(':'))?;
         let addr = SocketAddr::new(ip, port as u16);
         let std_socket = std::net::UdpSocket::bind(addr).map_err(|e| {
@@ -568,9 +566,9 @@ async fn op_udp_send(
     #[smi] port: u32,
     #[string] data: String,
 ) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(&state.borrow(), "udp");
-    let input = serde_json::json!({"operation": "send", "rid": rid, "host": host, "port": port, "data_length": data.len()});
-    let attempt = super::hooks::io::Attempt::begin(chain, "udp", input).await?;
+    let input = serde_json::json!({"rid": rid, "host": host, "port": port, "data_length": data.len()});
+    let request = Request::new(&state.borrow(), ops::UdpSend, input);
+    let attempt = request.begin().await?;
     let result: Result<_, JsErrorBox> = async {
         let (UdpHandle { socket, .. }, _) = get_udp(&state, rid)?;
         let ip = loopback_host(&host, host.contains(':'))?;
@@ -602,9 +600,9 @@ async fn op_udp_send(
 #[op2]
 #[string]
 async fn op_udp_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<String, JsErrorBox> {
-    let chain = super::hooks::io::configured(&state.borrow(), "udp");
-    let input = serde_json::json!({"operation": "receive", "rid": rid});
-    let attempt = super::hooks::io::Attempt::begin(chain, "udp", input).await?;
+    let input = serde_json::json!({"rid": rid});
+    let request = Request::new(&state.borrow(), ops::UdpRecv, input);
+    let attempt = request.begin().await?;
     let result: Result<_, JsErrorBox> = async {
         let (UdpHandle { socket, cancel }, shutdown) = get_udp(&state, rid)?;
         let result = tokio::spawn(async move {
@@ -640,9 +638,8 @@ async fn op_udp_recv(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<Str
 /// Fast op: drop a UDP socket, waking any pending recv.
 #[op2(fast)]
 fn op_udp_close(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "udp");
-    let input = serde_json::json!({"operation": "close", "rid": rid});
-    super::hooks::io::run_sync(chain, "udp", input, || {
+    let input = serde_json::json!({"rid": rid});
+    Request::new(state, ops::UdpClose, input).run_sync(|| {
         if let Some(registry) = state.try_borrow_mut::<TcpRegistry>() {
             if let Some(handle) = registry.udp.remove(&rid) {
                 handle.cancel.cancel();
@@ -659,9 +656,9 @@ fn op_udp_close(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErrorBox> 
 /// simply dropped (plain close).
 #[op2]
 async fn op_tcp_reset(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(&state.borrow(), "tcp");
-    let input = serde_json::json!({"operation": "reset", "rid": rid});
-    let attempt = super::hooks::io::Attempt::begin(chain, "tcp", input).await?;
+    let input = serde_json::json!({"rid": rid});
+    let request = Request::new(&state.borrow(), ops::TcpReset, input);
+    let attempt = request.begin().await?;
     let result: Result<_, JsErrorBox> = async {
         let handle = {
             let mut st = state.borrow_mut();

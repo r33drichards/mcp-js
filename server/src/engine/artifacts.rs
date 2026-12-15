@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use super::hooks::{inventory as ops, io::Request};
 use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
 use serde::Serialize;
@@ -860,9 +861,8 @@ fn op_artifact_write(
     #[string] mime: &str,
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "artifacts");
-    let input = serde_json::json!({"operation": "write", "key": key, "mime": mime, "data_length": data.len()});
-    super::hooks::io::run_sync(chain, "artifacts", input, || {
+    let input = serde_json::json!({"key": key, "mime": mime, "data_length": data.len()});
+    Request::new(state, ops::ArtifactWrite, input).run_sync(|| {
         let artifact_state = state.borrow::<ArtifactState>();
         let console = state.try_borrow::<super::console::ConsoleLogState>();
         let mut warnings = Vec::new();
@@ -902,9 +902,8 @@ fn op_artifact_write(
 #[op2]
 #[string]
 fn op_artifact_meta(state: &mut OpState, #[string] key: &str) -> Result<String, JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "artifacts");
-    let input = serde_json::json!({"operation": "meta", "key": key});
-    super::hooks::io::run_sync(chain, "artifacts", input, || {
+    let input = serde_json::json!({"key": key});
+    Request::new(state, ops::ArtifactMeta, input).run_sync(|| {
         let artifact_state = state.borrow_mut::<ArtifactState>();
         artifact_state.pending_read = artifact_state.store.get(key).map_err(JsErrorBox::generic)?;
         let meta = artifact_state
@@ -919,9 +918,8 @@ fn op_artifact_meta(state: &mut OpState, #[string] key: &str) -> Result<String, 
 #[op2]
 #[buffer]
 fn op_artifact_read(state: &mut OpState, #[string] key: &str) -> Result<Vec<u8>, JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "artifacts");
-    let input = serde_json::json!({"operation": "read", "key": key});
-    super::hooks::io::run_sync(chain, "artifacts", input, || {
+    let input = serde_json::json!({"key": key});
+    Request::new(state, ops::ArtifactRead, input).run_sync(|| {
         let artifact_state = state.borrow_mut::<ArtifactState>();
         // The metadata and payload ops belong to one JS read; another execution
         // may evict or replace the key in between. Preserve the same snapshot.
@@ -939,9 +937,8 @@ fn op_artifact_read(state: &mut OpState, #[string] key: &str) -> Result<Vec<u8>,
 #[op2]
 #[string]
 fn op_artifact_list(state: &mut OpState) -> Result<String, JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "artifacts");
-    let input = serde_json::json!({"operation": "list"});
-    super::hooks::io::run_sync(chain, "artifacts", input, || {
+    let input = serde_json::json!({});
+    Request::new(state, ops::ArtifactList, input).run_sync(|| {
         let artifact_state = state.borrow::<ArtifactState>();
         let metas = artifact_state.store.list().map_err(JsErrorBox::generic)?;
         serde_json::to_string(&metas).map_err(|e| JsErrorBox::generic(e.to_string()))

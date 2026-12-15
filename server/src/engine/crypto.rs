@@ -2,6 +2,7 @@
 //! HMAC sign/verify. Randomness comes from the OS CSPRNG (rand::rngs::OsRng);
 //! digests from the RustCrypto sha1/sha2 crates.
 
+use super::hooks::{inventory as ops, io::Request};
 use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
 use hmac::Mac;
@@ -14,9 +15,8 @@ fn op_crypto_get_random_values(
     state: &mut OpState,
     #[buffer] out: &mut [u8],
 ) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "entropy");
-    let input = serde_json::json!({"operation": "get_random_values", "out_length": out.len()});
-    super::hooks::io::run_sync(chain, "entropy", input, || {
+    let input = serde_json::json!({"out_length": out.len()});
+    Request::new(state, ops::CryptoGetRandomValues, input).run_sync(|| {
         rand::rngs::OsRng
             .try_fill_bytes(out)
             .map_err(|e| JsErrorBox::generic(format!("OS RNG failure: {}", e)))
@@ -26,9 +26,8 @@ fn op_crypto_get_random_values(
 #[op2]
 #[string]
 fn op_crypto_random_uuid(state: &mut OpState) -> Result<String, JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "entropy");
-    let input = serde_json::json!({"operation": "random_uuid"});
-    super::hooks::io::run_sync(chain, "entropy", input, || {
+    let input = serde_json::json!({});
+    Request::new(state, ops::CryptoRandomUuid, input).run_sync(|| {
         let mut bytes = [0u8; 16];
         rand::rngs::OsRng
             .try_fill_bytes(&mut bytes)

@@ -299,6 +299,7 @@ value (including JSON strings, byte arrays or null for void calls).
 | `wasm` | Host-selected module load with name and path | Module bytes, bootstrap and embedded tests |
 | `timers` | Guest sleep with delay_ms | Completion, cancellation tests |
 | `entropy` | Guest get_random_values with byte length or random_uuid | Buffer fill or UUID, crypto |
+| `skills` | Discovery, reads, registration and edits by source, URI and caller | Gate only |
 | `fs_snapshot` | Engine checks with op, label and content address | Gate only |
 | `oauth` | Fetch header rules acquiring or refreshing tokens with operation client_credentials or refresh_token, issuer origin and header name | HTTP status only, fetch_auth and fetch_header_injection tests |
 | `evaluator` | Host local Rego source deciding each remote POST with operation evaluate and url | Boolean, opa tests |
@@ -306,6 +307,54 @@ value (including JSON strings, byte arrays or null for void calls).
 Native callbacks run with host privileges. Hook source acquisition is a host
 action. Credentials injected into HTTP/2 and WebSocket headers are redacted
 in hook inputs. The guest process executable path is simulated.
+
+### Adding a fixed-input I/O operation
+
+Register the handler in the `fixed` section of
+`server/src/engine/hooks/inventory.rs`. For example, the timer entry is
+
+```rust
+timers {
+    TimerSleep: op_timer_sleep => "sleep",
+}
+```
+
+This associates the Rust marker `TimerSleep` and the Deno handler
+`op_timer_sleep` with the `timers` policy key and the `sleep` action.
+Adding a category here creates its configuration field and hook storage,
+uses the shared startup and reload validator, and includes it in the
+operation tests. The default policy paths are `mcp/timers` and
+`data.mcp.timers.allow` for this example.
+
+Expose the handler in its Deno extension. Inside the handler, pass metadata
+and a closure to the registered operation. The runtime supplies the action
+name and selects the chain. Keep all I/O inside the closure.
+
+```rust
+use super::hooks::{inventory as ops, io::Request};
+
+let input = serde_json::json!({"delay_ms": delay_ms});
+let request = Request::new(&state.borrow(), ops::TimerSleep, input);
+request.run(async || {
+    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    Ok(())
+}).await
+```
+
+Use `run_sync` for synchronous work. Both paths check approval before
+invoking the closure and run post-hooks on success. For live handles,
+`begin()` returns an approved attempt. Call `finish()` before publishing
+the result, and release any pending handle on failure.
+
+Update the table above and test the real handler. The inventory test checks
+extension names in both directions for registered handlers. The shared
+tests exercise missing approval, valid registration and unknown actions.
+Direct calls to Rust I/O APIs outside these helpers still require review.
+
+The `specialized` entries retain their own execution paths for features
+such as request rewriting, virtual executors and protocol-specific checks.
+Filesystem, Wasm, nested hook permissions and service startup retain their
+dedicated validation. Service operations use the separate service inventory.
 
 ### Coverage limits
 
