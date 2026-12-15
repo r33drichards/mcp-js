@@ -1,15 +1,15 @@
 {
-  "commit": "56f108db05b97db39ac9ec7b78458d7df991cb1b",
+  "commit": "d59592c5b036c17fd2b4c14e7602504f1c061cf2",
   "total": {
-    "covered": 39151,
-    "lines": 47529,
-    "percent": 82.37
+    "covered": 40777,
+    "lines": 48998,
+    "percent": 83.22
   },
   "suites": {
     "workspace": {
-      "covered": 37553,
-      "lines": 45386,
-      "percent": 82.74
+      "covered": 39179,
+      "lines": 46855,
+      "percent": 83.62
     },
     "scheduler-core": {
       "covered": 674,
