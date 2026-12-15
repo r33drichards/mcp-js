@@ -1,5 +1,9 @@
 //! Runtime storage bootstrap shared by the CLI and embedded library hosts.
 
+mod mcp;
+pub use mcp::McpSourceConfig;
+pub(crate) use mcp::{ProxyConfig, valid_alias};
+
 use crate::owner_storage::{ClusterStorage, OwnerStorage};
 use std::sync::Arc;
 
@@ -83,9 +87,41 @@ pub struct PolicyBootstrapConfig {
     pub modules: Option<OperationPolicies>,
     pub filesystem: Option<OperationPolicies>,
     pub fs_snapshot: Option<OperationPolicies>,
+    pub skills: Option<OperationPolicies>,
     pub mcp_tools: Option<OperationPolicies>,
+    pub mcp_proxy: Option<OperationPolicies>,
     pub subprocess: Option<OperationPolicies>,
     pub run_js_file: Option<OperationPolicies>,
+}
+
+/// Validate the final clap value after CLI, environment and file resolution.
+pub fn skills_config(
+    cli: &crate::cli::Cli,
+    policies: &PolicyBootstrapConfig,
+) -> Result<Option<crate::config::SkillsConfig>> {
+    let Some(value) = &cli.skills_config else {
+        return Ok(None);
+    };
+    if cli.sse_port.is_some() {
+        bail!("Skills require stdio or --http-port instead of --sse-port");
+    }
+    let contents = if value.trim_start().starts_with('{') {
+        value.clone()
+    } else {
+        std::fs::read_to_string(value).map_err(|e| anyhow!("reading --skills-config: {e}"))?
+    };
+    let config: crate::config::SkillsConfig =
+        serde_json::from_str(&contents).map_err(|e| anyhow!("invalid --skills-config: {e}"))?;
+    config.validate(cli.http_port.is_some(), cli.jwks_url.is_some())?;
+    if policies.skills.is_none() {
+        bail!("Skills require an explicit skills policy");
+    }
+    if (config.snapshot.is_some() || config.agent.is_some())
+        && (!cli.fs_enabled() || policies.filesystem.is_none() || policies.fs_snapshot.is_none())
+    {
+        bail!("Snapshot and agent skills require --fs-store, filesystem and fs_snapshot policies");
+    }
+    Ok(Some(config))
 }
 
 /// Host-selected module files have their own gate, independent of guest fs.
@@ -139,6 +175,8 @@ pub struct CapabilityBootstrapConfig {
 
 #[derive(Clone)]
 pub struct RuntimeBootstrap {
+    storage: StorageBootstrapConfig,
+    mcp_proxy_hooks: Option<Arc<crate::engine::hooks::HookChain>>,
     engine: Engine,
     cluster_node: Option<Arc<ClusterNode>>,
 }
@@ -153,6 +191,9 @@ pub struct RuntimeRegistry {
 impl RuntimeRegistry {
     pub fn new(base: RuntimeBootstrap, policies: PolicyBootstrapConfig, capabilities: CapabilityBootstrapConfig) -> Result<Self, RuntimeError> {
         let initial = base.clone().with_policy_config(policies, capabilities)?.build();
+        if let Some(manager) = initial.mcp_client_manager() {
+            manager.proxy.publish_background_hooks();
+        }
         Ok(Self { base, current: std::sync::RwLock::new(initial) })
     }
 
@@ -165,6 +206,9 @@ impl RuntimeRegistry {
         let mut current = self.current.write().map_err(|_| RuntimeError::Operation {
             message: "runtime registry poisoned".into(),
         })?;
+        if let Some(manager) = replacement.mcp_client_manager() {
+            manager.proxy.publish_background_hooks();
+        }
         *current = replacement;
         Ok(())
     }
@@ -255,6 +299,16 @@ impl RuntimeBootstrap {
         if policies.service.is_some() {
             return Err(RuntimeError::InvalidConfig {
                 message: "Supply service hooks before opening stores via build_storage_engine_with_service".into(),
+            });
+        }
+        if policies.wasm.is_some() {
+            return Err(RuntimeError::InvalidConfig {
+                message: "Supply wasm hooks to WasmReader before loading modules".into(),
+            });
+        }
+        if capabilities.allow_external_modules && policies.modules.is_none() {
+            return Err(RuntimeError::InvalidConfig {
+                message: "--allow-external-modules requires a modules policy or pre-hook".into(),
             });
         }
         // Missing categories in a replacement revoke the old authority.
@@ -443,6 +497,14 @@ impl RuntimeBootstrap {
             .map_err(|message| RuntimeError::InvalidConfig {
                 message: format!("failed to build filesystem hook chain: {message}"),
             })?;
+        self.engine.skills_hooks = build_op_hooks(
+            &permissions,
+            policies.skills,
+            "skills",
+            "mcp/skills",
+            "data.mcp.skills.allow",
+            CAPS_GATE_ONLY,
+        )?;
         let fs_snapshot_hooks = build_op_hooks(
             &permissions,
             policies.fs_snapshot,
@@ -452,6 +514,15 @@ impl RuntimeBootstrap {
             CAPS_GATE_ONLY,
         )?;
         let mcp_tools_hooks = build_mcp_tools_hooks(&permissions, policies.mcp_tools)?;
+        self.mcp_proxy_hooks = mcp::build_proxy_hooks(&permissions, policies.mcp_proxy)?;
+        // A registry reload must not retain old proxy grants in the new
+        // snapshot, even when the caller removed the policy altogether.
+        if let Some(manager) = self.engine.mcp_client_manager() {
+            let mut manager = (*manager).clone();
+            manager.proxy.replace_hooks(self.mcp_proxy_hooks.clone(), mcp_tools_hooks.is_some());
+            manager.proxy.validate_skill_aliases(self.engine.skills_hooks.is_some())?;
+            self.engine = self.engine.with_mcp_client_manager(manager);
+        }
         let subprocess_hooks = build_op_hooks(
             &permissions,
             policies.subprocess,
@@ -561,11 +632,20 @@ impl RuntimeBootstrap {
     }
 
     pub async fn with_upstream_mcp_config(
-        mut self,
+        self,
         servers: Vec<McpServerConfig>,
         stubs: StubConfig,
     ) -> Result<Self, RuntimeError> {
-        if servers.is_empty() {
+        self.with_upstream_mcp_sources(servers.into_iter().map(Into::into).collect(), stubs)
+            .await
+    }
+
+    pub async fn with_upstream_mcp_sources(
+        mut self,
+        sources: Vec<McpSourceConfig>,
+        stubs: StubConfig,
+    ) -> Result<Self, RuntimeError> {
+        if sources.is_empty() {
             return Ok(self);
         }
         if stubs.prefix.is_empty() {
@@ -574,6 +654,15 @@ impl RuntimeBootstrap {
             });
         }
 
+        let proxy = ProxyConfig::new(
+            &sources,
+            self.mcp_proxy_hooks.clone(),
+            self.engine.service_io.clone(),
+            self.engine.mcp_tools_hooks.is_some(),
+            self.cluster_node.is_none(),
+        )?;
+        proxy.validate_skill_aliases(self.engine.skills_hooks.is_some())?;
+        let servers: Vec<_> = sources.into_iter().map(|source| source.server).collect();
         let mut names = HashSet::new();
         for server in &servers {
             if !names.insert(server.name.clone()) {
@@ -596,12 +685,35 @@ impl RuntimeBootstrap {
             }
         }
 
-        let manager = crate::engine::mcp_client::McpClientManager::connect_with_service(servers, self.engine.service_io.clone())
+        let durable = proxy
+            .servers()
+            .any(|alias| proxy.enabled(alias, "tasks") || proxy.enabled(alias, "events"));
+        let shared_pages = self.cluster_node.is_none()
+            && (self.storage.dynamodb_table.is_some() || self.storage.sqlite_path.is_some())
+            && proxy
+                .servers()
+                .any(|alias| proxy.enabled(alias, "resources") || proxy.enabled(alias, "prompts"));
+        let manager = crate::engine::mcp_client::McpClientManager::connect_with_proxy(
+            servers,
+            self.engine.service_io.clone(),
+            proxy,
+        )
             .await
             .map_err(|message| RuntimeError::Initialization {
                 message: format!("MCP server connection failed: {message}"),
             })?
             .with_stub_config(stubs);
+        // A hook may deny every operation requiring storage. Defer opening
+        // it until a request or configured webhook worker needs it.
+        if durable || shared_pages {
+            use futures::FutureExt;
+            let config = self.storage.clone();
+            let owner = self.engine.storage_owner.clone();
+            let io = self.engine.service_io.clone();
+            manager.state().store.defer(shared_pages, Box::new(move || {
+                mcp::open_store(config.clone(), owner.clone(), io.clone()).boxed()
+            }));
+        }
         self.engine = self.engine.with_mcp_client_manager(manager);
         Ok(self)
     }
@@ -615,25 +727,18 @@ impl RuntimeBootstrap {
     }
 }
 
-/// Guest upstream tools must have a gate that can authorize the call before dispatch.
 fn build_mcp_tools_hooks(
     permissions: &crate::engine::hooks::HookPermissions,
     config: Option<OperationPolicies>,
 ) -> Result<Option<Arc<crate::engine::hooks::HookChain>>, RuntimeError> {
-    let hooks = build_op_hooks(
+    build_op_hooks(
         permissions,
         config,
         "mcp_tools",
         "mcp/tools",
         "data.mcp.tools.allow",
         crate::engine::hooks::HookCaps { input_mutation: true, post: true },
-    )?;
-    if hooks.as_ref().is_some_and(|chain| !chain.has_pre_authorizer()) {
-        return Err(RuntimeError::InvalidConfig {
-            message: "mcp_tools configuration must declare policies, pre hooks, or an authorizing stack layer".to_owned(),
-        });
-    }
-    Ok(hooks)
+    )
 }
 
 /// Build a hook chain (pre hooks → policies-as-final-pre-hook → post hooks,
@@ -867,6 +972,8 @@ async fn build_storage(
     let engine = attach_heap_tags(engine, &config, cluster_storage.as_ref(), &service_io).await?;
     let engine = attach_filesystem(engine, &config, cluster_storage.as_ref(), &service_io).await?;
     Ok(RuntimeBootstrap {
+        storage: config.clone(),
+        mcp_proxy_hooks: None,
         engine: attach_execution_registry(engine, &config, artifact_blobs, &service_io).await?,
         cluster_node,
     })
@@ -1385,6 +1492,67 @@ mod tests {
         let mut fs = config(data_dir.path());
         fs.fs_store = StoreKind::S3;
         assert!(build_storage_engine_with_service(fs, None, crate::service_io::ServiceIo::for_tests()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn configured_io_requires_a_possible_grant_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = build_storage_engine(config(dir.path()), None)
+            .await
+            .unwrap();
+        let registry = RuntimeRegistry::new(base, Default::default(), Default::default()).unwrap();
+        let original = registry.snapshot();
+        for op in [
+            "runtime",
+            "timers",
+            "tcp",
+            "udp",
+            "console",
+            "artifacts",
+            "entropy",
+            "oauth",
+            "fetch",
+            "websocket",
+            "http2",
+            "modules",
+            "filesystem",
+            "fs_snapshot",
+            "mcp_tools",
+            "subprocess",
+            "run_js_file",
+            "hook_filesystem",
+            "hook_fetch",
+        ] {
+            for invalid in [
+                serde_json::json!({}),
+                serde_json::json!({"policies": [], "pre": []}),
+                serde_json::json!({"post": [{"url": "inline:rego:package test\npost := true"}]}),
+                serde_json::json!({"stack": ["@execute"]}),
+            ] {
+                let policies = serde_json::from_value(serde_json::json!({(op): invalid})).unwrap();
+                let error = registry.reload(policies, Default::default()).unwrap_err();
+                assert!(error.to_string().contains(op), "{op} {invalid}: {error}");
+                assert!(Arc::ptr_eq(&original, &registry.snapshot()));
+            }
+        }
+        let external = CapabilityBootstrapConfig {
+            allow_external_modules: true,
+            ..Default::default()
+        };
+        assert!(registry.reload(Default::default(), external).is_err());
+        let modules = serde_json::from_value(serde_json::json!({
+            "modules": {"policies": [{"url": "inline:rego:package mcp.modules\ndefault allow = false"}]}
+        })).unwrap();
+        registry
+            .reload(
+                modules,
+                CapabilityBootstrapConfig {
+                    allow_external_modules: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(WasmReader::new(Some(OperationPolicies::default())).is_err());
     }
 
     #[tokio::test]

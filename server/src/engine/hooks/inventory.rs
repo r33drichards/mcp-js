@@ -68,6 +68,7 @@ fn category(name: &str) -> Option<&'static str> {
         | "op_h2_request"
         | "op_h2_response"
         | "op_h2_send_data" => "http2",
+        "op_mcp_proxy" | "op_mcp_proxy_cancel" | "op_mcp_proxy_event" => "mcp_proxy",
         "op_mcp_call_tool" | "op_mcp_list_servers" | "op_mcp_list_tools" => "mcp_tools",
         "op_tcp_accept"
         | "op_tcp_close_listener"

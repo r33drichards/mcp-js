@@ -1642,9 +1642,11 @@ impl Engine {
         let async_surface = self.session_capable() || self.is_execution_worker();
         if request.name == "run_js" && (host_tools.is_some() || async_surface && wait) {
             let _host_tool_guard = if let Some(channel) = host_tools.as_deref() {
-                if self.heap_enabled() || self.mcp_client_manager().is_some() {
+                // A host run replaces the entire guest MCP provider for this
+                // invocation, including when a connected tool has the same name.
+                if self.heap_enabled() {
                     return Err(RuntimeError::InvalidConfig {
-                        message: "Host tools require an engine without heap snapshots or upstream MCP".into(),
+                        message: "Host tools require an engine without heap snapshots".into(),
                     });
                 }
                 channel.start()?;
@@ -1918,6 +1920,11 @@ impl Engine {
 
     pub fn mcp_tools(&self) -> Vec<rmcp::model::Tool> {
         let mut tools = self.core_mcp_tools();
+        if self.run_js_description_override.is_none()
+            && let Some(manager) = &self.mcp_client_manager
+        {
+            manager.append_guest_help(&mut tools);
+        }
         tools.extend(self.upstream_mcp_stub_tools());
         tools.extend(self.wasm_stub_tools());
         tools
@@ -2156,6 +2163,23 @@ mod tests {
             .policies_json(test_io_policies())
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn embedded_startup_rejects_executor_only_policies() {
+        for op in ["subprocess", "run_js_file"] {
+            let mut config = test_engine_config(5);
+            let mut policies: Value = serde_json::from_str(&test_io_policies()).unwrap();
+            policies[op] = json!({"stack": ["@execute"]});
+            config.policies_json = Some(policies.to_string());
+            match Engine::create(config) {
+                Err(RuntimeError::InvalidConfig { message }) => {
+                    assert!(message.contains(op), "{message}");
+                }
+                Err(error) => panic!("unexpected startup error for {op}: {error}"),
+                Ok(_) => panic!("accepted executor-only {op}"),
+            }
+        }
     }
 
     #[test]

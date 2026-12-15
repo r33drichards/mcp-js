@@ -36,9 +36,9 @@ an empty dummy library would break registry dependencies such as reqwest that
 import its public API. The full server fixture source is not a dependency-artifact
 input; project-only changes must leave `benchmark-deps` unchanged.
 
-The test artifact checks its discovered Cargo targets against the baseline
-inventory in `scripts/ci/expected-nix-comparison-tests.json`: one library, five binary-unit targets,
-77 integration targets and one compile-only example. Its rustc wrapper embeds
+The test artifact checks the library, binary unit tests, integration tests
+and compile-only examples against the Cargo target inventory in
+`scripts/ci/expected-nix-comparison-tests.json`. Its rustc wrapper embeds
 immutable fixture and installed binary paths instead of `/build/source` paths.
 The doctest capture records Cargo's exact rustdoc arguments and environment but
 runs no tests during artifact construction. The external runner replays real

@@ -13,7 +13,8 @@ use serde::{
     de::{self, MapAccess, Visitor},
 };
 use server::bootstrap::{
-    CapabilityBootstrapConfig, FeatureBootstrapConfig, PolicyBootstrapConfig, RunJsFileAccess,
+    CapabilityBootstrapConfig, FeatureBootstrapConfig, McpSourceConfig, PolicyBootstrapConfig,
+    RunJsFileAccess,
 };
 use server::cli::{Cli, FetchHeaderKey, StoreKind};
 use server::engine::execution_worker::{ChildEnvironment, ExecutionWorkerConfig};
@@ -21,7 +22,7 @@ use server::engine::fetch::OAuthClientCredentialsConfig;
 use server::engine::mcp_client::{McpServerConfig, McpServerTransport, StubConfig};
 use server::engine::wasm_stub::WasmStubConfig;
 use server::engine::{Engine, HardeningConfig, McpRequestHeaders, WasmModule};
-use server::mcp::{McpService, StatelessMcpService};
+use server::mcp::{McpService, StatelessMcpService, SubscriptionService, subscription_adapter};
 use server::session::{
     JwksKeyStore, SessionVerifier, apply_auth_enforcement,
     apply_auth_enforcement_with_origins,
@@ -42,6 +43,9 @@ fn main() -> Result<()> {
     let owner = server::owner_storage::OwnerStorage::from_cli(&cli).map_err(anyhow::Error::msg)?;
     if cli.allow_insecure_loopback_jwks && cli.jwks_url.is_none() {
         anyhow::bail!("--allow-insecure-loopback-jwks requires --jwks-url");
+    }
+    if !worker_mode && cli.sse_proxy && (cli.sse_port.is_none() || cli.jwks_url.is_none()) {
+        anyhow::bail!("--sse-proxy requires --sse-port and --jwks-url");
     }
     let worker_headers = match worker_environment.as_ref() {
         Some(environment) => configure_execution_worker(&mut cli, environment)?,
@@ -248,6 +252,7 @@ async fn async_main(
             ("--wasm-config", cli.wasm_config.is_some()),
             ("--mcp-server", !cli.mcp_servers.is_empty()),
             ("--mcp-config", cli.mcp_config.is_some()),
+            ("--skills-config", cli.skills_config.is_some()),
             ("--allow-run-js-file", cli.allow_run_js_file),
             ("--allow-external-modules", cli.allow_external_modules),
             ("--instructions", cli.instructions.is_some()),
@@ -267,6 +272,16 @@ async fn async_main(
             );
         }
     }
+
+    let skills_config = if cli.skills_config.is_none()
+        || execution_worker
+        || server::scheduled_worker::configured()
+    {
+        policy_config.skills = None;
+        None
+    } else {
+        bootstrap::skills_config(&cli, &policy_config)?
+    };
 
     // Parse peer list (supports both "host:port" and "id@host:port" formats).
     let (peer_addrs_list, peer_addrs_map) = ClusterConfig::parse_peers(&cli.peers);
@@ -562,7 +577,7 @@ async fn async_main(
         );
     }
     let runtime_builder = runtime_builder
-        .with_upstream_mcp_config(
+        .with_upstream_mcp_sources(
             mcp_server_configs,
             StubConfig {
                 prefix: cli.mcp_stub_prefix.clone(),
@@ -573,11 +588,11 @@ async fn async_main(
     if has_upstream_mcp_servers {
         if has_mcp_tools_authorization {
             tracing::info!(
-                "All MCP servers connected. JS access is gated by the mcp_tools authorization chain"
+                "All MCP servers connected. JS tool access is gated by the mcp_tools authorization chain"
             );
         } else {
             tracing::warn!(
-                "All MCP servers connected but unavailable to JS because no mcp_tools authorization chain is configured"
+                "All MCP servers connected. JS tool access requires an mcp_tools authorization chain"
             );
         }
     }
@@ -661,6 +676,18 @@ async fn async_main(
     };
 
     let runtime = runtime_builder.build();
+    let skills = match skills_config {
+        Some(config) => Some(
+            server::skills::Catalog::open(
+                config,
+                runtime.clone(),
+                service_io.clone(),
+                cli.http_port.is_some(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     if let Some((label, ca_id)) = worker_fs_label {
         runtime
             .seed_execution_worker_fs_label(&label, &ca_id)
@@ -676,6 +703,7 @@ async fn async_main(
     // McpService (session-capable) is used whenever any per-session state axis
     // is on (heap and/or fs); StatelessMcpService only when neither is.
     let bind_host = cli.bind_host.clone();
+    let authoring = skills.as_ref().is_some_and(|s| s.allows_edits());
     let transport_result: Result<()> = if let Some(port) = cli.http_port {
         tracing::info!("Starting Streamable HTTP transport on port {}", port);
         let allowed_hosts = cli::resolve_allowed_hosts(&cli.allowed_hosts);
@@ -703,7 +731,8 @@ async fn async_main(
                 allowed_hosts,
                 allowed_origins,
                 session_verifier.clone(),
-                move |e| McpService::new(e, verifier.clone()).with_task_manager(tasks.clone()),
+                authoring,
+                move |e| McpService::new(e, verifier.clone()).with_skills(skills.clone()).with_task_manager(tasks.clone()),
             )
             .await
         } else {
@@ -715,8 +744,9 @@ async fn async_main(
                 allowed_hosts,
                 allowed_origins,
                 session_verifier.clone(),
+                authoring,
                 move |e| {
-                    StatelessMcpService::new(e, verifier.clone()).with_task_manager(tasks.clone())
+                    StatelessMcpService::new(e, verifier.clone()).with_skills(skills.clone()).with_task_manager(tasks.clone())
                 },
             )
             .await
@@ -748,15 +778,24 @@ async fn async_main(
             allowed_hosts,
             allowed_origins,
             verifier,
+            cli.sse_proxy,
         )
         .await
     } else {
         tracing::info!("Starting stdio transport");
-        let (input,output) = stdio();
-        let streams = (Stream::new(input, &service_io, "stdio"),Stream::new(output, &service_io, "stdio"));
+        let (input, output) = stdio();
+        let mut streams = rmcp::transport::async_rw::AsyncRwTransport::new_server(
+            Stream::new(input, &service_io, "stdio"),
+            Stream::new(output, &service_io, "stdio"),
+        );
+        if authoring {
+            streams = streams.with_max_line_length(SKILL_REQUEST_BYTES);
+        }
+        let streams = SubscriptionService::new(streams);
         if runtime.session_capable() || execution_worker {
             async {
                 let service = McpService::new(runtime.clone(), None)
+                    .with_skills(skills)
                     .with_session_id(cli.session_id.clone())
                     .with_mcp_headers(worker_headers);
                 let service = if execution_worker {
@@ -773,6 +812,7 @@ async fn async_main(
         } else {
             async {
                 let service = StatelessMcpService::new(runtime.clone(), None)
+                    .with_skills(skills)
                     .serve(streams)
                     .await
                     .inspect_err(|e| {
@@ -1193,6 +1233,9 @@ mod request_security_tests {
 
 // ── Streamable HTTP transport (--http-port) ─────────────────────────────
 
+// Room for a 16 MiB bundle encoded as base64 plus JSON framing.
+const SKILL_REQUEST_BYTES: usize = 24 * 1024 * 1024;
+
 async fn start_streamable_http<S, F>(
     runtime: Arc<Engine>,
     host: String,
@@ -1200,6 +1243,7 @@ async fn start_streamable_http<S, F>(
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     verifier: Option<Arc<SessionVerifier>>,
+    authoring: bool,
     make_service: F,
 ) -> Result<()>
 where
@@ -1223,10 +1267,14 @@ where
     // service is created per session — and per request for session-less
     // clients.
     let factory_runtime = runtime.clone();
+    let mut transport_config = StreamableHttpServerConfig::default();
+    if authoring {
+        transport_config = transport_config.with_max_request_body_bytes(SKILL_REQUEST_BYTES);
+    }
     let mcp_service = StreamableHttpService::new(
         move || Ok(make_service(factory_runtime.clone())),
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default()
+        transport_config
             .with_allowed_hosts(allowed_hosts.clone())
             .with_allowed_origins(allowed_origins.clone()),
     );
@@ -1258,11 +1306,31 @@ where
             &auth_allowed_origins,
         )
     } else {
+        // Unknown Apps paths must never fall through to aggregate tools.
+        let apps = if verifier.is_some() {
+            server::app_router(runtime.clone(), &allowed_hosts, &allowed_origins)
+        } else {
+            axum::Router::new()
+        };
         let protected = axum::Router::new()
-            .nest_service("/mcp", mcp_service)
+            .route_service("/mcp", mcp_service.clone())
+            .route_service("/mcp/", mcp_service)
+            .layer(axum::middleware::from_fn_with_state(
+                ct.clone(),
+                subscription_adapter,
+            ))
+            .merge(apps)
             .merge(api::api_router(runtime.clone()))
             .merge(server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?);
+        // Source callbacks authenticate exact HTTP bytes with their own
+        // Standard Webhooks signatures. Bearer tokens stay on the MCP route.
+        let callbacks = if verifier.is_some() {
+            server::webhook_router(runtime.clone(), ct.clone()).map_err(anyhow::Error::msg)?
+        } else {
+            axum::Router::new()
+        };
         apply_auth_enforcement_with_origins(protected, &verifier, &auth_allowed_origins)
+            .merge(callbacks)
             .merge(openapi_route)
             .merge(api::artifact_upload_router(runtime.clone()))
     };
@@ -1304,6 +1372,7 @@ async fn start_sse_server(
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     verifier: Option<Arc<SessionVerifier>>,
+    proxy: bool,
 ) -> Result<()> {
     let service = runtime.service_io();
     if host.parse::<std::net::IpAddr>().is_err() {
@@ -1319,7 +1388,19 @@ async fn start_sse_server(
         sse_keep_alive: Some(std::time::Duration::from_secs(15)),
     };
 
-    let (sse_server, sse_router) = SseServer::new(config);
+    let ct = config.ct.clone();
+    let (sse_server, sse_router) = if proxy {
+        let verifier = verifier
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("SSE proxy requires authentication"))?;
+        (
+            None,
+            mcp_sse::proxy_router(runtime.clone(), verifier, ct.clone()),
+        )
+    } else {
+        let (server, router) = SseServer::new(config);
+        (Some(server), router)
+    };
 
     // Serve OpenAPI JSON spec at /api-doc/openapi.json
     let openapi_json = serde_json::to_string(&api::ApiDoc::openapi()).unwrap_or_default();
@@ -1346,19 +1427,21 @@ async fn start_sse_server(
     let app = apply_request_security(app, allowed_hosts, allowed_origins);
 
     let app = app.layer(axum::middleware::from_fn_with_state(service.clone(),transport::authorize));
-    let listener = Listener::bind(service,"sse",sse_server.config.bind).await?;
-    tracing::info!("SSE server listening on {}", sse_server.config.bind);
+    let listener = Listener::bind(service,"sse",addr).await?;
+    tracing::info!("SSE server listening on {}", addr);
 
-    let ct = sse_server.config.ct.clone();
     let ct_shutdown = ct.child_token();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         ct_shutdown.cancelled().await;
         tracing::info!("SSE server shutting down");
     });
 
-    let service_runtime = runtime.clone();
-    sse_server
-        .with_service(move || mcp_sse::SseService::new(service_runtime.clone(), verifier.clone()));
+    if let Some(sse_server) = sse_server {
+        let service_runtime = runtime.clone();
+        sse_server.with_service(move || {
+            mcp_sse::SseService::new(service_runtime.clone(), verifier.clone())
+        });
+    }
 
     let server_task = tokio::spawn(async move {
         if let Err(e) = server.await {
@@ -1894,11 +1977,11 @@ fn parse_fetch_header_cli(s: &str) -> Result<server::engine::fetch::HeaderRule> 
 // ── MCP server module loading ────────────────────────────────────────────
 
 /// Parse `--mcp-server` flags and optional `--mcp-config` JSON file into
-/// `McpServerConfig` entries.
+/// `McpSourceConfig` entries. Compact entries use policy-driven defaults.
 fn load_mcp_server_configs(
     cli_servers: &[String],
     config_path: &Option<String>,
-) -> Result<Vec<McpServerConfig>> {
+) -> Result<Vec<McpSourceConfig>> {
     let mut configs = Vec::new();
 
     // Parse CLI --mcp-server flags
@@ -1911,13 +1994,13 @@ fn load_mcp_server_configs(
         })?;
         let name = name.trim().to_string();
 
-        if let Some(cmd_args) = rest.strip_prefix("stdio:") {
+        let server = if let Some(cmd_args) = rest.strip_prefix("stdio:") {
             // stdio:command:arg1:arg2
             let parts: Vec<&str> = cmd_args.split(':').collect();
             if parts.is_empty() || parts[0].is_empty() {
                 anyhow::bail!("--mcp-server stdio transport requires a command");
             }
-            configs.push(McpServerConfig {
+            McpServerConfig {
                 name,
                 transport: McpServerTransport::Stdio {
                     command: parts[0].to_string(),
@@ -1925,30 +2008,31 @@ fn load_mcp_server_configs(
                     env: std::collections::HashMap::new(),
                 },
                 auth: None,
-            });
+            }
         } else if let Some(url) = rest.strip_prefix("sse:") {
-            configs.push(McpServerConfig {
+            McpServerConfig {
                 name,
                 transport: McpServerTransport::Sse {
                     url: url.to_string(),
                 },
                 auth: None,
-            });
+            }
         } else if let Some(url) = rest.strip_prefix("http:") {
-            configs.push(McpServerConfig {
+            McpServerConfig {
                 name,
                 transport: McpServerTransport::Http {
                     url: url.to_string(),
                 },
                 auth: None,
-            });
+            }
         } else {
             anyhow::bail!(
                 "Invalid --mcp-server transport for '{}': must start with 'stdio:', 'sse:', or 'http:'. Got: '{}'",
                 name,
                 rest
             );
-        }
+        };
+        configs.push(McpSourceConfig::from(server));
     }
 
     // Parse --mcp-config: inline JSON (as injected by the `mcp_servers` section
@@ -1966,7 +2050,7 @@ fn load_mcp_server_configs(
                 "MCP config file",
             )
         };
-        let file_configs: Vec<McpServerConfig> = serde_json::from_str(&content)
+        let file_configs: Vec<McpSourceConfig> = serde_json::from_str(&content)
             .map_err(|e| anyhow::anyhow!("Invalid JSON in {}: {}", source, e))?;
         configs.extend(file_configs);
     }
@@ -1974,8 +2058,8 @@ fn load_mcp_server_configs(
     // Check for duplicate names
     let mut seen = std::collections::HashSet::new();
     for c in &configs {
-        if !seen.insert(&c.name) {
-            anyhow::bail!("Duplicate MCP server name: '{}'", c.name);
+        if !seen.insert(&c.server.name) {
+            anyhow::bail!("Duplicate MCP server name: '{}'", c.server.name);
         }
     }
 
@@ -2018,15 +2102,15 @@ mod tests {
             &None,
         )?;
         anyhow::ensure!(matches!(
-            configs[0].transport,
+            configs[0].server.transport,
             McpServerTransport::Stdio { .. }
         ));
         anyhow::ensure!(matches!(
-            configs[1].transport,
+            configs[1].server.transport,
             McpServerTransport::Sse { .. }
         ));
         anyhow::ensure!(matches!(
-            configs[2].transport,
+            configs[2].server.transport,
             McpServerTransport::Http { .. }
         ));
         Ok(())
@@ -2201,11 +2285,38 @@ mod tests {
         let inline = r#"[{"name": "weather", "transport": "stdio", "command": "python", "args": ["server.py"]}]"#;
         let configs = load_mcp_server_configs(&[], &Some(inline.to_string()))
             .expect("inline JSON should load");
-        assert_eq!(configs[0].name, "weather");
+        assert_eq!(configs[0].server.name, "weather");
         assert!(matches!(
-            configs[0].transport,
+            configs[0].server.transport,
             McpServerTransport::Stdio { .. }
         ));
+    }
+
+    #[test]
+    fn structured_sources_keep_trust_and_credentials_scoped_to_the_named_source() {
+        let inline = serde_json::json!([{
+            "name": "east", "transport": "http", "url": "https://east.example/mcp",
+            "auth": {"type": "oauth_browser", "client_id": "east-client"},
+            "trusted": true,
+        }])
+        .to_string();
+        let configs = load_mcp_server_configs(
+            &["other=stdio:python:server.py".into()],
+            &Some(inline.clone()),
+        )
+        .unwrap();
+        assert!(!configs[0].trusted);
+        assert_eq!(configs[1].server.name, "east");
+        assert!(configs[1].server.auth.is_some());
+        assert!(configs[1].trusted);
+        let result =
+            load_mcp_server_configs(&["east=stdio:python:server.py".into()], &Some(inline));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Duplicate MCP server name")
+        );
     }
 
     #[test]

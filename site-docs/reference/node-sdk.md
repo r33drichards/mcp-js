@@ -46,8 +46,9 @@ and keep the returned builder when chaining settings.
 
 Each run gets its own channel for up to 32 host calls. The payload cap
 counts serialized UTF-8 bytes. It is separate from the guest ArrayBuffer
-budget. The host-tool wrapper supports stateless engines without upstream
-MCP servers.
+budget. The host-tool wrapper requires an engine without heap snapshots.
+The request's registry supplies the complete tool catalog even when the
+engine has connected servers.
 
 [Node.js tutorial](../tutorials/node-package.md) ·
 [Configure a registry](../how-to/native-javascript-sdk.md) ·

@@ -84,6 +84,14 @@ impl HookBuilder {
         {
             return Err("Policy and credential injection hooks are pre-only".into());
         }
+        // Validate the assembled chain before starting any hook workers.
+        // Only an actual invocation can tell whether a pre-hook will grant.
+        if !self.chain.has_pre_authorizer() {
+            return Err(format!(
+                "{} configuration must declare policies, pre hooks, or an authorizing stack layer",
+                self.chain.op
+            ));
+        }
         for policy in [&self.permissions.filesystem, &self.permissions.fetch]
             .into_iter()
             .flatten()
@@ -151,9 +159,19 @@ mod tests {
     }
 
     #[test]
+    fn configured_chains_require_a_possible_grant_before_use() {
+        for candidate in [builder(), builder().post(reply(json!({"allow":true})))] {
+            let error = candidate.build().unwrap_err();
+            assert!(
+                error.contains("websocket configuration must declare"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn no_grant_or_any_failure_prevents_execution() {
         for hooks in [
-            vec![],
             vec![reply(json!(true))],
             vec![Hook::native(|_| Ok(None))],
             vec![reply(json!({"allow":true})), reply(json!(false))],
@@ -281,7 +299,11 @@ mod tests {
                 .is_err()
         );
         assert!(Arc::ptr_eq(&old, &registry.snapshot()));
-        registry.reload(builder()).unwrap();
+        assert!(registry.reload(builder()).is_err());
+        assert!(Arc::ptr_eq(&old, &registry.snapshot()));
+        registry
+            .reload(builder().pre(reply(json!({"allow":false}))))
+            .unwrap();
         assert!(matches!(
             old.run_pre(json!({})).await.unwrap(),
             PreOutcome::Allow(_)

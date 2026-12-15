@@ -157,7 +157,7 @@ Precedence is CLI flag > `MCP_V8_*` env var > config file > default. See the
 - **WebAssembly** — the standard `WebAssembly` API, plus pre-loaded modules (`--wasm-module`) exposed as globals and advertised to clients as `runjs__wasm__<name>` stub tools.
 - **ES module imports** — optional `npm:`, `jsr:`, and URL imports fetched at runtime (policy-gated).
 - **Policy-gated capabilities** — `fetch`, filesystem (`fs`), and subprocess access, each checked against a Rego policy per operation; plus header/OAuth injection for `fetch`.
-- **Compose other MCP servers** — connect upstream MCP servers and call them from JS via `mcp.callTool()` / `mcp.listTools()`.
+- **Compose other MCP servers** — call upstream tools from JavaScript or [proxy MCP capabilities](site-docs/how-to/mcp-client.md#read-from-two-sources-through-one-endpoint) on one endpoint. Clients can browse resources, skills and prompts, watch changes, use approved tools and Apps, follow tasks and receive events.
 - **Customizable surface** — override the server `instructions` and the `run_js` description (`--instructions`, `--run-js-description`).
 - **Pre-run scripts** — an operator init script that runs once per heap lineage (`--init-script`, marker-gated and baked into the snapshot) and/or a script that runs before every execution (`--pre-run-script`); inline JS/TS or `@file`.
 - **Single-file configuration** — one TOML/JSON `--config` file can set every flag (precedence: CLI flag > env var > config file > default).
@@ -227,6 +227,27 @@ is the generated [CLI flags reference](https://r33drichards.github.io/mcp-js/ref
 mcp-v8 --help            # all flags
 mcp-v8 --print-openapi   # print the REST OpenAPI spec
 ```
+
+### Proxy upstream MCP servers
+
+Use the same pre hooks as other operations. For example, this TOML
+fragment approves every proxy request at the `mcp_proxy` gate, including
+requests from guest JavaScript and background catalog watches.
+
+```toml
+[policies.mcp_proxy]
+pre = [{ url = "inline:js:function pre() { return {allow: true} }" }]
+```
+
+Return `{allow: false}` to veto access. Bare `true` abstains. Omit
+`policies.mcp_proxy` to retain the original tool and stub behavior.
+For shared deployments, [limit access by caller, source and method](site-docs/how-to/mcp-client.md#control-proxy-access-with-hooks).
+
+The host service must approve each operation. Executable tools also
+require `policies.mcp_tools`. Apps need a trusted source, webhooks need
+approved destinations and deprecated features have separate compatibility
+controls. See the [two-source example](site-docs/how-to/mcp-client.md#read-from-two-sources-through-one-endpoint)
+and [Rego caller policy](policies/mcp_proxy.rego).
 
 ### Browser OAuth for upstream MCP servers
 

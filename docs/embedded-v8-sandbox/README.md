@@ -150,8 +150,10 @@ They check the static link, shared library and installed Node package on
 their respective hosts, including Alpine. They exercise native callbacks,
 buffer refusal, the exact Daybreak expression followed by successful calls,
 partial fills, typed-array restore and recovery of an unchanged heap after
-a rejected cross-profile restore. Use these commands for local glibc checks
-after the source build.
+a rejected cross-profile restore. The Node.js consumer verifies a full V8
+sandbox reservation before testing the full sparse-array fill.
+
+Use these commands for local glibc checks after the source build.
 
 ```sh
 cargo install uniffi --version 0.32.0 --locked --features cli

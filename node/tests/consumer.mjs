@@ -20,6 +20,7 @@ const engine = Engine.create(new EngineConfigBuilder()
   .policiesJson(JSON.stringify({ console: grant, mcp_tools: grant }))
   .build());
 try {
+  // Only a patched build can safely exercise the full sparse fill below.
   assert.equal(engine.v8SandboxEnabled(), true, 'The installed library needs a full V8 reservation');
   const result = JSON.parse(engine.callTool('run_js', JSON.stringify({ code: 'console.log(await Promise.resolve(6 * 7))' }), undefined, undefined));
   assert.equal(result.error, undefined);

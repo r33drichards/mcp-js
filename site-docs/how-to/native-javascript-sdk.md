@@ -116,12 +116,16 @@ receives an `AbortSignal`.
 `runtime.runJs(code, signal)` supports cancellation. An abort does not undo an
 external effect already performed by a handler.
 
-`runtime.listTools()` returns discovery stubs. The wrapper supports engines
-without heap snapshots or configured upstream MCP servers. Configure
-authorization through
-`policiesJson` as above or supply the `mcp_tools` entry separately via
-`mcpToolsPoliciesJson`. Define a category once. See
-[how host calls work](../concepts/node-sdk.md).
+`runtime.listTools()` returns discovery stubs. The wrapper requires an engine
+without heap snapshots. A run with host tools sees only its host catalog.
+It cannot call a connected server on a miss or access its content.
+
+Configure authorization through `policiesJson` as above or supply the
+`mcp_tools` entry separately via `mcpToolsPoliciesJson`. Define a category
+once. See [how host calls work](../concepts/node-sdk.md) and the
+[complete SDK configuration](https://github.com/r33drichards/mcp-js/blob/main/node/README.md).
+The standalone server checks [`mcp_proxy` hooks](mcp-client.md#control-proxy-access-with-hooks)
+separately for proxy requests.
 
 ## Build and validate a package
 

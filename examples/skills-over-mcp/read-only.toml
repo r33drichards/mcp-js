@@ -1,0 +1,32 @@
+# Run from the repository root over stdio.
+heap_store = "none"
+
+[skills]
+host_dir = "examples/skills"
+
+[[policies.service.policies]]
+url = '''inline:rego:package mcp.service
+default allow = false
+allow if {
+    input.operation in {"runtime.executable", "runtime.entropy", "transport.read",
+        "transport.write", "transport.flush", "transport.close", "diagnostics.log", "ownerRead"}
+}
+allow if {
+    input.operation in {"skills.readdir", "skills.read"}
+    endswith(input.metadata.path, "/examples/skills")
+}
+allow if {
+    input.operation in {"skills.readdir", "skills.read"}
+    contains(input.metadata.path, "/examples/skills/")
+}
+'''
+
+[[policies.skills.policies]]
+url = '''inline:rego:package mcp.skills
+default allow = false
+allow if {
+    input.principal.transport == "stdio"
+    input.source == "host"
+    input.operation in {"discover", "read"}
+}
+'''

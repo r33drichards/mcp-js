@@ -211,13 +211,18 @@ def check_bundle(bundle, target):
     return metadata
 
 
+def link_workspace_sources(stage, manifest):
+    members = tomllib.loads(manifest)["workspace"]["members"]
+    # The server also uses the local rmcp SDK and embeds the proxy policy in tests.
+    for name in {Path(member).parts[0] for member in members} | {"vendor", "policies"}:
+        (stage / name).symlink_to(ROOT / name, target_is_directory=True)
+
+
 def prepare_workspace(stage, pins, expected, target=GNU, bundle=None):
     # Include both default-enabled embedded crates in a bare workspace build.
     manifest = "".join(line for line in (ROOT / "Cargo.toml").read_text().splitlines(True)
                        if not line.startswith("default-members ="))
-    members = tomllib.loads(manifest)["workspace"]["members"]
-    for name in {Path(member).parts[0] for member in members}:
-        (stage / name).symlink_to(ROOT / name, target_is_directory=True)
+    link_workspace_sources(stage, manifest)
     (stage / "Cargo.toml").write_text(
         manifest
         + f'''
@@ -324,7 +329,8 @@ def main():
             raise ValueError(f"{name} URL does not select its pinned revision")
     expected = expected_lock(pins)
     OUTPUT.mkdir(exist_ok=True)
-    inputs = [MANIFEST, Path(__file__), ROOT / "Cargo.lock", ROOT / "Cargo.toml"]
+    inputs = [MANIFEST, Path(__file__), ROOT / "Cargo.lock", ROOT / "Cargo.toml",
+              ROOT / "vendor/rmcp/Cargo.toml"]
     inputs += [ROOT / path / "Cargo.toml" for path in
                tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]]
     inputs += sorted((ROOT / "patches").glob("*/*.patch"))
