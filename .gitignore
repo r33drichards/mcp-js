@@ -21,3 +21,5 @@ node/pi-harness/node_modules/
 /.auto/log.jsonl
 /.auto/ideas.md
 /.auto/references/
+
+/.v8-sandbox/

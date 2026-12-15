@@ -32,7 +32,9 @@ while IFS= read -r source; do
     index=$((index + 1))
 done < "$sources"
 
-nix develop --profile "$profile" --command bash -c '
+# Expand the verification variables inside the Nix shell.
+# shellcheck disable=SC2016
+nix develop "${DEV_SHELL:-.}" --profile "$profile" --command bash -c '
     rustc_path=$(readlink -f "$(command -v rustc)")
     [[ "$rustc_path" == /nix/store/* ]] || exit 1
     [[ "${RUSTY_V8_ARCHIVE:-}" == /nix/store/* ]] || exit 1

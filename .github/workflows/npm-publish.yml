@@ -109,32 +109,14 @@ jobs:
         run: |
           nix build .#npm-client
           timeout 180s node clients/typescript/scripts-test-package.mjs result/*.tgz
-      - name: Cache glibc SDK build
+      - uses: ./.github/actions/build-embedded-library
         if: steps.select.outputs.selected == 'true' && matrix.id == 'node'
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target/node-sdk-gnu
-          key: node-sdk-gnu-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'flake.nix', 'flake.lock', 'shell.nix') }}
-      - name: Build the native engine against the pinned glibc V8 archive
-        if: steps.select.outputs.selected == 'true' && matrix.id == 'node'
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target/node-sdk-gnu
-        # The default Nix shell supplies RUSTY_V8_ARCHIVE for this platform.
-        # Its upstream Linux archive supports cdylibs; the crates.io source
-        # distribution does not include ICU data for a source build.
-        run: |
-          nix develop --command bash -euc '
-            test -s "$RUSTY_V8_ARCHIVE"
-            cargo build --locked --release -p mcp-v8-uniffi-python
-          '
       - name: Build and verify native Nix tarball
         if: steps.select.outputs.selected == 'true' && matrix.id == 'node'
         run: |
           nix develop --command bash node/scripts/build-bindgen.sh
           nix develop --command bash node/scripts/generate.sh \
-            target/node-sdk-gnu/release/libmcp_v8_uniffi.so
+            target/python-uniffi/release/libmcp_v8_uniffi.so
           stage="$(mktemp -d)"
           tar --exclude=node/node_modules --exclude=node/dist -cf - LICENSE node | tar -C "$stage" -xf -
           NATIVE_NPM_SOURCE="$stage" nix build --impure --expr '

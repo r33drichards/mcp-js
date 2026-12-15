@@ -31,7 +31,13 @@ def main() -> int:
     parser.add_argument(
         "--library", type=Path, help="Existing shared library; skip the Rust/V8 build"
     )
+    parser.add_argument(
+        "--require-v8-sandbox", action="store_true",
+        help="Verify the linked sandbox and reject subprocesses (Linux, requires strace)",
+    )
     args = parser.parse_args()
+    if args.require_v8_sandbox and (sys.platform != "linux" or args.library is None):
+        parser.error("--require-v8-sandbox requires Linux and a prepared --library")
     native_names = {"linux": "libmcp_v8_uniffi.so", "darwin": "libmcp_v8_uniffi.dylib"}
     if sys.platform not in native_names:
         parser.error("The Python shared-library test supports Linux and macOS")
@@ -49,10 +55,7 @@ def main() -> int:
         else:
             cargo = require_tool("cargo")
             env = os.environ.copy()
-            env.pop("RUSTY_V8_ARCHIVE", None)
-            env["V8_FROM_SOURCE"] = "1"
-            env["GN_ARGS"] = "v8_monolithic=true v8_monolithic_for_shared_library=true"
-            # Keep the shared-library V8 build separate from ordinary server builds.
+            # Use the same locked V8 release and archive as the ordinary Node SDK.
             target = ROOT / "target" / "python-uniffi"
             env["CARGO_TARGET_DIR"] = str(target)
             if env.get("CARGO_BUILD_TARGET"):
@@ -66,8 +69,7 @@ def main() -> int:
                     "-p",
                     "mcp-v8-uniffi-python",
                     "--release",
-                    "--config",
-                    "mcp-v8-uniffi-python/cargo-config.toml",
+                    "--locked",
                 ],
                 cwd=ROOT,
                 env=env,
@@ -95,11 +97,16 @@ def main() -> int:
             shutil.copy2(library, Path(directory) / native_name)
             env = os.environ.copy()
             env["PYTHONPATH"] = directory
+            smoke = [sys.executable, str(ROOT / "scripts" / "python-uniffi-library-smoke.py")]
+            if args.require_v8_sandbox:
+                smoke = [
+                    "bash",
+                    str(ROOT / "scripts" / "check-no-subprocess.sh"),
+                    *smoke,
+                    "--require-v8-sandbox",
+                ]
             subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "scripts" / "python-uniffi-library-smoke.py"),
-                ],
+                smoke,
                 cwd=directory,
                 env=env,
                 check=True,
