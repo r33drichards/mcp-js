@@ -30,10 +30,13 @@ In GitHub Actions, choose **Skills agent E2E → Run workflow** and select
 and the `integration-tests` label leave them off. GitHub makes the workflow
 available once it reaches the default branch.
 
-The default run uses scripted model responses with the real clients and
-server. To also let a model decide which calls to make, configure the
-`OPENAI_API_KEY` Actions secret and check **live** on a trusted revision.
-Only the live step receives the key. Live runs incur API charges.
+The default run tests reading and editing without a model account. Pi
+uses its mock provider and Codex uses a local mock Responses endpoint.
+Both drive the real clients, MCP server and temporary storage.
+
+To add live **read** tests, configure the `OPENAI_API_KEY` Actions secret
+and check **live** on a trusted revision. Only the live step receives
+the key. Live runs incur API charges. Writes always use scripted turns.
 
 To reproduce the checks locally, start in the repository root with Rust,
 Node.js 24 and npm installed. On Linux, run
@@ -59,11 +62,18 @@ The Pi harness uses the Codex CLI to choose actions from Pi's tools.
 Pi handles MCP discovery, consent and file access. The direct Codex
 test uses its own MCP resource tools.
 
-Each client must discover a skill, read `SKILL.md` and a supporting file
-over stdio, then produce a label containing a freshly generated route code.
-The runner checks the MCP requests and successful replies as well as the
-answer. Pi simulates consent for the fixture only. A separate scripted
-denial must produce no `resources/read` requests.
+The default run with both clients has five checks.
+
+- Each client discovers a skill, reads `SKILL.md` and a supporting file
+  over stdio, then produces a dispatch label. The scripted tests use fixed
+  route codes. Live reads use a fresh random code.
+- Each client calls `register_skill` and feeds the returned revision into
+  `edit_skill`. It updates the instructions and adds a route file, then
+  edits just the route file. A write using the original revision must fail.
+  A fresh client restarts the server with editing disabled, checks both file
+  digests and uses the revised route. Each test gets a separate store.
+- Pi also declines a skill. The trace must contain no `resources/read`
+  requests after that denial.
 
 ## Reuse Crane compilation artifacts
 

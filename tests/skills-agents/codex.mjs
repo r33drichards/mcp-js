@@ -5,6 +5,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { authorSteps, authorTools } from "./author.mjs";
 
 const exec = promisify(execFile);
 // Only Codex consumes the optional API key. Pi loads after this module.
@@ -73,45 +74,67 @@ async function invoke({ tmp, cwd, live }, prompt, flags, toolNames) {
   return last.item.text;
 }
 
-// A local Responses endpoint drives the real Codex CLI without a model account.
-// Each step depends on the preceding tool output. The fixture never supplies
-// the route code to the endpoint.
-function scriptedResponses({ uri, reference }) {
-  const steps = [
-    ["list_mcp_resources", { server: "depot" }],
-    ["read_mcp_resource", { server: "depot", uri }],
-    ["read_mcp_resource", { server: "depot", uri: new URL(reference, uri).href }],
+function readSteps({ uri, reference }) {
+  return [
+    () => ["list_mcp_resources", { server: "depot" }],
+    (output) => {
+      assert(
+        JSON.parse(output).resources.some((r) => r.uri === uri),
+        "Missing skill in resource list",
+      );
+      return ["read_mcp_resource", { server: "depot", uri }];
+    },
+    (output) => {
+      assert(JSON.parse(output).contents[0].text.includes(reference), "Missing reference in instructions");
+      return ["read_mcp_resource", { server: "depot", uri: new URL(reference, uri).href }];
+    },
+    (output) => {
+      const route = /Coastal: ([A-F0-9]{20})/.exec(JSON.parse(output).contents[0].text);
+      assert(route, "Missing route in the resource read");
+      return `LSP/${route[1]}/0072`;
+    },
   ];
+}
+
+// A local Responses endpoint drives the real Codex CLI without a model account.
+// Only the last call's output may supply the revision or route for the next turn.
+function scriptedResponses(options) {
+  const steps = options.author ? authorSteps() : readSteps(options);
   let index = 0;
-  return createServer(async (req, res) => {
+  const fixture = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const input = JSON.stringify(JSON.parse(Buffer.concat(chunks)).input);
     const i = index++;
-    const route = /Coastal: ([A-F0-9]{20})/.exec(input);
-    if (
-      i > 3 ||
-      (i === 1 && !input.includes(uri)) ||
-      (i === 2 && !input.includes(reference)) ||
-      (i === 3 && !route)
-    ) {
-      res.writeHead(400).end("Missing MCP result");
+    let next;
+    try {
+      const last = JSON.parse(Buffer.concat(chunks)).input.at(-1);
+      if (i) {
+        assert.equal(last.type, "function_call_output");
+        assert.equal(last.call_id, `c${i - 1}`);
+      }
+      // Codex wraps namespaced MCP results in text blocks after timing metadata.
+      const output = Array.isArray(last.output) ? last.output.at(-1).text : last.output;
+      next = steps[i](output);
+    } catch (error) {
+      fixture.failure ??= error;
+      res.writeHead(400).end("Unexpected MCP result");
       return;
     }
     const item =
-      i < steps.length
+      typeof next !== "string"
         ? {
             type: "function_call",
             id: `i${i}`,
             call_id: `c${i}`,
-            name: steps[i][0],
-            arguments: JSON.stringify(steps[i][1]),
+            namespace: options.author ? "mcp__depot" : undefined,
+            name: next[0],
+            arguments: JSON.stringify(next[1]),
           }
         : {
             type: "message",
             id: "final",
             role: "assistant",
-            content: [{ type: "output_text", text: `LSP/${route[1]}/0072` }],
+            content: [{ type: "output_text", text: next }],
           };
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     for (const event of [
@@ -122,11 +145,17 @@ function scriptedResponses({ uri, reference }) {
       res.write(`data: ${JSON.stringify(event)}\n\n`);
     res.end();
   });
+  return fixture;
 }
 
 export async function runCodex(options) {
-  const { args, version, prompt, live } = options;
-  const server = `{command=${JSON.stringify(process.execPath)},args=${JSON.stringify(args)},required=true,env={CODEX_MCP_PROTOCOL_VERSION="${version}"}}`;
+  const { args, version, prompt, live, author } = options;
+  // Preapprove only the two fixture tools for the scripted writing session.
+  assert(!(author && live));
+  const writes = author
+    ? `,enabled_tools=${JSON.stringify(authorTools)},tools={register_skill={approval_mode="approve"},edit_skill={approval_mode="approve"}}`
+    : "";
+  const server = `{command=${JSON.stringify(process.execPath)},args=${JSON.stringify(args)},required=true,env={CODEX_MCP_PROTOCOL_VERSION="${version}"}${writes}}`;
   const flags = [
     "--enable",
     "mcp_2026_07_28",
@@ -149,11 +178,14 @@ export async function runCodex(options) {
         `model_providers.fixture={name="Fixture",wire_api="responses",base_url="http://127.0.0.1:${fixture.address().port}/v1"}`,
       );
     }
-    return await invoke(options, prompt, flags, [
-      "list_mcp_resources",
-      "list_mcp_resource_templates",
-      "read_mcp_resource",
-    ]);
+    return await invoke(
+      options,
+      prompt,
+      flags,
+      author ? authorTools : ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"],
+    );
+  } catch (error) {
+    throw fixture?.failure ?? error;
   } finally {
     fixture?.close();
   }

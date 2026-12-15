@@ -11,7 +11,7 @@ on:
         options: [both, pi, codex]
         default: both
       live:
-        description: Also use a live model (requires OPENAI_API_KEY and incurs API charges)
+        description: Also test live reads (requires OPENAI_API_KEY and incurs API charges)
         type: boolean
         default: false
 
@@ -48,9 +48,9 @@ jobs:
       - name: Prepare Pi with native Skills support
         if: inputs.harness != 'codex'
         run: bash tests/skills-agents/setup-pi.sh
-      - name: Exercise the agent clients with scripted model decisions
+      - name: Test discovery, editing and restart with scripted model responses
         run: timeout 120s node tests/skills-agents/run.mjs --harness "$HARNESS"
-      - name: Exercise live agent decisions
+      - name: Test discovery and reads with a live model
         if: inputs.live
         env:
           CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}

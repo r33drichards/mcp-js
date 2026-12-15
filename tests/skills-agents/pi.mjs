@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { authorSteps, authorTools } from "./author.mjs";
 import { choosePiAction } from "./codex.mjs";
 
 // Load the same Pi workspace and AgentSession harness as pi#13's native tests.
@@ -16,6 +17,17 @@ const { fauxAssistantMessage, fauxToolCall, getCurrentTools } = await import("@e
 
 const allowed = ["list_mcp_skills", "load_mcp_skill", "read_mcp_skill_file"];
 const call = (name, args) => fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
+const piTool = (name) => `mcp__depot__${name}`;
+
+function authorResponses() {
+  return authorSteps().map((step, index) => ({ messages }) => {
+    const last = messages.at(-1);
+    if (index) assert.equal(last.role, "toolResult");
+    const next = step(getMessageText(last));
+    if (typeof next === "string") return fauxAssistantMessage(next);
+    return call(piTool(next[0]), next[1]);
+  });
+}
 
 // Pi's test provider accepts an async model callback. In live mode the CLI
 // decides every action. The faux helpers only encode that decision for Pi.
@@ -40,7 +52,8 @@ function modelStep(options) {
 }
 
 export async function runPi(options) {
-  const { args, uri, reference, prompt, version, denied, live } = options;
+  const { args, uri, reference, prompt, version, denied, live, author } = options;
+  const tools = author ? authorTools.map(piTool).sort() : allowed;
   const entry = {
     name: "depot",
     source: "fixture",
@@ -68,11 +81,17 @@ export async function runPi(options) {
         },
       }),
     });
-    for (let i = 0; i < 150 && !session.getActiveToolNames().includes("load_mcp_skill"); i++) {
+    for (let i = 0; i < 150 && !tools.every((name) => session.getActiveToolNames().includes(name)); i++) {
       await sleep(100);
     }
-    session.setActiveToolsByName(allowed);
-    assert.deepEqual(session.getActiveToolNames().sort(), allowed);
+    session.setActiveToolsByName(tools);
+    assert.deepEqual(session.getActiveToolNames().sort(), tools);
+    if (author) {
+      harness.setResponses(authorResponses());
+      await session.prompt(prompt);
+      assert.equal(getToolResult(harness, piTool("edit_skill")).isError, true);
+      return getAssistantTexts(harness).at(-1);
+    }
 
     const identity = { server: entry.name, uri };
     if (denied) {
