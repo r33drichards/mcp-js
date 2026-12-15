@@ -23,6 +23,11 @@ const WORKER_MODE_ENV: &str = "MCP_V8_EXECUTION_WORKER";
 const WORKER_DATA_DIR_ENV: &str = "MCP_V8_EXECUTION_WORKER_DATA_DIR";
 const WORKER_IO_POOL_ENV: &str = "MCP_V8_EXECUTION_WORKER_NATIVE_IO_POOL";
 const WORKER_HEADERS_ENV: &str = "MCP_V8_EXECUTION_WORKER_HEADERS";
+const WORKER_CALLER_ENV: &str = "MCP_V8_EXECUTION_WORKER_CALLER";
+// Each worker handles exactly one execution. The private stdio connection to
+// its supervisor is not the guest's original transport or identity.
+pub(super) static WORKER_CALLER: std::sync::OnceLock<crate::mcp_proxy::Caller> =
+    std::sync::OnceLock::new();
 const WORKER_SESSION_ENV: &str = "MCP_V8_EXECUTION_WORKER_SESSION";
 const WORKER_FS_LABEL_ENV: &str = "MCP_V8_EXECUTION_WORKER_FS_LABEL";
 const CONSOLE_PAGE_BYTES: u64 = 256 * 1024;
@@ -58,6 +63,12 @@ pub fn take_child_environment() -> Result<Option<ChildEnvironment>, String> {
                 .map_err(|error| format!("Execution worker headers are invalid: {error}"))
         })
         .transpose()?;
+    if let Ok(encoded) = std::env::var(WORKER_CALLER_ENV) {
+        let caller = serde_json::from_str(&encoded)
+            .map_err(|_| "Execution worker caller is invalid".to_string())?;
+        WORKER_CALLER.set(caller)
+            .map_err(|_| "Execution worker caller was already set".to_string())?;
+    }
     let session = std::env::var(WORKER_SESSION_ENV).ok();
     let fs_label = std::env::var(WORKER_FS_LABEL_ENV)
         .ok()
@@ -76,6 +87,7 @@ pub fn take_child_environment() -> Result<Option<ChildEnvironment>, String> {
         std::env::remove_var(WORKER_HEADERS_ENV);
         std::env::remove_var(WORKER_IO_POOL_ENV);
         std::env::remove_var(WORKER_SESSION_ENV);
+        std::env::remove_var(WORKER_CALLER_ENV);
         std::env::remove_var(WORKER_FS_LABEL_ENV);
     }
     Ok(Some(ChildEnvironment {
@@ -259,6 +271,11 @@ impl ExecutionWorkerConfig {
                 path_string(data_dir.path())?,
             ),
         ]);
+        // Pass only the supervisor's verified identity, independently of the
+        // caller-supplied x-mcp-* header map. No bearer token is serialized.
+        if let Ok(caller) = crate::mcp_proxy::JS_CALLER.try_with(serde_json::to_string) {
+            env.insert(WORKER_CALLER_ENV.to_string(), caller.map_err(|e| e.to_string())?);
+        }
         if let Some(headers) = &mcp_headers {
             env.insert(WORKER_HEADERS_ENV.to_string(), headers.to_string());
         }
