@@ -1,7 +1,10 @@
 # Generate native UniFFI bindings
 
 Use this guide to generate language wrappers for the canonical `Engine`
-API from a local checkout.
+API from a local checkout. For a complete executable, follow
+[Link a Swift app with the static UniFFI library](../tutorials/static-uniffi.md).
+To run JavaScript from Python, start with the
+[public Python SDK](python-sdk.md).
 
 ## Prerequisites
 
@@ -13,6 +16,33 @@ API from a local checkout.
 ```bash
 cargo install uniffi --version 0.32.0 --locked --features cli
 ```
+
+## Use an existing archive
+
+Extract the [kit for the target libc](../install/github-release-packages.md#python-and-static-uniffi-kits)
+as `embedded/` in a matching checkout. The generator replaces the destination
+directory. Give it a path dedicated to generated files.
+
+```bash
+UNIFFI_STATIC_LIB="$PWD/embedded/libmcp_v8_uniffi.a" \
+  ./scripts/generate-uniffi-bindings.sh swift
+```
+
+This skips compilation. On Linux x86-64, verify the reservation in a linked
+C host with the kit's archive. Run the executable on the target libc.
+Use the matching musl C compiler in place of `cc` when cross-compiling.
+
+```bash
+cc scripts/ci/static-v8-probe.c embedded/libmcp_v8_uniffi.a \
+  -ldl -lpthread -lm -lrt -lutil -lstdc++ -o static-probe
+./static-probe
+```
+
+A zero exit status means that the linked V8 reported a full reservation
+and the libc allocation check completed. See the
+[static library reference](../reference/uniffi-bindings.md) for the probe
+signature and [runtime limits](../reference/embedded-runtime.md) for what
+the check covers.
 
 ## Generate Swift bindings
 
@@ -47,7 +77,10 @@ before packaging those targets.
 
 ## Build a release artifact
 
-Set `PROFILE=release`:
+Release is the default. To build both native libraries from the root of
+a matching checkout on glibc, run `scripts/build-embedded.sh`. Find the
+archive and shared object in `target/embedded/release/`. To generate Swift
+bindings as part of the build, run the following.
 
 ```bash
 PROFILE=release ./scripts/generate-uniffi-bindings.sh swift
@@ -62,31 +95,12 @@ or sparse-fill guard.
 
 ## Verify the exported surface
 
-### Import the Python library
+### Install the public Python package
 
-The public Python package exposes `from mcp_js import Engine`:
-
-```python
-from mcp_js import Engine
-
-with Engine(memory_mb=64, timeout_secs=2) as engine:
-    result = engine.run_js("console.log(6 * 7)")
-    print(result.output)
-```
-
-This executes in-process, without shell commands or a running server. After
-building the native library, prepare and install the package once:
-
-```bash
-scripts/build-embedded.sh
-python scripts/prepare-python-package.py \
-  --library target/embedded/release/libmcp_v8_uniffi.so
-uv pip install ./python
-```
-
-The preparation command is build tooling, not part of your application.
-Installed packages bundle the native library and generated private bindings.
-See `python/README.md` in the repository for wheel packaging and result semantics.
+For `from mcp_js import Engine`, follow the
+[package preparation steps](python-sdk.md#build-a-local-package) or install
+the kit's `python/` directory. The generated `server.py` below is a lower-level
+interface with a different import and call signature.
 
 ### Run the Python smoke test locally
 
@@ -101,29 +115,40 @@ nix develop --command python3 scripts/test-python-uniffi.py
 The runner builds the default library, generates Python bindings and checks
 the linked sandbox. Use `--library PATH` to test an existing library.
 Add `--require-v8-sandbox` for a subprocess trace with `strace`.
-The [embedded build and upgrade guide](https://github.com/r33drichards/mcp-js/blob/main/docs/embedded-v8-sandbox/README.md)
-covers both release kits, support limits and migration. Back up old heaps
-and keep the matching legacy build to export their state. New libraries
-reject incompatible heaps without changing the stored bytes. A process
-boundary is still necessary for isolation from fatal V8 errors.
+[Migrate existing heaps](embedded-runtime.md#migrate-legacy-heaps)
+before switching the runtime for a persistent store.
 
-With generated bindings on `PYTHONPATH`, synchronous embedding looks like:
+### Call the raw Python bindings
+
+To test the generated module separately, put the matching shared library
+beside `server.py` and add that directory to `PYTHONPATH`.
+
+```bash
+UNIFFI_STATIC_LIB="$PWD/embedded/libmcp_v8_uniffi.a" \
+  ./scripts/generate-uniffi-bindings.sh python
+cp embedded/libmcp_v8_uniffi.so generated/uniffi/python/
+export PYTHONPATH="$PWD/generated/uniffi/python"
+```
+
+Use a pure calculation to verify the engine without granting console access.
 
 ```python
 import json
 import server
 
-engine = server.Engine.create_stateless(64, 2)  # heap MB, default timeout seconds
+engine = server.Engine.create_stateless(64, 2)  # MiB, seconds
 try:
+    assert engine.v8_sandbox_enabled()
+    code = "if (6 * 7 !== 42) throw Error('bad total')"
     result = json.loads(engine.call_tool(
-        "run_js", json.dumps({"code": "console.log(6 * 7)"}), None, None,
+        "run_js", json.dumps({"code": code}), None, None,
     ))
-    assert "42" in result["output"]
+    assert not result.get("error"), result
 finally:
     engine.close()
 ```
 
-Factory limits are 16-4096 MB and 1-300 seconds. Each engine permits one V8
+Factory limits are 16–4096 MiB and 1-300 seconds. Each engine permits one V8
 execution at a time. Network, filesystem, subprocess, and external module
 capabilities are disabled by default. Its execution database is temporary.
 The synchronous methods own a Tokio runtime and do not require Python asyncio.

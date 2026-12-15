@@ -11,6 +11,15 @@ TypeScript to the `run_js` tool; the server runs it in a sandboxed V8 isolate, c
 persist the resulting heap, and exposes host capabilities only through explicit,
 policy-gated bridges. Everything else below is a facet of that idea.
 
+## Embedded libraries
+
+- [Node.js host and guest execution](node-sdk.md) explains how host calls cross the two JavaScript environments.
+- [Python engine lifetime and results](python-sdk.md) explains stateless calls, output and errors.
+- [Static linking and generated bindings](static-uniffi.md) explains how the files fit together.
+
+See [embedded runtime limits](../reference/embedded-runtime.md) for the cost
+of copying Rust-owned buffers into V8 across all three libraries.
+
 ## Explanations by feature
 
 - [Running JavaScript & TypeScript](js-execution.md) — the V8/`deno_core` execution model.

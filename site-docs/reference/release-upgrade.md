@@ -66,6 +66,20 @@ Use the [deployment guide](../how-to/scheduler-http-nixos.md),
 [production-readiness tracker](https://github.com/r33drichards/mcp-js/issues/348).
 MCP Events delivery and exactly-once external effects are not implemented promises.
 
+## Upgrade embedded libraries
+
+The default [Node.js, Python and static UniFFI builds](../install/embedded-libraries.md)
+on Linux x86-64 require a full V8 Sandbox reservation. Match the host libc
+and use the bindings from the same release. Check the
+[runtime overhead](embedded-runtime.md) for applications that supply binary
+data to the guest. The standalone server and HTTP client keep their existing
+execution paths.
+
+Back up the original runtime and store before changing heap profiles.
+The new runtime rejects incompatible heaps without modifying them.
+[Export and import the application state](../how-to/embedded-runtime.md#migrate-legacy-heaps)
+with the matching runtimes in separate processes.
+
 ## Select the native SDK artifact separately
 
 The native JavaScript SDK's glibc and musl assets target Linux x64. The standard

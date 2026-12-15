@@ -30,6 +30,7 @@ nav:
 
   - Install:
       - Overview: install/overview.md
+      - Embedded libraries: install/embedded-libraries.md
 
   - Releases:
       - GitHub Releases: https://github.com/r33drichards/mcp-js/releases
@@ -39,6 +40,8 @@ nav:
   - Tutorials:
       - Overview: tutorials/overview.md
       - Use mcp-js in a Node.js app: tutorials/node-package.md
+      - Run JavaScript in Python: tutorials/python-sdk.md
+      - Link a Swift app with UniFFI: tutorials/static-uniffi.md
       - Schedule your first run: tutorials/first-schedule.md
       - Create your first HTTP function: tutorials/first-http-function.md
       - Run SQLite in WebAssembly: tutorials/sqlite-wasm.md
@@ -57,7 +60,10 @@ nav:
       - Stateful sessions & heap snapshots: how-to/sessions-and-heaps.md
       - Heap storage backends: how-to/storage-backends.md
       - Metadata backends: how-to/metadata-backends.md
-      - Native JavaScript SDK: how-to/native-javascript-sdk.md
+      - Embed the Node.js SDK: how-to/native-javascript-sdk.md
+      - Embed the Python SDK: how-to/python-sdk.md
+      - Generate native UniFFI bindings: how-to/generate-uniffi-bindings.md
+      - Measure and upgrade an embedded runtime: how-to/embedded-runtime.md
       - Development and performance validation: how-to/development-validation.md
       - Asynchronous execution & output: how-to/async-execution.md
       - Returning images & artifacts: how-to/artifacts.md
@@ -76,7 +82,6 @@ nav:
       - Authentication (JWT/JWKS): how-to/authentication.md
       - Clustering & replication (Raft): how-to/clustering.md
       - Customize prompt & tool descriptions: how-to/customize-mcp-surface.md
-      - Generate native UniFFI bindings: how-to/generate-uniffi-bindings.md
       - Pre-run scripts: how-to/pre-run-scripts.md
 
   - Concepts:
@@ -84,6 +89,9 @@ nav:
       - Scheduler admission and cancellation: concepts/scheduler-admission.md
       - HTTP revisions and execution lifetime: concepts/http-functions.md
       - Running JavaScript & TypeScript: concepts/js-execution.md
+      - Node.js host and guest execution: concepts/node-sdk.md
+      - Python engine lifetime and results: concepts/python-sdk.md
+      - Static linking and generated bindings: concepts/static-uniffi.md
       - Stateful sessions & heap snapshots: concepts/sessions-and-heaps.md
       - Storage backends: concepts/storage-backends.md
       - Runtime payloads and publication: concepts/runtime-storage.md
@@ -111,7 +119,10 @@ nav:
       - Configuration file: reference/config-file.md
       - HTTP API: reference/http-api.md
       - MCP Tools: reference/mcp-tools.md
-      - Native UniFFI bindings: reference/uniffi-bindings.md
+      - Embedded runtime limits and overhead: reference/embedded-runtime.md
+      - Node.js SDK: reference/node-sdk.md
+      - Python SDK: reference/python-sdk.md
+      - Static UniFFI library: reference/uniffi-bindings.md
       - Web & Node.js compatibility: reference/compatibility.md
 markdown_extensions:
   - tables

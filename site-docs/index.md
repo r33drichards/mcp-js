@@ -16,8 +16,10 @@ cluster** that replicates session metadata.
 
 Start with the [local service policy](how-to/policies.md#start-a-local-server).
 The CLI needs authority for its own transport and storage. Grant guest
-operations separately, including console output. Embedded applications
-can run pure computation without a policy.
+operations separately, including console output. To run JavaScript inside
+your own application, start with the [embedded libraries](install/embedded-libraries.md)
+for Node.js, Python and static UniFFI. Embedded applications can run pure
+computation without a policy.
 
 <figure class="docs-video" markdown="span">
   <video controls preload="none" playsinline
@@ -50,8 +52,8 @@ can run pure computation without a policy.
   without restarting, through HTTP or MCP management.
 - [Choose SQLite or DynamoDB metadata](how-to/metadata-backends.md) while keeping
   [runtime bytes in S3 or files](concepts/runtime-storage.md).
-- [Embed the native JavaScript SDK](how-to/native-javascript-sdk.md) and provide
-  host tools; Linux x64 releases have glibc and musl/Alpine variants.
+- [Compare embedded runtime limits and overhead](reference/embedded-runtime.md)
+  before moving large binary buffers into JavaScript.
 - [Validate builds and performance](how-to/development-validation.md) with cached
   compilation, fault replay, and reproducible filesystem workloads.
 

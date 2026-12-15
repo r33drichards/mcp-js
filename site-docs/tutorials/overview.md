@@ -12,10 +12,18 @@ Current server builds need a [service policy](../install/overview.md#start-a-loc
 for startup, and independent grants for guest actions such as console output.
 Tutorials pinned to older releases describe the behavior of those versions.
 
-## Available tutorials
+## Embedded libraries
+
+These projects run entirely inside your application. No server is required.
+Use the [library comparison](../install/embedded-libraries.md) to pick a host.
 
 - Install the embedded engine with npm and call a Node.js host tool from guest
   JavaScript. [Use mcp-js in a Node.js app](node-package.md)
+- [Run JavaScript in Python](python-sdk.md) and handle an invalid input.
+- [Link a Swift app with the static UniFFI library](static-uniffi.md) and decode the guest's output.
+
+## Available server tutorials
+
 - [Deploy on Lambda with DynamoDB and S3](lambda-dynamodb.md) — package the
   HTTP server with Lambda Web Adapter, configure durable metadata and virtual
   filesystem storage, and verify recovery in another function.

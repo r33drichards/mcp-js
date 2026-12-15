@@ -1,7 +1,11 @@
-# Native UniFFI bindings
+# Static UniFFI library and native bindings
 
-This page records the native binding artifacts, exported API groups, and known
-platform constraints for `mcp-v8`.
+The static library is a Linux x86-64 archive for native hosts.
+[Link a Swift example](../tutorials/static-uniffi.md),
+[generate bindings](../how-to/generate-uniffi-bindings.md) or
+[read about static linking](../concepts/static-uniffi.md).
+The [embedded runtime limits](embedded-runtime.md) apply to both static and
+shared libraries, including the copy of Rust-owned binary buffers.
 
 ## Source crate
 
@@ -11,21 +15,42 @@ platform constraints for `mcp-v8`.
 | Rust library name | `mcp_v8_uniffi` |
 | Crate types | `staticlib`, `rlib` |
 | UniFFI version | 0.32.0 |
-| Swift module | `McpV8` |
-| Swift FFI module | `McpV8FFI` |
-| Kotlin package | `dev.mcpv8` |
+| Release archive | `libmcp_v8_uniffi.a` |
+| Shared library | `libmcp_v8_uniffi.so` from `mcp-v8-uniffi-python` |
+| Sandbox probe | `bool mcp_js_v8_sandbox_enabled(void)` with `<stdbool.h>` |
+| C link dependencies | `-ldl -lpthread -lm -lrt -lutil -lstdc++` after the archive |
 
 The UniFFI metadata is defined by proc-macro exports in the `server` crate and
-linked into the `mcp-v8-uniffi` static archive.
+linked into the `mcp-v8-uniffi` static archive. The archive includes V8.
+`librusty_v8.a` and `src_binding.rs` are inputs for rebuilding the Rust
+crates and do not need a separate link step in the application.
+
+The C probe initializes V8 if needed. It returns true only for a full
+sandbox reservation. The generated Swift equivalent is
+`engine.v8SandboxEnabled()`. A legacy build reports false.
 
 ## Generated outputs
 
 | Language | Typical generated files | Native library requirement |
 |---|---|---|
-| Swift | `server.swift`, C header, module map | Can link the static archive directly |
+| Swift | `server.swift`, `serverFFI.h`, `serverFFI.modulemap` | Can link the static archive directly |
 | Kotlin | Kotlin wrapper plus JNA/JNI support files | Requires a platform-loadable native library |
-| Python | Python wrapper | Requires a platform-loadable native library |
+| Python | `server.py` | Loads the matching native library beside the wrapper |
 | Ruby | Ruby wrapper | Requires a platform-loadable native library |
+
+The repository generator reads the `server` metadata. With UniFFI 0.32.0,
+its Swift wrapper imports `serverFFI`. Use the module name and paths in the
+generated files when compiling. A custom generator configuration can change
+these names.
+
+## Swift call surface
+
+| Method | Return and behavior |
+| --- | --- |
+| `Engine.createStateless(heapMemoryMaxMb:executionTimeoutSecs:)` | Throwing factory with `UInt64` limits in MiB and seconds. |
+| `Engine.create(config:)` | Throwing factory for a configuration built with `EngineConfigBuilder`. |
+| `engine.callTool(name:argumentsJson:sessionId:mcpHeaders:)` | Returns a JSON string or throws a native error. Pass `nil` for absent session and headers. Check the decoded `error` field for guest failures. |
+| `engine.close()` | Throws on native failure. The shutdown result includes `alreadyShutdown`. |
 
 ## Exported API groups
 
@@ -50,17 +75,16 @@ snapshots remain JSON strings because their shapes are not fixed across tools.
 | Linux x64, static archive | Sandbox default | Separate glibc and musl builds with a linked reservation check |
 | Linux x64, `cdylib` | Sandbox default | Use the matching glibc or musl artifact and host libc |
 | Other architectures and operating systems | No sandbox release | Explicit legacy builds require a matching V8 archive and lack the mitigation |
-| Desktop Kotlin/Python/Ruby | Binding generation and Python smoke path available; distribution packaging is separate | Requires a compatible loadable library for the consumer host |
+| Generated Kotlin, Python and Ruby wrappers | Generator checks cover all three. The [Python SDK](python-sdk.md) ships in the kit. | Each wrapper needs a compatible loadable library. |
 
 Use `scripts/build-embedded.sh` from the repository root. Follow the
-[native JavaScript SDK build guide](../how-to/native-javascript-sdk.md#build-and-validate-a-package)
-and package checks. A successful static archive build alone does not establish
-shared-library portability on another host.
+[static link check](../how-to/generate-uniffi-bindings.md#use-an-existing-archive)
+on the deployment host. A successful static archive build alone does not
+establish shared-library portability on another host.
 
 The Node.js SDK uses the loadable `mcp-v8-uniffi-python` library with generated
-Node-API wrappers. Its Linux x64 glibc/musl release matrix is documented
-[separately](../how-to/native-javascript-sdk.md), not implied by the Swift/Kotlin
-binding generator's output.
+Node-API wrappers. See the [Node.js SDK guide](../how-to/native-javascript-sdk.md)
+for its Linux x64 glibc and musl packages.
 
 ## Generation command
 
