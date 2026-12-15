@@ -382,7 +382,12 @@ compile the real backend with valid and invalid calls in a temporary copy.
 Update the table above and test the real handler. The inventory test checks
 extension names in both directions for registered handlers. The shared
 tests exercise missing approval, valid registration and unknown actions.
-Direct calls to Rust I/O APIs outside these helpers still require review.
+Run `python3 scripts/io-boundary/check.py` in the development shell
+before opening the PR. CI checks the server library for new direct calls
+to listed I/O APIs, raw Deno extension registrations and new runtime
+dependencies. See `scripts/io-boundary/README.md` for the review process.
+This check covers the configured APIs on the active target. Rust cannot
+prove that every native library or third-party dependency uses the registry.
 
 The `specialized` entries retain their own execution paths for features
 such as request rewriting, virtual executors and protocol-specific checks.

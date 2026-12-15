@@ -188,7 +188,7 @@ macro_rules! register_io {
 
         #[cfg(test)]
         #[test]
-        fn each_typed_handler_uses_its_registered_policy_and_action() {
+        fn each_fixed_marker_dispatches_its_registered_policy_and_action() {
             $($(check_dispatch($ty, stringify!($op));)+)+
         }
 

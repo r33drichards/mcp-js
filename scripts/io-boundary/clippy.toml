@@ -1,0 +1,76 @@
+# Loaded only by the boundary check via CLIPPY_CONF_DIR. Entries refer to
+# resolved methods and types, including calls through imports and aliases.
+disallowed-methods = [
+    # Files and paths
+    "std::fs::read", "std::fs::read_to_string", "std::fs::read_dir",
+    "std::fs::read_link", "std::fs::write", "std::fs::copy", "std::fs::rename",
+    "std::fs::create_dir", "std::fs::create_dir_all", "std::fs::remove_dir",
+    "std::fs::remove_file", "std::fs::remove_dir_all", "std::fs::canonicalize",
+    "std::fs::metadata", "std::fs::symlink_metadata", "std::fs::set_permissions",
+    "std::fs::hard_link", "std::fs::exists", "std::os::unix::fs::symlink",
+    "std::fs::File::open", "std::fs::File::create", "std::fs::File::create_new",
+    "std::fs::OpenOptions::open", "std::fs::DirBuilder::create",
+    "std::path::Path::exists", "std::path::Path::try_exists",
+    "std::path::Path::is_file", "std::path::Path::is_dir", "std::path::Path::is_symlink",
+    "std::path::Path::canonicalize", "std::path::Path::read_dir", "std::path::Path::read_link",
+    "std::path::Path::metadata", "std::path::Path::symlink_metadata",
+    "tokio::fs::read", "tokio::fs::read_to_string", "tokio::fs::read_dir",
+    "tokio::fs::read_link", "tokio::fs::write", "tokio::fs::copy", "tokio::fs::rename",
+    "tokio::fs::create_dir", "tokio::fs::create_dir_all", "tokio::fs::remove_dir",
+    "tokio::fs::remove_file", "tokio::fs::remove_dir_all", "tokio::fs::canonicalize",
+    "tokio::fs::metadata", "tokio::fs::symlink_metadata", "tokio::fs::set_permissions",
+    "tokio::fs::hard_link", "tokio::fs::try_exists", "tokio::fs::symlink",
+    "tokio::fs::File::open", "tokio::fs::File::create", "tokio::fs::File::create_new",
+    "tokio::fs::OpenOptions::open", "tokio::fs::DirBuilder::create",
+    "tempfile::tempdir", "tempfile::tempfile", "tempfile::NamedTempFile::new",
+    "tempfile::NamedTempFile::new_in", "sled::open", "sled::Config::open",
+    # Processes, environment and standard streams
+    "std::process::Command::new", "std::process::Command::spawn",
+    "std::process::Command::status", "std::process::Command::output",
+    "tokio::process::Command::new", "tokio::process::Command::spawn",
+    "tokio::process::Command::status", "tokio::process::Command::output",
+    "std::env::var", "std::env::var_os", "std::env::vars", "std::env::vars_os",
+    "std::env::current_dir", "std::env::current_exe", "std::env::set_current_dir",
+    "std::env::set_var", "std::env::remove_var",
+    "std::io::stdin", "std::io::stdout", "std::io::stderr",
+    # Networking, DNS and HTTP
+    "std::net::TcpListener::bind", "std::net::TcpListener::accept",
+    "std::net::TcpStream::connect", "std::net::TcpStream::connect_timeout",
+    "std::net::UdpSocket::bind", "std::net::UdpSocket::connect",
+    "std::net::UdpSocket::send_to", "std::net::UdpSocket::recv_from",
+    "std::net::ToSocketAddrs::to_socket_addrs",
+    "tokio::net::TcpListener::bind", "tokio::net::TcpListener::accept",
+    "tokio::net::TcpStream::connect", "tokio::net::TcpSocket::connect",
+    "tokio::net::TcpSocket::bind", "tokio::net::TcpSocket::listen",
+    "tokio::net::UdpSocket::bind", "tokio::net::UdpSocket::connect",
+    "tokio::net::UdpSocket::send_to", "tokio::net::UdpSocket::recv_from",
+    "tokio::net::lookup_host", "tokio::net::UnixStream::connect",
+    "tokio::net::UnixListener::bind", "std::os::unix::net::UnixStream::connect",
+    "std::os::unix::net::UnixListener::bind", "reqwest::get",
+    "reqwest::Client::new", "reqwest::Client::builder", "reqwest::Client::execute",
+    "reqwest::RequestBuilder::send", "tokio_tungstenite::connect_async",
+    # Entropy, timers and wall clock
+    "rand::random", "rand::thread_rng", "rand::RngCore::fill_bytes",
+    "rand::RngCore::try_fill_bytes", "ring::rand::SystemRandom::new",
+    "uuid::Uuid::new_v4", "std::thread::sleep", "tokio::time::sleep",
+    "tokio::time::sleep_until", "tokio::time::interval", "tokio::time::interval_at",
+    "std::time::SystemTime::now", "chrono::Utc::now",
+    "std::time::Instant::now", "tokio::time::Instant::now",
+    # Native calls used for descriptor-based storage
+    "libc::open", "libc::openat", "libc::read", "libc::write", "libc::renameat",
+    "libc::mkdirat", "libc::unlinkat", "libc::symlinkat", "libc::readlinkat",
+    "libc::socket", "libc::connect", "libc::bind", "libc::system",
+]
+
+disallowed-types = [
+    "std::fs::File", "std::fs::OpenOptions", "std::process::Command",
+    "std::net::TcpStream", "std::net::TcpListener", "std::net::UdpSocket",
+    "tokio::fs::File", "tokio::fs::OpenOptions", "tokio::process::Command",
+    "tokio::net::TcpStream", "tokio::net::TcpListener", "tokio::net::TcpSocket",
+    "tokio::net::UdpSocket", "reqwest::Client", "rand::rngs::OsRng",
+]
+
+# Only the registry may expand Deno extensions for engine I/O.
+disallowed-macros = [
+    "deno_core::extension", "std::print", "std::println", "std::eprint", "std::eprintln",
+]
