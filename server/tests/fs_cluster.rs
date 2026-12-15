@@ -187,6 +187,33 @@ async fn head_and_reflog_commit_together_across_nodes() {
         .await
         .unwrap());
 
+    // Agent publication uses CAS even for the first registration. Wait
+    // for both followers to apply the edit and the companion log entries.
+    let agent = "__mcp_skills__/notebook";
+    assert!(stores[leader].cas(agent, None, c0, None).await.unwrap());
+    assert!(stores[leader].cas(agent, Some(c0), c1, None).await.unwrap());
+    assert!(
+        !stores[leader]
+            .cas(agent, Some(c0), [2; 32], None)
+            .await
+            .unwrap()
+    );
+    for store in &stores {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while store.resolve(agent).await.unwrap() != Some(c1) {
+                sleep(Duration::from_millis(40)).await;
+            }
+            let log = store.log(agent).await.unwrap();
+            assert_eq!(log.len(), 2);
+            assert!(
+                log.iter()
+                    .any(|entry| entry.from == Some(c0) && entry.to == c1)
+            );
+        })
+        .await
+        .expect("agent publication converged");
+    }
+
     // On a follower, the moment the head reaches c1 the reflog must already hold
     // both moves with their messages — never a head without its reflog entry.
     let follower = (leader + 1) % 3;

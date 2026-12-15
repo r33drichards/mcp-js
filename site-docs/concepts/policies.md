@@ -286,5 +286,6 @@ last column exercise each subsystem.
 | Console and artifacts | `console.persist`, `console.read`, `artifact.open`, `artifact.grants` | Execution ID and page length or store scope. artifacts_e2e |
 | Session log | `session.append`, `session.list`, `session.read`, `session.fork`, `session.retention`, `session.flush` | Session or retention scope. session_log |
 | Heap tags | `tags.read`, `tags.write`, `tags.merge`, `tags.delete`, `tags.query` | Heap or query scope. heap_tags |
+| Host skill catalog | `skills.readdir`, `skills.read` | Absolute directory or file path. skills_e2e |
 | Filesystem snapshots | `snapshot.create`, `snapshot.resolve`, `snapshot.push`, `snapshot.reset`, `snapshot.log`, `snapshot.list`, `snapshot.pull`, `snapshot.warm`, `snapshot.commit`, `snapshot.merge`, `snapshot.collect` | Label or snapshot ID. fs_labels, fs_snapshot_e2e |
 | Owner binding | `ownerRead`, `ownerClaim`, `ownerFlush` | Backend. owner_binding |

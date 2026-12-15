@@ -669,6 +669,11 @@ pub struct Cli {
     )]
     pub wasm_config: Option<String>,
 
+    /// Serve host or snapshot skill bundles. Accepts a JSON file path or inline
+    /// JSON, also settable as the skills section of --config. Edits default off.
+    #[arg(long, env = "MCP_V8_SKILLS_CONFIG", value_name = "PATH_OR_JSON", help_heading = "Skills")]
+    pub skills_config: Option<String>,
+
     /// Default max native memory for WASM modules without a per-module limit.
     /// Supports suffixes: k/K (KiB), m/M (MiB), g/G (GiB), or raw bytes.
     /// This is separate from --heap-memory-max (JS heap); WASM linear memory
