@@ -1,3 +1,5 @@
+#[path = "support/approval.rs"]
+mod approval;
 use mcp_metadata_store::{
     RuntimeStore, SledStore,
     blob::BlobStorage,
@@ -186,11 +188,12 @@ async fn full_console_quota_preserves_worker_results() {
     let registry = Arc::new(ExecutionRegistry::from_db(db).unwrap());
     let engine = Engine::new_stateless(16 * 1024 * 1024, 30, 1)
         .with_execution_registry(registry.clone())
+        .with_io_hooks(approval::io())
         .with_execution_worker(ExecutionWorkerConfig::new(
             env!("CARGO_BIN_EXE_server"),
-            Vec::new(),
+            vec!["--policies-json".to_string(), approval::cli()],
             data.path().join("workers"),
-        ));
+        ).with_service_io(approval::service()));
     let id = engine
         .run_js("console.log('ordinary log'); artifact('answer', 'text/plain', String(6 * 7));")
         .execute()

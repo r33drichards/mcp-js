@@ -1,0 +1,96 @@
+name: Build embedded library
+description: Link the default static and shared libraries with a matched sandbox archive and bindings.
+inputs:
+  target:
+    description: Linux x86-64 Rust triple
+    default: x86_64-unknown-linux-gnu
+  verify:
+    description: Run the target host checks and stage the native release kit
+    default: "false"
+outputs:
+  library:
+    description: Shared library for the Python and Node generators
+    value: ${{ steps.paths.outputs.library }}
+  static:
+    description: Static library for UniFFI
+    value: ${{ steps.paths.outputs.static }}
+runs:
+  using: composite
+  steps:
+    - id: paths
+      shell: bash
+      env:
+        TRIPLE: ${{ inputs.target }}
+      run: |
+        case "$TRIPLE" in
+          x86_64-unknown-linux-gnu) dir=target/python-uniffi/release; shell=default; source_shell=v8-sandbox ;;
+          x86_64-unknown-linux-musl) dir=target/python-uniffi/$TRIPLE/release; shell=musl-sdk; source_shell=musl-sdk ;;
+          *) echo "Unsupported embedded target $TRIPLE" >&2; exit 1 ;;
+        esac
+        echo "library=$dir/libmcp_v8_uniffi.so" >> "$GITHUB_OUTPUT"
+        echo "static=$dir/libmcp_v8_uniffi.a" >> "$GITHUB_OUTPUT"
+        echo "shell=$shell" >> "$GITHUB_OUTPUT"
+        echo "source_shell=$source_shell" >> "$GITHUB_OUTPUT"
+    - id: native
+      uses: actions/cache@v4
+      with:
+        path: target/v8-kit
+        key: embedded-v8-v1-${{ inputs.target }}-${{ hashFiles('patches/**', 'scripts/*v8*sandbox*.py', 'nix/*v8*sandbox*.nix', 'nix/musl-sdk-shell.nix', 'flake.*', '.github/actions/build-embedded-library/action.yml') }}
+    - name: Build patched V8 and generate bindings for the same target
+      if: steps.native.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        TRIPLE: ${{ inputs.target }}
+      run: |
+        nix develop .#${{ steps.paths.outputs.source_shell }} --command bash -euc '
+          export CARGO_TARGET_DIR="$(mktemp -d)"
+          trap "rm -rf \"$CARGO_TARGET_DIR\"" EXIT
+          python3 scripts/prepare-v8-sandbox.py --target "$TRIPLE"
+          (cd .v8-sandbox && cargo build --locked --release --lib \
+            --manifest-path sandbox-deps/rusty_v8/Cargo.toml --features v8_enable_sandbox)
+          python3 scripts/prepare-v8-sandbox.py --target "$TRIPLE" --export-native target/v8-kit
+        '
+    - name: Build both default artifacts from the release inputs
+      shell: bash
+      env:
+        TRIPLE: ${{ inputs.target }}
+        CARGO_TARGET_DIR: ${{ github.workspace }}/target/python-uniffi
+        MCP_JS_V8_BUNDLE: ${{ github.workspace }}/target/v8-kit
+      run: |
+        if [[ "$TRIPLE" == *-musl ]]; then export TARGET="$TRIPLE"; fi
+        nix develop .#${{ steps.paths.outputs.shell }} --command bash scripts/build-embedded.sh
+    - name: Prepare linked tests and package the generated Python bindings
+      if: inputs.verify == 'true'
+      shell: bash
+      env:
+        TRIPLE: ${{ inputs.target }}
+      run: |
+        nix develop --command cargo install uniffi --version 0.32.0 --locked --features cli
+        nix develop .#${{ steps.paths.outputs.shell }} --command bash scripts/ci/stage-embedded.sh "$TRIPLE"
+    - name: Test the target libraries, persistence and release overhead
+      if: inputs.verify == 'true'
+      shell: bash
+      env:
+        TRIPLE: ${{ inputs.target }}
+      run: |
+        stage=target/check-embedded
+        if [[ "$TRIPLE" == *-musl ]]; then
+          docker run --rm --platform linux/amd64 -v "$PWD:/repo:ro" -v "$PWD/$stage:/stage" \
+            alpine:3.23 sh -ec '
+              apk add --no-cache bash binutils python3 strace libstdc++
+              bash /repo/scripts/ci/check-embedded-host.sh /stage "$1"
+            ' sh "$TRIPLE"
+        else
+          sudo apt-get update -qq && sudo apt-get install -y strace
+          bash scripts/ci/check-embedded-host.sh "$stage" "$TRIPLE"
+        fi
+        cat "$stage/benchmark.md" >> "$GITHUB_STEP_SUMMARY"
+        tar -czf "target/mcp-js-embedded-$TRIPLE.tar.gz" -C "$stage/kit" .
+    - uses: actions/upload-artifact@v4
+      if: inputs.verify == 'true'
+      with:
+        name: embedded-${{ inputs.target }}
+        path: target/mcp-js-embedded-${{ inputs.target }}.tar.gz
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 7

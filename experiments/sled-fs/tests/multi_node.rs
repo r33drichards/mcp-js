@@ -163,7 +163,7 @@ fn run(seed: u64) -> turmoil::Result<Vec<String>> {
             async move {
                 let db = sled::Config::new().path("/raft").flush_every_ms(None)
                     .segment_size(4096).cache_capacity(1024 * 1024).open()?;
-                let node = ClusterNode::new_authenticated(cfg, db, CLUSTER_TOKEN.into())
+                let node = ClusterNode::new_authenticated_with_io(cfg, db, CLUSTER_TOKEN.into(), scheduler_raft_audit::test_cluster_io())
                     .unwrap()
                     .with_peer_rpc(Arc::new(SimRpc));
                 if name == "n0" && phase.load(Ordering::SeqCst) > 0 {

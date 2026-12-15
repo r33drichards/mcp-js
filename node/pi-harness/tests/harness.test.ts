@@ -22,6 +22,7 @@ const invocation = {
   setMemo: async () => {},
 };
 const noUpdate = () => {};
+const grant = { pre: [{ url: "inline:js:function pre() { return {allow:true} }" }] };
 
 async function execute(tool: { execute: (...args: any[]) => Promise<any> }, input: unknown, env: McpJsExecutionEnv) {
   return tool.execute("call", input, noUpdate, { env }, invocation, BACKGROUND_CONTEXT);
@@ -39,7 +40,11 @@ test("pi file tools and run_js run against the native engine through one hook ch
     policy,
     `package mcp.filesystem\ndefault allow = false\nallow if { startswith(input.path, ${JSON.stringify(`${work}/`)}) }\nallow if { input.path == ${JSON.stringify(work)} }\n`,
   );
-  const engine = Engine.createWithFilesystem(64n, 10n, JSON.stringify({ policies: [{ url: `file://${policy}` }] }));
+  const engine = Engine.create(new EngineConfigBuilder()
+    .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(10n).build())
+    .policiesJson(JSON.stringify({ console: grant }))
+    .filesystem(new FilesystemAccessBuilder().policiesJson(JSON.stringify({ policies: [{ url: `file://${policy}` }] })).build())
+    .build());
   const env = new McpJsExecutionEnv(engine, work);
   try {
     assert.equal((await env.createDir(work, undefined, BACKGROUND_CONTEXT)).ok, true);
@@ -105,6 +110,7 @@ test("a pi session bound to an engine session keeps its heap and snapshot across
   writeFileSync(policy, 'package mcp.filesystem\ndefault allow = false\nallow if { startswith(input.path, "/work") }\n');
   const config = new EngineConfigBuilder()
     .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(10n).build())
+    .policiesJson(JSON.stringify({ console: grant, runtime: grant, fs_snapshot: grant, service: grant }))
     .dataDir(join(dir, "engine"))
     .filesystem(new FilesystemAccessBuilder().policiesJson(JSON.stringify({ policies: [{ url: `file://${policy}` }] })).build())
     .heapStore(new BlobStoreBuilder().backend(StoreBackend.Directory).build())

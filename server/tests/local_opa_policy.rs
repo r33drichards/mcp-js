@@ -4,6 +4,9 @@
 /// Verifies that policies correctly allow/deny based on input and that the
 /// evaluation mode (all/any) works end-to-end.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Once};
 
@@ -84,7 +87,7 @@ fn build_engine_with_chain(chain: Arc<server::engine::opa::PolicyChain>) -> Engi
             .as_nanos()
     ));
     let registry = ExecutionRegistry::new(tmp.to_str().unwrap()).expect("registry");
-    Engine::new_stateless(64 * 1024 * 1024, 30, 4)
+    Engine::new_stateless(64 * 1024 * 1024, 30, 4).with_io_hooks(approval::io())
         .with_fetch_config(fetch_config)
         .with_execution_registry(Arc::new(registry))
 }

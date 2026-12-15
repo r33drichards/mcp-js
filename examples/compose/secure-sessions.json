@@ -1,0 +1,60 @@
+{
+  "fetch": {
+    "policies": [
+      {
+        "url": "http://opa:8181"
+      }
+    ]
+  },
+  "filesystem": {
+    "policies": [
+      {
+        "url": "http://opa:8181"
+      }
+    ]
+  },
+  "evaluator": {
+    "url": "file:///policies/compose.rego",
+    "rule": "data.mcp.compose.evaluator"
+  },
+  "oauth": {
+    "policies": [
+      {
+        "url": "file:///policies/compose.rego",
+        "rule": "data.mcp.compose.oauth"
+      }
+    ]
+  },
+  "service": {
+    "mode": "any",
+    "policies": [
+      {
+        "url": "file:///policies/service.rego"
+      },
+      {
+        "url": "file:///policies/compose.rego",
+        "rule": "data.mcp.compose.listener"
+      },
+      {
+        "url": "file:///policies/compose.rego",
+        "rule": "data.mcp.compose.jwks"
+      }
+    ]
+  },
+  "console": {
+    "policies": [
+      {
+        "url": "file:///policies/compose.rego",
+        "rule": "data.mcp.compose.console"
+      }
+    ]
+  },
+  "runtime": {
+    "policies": [
+      {
+        "url": "file:///policies/compose.rego",
+        "rule": "data.mcp.compose.runtime"
+      }
+    ]
+  }
+}

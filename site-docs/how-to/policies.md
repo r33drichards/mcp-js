@@ -4,6 +4,27 @@ Policies are written in [Rego](https://www.openpolicyagent.org/docs/latest/polic
 
 > Policies are implemented as [hooks](../concepts/hooks.md) — pre hooks that only gate. When a recipe needs to *rewrite* a request, observe operations (audit logging), or inspect outputs, write a hook instead: the same Rego (or JavaScript) vocabulary, configured under `pre`/`post` alongside `policies`.
 
+## Start a local server
+
+Review the repository’s `policies/service.rego` before installing it as
+`/etc/mcp/service.rego`. This development profile permits local runtime
+storage, worker processes, stdio and IPv4 loopback listeners. A production
+policy should limit operations to the transport and stores in use. Keep
+credentials, approved directories and policy files under operator control.
+
+```bash
+mcp-v8 --heap-store none --http-port 3000 --bind-host 127.0.0.1 \
+  --policies-json '{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]}}'
+```
+
+This configuration permits pure guest computation. `console.log(42)`
+will fail. Add `"console":{"pre":[{"url":"inline:js:function pre(i) { return {allow:i.level===0} }"}]}`
+beside `service` for log output. The remaining examples show guest categories.
+Retain the service entry in each server configuration and review the
+[service inventory](../concepts/policies.md#service-operations) for additional
+grants such as upstream MCP or OAuth. An embedded engine with no persistence
+or external integrations can omit the service entry.
+
 ## Gate network access by host and method
 
 Write a `fetch.rego` that restricts to GET-only on a specific host:
@@ -22,8 +43,8 @@ allow if {
 Enable it:
 
 ```bash
-mcp-v8 --http-port 3000 \
-  --policies-json '{"fetch":{"policies":[{"url":"file:///etc/mcp/fetch.rego"}]}}'
+mcp-v8 --bind-host 127.0.0.1 --http-port 3000 \
+  --policies-json '{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},"fetch":{"policies":[{"url":"file:///etc/mcp/fetch.rego"}]}}'
 ```
 
 To allow a set of hosts, use a Rego set:
@@ -74,8 +95,8 @@ allow if {
 Enable it:
 
 ```bash
-mcp-v8 --http-port 3000 \
-  --policies-json '{"filesystem":{"policies":[{"url":"file:///etc/mcp/filesystem.rego"}]}}'
+mcp-v8 --bind-host 127.0.0.1 --http-port 3000 \
+  --policies-json '{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},"filesystem":{"policies":[{"url":"file:///etc/mcp/filesystem.rego"}]}}'
 ```
 
 The `input.operation` field carries the exact operation name (`readFile`, `writeFile`, `mkdir`, `rm`, `rename`, `copyFile`, `appendFile`, `stat`, `exists`, `readdir`). Gate specific operations by checking it:
@@ -123,8 +144,8 @@ allow if {
 Enable it:
 
 ```bash
-mcp-v8 --http-port 3000 \
-  --policies-json '{"subprocess":{"policies":[{"url":"file:///etc/mcp/subprocess.rego"}]}}'
+mcp-v8 --bind-host 127.0.0.1 --http-port 3000 \
+  --policies-json '{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},"subprocess":{"policies":[{"url":"file:///etc/mcp/subprocess.rego"}]}}'
 ```
 
 The `input.operation` field is `"command_output"` for `Deno.Command`, and `"exec"` for `child_process.exec`. For `exec`, `input.args[1]` is the shell command string.
@@ -169,9 +190,9 @@ allow if {
 Enable both flags — `--allow-external-modules` unlocks the import mechanism, and the `modules` policy gates individual imports:
 
 ```bash
-mcp-v8 --http-port 3000 \
+mcp-v8 --bind-host 127.0.0.1 --http-port 3000 \
   --allow-external-modules \
-  --policies-json '{"modules":{"policies":[{"url":"file:///etc/mcp/modules.rego"}]}}'
+  --policies-json '{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},"modules":{"policies":[{"url":"file:///etc/mcp/modules.rego"}]}}'
 ```
 
 The `input.specifier_type` is `"npm"` for `npm:` imports resolved via esm.sh, `"jsr"` for `jsr:` imports, and `"url"` for direct URL imports.
@@ -200,10 +221,10 @@ allow if {
 Enable it (requires `--mcp-server` to be configured first):
 
 ```bash
-mcp-v8 --http-port 3000 \
+mcp-v8 --bind-host 127.0.0.1 --http-port 3000 \
   --mcp-server math=stdio:math-server \
   --mcp-server db=stdio:db-server \
-  --policies-json '{"mcp_tools":{"policies":[{"url":"file:///etc/mcp/mcp_tools.rego"}]}}'
+  --policies-json '{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},"mcp_tools":{"policies":[{"url":"file:///etc/mcp/mcp_tools.rego"}]}}'
 ```
 
 The `input.arguments` field contains the tool call arguments as a JSON object (or null if no arguments were provided). Inspect argument values to enforce fine-grained access:
@@ -222,12 +243,24 @@ Point the policy URL at a running [OPA](https://www.openpolicyagent.org/) server
 
 ```json
 {
+  "evaluator": {"url":"file:///etc/mcp/evaluator.rego"},
   "fetch": {
     "policies": [{
       "url": "http://opa.internal:8181",
       "policy_path": "mcp/fetch"
     }]
   }
+}
+```
+
+The local `evaluator.rego` must approve every POST, including retries.
+
+```rego
+package mcp.evaluator
+default allow = false
+allow if {
+    input.method == "POST"
+    input.url == "http://opa.internal:8181/v1/data/mcp/fetch"
 }
 ```
 
@@ -284,6 +317,7 @@ By default, all policies in the list must allow (`mode: "all"`). Use `mode: "any
 
 ```json
 {
+  "evaluator": {"url":"file:///etc/mcp/evaluator.rego"},
   "fetch": {
     "mode": "any",
     "policies": [
@@ -304,3 +338,45 @@ Mix local and remote evaluators in the same chain. For example, use a fast local
 - [How-to: Subprocess execution](../how-to/subprocess.md)
 - [How-to: ES module imports](../how-to/module-imports.md)
 - [How-to: Calling upstream MCP servers](../how-to/mcp-client.md)
+
+## Observer migration
+
+Before this change, `{"filesystem":{"pre":[{"url":"file:///etc/observe.js"}]}}`
+could run with an observer returning true. It now denies. A policy-only
+replacement is `{"filesystem":{"policies":[{"url":"file:///etc/files.rego"}]}}`.
+Use the same JSON with the server's `--policies-json` or the embedded
+`EngineConfig.policies_json` field. For a single permitted file use this rule.
+
+```rego
+package mcp.filesystem
+default allow = false
+allow if { input.operation == "writeFile"; input.path == "/tmp/report.txt" }
+```
+
+To audit writes, add the observer back with its own restricted authority.
+
+```json
+{
+  "filesystem": {
+    "pre": [{"url":"file:///etc/audit_fs_hooks.js","capabilities":["fs"]}],
+    "policies": [{"url":"file:///etc/files.rego"}]
+  },
+  "hook_filesystem": {"policies":[{"url":"file:///etc/audit.rego"}]}
+}
+```
+
+Install the shipped `policies/audit_fs_hooks.js` and use this for `audit.rego`.
+The hook runs before the final decision, so the log records attempts.
+
+```rego
+package mcp.hook_filesystem
+default allow = false
+allow if {
+    input.operation == "appendFile"
+    input.path == "/var/log/mcp-js/fs-audit.log"
+}
+```
+
+For remote evaluation configure a separate `evaluator` source using
+`file://` or `inline:rego:` followed by the Rego source. Its default rule is `data.mcp.evaluator.allow`. Restrict it
+to the intended POST URL. Each transport retry needs approval again.

@@ -170,13 +170,80 @@ async function startS3Proxy({ endpoint, median, sigma }) {
   };
 }
 
-async function startServer(binary, dir, policy, backend, bucket, cache, endpoint) {
+// This predicate runs in the server's isolated service policy evaluator.
+function allowService({ caller, operation, metadata }, { address, binary, bucket, origin }) {
+  if (caller !== "service") return false;
+  const s3 = Boolean(bucket);
+  switch (operation) {
+    case "transport.bind": return metadata.protocol === "http" && metadata.address === address;
+    case "transport.accept": return metadata.protocol === "http";
+    case "transport.read": case "transport.write": case "transport.flush": case "transport.close":
+      return ["http", "stdio"].includes(metadata.protocol);
+    case "transport.request": case "transport.respond":
+      return (metadata.method === "POST" && metadata.route === "/api/exec") ||
+        (metadata.method === "GET" && [
+          "/api/version", "/api/executions/{id}", "/api/executions/{id}/output",
+        ].includes(metadata.route));
+    case "worker_launch": return metadata.executable === binary;
+    case "mcp.connect": return metadata.transport === "stdio" && metadata.server === "execution-worker";
+    case "mcp.discover": case "mcp.call": case "mcp.send": case "mcp.receive":
+      return metadata.server === "execution-worker";
+    case "storageOpen": case "metadataGet": case "metadataPut": case "metadataDelete":
+    case "metadataScan": case "metadataCompareAndSwap": case "metadataGenerateId":
+    case "metadataTreeNames": case "metadataFlush":
+      return metadata.backend === "sled";
+    case "blobCollect": case "blobLease": case "blobScope": case "blobList":
+      return metadata.backend === "file";
+    case "blobDelete": return metadata.backend === "file" || (s3 && metadata.backend === "cache");
+    case "blobRead": case "blobWrite":
+      return metadata.backend === "file" || (s3 && ["s3", "cache"].includes(metadata.backend));
+    case "storageCredentials": return s3 && metadata.backend === "s3";
+    case "storageRequest": {
+      if (!s3 || metadata.backend !== "s3" || !["GET", "PUT"].includes(metadata.method)) return false;
+      if (origin) return metadata.origin === origin;
+      // AWS uses a virtual-hosted bucket or a regional path-style endpoint.
+      if (!metadata.origin.startsWith("https://")) return false;
+      const host = metadata.origin.slice("https://".length);
+      const endpoint = host.startsWith(`${bucket}.`) ? host.slice(bucket.length + 1) : host;
+      return /^s3([.-][a-z0-9.-]+)?\.amazonaws\.com(\.cn)?$/.test(endpoint);
+    }
+    default:
+      return [
+        "diagnostics.log", "diagnostics.status", "runtime.executable", "runtime.signal", "runtime.entropy",
+        "worker_prepare", "worker_request", "worker_response", "worker_read", "worker_write",
+        "ownerRead", "ownerClaim", "ownerFlush", "artifact.open", "artifact.grants",
+        "execution.register", "execution.read", "execution.persist", "execution.retention",
+        "execution.evict", "execution.collect", "console.read", "console.persist",
+        "snapshot.create", "snapshot.pull", "snapshot.warm", "snapshot.resolve", "snapshot.push", "snapshot.commit",
+      ].includes(operation);
+  }
+}
+
+function benchmarkPolicies(rego, server) {
+  const grant = (predicate, config) => ({
+    pre: [{ url: `inline:js:function pre(input) { return { allow: (${predicate})(input, ${JSON.stringify(config)}) }; }` }],
+  });
+  return JSON.stringify({
+    service: grant(allowService, server),
+    filesystem: { policies: [{ url: `file://${rego}` }] },
+    console: grant((i) => i.operation === "write" && i.level === 0),
+    runtime: grant((i) => i.operation === "pushMount"),
+    fs_snapshot: grant((i) => i.op === "pull" &&
+      (i.label == null ? /^[a-f0-9]{64}$/.test(i.ca_id) : /^grep-(mdn|wikipedia)-[0-9]+$/.test(i.label))),
+  });
+}
+
+async function startServer(binary, dir, rego, backend, bucket, cache, endpoint) {
   await mkdir(dir, { recursive: true });
   const listener = createServer().listen(0, "127.0.0.1");
   await once(listener, "listening");
   const { port } = listener.address();
   await new Promise((done) => listener.close(done));
   const url = `http://127.0.0.1:${port}`;
+  const target = endpoint || process.env.AWS_ENDPOINT_URL || process.env.AWS_ENDPOINT_URL_S3;
+  const policy = benchmarkPolicies(rego, {
+    binary, address: `127.0.0.1:${port}`, bucket, origin: bucket && target && new URL(target).origin,
+  });
   const args = [
     "--bind-host", "127.0.0.1", "--http-port", String(port),
     "--session-db-path", dir, "--heap-store", "none", "--fs-store", backend,
@@ -376,12 +443,11 @@ allow if {
   startswith(input.path, root)
 }
 `);
-    const policy = JSON.stringify({ filesystem: { policies: [{ url: `file://${rego}` }] } });
     const localDir = join(work, "local");
     const s3Dir = join(work, "s3");
     const seedCache = join(work, "seed-cache");
-    servers.set("dir", await startServer(binary, localDir, policy, "dir"));
-    servers.set("s3", await startServer(binary, s3Dir, policy, "s3", bucket, seedCache));
+    servers.set("dir", await startServer(binary, localDir, rego, "dir"));
+    servers.set("s3", await startServer(binary, s3Dir, rego, "s3", bucket, seedCache));
     const mdnSource = { name: "mdn", parts: [] };
     const wikiSource = { name: "wikipedia", parts: [], articles: 0, shards: shards.length };
 
@@ -416,7 +482,7 @@ allow if {
       proxy = await startS3Proxy(latency);
       console.error(`S3 scan latency: log-normal added delay, median/p95 ${options["s3-latency"]} ms`);
     }
-    servers.set("s3", await startServer(binary, s3Dir, policy, "s3", bucket, join(work, "scan-cache"), proxy?.endpoint));
+    servers.set("s3", await startServer(binary, s3Dir, rego, "s3", bucket, join(work, "scan-cache"), proxy?.endpoint));
     for (const source of mdnRoot ? [mdnSource, wikiSource] : [wikiSource]) {
       let expected;
       for (const [backend, server] of servers) {

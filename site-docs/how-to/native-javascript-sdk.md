@@ -1,11 +1,14 @@
-# Embed the native JavaScript SDK
+# Embed the Node.js SDK
 
 Use `@wholelottahoopla/mcp-js-node` to execute guest JavaScript inside your Node.js
 application. It loads the native engine through UniFFI; the separate
 `@wholelottahoopla/mcp-js-client` package is an HTTP client for a running server.
 
 For a complete npm project and a host-tool walkthrough, follow
-[Use mcp-js in a Node.js app](../tutorials/node-package.md).
+[Use mcp-js in a Node.js app](../tutorials/node-package.md). The
+[Node.js reference](../reference/node-sdk.md) lists the entry points.
+Check the [runtime limits and overhead](../reference/embedded-runtime.md)
+when sizing a deployment.
 
 ## Install the package for your host
 
@@ -34,11 +37,13 @@ import { Engine } from '@wholelottahoopla/mcp-js-node';
 
 const engine = Engine.createStateless(64n, 5n);
 try {
+  if (!engine.v8SandboxEnabled()) throw new Error('Sandbox unavailable');
   const result = JSON.parse(await engine.callToolAsync(
-    'run_js', JSON.stringify({ code: 'console.log(6 * 7)' }),
+    'run_js', JSON.stringify({ code: "if (6 * 7 !== 42) throw Error('bad total')" }),
     undefined, undefined,
   ));
-  console.log(result.output);
+  if (result.error) throw new Error(result.error);
+  console.log('Calculation passed');
 } finally {
   engine.dispose();
 }
@@ -51,14 +56,26 @@ releases its native handle; repeating it is safe.
 
 ## Supply host tools to guest code
 
-Use a package that exports `ToolRuntimeBuilder` for this example. The
-[v0.23.2 tutorial](../tutorials/node-package.md#3-call-a-nodejs-function-from-inside-the-engine)
-shows the deprecated factory used by that release.
+Configure the hook and register the handler on a stateless engine.
+This policy permits `console.log` and the `echo` tool on the `host` registry.
+Keep these grants under application control.
 
 ```javascript
-import { Engine, ToolRuntimeBuilder } from '@wholelottahoopla/mcp-js-node';
+import {
+  Engine, EngineConfigBuilder, ExecutionLimitsBuilder, ToolRuntimeBuilder,
+} from '@wholelottahoopla/mcp-js-node';
 
-const engine = Engine.createStateless(64n, 5n);
+const limits = new ExecutionLimitsBuilder()
+  .heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build();
+const engine = Engine.create(new EngineConfigBuilder()
+  .limits(limits)
+  .policiesJson(JSON.stringify({
+    console: { pre: [{ url: 'inline:js:function pre(i) { return {allow:i.level===0} }' }] },
+    mcp_tools: { pre: [{
+      url: 'inline:js:function pre(i) { return {allow:i.server==="host" && i.tool==="echo"} }',
+    }] },
+  }))
+  .build());
 try {
   const runtime = new ToolRuntimeBuilder(engine)
     .server('host')
@@ -79,7 +96,8 @@ try {
     const reply = await mcp.callTool('host', 'echo', { message: 'hello' });
     console.log(JSON.parse(reply.content[0].text).message);
   `);
-  console.log(result.output);
+  if (result.error) throw new Error(result.error);
+  console.log(result.output.trim());
 } finally {
   engine.dispose();
 }
@@ -98,17 +116,24 @@ receives an `AbortSignal`.
 `runtime.runJs(code, signal)` supports cancellation. An abort does not undo an
 external effect already performed by a handler.
 
-`runtime.listTools()` returns discovery stubs. The wrapper supports engines
-without heap snapshots or configured upstream MCP servers. To add the same
-MCP authorization/hooks as the server, use
-`EngineConfigBuilder.mcpToolsPoliciesJson(...)`; see the
+`runtime.listTools()` returns discovery stubs. The wrapper requires an engine
+without heap snapshots. A run with host tools sees only its host catalog.
+It cannot call a connected server on a miss or access its content.
+
+Configure authorization through `policiesJson` as above or supply the
+`mcp_tools` entry separately via `mcpToolsPoliciesJson`. Define a category
+once. See [how host calls work](../concepts/node-sdk.md) and the
 [complete SDK configuration](https://github.com/r33drichards/mcp-js/blob/main/node/README.md).
+The standalone server checks [`mcp_proxy` hooks](mcp-client.md#control-proxy-access-with-hooks)
+separately for proxy requests.
 
 ## Build and validate a package
 
 Use the current [SDK build recipe](https://github.com/r33drichards/mcp-js/blob/main/node/README.md#build-and-validate).
-The glibc build uses the default Nix shell's pinned `RUSTY_V8_ARCHIVE`; the
-published V8 crate lacks ICU inputs needed by the old source-rebuild recipe.
+Both Linux x64 variants use the patched V8 Sandbox. A cold build compiles V8.
+Set `MCP_JS_V8_BUNDLE` to the extracted glibc or musl release kit to reuse it.
+Before opening existing heaps, follow the
+[upgrade guide](embedded-runtime.md#migrate-legacy-heaps).
 The musl recipe is `node/scripts/package-musl.sh`. Packaging validates ELF
 architecture/dependencies, rejects Nix-store RPATHs, installs outside the source
 checkout, and runs real guest code and host tools. Do not bypass those checks.

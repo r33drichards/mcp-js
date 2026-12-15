@@ -1,6 +1,7 @@
 # mcp-v8 — a JavaScript/TypeScript runtime for AI agents
 
 [![Docs](https://img.shields.io/badge/docs-mkdocs-blue)](https://r33drichards.github.io/mcp-js/)
+[![Rust line coverage](https://raw.githubusercontent.com/r33drichards/mcp-js/coverage/coverage.svg)](https://app.codecov.io/gh/r33drichards/mcp-js)
 [![Release](https://img.shields.io/github/v/release/r33drichards/mcp-js)](https://github.com/r33drichards/mcp-js/releases)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/BqjerAUDzC)
@@ -23,6 +24,11 @@ snapshot, so an agent can build up state across many turns. Host capabilities
 MCP servers) are all **off by default** and unlocked only by explicit
 [OPA/Rego policies](https://www.openpolicyagent.org/).
 
+> **See it boot Linux:** the [unkernel tutorial](https://r33drichards.github.io/mcp-js/tutorials/unkernel-docker-compose/)
+> preloads a WebAssembly Linux kernel, so the agent's JavaScript boots an Alpine
+> guest, snapshots the whole VM, and restores it in a later request — even after
+> the container is replaced.
+
 ## Why mcp-v8
 
 - **One tool, unbounded capability.** The agent runs a program, not a fixed menu of tools.
@@ -32,6 +38,11 @@ MCP servers) are all **off by default** and unlocked only by explicit
 - **Production-ready.** stdio / Streamable HTTP / SSE transports, a REST sidecar, async execution with pagination, JWKS auth, and Raft-replicated clustering.
 
 ## Documentation
+
+Embedding in Python, Node.js or a native host on Linux x86-64? The
+[embedded build and upgrade guide](docs/embedded-v8-sandbox/README.md)
+covers the glibc and musl sandbox packages and recovery of existing heaps.
+Keep a process boundary when a fatal V8 error must not end the host.
 
 Maintainers: see [Publishing to the MCP Registry](./docs/mcp-registry.md) for
 the Docker-backed registry manifest and automated release process.
@@ -45,6 +56,14 @@ explanations, and complete reference for the [CLI flags](https://r33drichards.gi
 Build a local Docker image, configure the policies and a pre-run script, and
 send JavaScript with `curl` to run Linux. The walkthrough saves a guest and
 reads its file after replacing the container. [Build a Linux VM tool with Docker Compose](./site-docs/tutorials/unkernel-docker-compose.md)
+
+### Skills over MCP
+
+[Read and verify a skill](site-docs/tutorials/first-skill.md) with a local
+stdio client or [serve a catalog](site-docs/how-to/skills.md) from a host
+directory or filesystem snapshot. For optional agent editing, see
+[how revisions work](site-docs/concepts/skills.md) and the
+[Skills protocol reference](site-docs/reference/skills.md).
 
 ## Community
 
@@ -74,38 +93,45 @@ public-listener authentication, and one-click template setup.
 
 ### Connect an MCP client
 
-```bash
-# Claude Code (stdio)
-claude mcp add mcp-v8 -- mcp-v8 --heap-store dir --heap-dir /tmp/mcp-v8-heaps   # stateful
-claude mcp add mcp-v8 -- mcp-v8 --heap-store none                          # stateless
-```
-
-For Claude Desktop / Cursor, add to the client's `mcpServers` config:
+A server needs explicit permission to read requests and send replies. For local
+development, review [the example service policy](./policies/service.rego) and
+save it as `/etc/mcp-v8/service.rego`. Put this in `/etc/mcp-v8/policies.json`.
 
 ```json
-{ "mcpServers": { "js": { "command": "mcp-v8", "args": ["--heap-store", "none"] } } }
+{
+  "service": {"policies":[{"url":"file:///etc/mcp-v8/service.rego"}]},
+  "console": {"pre":[{"url":"inline:js:function pre(i) { return {allow: i.level === 0} }"}]}
+}
 ```
 
-Then ask the agent: *"Run this JavaScript: `console.log([1,2,3].map(x => x*2))`"*.
+For Claude Code over stdio, run
+
+```bash
+claude mcp add mcp-v8 -- mcp-v8 --heap-store none --policies-json /etc/mcp-v8/policies.json
+```
+
+For Claude Desktop or Cursor, add this to the client configuration.
+
+```json
+{ "mcpServers": { "js": { "command": "mcp-v8", "args": ["--heap-store", "none", "--policies-json", "/etc/mcp-v8/policies.json"] } } }
+```
+
+Ask the agent to run `console.log([1,2,3].map(x => x*2))`. Remove the
+`console` entry to verify that the call is denied. Pure computation in an
+embedded, in-memory engine works with an empty policy map.
 
 ### Run over HTTP
 
 ```bash
-mcp-v8 --heap-store none --http-port 8080
-# MCP endpoint: POST http://localhost:8080/mcp
-# REST sidecar: POST http://localhost:8080/api/exec  (JSON body, or a raw-body file upload)
+mcp-v8 --heap-store none --bind-host 127.0.0.1 --http-port 8080 --policies-json /etc/mcp-v8/policies.json
+# MCP endpoint: POST http://127.0.0.1:8080/mcp
+# REST sidecar: POST http://127.0.0.1:8080/api/exec
 ```
 
-`/api/exec` accepts either a JSON body or a raw-body file upload — send the
-script as the request body with a non-JSON `Content-Type`
-(`curl --data-binary @script.js -H 'Content-Type: application/javascript' .../api/exec`).
-The `run_js` MCP tool can also read a script from a path on the server itself
-via an optional `file` parameter — off by default, enabled with
-`--allow-run-js-file` or a `run_js_file`
-[policy](https://r33drichards.github.io/mcp-js/concepts/policies/).
-
-See the [Quick Start tutorials](https://r33drichards.github.io/mcp-js/) and the
-[transports guide](https://r33drichards.github.io/mcp-js/concepts/transports/) for more.
+The REST endpoint accepts JSON or a raw JavaScript upload. The MCP `run_js`
+tool also accepts a server-side `file` path with a separate `run_js_file`
+grant. See [the operation inventory](./site-docs/concepts/policies.md#operation-inventory)
+for the host, transport and guest permissions required for each operation.
 
 ### Configure with a single file
 
@@ -116,8 +142,11 @@ WASM / MCP-server / fetch-header / policy JSON files:
 ```toml
 # server.toml — run with: mcp-v8 --config server.toml
 http_port = 8080
-heap_store = "dir"
-heap_dir = "/var/lib/mcp-v8/heaps"
+bind_host = "127.0.0.1"
+heap_store = "none"
+
+[policies.service]
+policies = [{ url = "file:///etc/mcp-v8/service.rego" }]
 
 [policies.fetch]
 policies = [{ url = "file:///etc/mcp-v8/fetch.rego" }]
@@ -136,7 +165,7 @@ Precedence is CLI flag > `MCP_V8_*` env var > config file > default. See the
 - **WebAssembly** — the standard `WebAssembly` API, plus pre-loaded modules (`--wasm-module`) exposed as globals and advertised to clients as `runjs__wasm__<name>` stub tools.
 - **ES module imports** — optional `npm:`, `jsr:`, and URL imports fetched at runtime (policy-gated).
 - **Policy-gated capabilities** — `fetch`, filesystem (`fs`), and subprocess access, each checked against a Rego policy per operation; plus header/OAuth injection for `fetch`.
-- **Compose other MCP servers** — connect upstream MCP servers and call them from JS via `mcp.callTool()` / `mcp.listTools()`.
+- **Compose other MCP servers** — call upstream tools from JavaScript or [proxy MCP capabilities](site-docs/how-to/mcp-client.md#read-from-two-sources-through-one-endpoint) on one endpoint. Clients can browse resources, skills and prompts, watch changes, use approved tools and Apps, follow tasks and receive events.
 - **Customizable surface** — override the server `instructions` and the `run_js` description (`--instructions`, `--run-js-description`).
 - **Pre-run scripts** — an operator init script that runs once per heap lineage (`--init-script`, marker-gated and baked into the snapshot) and/or a script that runs before every execution (`--pre-run-script`); inline JS/TS or `@file`.
 - **Single-file configuration** — one TOML/JSON `--config` file can set every flag (precedence: CLI flag > env var > config file > default).
@@ -206,6 +235,27 @@ is the generated [CLI flags reference](https://r33drichards.github.io/mcp-js/ref
 mcp-v8 --help            # all flags
 mcp-v8 --print-openapi   # print the REST OpenAPI spec
 ```
+
+### Proxy upstream MCP servers
+
+Use the same pre hooks as other operations. For example, this TOML
+fragment approves every proxy request at the `mcp_proxy` gate, including
+requests from guest JavaScript and background catalog watches.
+
+```toml
+[policies.mcp_proxy]
+pre = [{ url = "inline:js:function pre() { return {allow: true} }" }]
+```
+
+Return `{allow: false}` to veto access. Bare `true` abstains. Omit
+`policies.mcp_proxy` to retain the original tool and stub behavior.
+For shared deployments, [limit access by caller, source and method](site-docs/how-to/mcp-client.md#control-proxy-access-with-hooks).
+
+The host service must approve each operation. Executable tools also
+require `policies.mcp_tools`. Apps need a trusted source, webhooks need
+approved destinations and deprecated features have separate compatibility
+controls. See the [two-source example](site-docs/how-to/mcp-client.md#read-from-two-sources-through-one-endpoint)
+and [Rego caller policy](policies/mcp_proxy.rego).
 
 ### Browser OAuth for upstream MCP servers
 
@@ -341,6 +391,16 @@ nix develop      # then: cargo build -p server
 Nix and Cargo both use the workspace `Cargo.lock` for the server. To build with
 your own toolchain and V8 dependencies, run `cargo build --locked --release -p server`
 from the repository root.
+
+## Rust test coverage
+
+[Browse coverage by line](https://r33drichards.github.io/mcp-js/coverage/) ·
+[Read the summary in GitHub](https://github.com/r33drichards/mcp-js/tree/coverage) ·
+[View trends on Codecov](https://app.codecov.io/gh/r33drichards/mcp-js)
+
+The badge combines measured Rust lines across the main workspace, scheduler core
+and scheduler runner. Pull requests include a downloadable HTML report in
+GitHub Actions. See [how to run coverage locally](./docs/coverage.md).
 
 ## Limitations
 

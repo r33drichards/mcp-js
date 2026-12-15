@@ -1,0 +1,136 @@
+name: Embedded V8 Sandbox
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "patches/**"
+      - "Cargo.*"
+      - "server/Cargo.toml"
+      - "vendor/rmcp/**"
+      - "policies/mcp_proxy.rego"
+      - "server/build.rs"
+      - ".github/actions/build-embedded-library/**"
+      - ".github/workflows/npm-publish.yml"
+      - ".github/workflows/node-musl-package.yml"
+      - "scripts/build-embedded.sh"
+      - "scripts/check-uniffi-bindings.sh"
+      - "scripts/ci/*embedded*"
+      - "scripts/ci/static-v8-probe.c"
+      - "scripts/ci/check-heap-upgrade.py"
+      - "nix/musl-sdk-shell.nix"
+      - "node/scripts/package-musl.sh"
+      - "server/src/engine/**"
+      - "server/examples/v8_sandbox_bench.rs"
+      - "mcp-v8-uniffi*/**"
+      - "node/tests/consumer.mjs"
+      - "scripts/*python*uniffi*.py"
+      - "scripts/prepare-python-package.py"
+      - "python/**"
+      - "scripts/*v8*sandbox*.py"
+      - "scripts/check-no-subprocess.sh"
+      - "flake.*"
+      - "shell.nix"
+      - "nix/*v8*sandbox*.nix"
+      - ".github/workflows/embedded-v8-sandbox.yml"
+  push:
+    branches: [main]
+    paths:
+      - "patches/**"
+      - "Cargo.lock"
+      - "server/Cargo.toml"
+      - "vendor/rmcp/Cargo.toml"
+      - "server/build.rs"
+      - ".github/actions/build-embedded-library/**"
+      - ".github/workflows/npm-publish.yml"
+      - ".github/workflows/node-musl-package.yml"
+      - "scripts/build-embedded.sh"
+      - "scripts/check-uniffi-bindings.sh"
+      - "scripts/ci/*embedded*"
+      - "scripts/ci/static-v8-probe.c"
+      - "scripts/ci/check-heap-upgrade.py"
+      - "nix/musl-sdk-shell.nix"
+      - "node/scripts/package-musl.sh"
+      - "flake.*"
+      - "scripts/*v8*sandbox*.py"
+      - "nix/*v8*sandbox*.nix"
+      - ".github/workflows/embedded-v8-sandbox.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: embedded-v8-sandbox-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sources:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check source integrity and resolve the patched dependencies
+        run: |
+          python3 -m unittest discover -s scripts -p test_python_uniffi_runner.py
+          python3 -m unittest discover -s scripts -p 'test_*v8_sandbox.py'
+          python3 scripts/prepare-v8-sandbox.py
+          cp .v8-sandbox/Cargo.lock "$RUNNER_TEMP/direct.lock"
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Compare against Nix applyPatches
+        run: |
+          nix develop .#v8-sandbox --command python3 scripts/prepare-v8-sandbox.py
+          cmp "$RUNNER_TEMP/direct.lock" .v8-sandbox/Cargo.lock
+          git diff --exit-code -- Cargo.lock
+
+  linked:
+    needs: sources
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: node/package-lock.json
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: ./.github/actions/use-nix-cache
+      - id: embedded
+        uses: ./.github/actions/build-embedded-library
+        with:
+          target: ${{ matrix.target }}
+          verify: "true"
+      - run: npm ci --include=dev --prefix node
+      - name: Run the packaged Node consumer and native callbacks on Alpine
+        if: endsWith(matrix.target, '-musl')
+        env:
+          EMBEDDED_LIBRARY: ${{ steps.embedded.outputs.library }}
+        run: bash node/scripts/package-musl.sh release-artifacts
+      - name: Check the glibc Node SDK in-process and as an installed package
+        if: endsWith(matrix.target, '-gnu')
+        env:
+          LIBRARY: ${{ steps.embedded.outputs.library }}
+        run: |
+          nix develop --command bash node/scripts/build-bindgen.sh
+          nix develop --command bash node/scripts/generate.sh "$LIBRARY"
+          npm run typecheck --prefix node
+          timeout 120s npm test --prefix node
+          nix develop --command npm run build --prefix node
+          timeout 120s bash scripts/check-no-subprocess.sh node node/tests/consumer.mjs
+          timeout 240s node node/scripts/test-package.mjs
+      - name: Run the full Rust library and WebAssembly integration suites
+        if: endsWith(matrix.target, '-gnu')
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/python-uniffi
+        run: |
+          nix develop --command bash -euc '
+            cd .v8-bundle
+            cargo test --locked --release -p server --features v8-sandbox --lib -- --test-threads=1
+            cargo test --locked --release -p server --features v8-sandbox \
+              --test wasm --test wasm_stub_e2e -- --test-threads=1
+          '

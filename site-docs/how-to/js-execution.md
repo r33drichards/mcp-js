@@ -2,9 +2,15 @@
 
 Focused recipes for common execution tasks. These assume the server is running with an HTTP or SSE transport. For the execution model, see [Concepts](../concepts/js-execution.md).
 
+The examples assume the server has a `service` grant and scripts that write
+output have a `console` grant. For a local development server install
+`policies/service.rego` as `/etc/mcp/service.rego`. It grants stdio, IPv4
+loopback listeners, workers and local service storage. Review the listed
+operations and restrict access to the server's data directory.
+
 ## How to run TypeScript
 
-Pass TypeScript code as the `code` parameter. The server strips type annotations with the SWC transpiler before handing the code to V8. No flag or config is required:
+Pass TypeScript code as the `code` parameter. The server strips type annotations with the SWC transpiler before handing the code to V8. Type stripping needs no extra permissions.
 
 ```bash
 curl -s -X POST http://localhost:3000/api/exec \
@@ -16,6 +22,142 @@ curl -s -X POST http://localhost:3000/api/exec \
 
 Plain JavaScript is valid TypeScript and always works. JSX/TSX is **not** supported — code containing JSX is rejected with a parse error, so write plain TypeScript or JavaScript. Angle-bracket type assertions (`<T>value`) are permitted because TSX is disabled.
 
+## Read MCP content in run_js
+
+To let an MCP client use content from a [configured source](mcp-client.md)
+in either runtime mode, authorize the source and method on
+`surface == "js"` in [`policies.mcp_proxy`](mcp-client.md#control-proxy-access-with-hooks).
+For example, a pre hook can check `i.server === "east"` and
+`i.method === "resources/read"` alongside the surface and caller.
+The host needs service grants for that connection and each `mcp.proxy`
+operation.
+The worker receives the caller's original transport and verified identity
+independently of the headers supplied by the client.
+
+For a local stdio client, these rules allow inspection of one skill and
+the files in its static manifest. Adjust the file list to match your source.
+Every static file must be readable to see the skill.
+
+```rego
+package mcp.proxy
+
+default allow = false
+
+guest if {
+    input.surface == "js"
+    input.caller.transport == "stdio"
+    input.server == "east"
+}
+
+allow if {
+    guest
+    input.operation == "skills/get"
+    input.uri == "skill://review/SKILL.md"
+}
+
+allow if {
+    guest
+    input.operation == "resources/read"
+    input.uri in {"skill://review/SKILL.md", "skill://review/references/checklist.md"}
+}
+```
+
+Pass the server alias as the first argument. All URIs and names keep their
+original spelling within JavaScript. Use the following code in `run_js`
+with the policy above and a console grant.
+
+```js
+const skill = await mcp.getSkill("east", "skill://review/SKILL.md")
+const { contents } = await mcp.readResource("east", skill.uri)
+for (const block of contents) console.log(block.text ?? block.blob)
+```
+
+Reading skill metadata fetches no files. Reading a file executes no code.
+Access to `mcp.callTool`, `mcp.listTools` and `mcp.servers` requires separate
+tool authorization. The content methods are available to MCP `run_js`
+executions with a caller context. REST submissions and host-tool callbacks
+receive no connected content grant.
+
+| Method on `mcp` | Promise resolves to |
+| --- | --- |
+| `listResources(server, options?)` | `{resources, nextCursor?}` |
+| `listResourceTemplates(server, options?)` | `{resourceTemplates, nextCursor?}` |
+| `readResource(server, uri)` | `{contents}` with text or base64 blob blocks |
+| `listSkills(server, options?)` | `{skills, nextCursor?}` |
+| `getSkill(server, uri)` | The skill, including `frontmatter` and `resources` |
+| `listPrompts(server, options?)` | `{prompts, nextCursor?}` |
+| `getPrompt(server, name, args?)` | `{description?, messages}` in source order |
+| `complete(server, ref, argument, context?)` | `{values, total?, hasMore?}` |
+
+Use `{cursor: page.nextCursor}` on the next list call in the same execution,
+with the same method and server. For completion use a reference such as
+`{type: "ref/prompt", name: "review"}`, a partial argument such as
+`{name: "branch", value: "m"}` and optional context
+`{arguments: {repo: "mcp-js"}}`.
+
+All eight methods support a final options object with an `AbortSignal`.
+List calls accept the signal alongside their cursor. For example,
+`mcp.readResource("east", uri, {signal: controller.signal})` only cancels
+that read when you call `controller.abort()`. A rejected request raises
+`McpProxyError` with a safe `code`, the MCP `method` and `server`.
+
+An execution can make up to 32 content or interactive tool calls with four in flight at once.
+The per-request limit is 64 KiB and the per-response limit is 4 MiB.
+The combined byte budget is the smaller of 16 MiB and the execution heap
+limit. Restoring a heap reapplies the current grants to saved references.
+Download the [TypeScript declarations](../reference/mcp-guest.d.ts) for
+editor support.
+
+### Progress and input callbacks
+
+Pass `onProgress` or `onInput` in the last options argument to
+`readResource`, `getPrompt` or `callTool`. Each callback belongs to one
+Promise and can be asynchronous. Authorize `notifications/progress`
+or `elicitation/create` in both the service policy and the `mcp_proxy`
+hook on the `js` surface. Interactive tools additionally need the
+`mcp_tools` grant and a `tools/call` proxy decision. To withhold direct
+tool access from native clients, deny `tools/list` and `tools/call` on
+the `mcp` surface. Configure instructional stubs separately.
+
+For example, a read can report progress and decline each question.
+
+```js
+const page = await mcp.readResource("east", "memo:insights", {
+  onProgress({server, progress, total}) {
+    console.log(server, progress, total)
+  },
+  async onInput({server, inputRequests}) {
+    const answers = Object.create(null)
+    for (const [key, request] of Object.entries(inputRequests)) {
+      console.log(server, request.params.message)
+      answers[key] = {action: "decline"}
+    }
+    return answers
+  },
+})
+```
+
+The default input mode is `form`. Return exactly one response per key.
+A form acceptance carries `{action: "accept", content: {language: "en"}}`
+with values matching the requested schema. Answer an empty question set
+with `{}` to continue a state-only round. Keep secrets out of forms.
+
+Set `inputModes: ["form", "url"]` only if your callback can obtain
+approval after displaying the named source and full HTTPS URL. The host
+controls navigation. Accepting a URL sends `{action: "accept"}` and the
+source decides what happens next. A missing callback or undeclared mode
+cannot approve a request.
+
+The proxy keeps the source's continuation state private. Up to ten rounds
+share the same 30-second deadline, execution budget and abort signal.
+The JS program stays live while a callback runs. No round reruns the
+program or retries a tool after a disconnect.
+
+A background `run_js` execution can outlive the client waiting for its
+result. Use `cancel_execution` with its execution ID to stop the whole job
+and its pending calls. Use the call's abort signal to stop only that
+operation.
+
 ## How to run a script from a file on the server
 
 Instead of inlining `code`, the `run_js` tool can read a script **from the
@@ -23,15 +165,15 @@ server's own filesystem** via the `file` parameter. This is handy when the
 server and the agent share a filesystem (e.g. a local stdio server, or scripts
 baked into a container).
 
-It is **off by default**. Enable it one of two ways:
+It is **off by default**. Configure an approving policy for the script path.
 
 ```bash
-# Easy "allow all": read any path the server process can access.
-mcp-v8 --heap-store none --http-port 3000 --allow-run-js-file
-
-# Or gate it with a policy that only permits a directory:
-mcp-v8 --heap-store none --http-port 3000 \
-  --policies-json '{"run_js_file":{"policies":[{"url":"file:///etc/mcp/run_js_file.rego"}]}}'
+mcp-v8 --heap-store none --bind-host 127.0.0.1 --http-port 3000 \
+  --policies-json '{
+    "service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},
+    "console":{"pre":[{"url":"inline:js:function pre(i){return {allow:i.level===0}}"}]},
+    "run_js_file":{"policies":[{"url":"file:///etc/mcp/run_js_file.rego"}]}
+  }'
 ```
 
 `/etc/mcp/run_js_file.rego`:
@@ -39,7 +181,10 @@ mcp-v8 --heap-store none --http-port 3000 \
 ```rego
 package mcp.run_js_file
 default allow = false
-allow if { startswith(input.path, "/srv/scripts/") }
+allow if {
+    input.operation in {"resolve", "read"}
+    input.path == "/srv/scripts/report.js"
+}
 ```
 
 Then call `run_js` with `file` instead of `code`:
@@ -51,10 +196,12 @@ Then call `run_js` with `file` instead of `code`:
 }
 ```
 
-Provide either `code` or `file`, not both. The path is canonicalized before the
-policy sees it, so `../` cannot escape an allowed directory. If the feature is
-disabled, or the policy denies the path, the call fails with a descriptive
-error. See the [`run_js` tool reference](../reference/mcp-tools.md#run_js) and
+Provide exactly one of `code` and `file`. The `resolve` decision sees the
+requested path before any filesystem lookup. The `read` decision sees the
+canonical path. A pre-hook changing the path triggers a fresh resolution
+decision. The reader checks the opened descriptor against the effective path.
+A post hook on `resolve` receives `{path}`, and a post hook on `read` can
+filter `{code}` before execution. See the [`run_js` tool reference](../reference/mcp-tools.md#run_js) and
 the [Run JS File flags](../reference/cli-flags.md#run-js-file).
 
 ## How to upload a script file to the REST endpoint
@@ -63,7 +210,7 @@ the [Run JS File flags](../reference/cli-flags.md#run-js-file).
 upload a script file instead of embedding it in a JSON string: send the file as
 the request body with any non-JSON `Content-Type`. Unlike the `run_js` `file`
 parameter above, the script **content comes from the client**, so no server
-flag or policy is needed.
+`run_js_file` grant is needed.
 
 ```bash
 # Upload a file as the raw body

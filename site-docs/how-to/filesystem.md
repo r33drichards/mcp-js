@@ -4,10 +4,11 @@ Recipes for enabling `fs` access, restricting it to a sandbox directory, and per
 
 ## Enable filesystem access
 
-Filesystem access is off by default. To enable it, supply a `filesystem` entry in the `--policies-json` configuration. The value must be a JSON object (or a path to a JSON file) containing a `filesystem` key:
+Filesystem access is off by default. To enable it, supply a `filesystem` entry in the `--policies-json` configuration. For local HTTP, install the [development service policy](policies.md#start-a-local-server) and save these entries together in `/etc/mcp-v8/policies.json`. Later examples show the guest entry to replace.
 
 ```json
 {
+  "service": {"policies":[{"url":"file:///etc/mcp/service.rego"}]},
   "filesystem": {
     "policies": [
       {"url": "file:///etc/mcp-v8/fs-policy.rego"}
@@ -19,14 +20,14 @@ Filesystem access is off by default. To enable it, supply a `filesystem` entry i
 Pass it on startup:
 
 ```bash
-mcp-v8 --http-port 8080 --policies-json /etc/mcp-v8/policies.json
+mcp-v8 --bind-host 127.0.0.1 --http-port 8080 --policies-json /etc/mcp-v8/policies.json
 ```
 
 Or inline:
 
 ```bash
-mcp-v8 --http-port 8080 \
-  --policies-json '{"filesystem":{"policies":[{"url":"file:///etc/mcp-v8/fs-policy.rego"}]}}'
+mcp-v8 --bind-host 127.0.0.1 --http-port 8080 \
+  --policies-json '{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},"filesystem":{"policies":[{"url":"file:///etc/mcp-v8/fs-policy.rego"}]}}'
 ```
 
 The `fs` global becomes available to JS code as soon as the server starts with a valid policy chain. Without a `filesystem` entry the global is not injected and any attempt to access `fs` will throw a `ReferenceError`.
@@ -100,10 +101,11 @@ Note: `fs.unlink` and `fs.rmdir` reuse the `rm` op internally, so their policy o
 
 ## Use a remote OPA server
 
-Replace the `file://` URL with an `http://` or `https://` URL pointing to a running OPA instance:
+Replace the filesystem evaluator with a remote URL. Add a local `evaluator` decision for the exact OPA endpoint before sending each request. Keep the service entry for the server.
 
 ```json
 {
+  "evaluator": {"url":"inline:rego:package mcp.evaluator\nallow if { input.operation == \"evaluate\"; input.url == \"http://opa.internal:8181/v1/data/mcp/filesystem\" }"},
   "filesystem": {
     "policies": [
       {"url": "http://opa.internal:8181", "policy_path": "mcp/filesystem"}

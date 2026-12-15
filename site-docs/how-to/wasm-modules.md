@@ -1,5 +1,17 @@
 # WebAssembly modules — how-to
 
+Each file load needs its own `wasm` approval. The following example grants
+one file on a local server. Install the [service policy](policies.md#start-a-local-server)
+and adjust the exact name and path for each module in the recipes below.
+
+```bash
+export MCP_V8_BIND_HOST=127.0.0.1
+export MCP_V8_POLICIES_JSON='{
+  "service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},
+  "wasm":{"pre":[{"url":"inline:js:function pre(i) { return {allow:i.operation===\"load\" && i.name===\"mylib\" && i.path===\"/path/to/mylib.wasm\"} }"}]}
+}'
+```
+
 Recipes for loading WASM modules into mcp-v8, controlling memory caps, and using
 the bundled SQLite example.
 

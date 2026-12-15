@@ -136,6 +136,7 @@ impl SessionRetention {
 
 #[derive(Clone)]
 pub struct SessionLog {
+    pub(crate) policy: crate::owner_storage::StorePolicy,
     /// Standalone metadata backend. Cluster errors never fall back locally.
     db: Arc<dyn MetadataStore>,
     /// When set, writes are routed through Raft consensus and reads come
@@ -145,10 +146,21 @@ pub struct SessionLog {
 }
 
 impl SessionLog {
+    pub fn with_service_io(mut self, service: crate::service_io::ServiceIo) -> Self {
+        self.policy = crate::owner_storage::StorePolicy::runtime(service);
+        self
+    }
+
+    pub(crate) fn with_sled_service_io(mut self, service: crate::service_io::ServiceIo) -> Self {
+        self.db = super::heap_storage::guard_metadata(self.db, service.clone(), "sled", "sessions");
+        self.with_service_io(service)
+    }
+
     pub fn new(path: &str) -> Result<Self, String> {
         let db = sled::open(path).map_err(|e| format!("Failed to open sled db: {}", e))?;
         Ok(Self {
             db: Arc::new(SledStore(db)),
+            policy: Default::default(),
             cluster_node: None,
             limits: SessionRetentionLimits::default(),
         })
@@ -158,6 +170,7 @@ impl SessionLog {
         let db = config.open().map_err(|e| format!("Failed to open sled db: {}", e))?;
         Ok(Self {
             db: Arc::new(SledStore(db)),
+            policy: Default::default(),
             cluster_node: None,
             limits: SessionRetentionLimits::default(),
         })
@@ -167,6 +180,7 @@ impl SessionLog {
     pub fn from_store(db: Arc<dyn MetadataStore>) -> Self {
         Self {
             db,
+            policy: Default::default(),
             cluster_node: None,
             limits: SessionRetentionLimits::default(),
         }
@@ -317,6 +331,7 @@ impl SessionLog {
     /// Append the entry and its quota record in one conditional write. A
     /// concurrent writer retries the same slot until its owner is known.
     pub async fn append(&self, session: &str, entry: SessionLogEntry) -> Result<u64, String> {
+        self.policy.check("session.append", serde_json::json!({"session":session}))?;
         Self::validate_session(session)?;
         let value = serde_json::to_string(&entry)
             .map_err(|e| format!("Failed to serialize entry: {e}"))?;
@@ -334,6 +349,7 @@ impl SessionLog {
         for slot in self.retention_slots(session) {
             let key = Self::local_slot_key(slot);
             loop {
+                self.policy.check("session.retention", serde_json::json!({"session":session}))?;
                 let previous = self.db.get(LOCAL_RETENTION_TREE, &key).await?;
                 let current: SessionRetention = match previous.as_deref() {
                     Some(bytes) => serde_json::from_slice(bytes).map_err(|e| e.to_string())?,
@@ -374,6 +390,7 @@ impl SessionLog {
         for slot in self.retention_slots(session) {
             let key = Self::cluster_slot_key(slot);
             loop {
+                self.policy.check("session.retention", serde_json::json!({"session":session}))?;
                 let previous = cluster.get(&key).await?;
                 let current: SessionRetention = match previous.as_deref() {
                     Some(json) => serde_json::from_str(json).map_err(|e| e.to_string())?,
@@ -409,6 +426,7 @@ impl SessionLog {
 
     /// List all session names.
     pub async fn list_sessions(&self) -> Result<Vec<String>, String> {
+        self.policy.check("session.list", serde_json::json!({}))?;
         if let Some(ref cluster) = self.cluster_node {
             let pairs = cluster.scan_prefix(SL_SESSION_PREFIX)?;
             let names: Vec<String> = pairs
@@ -432,6 +450,7 @@ impl SessionLog {
         &self,
         session: &str,
     ) -> Result<Vec<SessionSnapshotView>, String> {
+        self.policy.check("session.read", serde_json::json!({"session":session,"latest":false}))?;
         if let Some(ref cluster) = self.cluster_node {
             let pairs = Self::cluster_session_rows(cluster, session)?;
             let mut results = Vec::new();
@@ -452,6 +471,7 @@ impl SessionLog {
 
     /// Get the latest entry for a session, if any.
     pub async fn get_latest(&self, session: &str) -> Result<Option<SessionLogEntry>, String> {
+        self.policy.check("session.read", serde_json::json!({"session":session,"latest":true}))?;
         if let Some(ref cluster) = self.cluster_node {
             let pairs = Self::cluster_session_rows(cluster, session)?;
             return match pairs.last() {
@@ -477,6 +497,7 @@ impl SessionLog {
     /// without changing anything. If `from` has no history, returns
     /// [`ForkOutcome::SourceEmpty`].
     pub async fn fork(&self, from: &str, to: &str) -> Result<ForkOutcome, String> {
+        self.policy.check("session.fork", serde_json::json!({"from":from,"to":to}))?;
         if self.get_latest(to).await?.is_some() {
             return Ok(ForkOutcome::TargetExists);
         }
@@ -501,6 +522,7 @@ impl SessionLog {
 
     /// Flush all pending writes to disk.
     pub fn flush(&self) -> Result<(), String> {
+        self.policy.check("session.flush", serde_json::json!({}))?;
         self.db.flush()
     }
 

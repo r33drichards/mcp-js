@@ -6,7 +6,9 @@ default allow = false
 #
 # Input schema:
 #   {
-#     "operation": "command_output" | "command_spawn" | "exec",
+#     "operation": "command_output" | "exec" | "cwd" | "env" | "stdin" |
+#                  "stdout" | "stderr" | "status",
+#     "parent_operation": "command_output" | "exec" (sub-operations only),
 #     "command":   "/bin/sh" | "echo" | ...,
 #     "args":      ["-c", "ls -la"] | ["hello"] | ...,
 #     "cwd":       "/tmp" | null,
@@ -29,8 +31,19 @@ default allow = false
 
 allowed_commands := set()
 
+# Each operation requires its own decision. This example allows output and
+# exit status for the same commands as the launch. Add cwd, env or stdin only
+# when needed and restrict their values separately.
+launch := input.operation if {
+    input.operation in {"command_output", "exec"}
+}
+
+launch := input.parent_operation if {
+    input.operation in {"stdout", "stderr", "status"}
+}
+
 allow if {
-    input.operation == "command_output"
+    launch == "command_output"
     input.command in allowed_commands
 }
 
@@ -47,7 +60,7 @@ allow if {
 allowed_exec_patterns := set()
 
 allow if {
-    input.operation == "exec"
+    launch == "exec"
     strings.any_prefix_match(input.args[1], allowed_exec_patterns)
 }
 

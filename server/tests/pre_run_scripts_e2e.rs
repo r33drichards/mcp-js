@@ -4,6 +4,9 @@
 ///   - inline and @file values reach executions via the REST sidecar
 ///   - TypeScript in a script file is stripped at startup
 ///   - an invalid (unparsable) script fails startup with a flag-prefixed error
+#[path = "support/approval.rs"]
+mod approval;
+
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::process::Stdio;
@@ -22,6 +25,7 @@ impl HttpServer {
         let port = find_available_port();
 
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--policies-json").arg(approval::cli())
             .args(["--http-port", &port.to_string()])
             .args(extra_args)
             .stdin(Stdio::null())
@@ -149,6 +153,7 @@ async fn scripts_reach_executions_via_flags() -> Result<(), Box<dyn std::error::
 async fn invalid_script_fails_startup() -> Result<(), Box<dyn std::error::Error>> {
     let port = find_available_port();
     let output = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--policies-json").arg(approval::cli())
         .args([
             "--http-port",
             &port.to_string(),

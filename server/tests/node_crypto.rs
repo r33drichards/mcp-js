@@ -7,6 +7,9 @@
 //! exists only on the node surface). JS validates itself and throws on any
 //! mismatch; tests assert the execution finished without error.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::{Arc, Once};
 
 use server::engine::execution::ExecutionRegistry;
@@ -31,7 +34,7 @@ fn create_test_engine() -> Engine {
     ));
     let registry =
         ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
-    Engine::new_stateless(64 * 1024 * 1024, 30, 4).with_execution_registry(Arc::new(registry))
+    Engine::new_stateless(64 * 1024 * 1024, 30, 4).with_io_hooks(approval::io()).with_execution_registry(Arc::new(registry))
 }
 
 async fn run_js(engine: &Engine, code: &str) -> Result<String, String> {

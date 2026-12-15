@@ -8,7 +8,7 @@ header injection keep working even though the protocol is not HTTP/1-shaped.
 ## Enable node:http2 with a policy
 
 Like fetch and WebSocket, the capability is off by default. Add an `http2`
-section to `--policies-json`:
+section alongside the [local service policy](policies.md#start-a-local-server).
 
 ```rego
 package mcp.http2
@@ -23,9 +23,13 @@ allow if {
 
 # Streams: gate individual calls — for gRPC, input.path is the RPC method.
 allow if {
-    input.operation == "request"
+    input.operation in {"request", "attach_credentials"}
     input.authority == "api.modal.com"
     startswith(input.path, "/modal.client.ModalClient/")
+}
+
+allow if {
+    input.operation in {"send_data", "response", "read", "cancel_stream", "drop_stream", "ping", "close_session"}
 }
 ```
 
@@ -33,10 +37,13 @@ allow if {
 { "http2": { "policies": [ { "url": "file:///path/to/http2.rego" } ] } }
 ```
 
-The `connect` input is `{operation, url, url_parsed}`; the per-stream
-`request` input is `{operation, scheme, authority, method, path, headers}` —
-evaluated after header injection, so policies can also assert on injected
-metadata.
+The `connect` input contains `operation`, `url` and `url_parsed`.
+The `request` input contains `operation`, `scheme`, `authority`, `method`,
+`path` and headers with redacted values. Credential attachment needs a
+separate approval. Every stream operation carries a `stream_rid`, and
+session operations use `session_rid`. Adjust the authority and path for
+the service you call and grant [console output](policies.md#start-a-local-server)
+to print the responses.
 
 ## Use it from JS
 

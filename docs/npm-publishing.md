@@ -14,6 +14,13 @@ The repository's [`npm-publish.yml`](../.github/workflows/npm-publish.yml) is
 intentionally tag/manual-only. Manual runs on `main` validate artifacts.
 Tag pushes and tagged runs dispatched by **Cut Release** attach the tested
 SDKs to GitHub Releases. Only tag pushes can publish to npm.
+The two native jobs also build, verify and attach
+`mcp-js-embedded-x86_64-unknown-linux-{gnu,musl}.tar.gz` and their SHA-256
+files. Review both kits' [benchmark reports](embedded-v8-sandbox/README.md#verify-and-measure)
+and record the accepted latency and memory overhead for each target before tagging.
+Each kit must contain the tested static library, loadable Python package,
+patched V8 archive and matching Rust bindings for its target.
+
 It has no npm token fallback. The only job granted `id-token: write` is the
 GitHub Environment-protected `publish` job.
 

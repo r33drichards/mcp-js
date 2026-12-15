@@ -1,3 +1,4 @@
+use crate::service_io::ServiceIo;
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use std::collections::HashMap;
@@ -21,6 +22,7 @@ trait JwksKeyLoader: Send + Sync {
 
 struct ReqwestJwksKeyLoader {
     jwks_url: reqwest::Url,
+    io: ServiceIo,
     client: reqwest::Client,
 }
 
@@ -91,19 +93,26 @@ enum JwksTransportPolicy {
 impl JwksKeyStore {
     /// Create a new key store from an HTTPS endpoint and perform an initial fetch.
     pub async fn new(jwks_url: String) -> Result<Self, String> {
-        Self::new_with_policy(jwks_url, JwksTransportPolicy::HttpsOnly).await
+        Self::with_service(jwks_url, false, ServiceIo::default()).await
     }
 
     /// Create a key store for local development, permitting HTTP only when the
     /// endpoint host is a literal loopback IP address.
     pub async fn new_for_loopback_development(jwks_url: String) -> Result<Self, String> {
-        Self::new_with_policy(jwks_url, JwksTransportPolicy::AllowLoopbackHttp).await
+        Self::with_service(jwks_url, true, ServiceIo::default()).await
     }
 
-    async fn new_with_policy(
+    /// Every issuer request, including key rotation, uses this local authority.
+    pub async fn with_service(
         jwks_url: String,
-        transport_policy: JwksTransportPolicy,
+        allow_loopback_http: bool,
+        io: ServiceIo,
     ) -> Result<Self, String> {
+        let transport_policy = if allow_loopback_http {
+            JwksTransportPolicy::AllowLoopbackHttp
+        } else {
+            JwksTransportPolicy::HttpsOnly
+        };
         let jwks_url = validate_jwks_url(&jwks_url, transport_policy)?;
         let mut client_builder = reqwest::Client::builder()
             // A validated URL must not redirect to an unvalidated transport or host.
@@ -117,7 +126,7 @@ impl JwksKeyStore {
             .timeout(JWKS_REQUEST_TIMEOUT)
             .build()
             .map_err(|e| format!("JWKS client setup failed: {e}"))?;
-        Self::new_with_loader(Arc::new(ReqwestJwksKeyLoader { jwks_url, client })).await
+        Self::new_with_loader(Arc::new(ReqwestJwksKeyLoader { jwks_url, client, io })).await
     }
 
     async fn new_with_loader(key_loader: Arc<dyn JwksKeyLoader>) -> Result<Self, String> {
@@ -246,6 +255,9 @@ impl JwksKeyStore {
 #[async_trait::async_trait]
 impl JwksKeyLoader for ReqwestJwksKeyLoader {
     async fn load_keys(&self) -> Result<JwksKeys, String> {
+        self.io.check("identity.jwks", serde_json::json!({
+            "origin": self.jwks_url.origin().ascii_serialization(),
+        }))?;
         JwksKeyStore::fetch_keys_inner(&self.client, &self.jwks_url).await
     }
 }
@@ -911,4 +923,18 @@ mod tests {
             );
         }
     }
+}
+
+
+#[cfg(test)]
+#[tokio::test]
+async fn unapproved_key_request_never_reaches_issuer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/keys?private=redacted", listener.local_addr().unwrap());
+    let Err(error) = JwksKeyStore::new_for_loopback_development(url).await else {
+        panic!("unapproved issuer request succeeded")
+    };
+    assert!(error.contains("denied"), "{error}");
+    assert!(!error.contains("private"));
+    assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
 }

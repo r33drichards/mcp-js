@@ -14,7 +14,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::engine::{Engine, McpRequestHeaders, ToolCallRequest};
+pub use crate::mcp_proxy::subscriptions::{SubscriptionService, subscription_adapter};
+use crate::mcp_proxy::{self, Caller, JS_CALLER, Router as ProxyRouter};
 use crate::session::{AuthenticatedPrincipal, SessionVerifier};
+use crate::skills::Catalog;
 
 // ── Embedded documentation resources ───────────────────────────────────
 
@@ -32,7 +35,7 @@ pub struct ToolDoc {
 }
 
 impl ToolDoc {
-    fn from_tool(tool: Tool) -> Self {
+    pub fn from_tool(tool: Tool) -> Self {
         Self {
             name: tool.name.to_string(),
             description: tool.description.as_ref().map(|value| value.to_string()),
@@ -114,13 +117,21 @@ fn doc_resources(_heap: bool, _fs: bool) -> Vec<Resource> {
 
 /// Read a single documentation resource by URI.
 /// Returns `None` when the URI is not recognised.
-fn read_doc_resource(uri: &str, heap: bool, fs: bool) -> Option<ReadResourceResult> {
+fn read_doc_resource(
+    uri: &str,
+    heap: bool,
+    fs: bool,
+    extra: Vec<Tool>,
+) -> Option<ReadResourceResult> {
     use crate::api::ApiDoc;
     use utoipa::OpenApi as _;
 
     let openapi_json = serde_json::to_string_pretty(&ApiDoc::openapi()).unwrap_or_default();
-    let tools_json =
-        serde_json::to_string_pretty(&built_in_tool_catalog(heap, fs)).unwrap_or_default();
+    let mut catalog = built_in_tool_catalog(heap, fs);
+    catalog
+        .tools
+        .extend(extra.into_iter().map(ToolDoc::from_tool));
+    let tools_json = serde_json::to_string_pretty(&catalog).unwrap_or_default();
 
     let text = match uri {
         "docs://readme" => (README_MD.to_string(), "text/markdown"),
@@ -206,6 +217,7 @@ const RUN_JS_TASK_POLL_INTERVAL_MS: u64 = 1_000;
 /// and its `--max-concurrent-executions` semaphore.
 fn spawn_run_js_task(
     tasks: &TaskManager,
+    caller: Caller,
     runtime: Arc<Engine>,
     arguments_json: String,
     session_id: Option<String>,
@@ -230,7 +242,7 @@ fn spawn_run_js_task(
             };
             tokio::select! {
                 _ = ctx.cancelled() => Err(TaskExit::Cancelled),
-                response = invoke => tool_result(response).map_err(TaskExit::Error),
+                response = JS_CALLER.scope(caller, invoke) => tool_result(response).map_err(TaskExit::Error),
             }
         })
     })
@@ -251,58 +263,84 @@ fn arguments_to_json(arguments: Option<&JsonObject>) -> String {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RunJsArgs {
+    /// JavaScript or TypeScript code to run. Provide either `code` or `file`, not both (passing both is an error).
     #[serde(default)]
     pub code: Option<String>,
+    /// Path to a JavaScript/TypeScript file on the server's own filesystem to read and execute instead of inline `code`. Disabled by default: the server must be started with `--allow-run-js-file` or a `run_js_file` policy, otherwise the call is rejected.
     #[serde(default)]
     pub file: Option<String>,
+    /// Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags. Omit for a fresh session.
     #[serde(default)]
     pub heap: Option<String>,
+    /// Filesystem snapshot to mount at /work: a label name or a CA id (hex),
+    /// e.g. from fs_ls/fs_pull or a previous execution's `fs` result. Omit to
+    /// continue this session's filesystem, which is mounted automatically.
     #[serde(default)]
     pub fs: Option<String>,
     /// Wait for execution and snapshot persistence before returning. Useful for
     /// request-scoped hosts such as Lambda; false preserves asynchronous mode.
     #[serde(default)]
     pub wait: bool,
+    /// Maximum V8 heap memory in megabytes for this execution (minimum 4, default 8), overriding the server default.
     #[serde(default)]
     pub heap_memory_max_mb: Option<usize>,
+    /// Maximum execution time in seconds for this execution (1-300, default 30), overriding the server default.
     #[serde(default)]
     pub execution_timeout_secs: Option<u64>,
+    /// Key-value string pairs to associate with the resulting heap snapshot,
+    /// for later retrieval via query_heaps_by_tags.
     #[serde(default)]
     pub tags: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct StatelessRunJsArgs {
+    /// JavaScript or TypeScript code to run. Provide either `code` or `file`, not both (passing both is an error).
     #[serde(default)]
     pub code: Option<String>,
+    /// Path to a JavaScript/TypeScript file on the server's own filesystem to read and execute instead of inline `code`. Disabled by default: the server must be started with `--allow-run-js-file` or a `run_js_file` policy, otherwise the call is rejected.
     #[serde(default)]
     pub file: Option<String>,
+    /// Maximum V8 heap memory in megabytes for this execution (minimum 4, default 8), overriding the server default.
     #[serde(default)]
     pub heap_memory_max_mb: Option<usize>,
+    /// Maximum execution time in seconds for this execution (1-300, default 30), overriding the server default.
     #[serde(default)]
     pub execution_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ExecutionIdArg {
+    /// ID returned by run_js when the execution was submitted.
     pub execution_id: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct GetExecutionOutputArgs {
+    /// ID returned by run_js when the execution was submitted.
     pub execution_id: String,
+    /// Line-based paging: one-based console-output line number to start
+    /// reading from (1 is the first line; the default). Use
+    /// next_line_offset from a previous response to resume.
     #[serde(default)]
     pub line_offset: Option<u64>,
+    /// Maximum number of console-output lines to return in line-based mode.
     #[serde(default)]
     pub line_limit: Option<u64>,
+    /// Byte-based paging: byte offset into the console output to start
+    /// reading from. If provided, byte mode takes precedence over line mode.
+    /// Use next_byte_offset from a previous response to resume.
     #[serde(default)]
     pub byte_offset: Option<u64>,
+    /// Maximum number of console-output bytes to return in byte-based mode.
     #[serde(default)]
     pub byte_limit: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ListSessionSnapshotsArgs {
+    /// Comma-separated fields to include per entry: index, input_heap,
+    /// output_heap, code, timestamp. Omit for all fields.
     #[serde(default)]
     pub fields: Option<String>,
 }
@@ -315,8 +353,11 @@ pub struct ArtifactKeyArg {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ExecutionWorkerArtifactArg {
+    /// Artifact key to store the payload under (same key overwrites).
     pub key: String,
+    /// Mime type to store with the artifact, e.g. "image/png".
     pub mime_type: String,
+    /// Artifact payload bytes, base64-encoded.
     pub data_base64: String,
 }
 
@@ -335,78 +376,114 @@ pub struct ArtifactUploadUrlArgs {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct HeapArg {
+    /// Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags.
     pub heap: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SetHeapTagsArgs {
+    /// Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags.
     pub heap: String,
+    /// Key-value string pairs to set as the heap's tags. Replaces all
+    /// existing tags.
     pub tags: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct DeleteHeapTagsArgs {
+    /// Heap snapshot content hash (SHA-256 hex), as returned by a completed run_js execution or query_heaps_by_tags.
     pub heap: String,
+    /// Comma-separated tag keys to delete. Omit to delete all tags.
     #[serde(default)]
     pub keys: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct TagsArg {
+    /// Key-value string pairs to match. Returns heaps whose tags contain all
+    /// of these pairs.
     pub tags: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsPullArgs {
+    /// Filesystem snapshot label name to resolve to its head CA id (see fs_ls).
     pub label: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsLabelArgs {
+    /// Label name to create or repoint.
     pub name: String,
+    /// Filesystem snapshot content-addressed ID (hex), e.g. the `fs` value returned by run_js or fs_ls/fs_pull.
     pub ca_id: String,
+    /// Optional commit-style note recorded on the label's reflog entry (max 4096 bytes).
     #[serde(default)]
     pub message: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsLogArgs {
+    /// Filesystem snapshot label name whose reflog (move history) to show.
     pub label: String,
+    /// Return only the most recent N reflog entries. Omit for the full history.
     #[serde(default)]
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsPushArgs {
+    /// Filesystem snapshot content-addressed ID (hex), e.g. the `fs` value returned by run_js or fs_ls/fs_pull.
     pub ca_id: String,
+    /// Label to advance to `ca_id`. Required unless detach=true.
     #[serde(default)]
     pub label: Option<String>,
+    /// The label head you pulled (CA id, hex). The push is rejected if the
+    /// label moved since (reject-and-rebase). Omit only when creating a new
+    /// label: pushing to an existing label without `expected` is rejected
+    /// unless force=true.
     #[serde(default)]
     pub expected: Option<String>,
+    /// Move the label to `ca_id` unconditionally, overriding the
+    /// reject-and-rebase check (even if it advanced since `expected`, or
+    /// `expected` was omitted).
     #[serde(default)]
     pub force: Option<bool>,
+    /// Return the CA id without touching any label (status=detached).
     #[serde(default)]
     pub detach: Option<bool>,
+    /// Optional commit-style note recorded on the label's reflog entry (max 4096 bytes).
     #[serde(default)]
     pub message: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsResetArgs {
+    /// Filesystem snapshot label name to reset (rollback).
     pub label: String,
+    /// Filesystem snapshot content-addressed ID (hex), e.g. the `fs` value returned by run_js or fs_ls/fs_pull.
     pub ca_id: String,
+    /// Allow resetting to a CA id that does not appear in the label's
+    /// reflog. Default false: the CA id must appear in the reflog (see fs_log).
     #[serde(default)]
     pub allow_unlogged: Option<bool>,
+    /// Optional commit-style note recorded on the label's reflog entry (max 4096 bytes).
     #[serde(default)]
     pub message: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FsMergeArgs {
+    /// CA id (hex) of one filesystem snapshot to merge (the "ours" side).
     pub ours: String,
+    /// CA id (hex) of the other filesystem snapshot to merge (the "theirs" side).
     pub theirs: String,
+    /// CA id (hex) of the snapshot both sides diverged from, so only paths
+    /// both sides changed conflict. Omit for a 2-way merge.
     #[serde(default)]
     pub base: Option<String>,
+    /// Auto-resolve remaining conflicts to this side: "ours" or "theirs".
+    /// Omit to get conflict details back instead.
     #[serde(default)]
     pub prefer: Option<String>,
 }
@@ -485,11 +562,13 @@ fn filter_tools_by_capability(tools: &mut Vec<Tool>, heap: bool, fs: bool) {
 #[derive(Clone)]
 pub struct McpService {
     runtime: Arc<Engine>,
+    skills: Option<Arc<Catalog>>,
     verifier: Option<Arc<SessionVerifier>>,
     /// Set once during `initialize` from X-MCP-Session-Id header.
     session_id: Arc<OnceLock<String>>,
     /// X-MCP-* headers from the initialize request, available for policy evaluation.
     mcp_headers: Arc<OnceLock<McpRequestHeaders>>,
+    legacy: Arc<mcp_proxy::subscriptions::legacy::Connection>,
     /// Tool registry generated by `#[tool_router]`.
     tool_router: ToolRouter<McpService>,
     /// Authorizes private setup tools only on a disposable worker's stdio
@@ -528,8 +607,10 @@ impl McpService {
         Self {
             runtime,
             verifier,
+            skills: None,
             session_id: Arc::new(OnceLock::new()),
             mcp_headers: Arc::new(OnceLock::new()),
+            legacy: Arc::default(),
             tool_router: Self::tool_router(),
             execution_worker: false,
             tasks: TaskManager::new(),
@@ -561,6 +642,12 @@ impl McpService {
     #[doc(hidden)]
     pub fn with_execution_worker_mode(mut self) -> Self {
         self.execution_worker = true;
+        self.skills = None;
+        self
+    }
+
+    pub fn with_skills(mut self, skills: Option<Arc<Catalog>>) -> Self {
+        self.skills = skills;
         self
     }
 
@@ -603,7 +690,9 @@ impl McpService {
         self.dispatch("get_execution_output", &args).await
     }
 
-    #[tool(description = "Cancel a running execution. Terminates the V8 isolate.")]
+    #[tool(
+        description = "Cancel a running execution. Terminates the V8 isolate; cancellation is terminal — the execution ends with status cancelled and produces no result or heap snapshot. Cancelling an execution that is not running is an error. Returns { ok: true } on success."
+    )]
     pub async fn cancel_execution(
         &self,
         Parameters(args): Parameters<ExecutionIdArg>,
@@ -611,7 +700,9 @@ impl McpService {
         self.dispatch("cancel_execution", &args).await
     }
 
-    #[tool(description = "List all executions with their status.")]
+    #[tool(
+        description = "List all executions known to the server with their status. Returns { executions: [{ execution_id, status, started_at, completed_at }] }; use get_execution for a single execution's result."
+    )]
     pub async fn list_executions(&self) -> Result<CallToolResult, McpError> {
         self.dispatch("list_executions", &json!({})).await
     }
@@ -796,6 +887,417 @@ impl McpService {
     }
 }
 
+impl McpService {
+    fn skill_session(&self) -> Option<&str> {
+        self.session_id.get().map(String::as_str)
+    }
+}
+
+// A local skill URI always resolves in the catalog that owns it. A failed
+// local lookup must never fall through to an upstream with the same name.
+fn local_skill(runtime: &Engine, uri: &str) -> bool {
+    runtime.mcp_client_manager().is_none()
+        || uri
+            .strip_prefix("skill://")
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(crate::skills::reserved_alias)
+}
+
+// In a mixed catalog, finish the local pages first. The last local page
+// includes the first upstream page. A continuation then resumes only the
+// proxy, whose cursor still authenticates the caller, method and position.
+fn resume_proxy(request: &mut Option<PaginatedRequestParams>) -> bool {
+    let Some(cursor) = request.as_mut().and_then(|p| p.cursor.as_mut()) else {
+        return false;
+    };
+    let Some(id) = cursor.strip_prefix("proxy:") else {
+        return false;
+    };
+    *cursor = id.to_owned();
+    true
+}
+
+fn mark_proxy(cursor: &mut Option<String>) {
+    if let Some(id) = cursor {
+        id.insert_str(0, "proxy:");
+    }
+}
+
+// Keep both primary adapters identical. The SDK uses concrete handler
+// methods and the default implementations do not delegate to a common base.
+macro_rules! proxy_methods {
+    () => {
+        async fn on_initialized(&self, _: rmcp::service::NotificationContext<RoleServer>) {
+            self.legacy.ready();
+        }
+
+        #[allow(deprecated)]
+        async fn set_level(
+            &self,
+            request: SetLevelRequestParams,
+            mut context: RequestContext<RoleServer>,
+        ) -> Result<(), McpError> {
+            self.legacy.attach(&mut context)?;
+            mcp_proxy::logging::set_level(&self.runtime, &context, request.level).await
+        }
+
+        async fn subscribe(
+            &self,
+            request: SubscribeRequestParams,
+            mut context: RequestContext<RoleServer>,
+        ) -> Result<(), McpError> {
+            self.legacy.attach(&mut context)?;
+            Box::pin(mcp_proxy::subscriptions::legacy::subscribe(
+                &self.runtime,
+                context,
+                request.uri,
+            ))
+            .await
+        }
+
+        async fn unsubscribe(
+            &self,
+            request: UnsubscribeRequestParams,
+            mut context: RequestContext<RoleServer>,
+        ) -> Result<(), McpError> {
+            self.legacy.attach(&mut context)?;
+            mcp_proxy::subscriptions::legacy::unsubscribe(context, request.uri).await
+        }
+
+        async fn discover(
+            &self,
+            context: RequestContext<RoleServer>,
+        ) -> Result<DiscoverResult, McpError> {
+            if let Some(catalog) = &self.skills {
+                catalog.caller(&context, self.skill_session())?;
+            }
+            let mut info = self.get_info();
+            if mcp_proxy::progress::logging_available(
+                self.runtime.mcp_client_manager().as_deref(),
+                &context,
+            ) {
+                info.capabilities.logging = Some(Default::default());
+            }
+            Ok(DiscoverResult::from_server_info(
+                self.supported_protocol_versions().into_owned(),
+                info,
+            ))
+        }
+
+        #[allow(deprecated)]
+        async fn on_roots_list_changed(
+            &self,
+            context: rmcp::service::NotificationContext<RoleServer>,
+        ) {
+            if let Some(manager) = self.runtime.mcp_client_manager() {
+                mcp_proxy::legacy::roots_changed(&manager, context);
+            }
+        }
+
+        async fn on_custom_request(
+            &self,
+            request: CustomRequest,
+            context: RequestContext<RoleServer>,
+        ) -> Result<CustomResult, McpError> {
+            if request.method.starts_with("events/") {
+                let manager = self
+                    .runtime
+                    .mcp_client_manager()
+                    .ok_or_else(mcp_proxy::unavailable)?;
+                let router = ProxyRouter::native(&manager, &context);
+                if !context
+                    .protocol_version()
+                    .is_some_and(|v| !v.has_initialize())
+                    || !mcp_proxy::events::available(&manager)
+                {
+                    return Err(mcp_proxy::unavailable());
+                }
+                if request.method == "events/stream" {
+                    return Box::pin(mcp_proxy::events::stream::dispatch(&router, request)).await;
+                }
+                return router
+                    .run(mcp_proxy::events::dispatch(&router, request))
+                    .await;
+            }
+            Box::pin(mcp_proxy::subscriptions::custom(
+                &self.runtime,
+                request,
+                context,
+            ))
+            .await
+        }
+
+        async fn list_resources(
+            &self,
+            request: Option<PaginatedRequestParams>,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ListResourcesResult, McpError> {
+            let mut docs = doc_resources(self.runtime.heap_enabled(), self.runtime.fs_enabled());
+            let manager = self.runtime.mcp_client_manager();
+            let local = self.skills.as_ref().filter(|_| inline(&context));
+            let mut request = request;
+            if let Some(catalog) = local {
+                let caller = catalog.caller(&context, self.skill_session())?;
+                if manager.is_none() || !resume_proxy(&mut request) {
+                    let cursor = request.take().and_then(|p| p.cursor);
+                    let page = catalog
+                        .view(&caller, None)
+                        .await?
+                        .resources(docs, None, cursor)?;
+                    if page.next_cursor.is_some() || manager.is_none() {
+                        return Ok(page);
+                    }
+                    docs = page.resources;
+                }
+            }
+            let Some(manager) = manager else {
+                return Ok(ListResourcesResult::with_all_items(docs));
+            };
+            let router = ProxyRouter::native(&manager, &context);
+            let mut page = router
+                .run(mcp_proxy::apps::bridge::list(
+                    &self.runtime,
+                    &router,
+                    request,
+                    docs,
+                ))
+                .await?;
+            if local.is_some() {
+                mark_proxy(&mut page.next_cursor);
+            }
+            Ok(page)
+        }
+
+        async fn list_resource_templates(
+            &self,
+            request: Option<PaginatedRequestParams>,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ListResourceTemplatesResult, McpError> {
+            let Some(manager) = self.runtime.mcp_client_manager() else {
+                return Ok(ListResourceTemplatesResult::default());
+            };
+            let router = ProxyRouter::native(&manager, &context);
+            router.run(router.list(request, Vec::new())).await
+        }
+
+        async fn read_resource(
+            &self,
+            request: ReadResourceRequestParams,
+            mut context: RequestContext<RoleServer>,
+        ) -> Result<ReadResourceResponse, McpError> {
+            self.legacy.attach(&mut context)?;
+            let docs = |extra| {
+                read_doc_resource(
+                    &request.uri,
+                    self.runtime.heap_enabled(),
+                    self.runtime.fs_enabled(),
+                    extra,
+                )
+            };
+            let is_doc = request.uri.starts_with("docs://");
+            if let Some(catalog) = &self.skills
+                && ((is_doc && inline(&context))
+                    || (!is_doc && local_skill(&self.runtime, &request.uri)))
+            {
+                let caller = catalog.caller(&context, self.skill_session())?;
+                if !is_doc {
+                    return catalog
+                        .view(&caller, Some(&request.uri))
+                        .await?
+                        .read(&request.uri)
+                        .map(Into::into);
+                }
+                let extra = if request.uri == "docs://tools" {
+                    catalog.author_tools(&caller).await?
+                } else {
+                    vec![]
+                };
+                let result = docs(extra)
+                    .ok_or_else(|| McpError::invalid_params("Unknown resource URI", None))?;
+                return Ok(result
+                    .with_ttl_ms(0)
+                    .with_cache_scope(CacheScope::Private)
+                    .into());
+            }
+            if is_doc {
+                return docs(vec![]).map(Into::into).ok_or_else(|| {
+                    McpError::resource_not_found("Unknown local resource URI", None)
+                });
+            }
+            let manager = self
+                .runtime
+                .mcp_client_manager()
+                .ok_or_else(|| McpError::resource_not_found("Unknown resource URI", None))?;
+            let router = ProxyRouter::native(&manager, &context);
+            if request.uri.starts_with("ui://") {
+                return router
+                    .run(mcp_proxy::apps::bridge::read(
+                        &self.runtime,
+                        &router,
+                        request,
+                    ))
+                    .await;
+            }
+            router.run(router.read(request)).await
+        }
+
+        async fn read_resource_directory(
+            &self,
+            request: ReadResourceDirectoryRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ReadResourceDirectoryResult, McpError> {
+            if let Some(catalog) = &self.skills
+                && local_skill(&self.runtime, &request.uri)
+            {
+                let caller = catalog.caller(&context, self.skill_session())?;
+                return catalog.view(&caller, Some(&request.uri)).await?.resources(
+                    vec![],
+                    Some(&request.uri),
+                    request.cursor,
+                );
+            }
+            let manager = self
+                .runtime
+                .mcp_client_manager()
+                .ok_or_else(mcp_proxy::unavailable)?;
+            let router = ProxyRouter::native(&manager, &context);
+            router.run(router.directory(request)).await
+        }
+
+        async fn list_skills(
+            &self,
+            request: Option<PaginatedRequestParams>,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ListSkillsResult, McpError> {
+            let manager = self.runtime.mcp_client_manager();
+            let mut request = request;
+            let mut skills = Vec::new();
+            if let Some(catalog) = &self.skills {
+                let caller = catalog.caller(&context, self.skill_session())?;
+                let remote =
+                    mcp_proxy::capabilities(manager.as_deref(), true, false).supports_skills();
+                if !remote || !resume_proxy(&mut request) {
+                    let cursor = request.take().and_then(|p| p.cursor);
+                    let page = catalog.view(&caller, None).await?.list(cursor)?;
+                    if page.next_cursor.is_some() || !remote {
+                        return Ok(page);
+                    }
+                    skills = page.skills;
+                }
+            }
+            let manager = manager.ok_or_else(mcp_proxy::unavailable)?;
+            let router = ProxyRouter::native(&manager, &context);
+            let mut page: ListSkillsResult = router.run(router.list(request, skills)).await?;
+            if self.skills.is_some() {
+                mark_proxy(&mut page.next_cursor);
+            }
+            Ok(page)
+        }
+
+        async fn get_skill(
+            &self,
+            request: GetSkillRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<GetSkillResult, McpError> {
+            if let Some(catalog) = &self.skills
+                && local_skill(&self.runtime, &request.uri)
+            {
+                let caller = catalog.caller(&context, self.skill_session())?;
+                return catalog
+                    .view(&caller, Some(&request.uri))
+                    .await?
+                    .get(&request.uri);
+            }
+            let manager = self
+                .runtime
+                .mcp_client_manager()
+                .ok_or_else(mcp_proxy::unavailable)?;
+            let router = ProxyRouter::native(&manager, &context);
+            router.run(router.skill(request)).await
+        }
+
+        async fn list_prompts(
+            &self,
+            request: Option<PaginatedRequestParams>,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ListPromptsResult, McpError> {
+            let manager = self
+                .runtime
+                .mcp_client_manager()
+                .ok_or_else(mcp_proxy::unavailable)?;
+            let router = ProxyRouter::native(&manager, &context);
+            router.run(router.list(request, Vec::new())).await
+        }
+
+        async fn get_prompt(
+            &self,
+            request: GetPromptRequestParams,
+            mut context: RequestContext<RoleServer>,
+        ) -> Result<GetPromptResponse, McpError> {
+            self.legacy.attach(&mut context)?;
+            let manager = self
+                .runtime
+                .mcp_client_manager()
+                .ok_or_else(mcp_proxy::unavailable)?;
+            let router = ProxyRouter::native(&manager, &context);
+            router.run(router.prompt(request)).await
+        }
+
+        async fn complete(
+            &self,
+            request: CompleteRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<CompleteResult, McpError> {
+            let manager = self
+                .runtime
+                .mcp_client_manager()
+                .ok_or_else(mcp_proxy::unavailable)?;
+            let router = ProxyRouter::native(&manager, &context);
+            router.run(router.complete(request)).await
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, McpError> {
+            let mut page = mcp_proxy::tools::list(&self.runtime, &context).await?;
+            if let Some(catalog) = &self.skills {
+                page.tools
+                    .retain(|t| !matches!(t.name.as_ref(), "register_skill" | "edit_skill"));
+                if inline(&context) {
+                    let caller = catalog.caller(&context, self.skill_session())?;
+                    page.tools.extend(catalog.author_tools(&caller).await?);
+                }
+            }
+            Ok(page)
+        }
+    };
+}
+
+fn inline(context: &RequestContext<RoleServer>) -> bool {
+    context.meta.protocol_version() == Some(ProtocolVersion::V_2026_07_28)
+}
+
+async fn call_author_tool(
+    catalog: Option<&Catalog>,
+    context: &RequestContext<RoleServer>,
+    session: Option<&str>,
+    request: CallToolRequestParams,
+) -> Result<CallToolResponse, McpError> {
+    let catalog = catalog
+        .filter(|c| c.allows_edits())
+        .ok_or_else(|| McpError::invalid_params("Unknown tool", None))?;
+    let caller = catalog.caller(context, session)?;
+    let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
+    let result =
+        match crate::mcp_dispatch::author_skill(catalog, &caller, &request.name, args).await {
+            Ok(value) => CallToolResult::success(vec![ContentBlock::json(value)?]),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(error)]),
+        };
+    Ok(result.into())
+}
+
 impl ServerHandler for McpService {
     fn get_info(&self) -> ServerConfig {
         let instructions = self.runtime.instructions_override()
@@ -813,65 +1315,37 @@ impl ServerHandler for McpService {
                      docs://llms-txt, docs://openapi, and docs://tools before calling tools."
                 )
             });
-        ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .enable_tasks()
-                .build(),
-        )
+        ServerConfig::new(mcp_proxy::capabilities(
+            self.runtime.mcp_client_manager().as_deref(),
+            true,
+            self.skills.is_some(),
+        ))
         .with_instructions(instructions)
     }
 
-    async fn list_resources(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult::with_all_items(doc_resources(
-            self.runtime.heap_enabled(),
-            self.runtime.fs_enabled(),
-        )))
-    }
+    proxy_methods!();
 
-    async fn read_resource(
-        &self,
-        request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResponse, McpError> {
-        read_doc_resource(
-            &request.uri,
-            self.runtime.heap_enabled(),
-            self.runtime.fs_enabled(),
-        )
-        .map(Into::into)
-        .ok_or_else(|| {
-            McpError::resource_not_found(format!("Unknown resource URI: {}", request.uri), None)
-        })
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(self.runtime.mcp_tools()))
-    }
-
+    // rmcp's synchronous schema lookup has no verified request context.
+    // Authoring tools are resolved only by the guarded handlers above.
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tool_router.get(name).cloned().or_else(|| {
-            self.runtime.http_functions.get()?;
-            crate::http_functions::tools()
-                .into_iter()
-                .find(|tool| tool.name.as_ref() == name)
-        })
+        self.tool_router
+            .get(name)
+            .cloned()
+            .or_else(|| mcp_proxy::tools::get(&self.runtime, name))
+            .or_else(|| {
+                self.runtime.http_functions.get()?;
+                crate::http_functions::tools()
+                    .into_iter()
+                    .find(|tool| tool.name.as_ref() == name)
+            })
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        self.legacy.attach(&mut context)?;
         // Session-less (2026-07-28) clients never send `initialize`, but each
         // of their requests gets a fresh service instance, so first-call
         // capture here sees that request's own headers.
@@ -884,8 +1358,20 @@ impl ServerHandler for McpService {
             )
             .await;
         }
+        if self.skills.is_some() && matches!(request.name.as_ref(), "register_skill" | "edit_skill")
+        {
+            return call_author_tool(
+                self.skills.as_deref(),
+                &context,
+                self.skill_session(),
+                request,
+            )
+            .await;
+        }
         if crate::http_functions::is_management_tool(&request.name) {
-            let args = request.arguments.clone()
+            let args = request
+                .arguments
+                .clone()
                 .map(serde_json::Value::Object)
                 .unwrap_or_else(|| serde_json::json!({}));
             let value = crate::http_functions::call_tool(&self.runtime, &request.name, args).await;
@@ -911,11 +1397,18 @@ impl ServerHandler for McpService {
         {
             return Ok(result.into());
         }
+        if let Some(result) =
+            Box::pin(mcp_proxy::tools::call(&self.runtime, &request, &context)).await
+        {
+            return result;
+        }
         // SEP-2663: run_js (the long-running tool) executes as a task when
         // the client declared the tasks extension capability, unless it asked
         // to hold this invocation open with wait=true.
         if request.name.as_ref() == "run_js"
-            && !request.arguments.as_ref()
+            && !request
+                .arguments
+                .as_ref()
                 .and_then(|args| args.get("wait"))
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false)
@@ -925,6 +1418,7 @@ impl ServerHandler for McpService {
         {
             let task = spawn_run_js_task(
                 &self.tasks,
+                Caller::new(&context),
                 self.runtime.clone(),
                 arguments_to_json(request.arguments.as_ref()),
                 self.session_id.get().cloned(),
@@ -932,24 +1426,34 @@ impl ServerHandler for McpService {
             );
             return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
         }
-        self.tool_router
-            .call(ToolCallContext::new(self, request, context))
+        JS_CALLER
+            .scope(
+                Caller::new(&context),
+                self.tool_router
+                    .call(ToolCallContext::new(self, request, context)),
+            )
             .await
     }
 
     async fn get_task(
         &self,
         request: GetTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
+        if mcp_proxy::tasks::is_remote(&request.task_id) {
+            return mcp_proxy::tasks::get(&self.runtime, &context, request).await;
+        }
         Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
     }
 
     async fn update_task(
         &self,
         request: UpdateTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
+        if mcp_proxy::tasks::is_remote(&request.task_id) {
+            return mcp_proxy::tasks::update(&self.runtime, &context, request).await;
+        }
         self.tasks
             .update_task(&request.task_id, request.input_responses)
     }
@@ -957,8 +1461,11 @@ impl ServerHandler for McpService {
     async fn cancel_task(
         &self,
         request: CancelTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
+        if mcp_proxy::tasks::is_remote(&request.task_id) {
+            return mcp_proxy::tasks::cancel(&self.runtime, &context, request).await;
+        }
         self.tasks.cancel_task(&request.task_id)
     }
 
@@ -975,7 +1482,13 @@ impl ServerHandler for McpService {
         )
         .await;
         context.peer.set_peer_info(request.clone());
-        self.negotiate_initialize(&request)
+        let mut response = self.negotiate_initialize(&request)?;
+        response.capabilities =
+            mcp_proxy::capabilities(self.runtime.mcp_client_manager().as_deref(), false, false);
+        self.legacy
+            .initialize(&self.runtime, context, &mut response.capabilities)
+            .await?;
+        Ok(response)
     }
 }
 
@@ -988,9 +1501,11 @@ impl ServerHandler for McpService {
 #[derive(Clone)]
 pub struct StatelessMcpService {
     runtime: Arc<Engine>,
+    skills: Option<Arc<Catalog>>,
     verifier: Option<Arc<SessionVerifier>>,
     /// X-MCP-* headers from the initialize request, available for policy evaluation.
     mcp_headers: Arc<OnceLock<McpRequestHeaders>>,
+    legacy: Arc<mcp_proxy::subscriptions::legacy::Connection>,
     tool_router: ToolRouter<StatelessMcpService>,
     /// Backing store for asynchronous task execution (SEP-2663). Shared
     /// across service instances (see `with_task_manager`).
@@ -1003,10 +1518,17 @@ impl StatelessMcpService {
         Self {
             runtime,
             verifier,
+            skills: None,
             mcp_headers: Arc::new(OnceLock::new()),
+            legacy: Arc::default(),
             tool_router: Self::tool_router(),
             tasks: TaskManager::new(),
         }
+    }
+
+    pub fn with_skills(mut self, skills: Option<Arc<Catalog>>) -> Self {
+        self.skills = skills;
+        self
     }
 
     /// Share a `TaskManager` across service instances (see
@@ -1086,6 +1608,12 @@ impl StatelessMcpService {
     }
 }
 
+impl StatelessMcpService {
+    fn skill_session(&self) -> Option<&str> {
+        None
+    }
+}
+
 impl ServerHandler for StatelessMcpService {
     fn get_info(&self) -> ServerConfig {
         let instructions = self
@@ -1098,67 +1626,56 @@ impl ServerHandler for StatelessMcpService {
                  docs://llms-txt, docs://openapi, and docs://tools before calling tools."
                     .to_string()
             });
-        ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .enable_tasks()
-                .build(),
-        )
+        ServerConfig::new(mcp_proxy::capabilities(
+            self.runtime.mcp_client_manager().as_deref(),
+            true,
+            self.skills.is_some(),
+        ))
         .with_instructions(instructions)
     }
 
-    async fn list_resources(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult::with_all_items(doc_resources(
-            false, false,
-        )))
-    }
+    proxy_methods!();
 
-    async fn read_resource(
-        &self,
-        request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResponse, McpError> {
-        read_doc_resource(&request.uri, false, false)
-            .map(Into::into)
-            .ok_or_else(|| {
-                McpError::resource_not_found(format!("Unknown resource URI: {}", request.uri), None)
-            })
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(self.runtime.mcp_tools()))
-    }
-
+    // rmcp's synchronous schema lookup has no verified request context.
+    // Authoring tools are resolved only by the guarded handlers above.
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tool_router.get(name).cloned().or_else(|| {
-            self.runtime.http_functions.get()?;
-            crate::http_functions::tools()
-                .into_iter()
-                .find(|tool| tool.name.as_ref() == name)
-        })
+        self.tool_router
+            .get(name)
+            .cloned()
+            .or_else(|| mcp_proxy::tools::get(&self.runtime, name))
+            .or_else(|| {
+                self.runtime.http_functions.get()?;
+                crate::http_functions::tools()
+                    .into_iter()
+                    .find(|tool| tool.name.as_ref() == name)
+            })
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        self.legacy.attach(&mut context)?;
         // Session-less (2026-07-28) clients never send `initialize`; capture
         // this request's headers on the fresh per-request service instance.
         if self.mcp_headers.get().is_none() {
             capture_mcp_headers(&context, None, &self.mcp_headers, self.verifier.as_ref()).await;
         }
+        if self.skills.is_some() && matches!(request.name.as_ref(), "register_skill" | "edit_skill")
+        {
+            return call_author_tool(
+                self.skills.as_deref(),
+                &context,
+                self.skill_session(),
+                request,
+            )
+            .await;
+        }
         if crate::http_functions::is_management_tool(&request.name) {
-            let args = request.arguments.clone()
+            let args = request
+                .arguments
+                .clone()
                 .map(serde_json::Value::Object)
                 .unwrap_or_else(|| serde_json::json!({}));
             let value = crate::http_functions::call_tool(&self.runtime, &request.name, args).await;
@@ -1183,6 +1700,11 @@ impl ServerHandler for StatelessMcpService {
         {
             return Ok(result.into());
         }
+        if let Some(result) =
+            Box::pin(mcp_proxy::tools::call(&self.runtime, &request, &context)).await
+        {
+            return result;
+        }
         // SEP-2663: run_js executes as a task when the client declared the
         // tasks extension capability.
         if request.name.as_ref() == "run_js"
@@ -1192,6 +1714,7 @@ impl ServerHandler for StatelessMcpService {
         {
             let task = spawn_run_js_task(
                 &self.tasks,
+                Caller::new(&context),
                 self.runtime.clone(),
                 arguments_to_json(request.arguments.as_ref()),
                 None,
@@ -1199,24 +1722,34 @@ impl ServerHandler for StatelessMcpService {
             );
             return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
         }
-        self.tool_router
-            .call(ToolCallContext::new(self, request, context))
+        JS_CALLER
+            .scope(
+                Caller::new(&context),
+                self.tool_router
+                    .call(ToolCallContext::new(self, request, context)),
+            )
             .await
     }
 
     async fn get_task(
         &self,
         request: GetTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
+        if mcp_proxy::tasks::is_remote(&request.task_id) {
+            return mcp_proxy::tasks::get(&self.runtime, &context, request).await;
+        }
         Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
     }
 
     async fn update_task(
         &self,
         request: UpdateTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
+        if mcp_proxy::tasks::is_remote(&request.task_id) {
+            return mcp_proxy::tasks::update(&self.runtime, &context, request).await;
+        }
         self.tasks
             .update_task(&request.task_id, request.input_responses)
     }
@@ -1224,8 +1757,11 @@ impl ServerHandler for StatelessMcpService {
     async fn cancel_task(
         &self,
         request: CancelTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
+        if mcp_proxy::tasks::is_remote(&request.task_id) {
+            return mcp_proxy::tasks::cancel(&self.runtime, &context, request).await;
+        }
         self.tasks.cancel_task(&request.task_id)
     }
 
@@ -1236,7 +1772,13 @@ impl ServerHandler for StatelessMcpService {
     ) -> Result<InitializeResult, McpError> {
         capture_mcp_headers(&context, None, &self.mcp_headers, self.verifier.as_ref()).await;
         context.peer.set_peer_info(request.clone());
-        self.negotiate_initialize(&request)
+        let mut response = self.negotiate_initialize(&request)?;
+        response.capabilities =
+            mcp_proxy::capabilities(self.runtime.mcp_client_manager().as_deref(), false, false);
+        self.legacy
+            .initialize(&self.runtime, context, &mut response.capabilities)
+            .await?;
+        Ok(response)
     }
 }
 

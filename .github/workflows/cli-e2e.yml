@@ -34,7 +34,8 @@ jobs:
       - name: Run bash CLI E2E tests
         run: |
           # Start the server in HTTP stateless mode (the default: no heap/fs)
-          ./server-bin --http-port 3000 &
+          ./server-bin --bind-host 127.0.0.1 --http-port 3000 \
+            --policies-json "$(python3 server/tests/fixtures/e2e_policies.py cli)" &
           SERVER_PID=$!
 
           cleanup() { kill $SERVER_PID 2>/dev/null || true; }

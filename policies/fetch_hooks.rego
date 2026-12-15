@@ -10,9 +10,9 @@ package mcp.fetch
 #     }
 #   }'
 #
-# A hook rule evaluates to a bool (allow/deny), or to an object:
+# A hook rule evaluates to a bool (abstain/deny), or to an object:
 #   {"allow": bool, "reason": string, "input"|"output": object}
-# An undefined rule abstains (allow, no mutation). Pre hooks run in order,
+# An undefined rule abstains without granting access. Pre hooks run in order,
 # then the policies evaluate the effective (post-mutation) input.
 
 # ── pre: upgrade http:// to https:// before the policy sees it ────────────

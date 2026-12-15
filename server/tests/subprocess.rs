@@ -1,8 +1,10 @@
-use std::sync::{Arc, Once};
+#[path = "support/approval.rs"]
+mod approval;
+
+use std::sync::Once;
 
 use server::engine::{
     ExecutionConfig, execute_stateless, initialize_v8,
-    opa::{EvalMode, PolicyChain},
     subprocess::SubprocessConfig,
 };
 
@@ -34,7 +36,7 @@ fn subprocess_environment_is_explicit_only() {
     }
 
     INIT.call_once(initialize_v8);
-    let policy = Arc::new(PolicyChain::new(vec![], EvalMode::All));
+    let policy = approval::policy();
     let subprocess = SubprocessConfig::new(policy);
     let code = r#"
         const condition =
@@ -58,6 +60,7 @@ fn subprocess_environment_is_explicit_only() {
     let (result, _) = execute_stateless(
         code,
         ExecutionConfig::new(64 * 1024 * 1024)
+            .io_hooks(approval::network())
             .maybe_subprocess_config(Some(&subprocess)),
     );
     assert!(
@@ -69,7 +72,7 @@ fn subprocess_environment_is_explicit_only() {
 #[test]
 fn subprocess_runs_without_fetch_or_filesystem_config() {
     INIT.call_once(initialize_v8);
-    let policy = Arc::new(PolicyChain::new(vec![], EvalMode::All));
+    let policy = approval::policy();
     let subprocess = SubprocessConfig::new(policy);
     let code = r#"
         const output = await new Deno.Command('printf', { args: ['hello'] }).output();
@@ -80,6 +83,7 @@ fn subprocess_runs_without_fetch_or_filesystem_config() {
     let (result, _) = execute_stateless(
         code,
         ExecutionConfig::new(64 * 1024 * 1024)
+            .io_hooks(approval::network())
             .maybe_subprocess_config(Some(&subprocess)),
     );
     assert!(result.is_ok(), "subprocess execution failed: {result:?}");
@@ -89,7 +93,7 @@ fn subprocess_runs_without_fetch_or_filesystem_config() {
 #[test]
 fn child_process_fork_relays_node_ipc() {
     INIT.call_once(initialize_v8);
-    let policy = Arc::new(PolicyChain::new(vec![], EvalMode::All));
+    let policy = approval::policy();
     let subprocess = SubprocessConfig::new(policy);
     let child = std::env::temp_dir().join(format!(
         "mcp-node-fork-child-{}-{}.mjs",
@@ -139,6 +143,7 @@ fn child_process_fork_relays_node_ipc() {
     let (result, _) = execute_stateless(
         &code,
         ExecutionConfig::new(64 * 1024 * 1024)
+            .io_hooks(approval::network())
             .maybe_subprocess_config(Some(&subprocess)),
     );
     let victim_contents = std::fs::read_to_string(&victim).unwrap();

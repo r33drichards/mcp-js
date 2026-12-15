@@ -38,10 +38,19 @@ examples/sqlite-wasm/sqlite3.wasm
 ## Step 3 — Start the server with the module loaded
 
 Pre-load the `.wasm` file under the global name `sqlite` with `--wasm-module`.
-Run over HTTP so we can submit the example with `curl`:
+Use the repository’s loopback service profile. The `wasm` grant checks the
+module name and path, and `console` lets the script print query results.
+Run these commands from the repository root and keep the policy variable
+for the optional stub example.
 
 ```bash
-mcp-v8 --heap-store none --http-port 8080 \
+SQLITE_POLICIES=$(jq -nc --arg service "file://$PWD/policies/service.rego" '{
+  service:{policies:[{url:$service}]},
+  wasm:{pre:[{url:"inline:js:function pre(i){return {allow:i.name===\"sqlite\" && i.path===\"examples/sqlite-wasm/sqlite3.wasm\"}}"}]},
+  console:{pre:[{url:"inline:js:function pre(i){return {allow:i.level===0}}"}]}
+}')
+mcp-v8 --heap-store none --http-port 8080 --bind-host 127.0.0.1 \
+  --policies-json "$SQLITE_POLICIES" \
   --wasm-module sqlite=examples/sqlite-wasm/sqlite3.wasm
 ```
 
@@ -84,7 +93,8 @@ module from JavaScript via `run_js` (it's the `__wasm_sqlite` global, exactly as
 below). Add a human description so agents know what it's for:
 
 ```bash
-mcp-v8 --heap-store none --http-port 8080 \
+mcp-v8 --heap-store none --http-port 8080 --bind-host 127.0.0.1 \
+  --policies-json "$SQLITE_POLICIES" \
   --wasm-module sqlite=examples/sqlite-wasm/sqlite3.wasm \
   --wasm-stub-description sqlite="In-memory SQLite database (exec/query SQL)."
 ```

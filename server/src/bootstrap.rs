@@ -1,5 +1,9 @@
 //! Runtime storage bootstrap shared by the CLI and embedded library hosts.
 
+mod mcp;
+pub use mcp::McpSourceConfig;
+pub(crate) use mcp::{ProxyConfig, valid_alias};
+
 use crate::owner_storage::{ClusterStorage, OwnerStorage};
 use std::sync::Arc;
 
@@ -17,7 +21,7 @@ use crate::engine::heap_tags::HeapTagStore;
 use crate::engine::session_log::{ForkOutcome, SessionLog};
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
+pub use crate::engine::hooks::inventory::PolicyBootstrapConfig;
 
 use crate::engine::fetch::{HeaderInjection, HeaderRule, OAuthClientCredentialsConfig};
 use crate::engine::mcp_client::{McpServerConfig, McpServerTransport, StubConfig};
@@ -58,19 +62,65 @@ impl Default for FeatureBootstrapConfig {
     }
 }
 
-/// Per-operation OPA policy chains, in the engine's native policy types.
-/// Deserializes the same JSON shape `--policies-json` always used.
-#[derive(Default, Deserialize)]
-pub struct PolicyBootstrapConfig {
-    pub fetch: Option<OperationPolicies>,
-    pub websocket: Option<OperationPolicies>,
-    pub http2: Option<OperationPolicies>,
-    pub modules: Option<OperationPolicies>,
-    pub filesystem: Option<OperationPolicies>,
-    pub fs_snapshot: Option<OperationPolicies>,
-    pub mcp_tools: Option<OperationPolicies>,
-    pub subprocess: Option<OperationPolicies>,
-    pub run_js_file: Option<OperationPolicies>,
+/// Validate the final clap value after CLI, environment and file resolution.
+pub fn skills_config(
+    cli: &crate::cli::Cli,
+    policies: &PolicyBootstrapConfig,
+) -> Result<Option<crate::config::SkillsConfig>> {
+    let Some(value) = &cli.skills_config else {
+        return Ok(None);
+    };
+    if cli.sse_port.is_some() {
+        bail!("Skills require stdio or --http-port instead of --sse-port");
+    }
+    let contents = if value.trim_start().starts_with('{') {
+        value.clone()
+    } else {
+        std::fs::read_to_string(value).map_err(|e| anyhow!("reading --skills-config: {e}"))?
+    };
+    let config: crate::config::SkillsConfig =
+        serde_json::from_str(&contents).map_err(|e| anyhow!("invalid --skills-config: {e}"))?;
+    config.validate(cli.http_port.is_some(), cli.jwks_url.is_some())?;
+    if policies.skills.is_none() {
+        bail!("Skills require an explicit skills policy");
+    }
+    if (config.snapshot.is_some() || config.agent.is_some())
+        && (!cli.fs_enabled() || policies.filesystem.is_none() || policies.fs_snapshot.is_none())
+    {
+        bail!("Snapshot and agent skills require --fs-store, filesystem and fs_snapshot policies");
+    }
+    Ok(Some(config))
+}
+
+/// Host-selected module files have their own gate, independent of guest fs.
+pub struct WasmReader(Option<Arc<crate::engine::hooks::HookChain>>);
+
+impl WasmReader {
+    pub fn new(config: Option<OperationPolicies>) -> Result<Self, RuntimeError> {
+        if config.is_some() {
+            initialize_v8();
+        }
+        build_op_hooks(
+            &Default::default(),
+            config,
+            "wasm",
+            "mcp/wasm",
+            "data.mcp.wasm.allow",
+            crate::engine::hooks::HookCaps {
+                input_mutation: false,
+                post: true,
+            },
+        )
+        .map(Self)
+    }
+
+    pub fn read(&self, name: &str, path: &str) -> Result<Vec<u8>, String> {
+        let input = serde_json::json!({"operation":"load","name":name,"path":path});
+        crate::engine::hooks::io::run_sync(self.0.clone(), "wasm", input, || {
+            std::fs::read(path).map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))
+        })
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// How `run_js` may read code from server-side file paths.
@@ -91,9 +141,45 @@ pub struct CapabilityBootstrapConfig {
     pub run_js_file_access: RunJsFileAccess,
 }
 
+#[derive(Clone)]
 pub struct RuntimeBootstrap {
+    storage: StorageBootstrapConfig,
+    mcp_proxy_hooks: Option<Arc<crate::engine::hooks::HookChain>>,
     engine: Engine,
     cluster_node: Option<Arc<ClusterNode>>,
+}
+
+/// A host can publish a complete policy replacement without mutating an
+/// in-flight engine. Keep the storage and lifecycle handles shared.
+pub struct RuntimeRegistry {
+    base: RuntimeBootstrap,
+    current: std::sync::RwLock<Arc<Engine>>,
+}
+
+impl RuntimeRegistry {
+    pub fn new(base: RuntimeBootstrap, policies: PolicyBootstrapConfig, capabilities: CapabilityBootstrapConfig) -> Result<Self, RuntimeError> {
+        let initial = base.clone().with_policy_config(policies, capabilities)?.build();
+        if let Some(manager) = initial.mcp_client_manager() {
+            manager.proxy.publish_background_hooks();
+        }
+        Ok(Self { base, current: std::sync::RwLock::new(initial) })
+    }
+
+    pub fn snapshot(&self) -> Arc<Engine> {
+        self.current.read().expect("runtime registry poisoned").clone()
+    }
+
+    pub fn reload(&self, policies: PolicyBootstrapConfig, capabilities: CapabilityBootstrapConfig) -> Result<(), RuntimeError> {
+        let replacement = self.base.clone().with_policy_config(policies, capabilities)?.build();
+        let mut current = self.current.write().map_err(|_| RuntimeError::Operation {
+            message: "runtime registry poisoned".into(),
+        })?;
+        if let Some(manager) = replacement.mcp_client_manager() {
+            manager.proxy.publish_background_hooks();
+        }
+        *current = replacement;
+        Ok(())
+    }
 }
 
 impl RuntimeBootstrap {
@@ -173,55 +259,95 @@ impl RuntimeBootstrap {
 
     pub fn with_policy_config(
         mut self,
-        policies: PolicyBootstrapConfig,
+        mut policies: PolicyBootstrapConfig,
         capabilities: CapabilityBootstrapConfig,
     ) -> Result<Self, RuntimeError> {
-        use crate::engine::hooks::HookCaps;
+        use crate::engine::hooks::inventory::Compiled;
 
-        // Per-operation capabilities: which executors apply a hook-mutated
-        // input, and which produce a hookable output. Gate-only operations
-        // still run pre hooks but fail closed if a hook attempts a mutation.
-        const CAPS_GATE_ONLY: HookCaps = HookCaps {
-            input_mutation: false,
-            post: false,
-        };
-        const CAPS_MUTATE: HookCaps = HookCaps {
-            input_mutation: true,
-            post: false,
-        };
-        const CAPS_FULL: HookCaps = HookCaps {
-            input_mutation: true,
-            post: true,
-        };
+        if policies.service.is_some() {
+            return Err(RuntimeError::InvalidConfig {
+                message: "Supply service hooks before opening stores via build_storage_engine_with_service".into(),
+            });
+        }
+        if policies.wasm.is_some() {
+            return Err(RuntimeError::InvalidConfig {
+                message: "Supply wasm hooks to WasmReader before loading modules".into(),
+            });
+        }
+        if capabilities.allow_external_modules && policies.modules.is_none() {
+            return Err(RuntimeError::InvalidConfig {
+                message: "--allow-external-modules requires a modules policy or pre-hook".into(),
+            });
+        }
+        // Missing categories in a replacement revoke the old authority.
+        self.engine.clear_policy_config();
 
-        let fetch_hooks = build_op_hooks(
-            policies.fetch,
-            "fetch",
-            "mcp/fetch",
-            "data.mcp.fetch.allow",
-            CAPS_FULL,
-        )?;
-        let websocket_hooks = build_op_hooks(
-            policies.websocket,
-            "websocket",
-            "mcp/websocket",
-            "data.mcp.websocket.allow",
-            CAPS_GATE_ONLY,
-        )?;
-        let http2_hooks = build_op_hooks(
-            policies.http2,
-            "http2",
-            "mcp/http2",
-            "data.mcp.http2.allow",
-            CAPS_GATE_ONLY,
-        )?;
-        let modules_hooks = build_op_hooks(
-            policies.modules,
-            "modules",
-            "mcp/modules",
-            "data.mcp.modules.allow",
-            CAPS_GATE_ONLY,
-        )?;
+        // Nested effects use local policies only, so they cannot recurse through
+        // the user hook being evaluated or authorize their own network request.
+        fn local(
+            config: Option<OperationPolicies>,
+            key: &str,
+        ) -> Result<Option<Arc<crate::engine::opa::PolicyChain>>, RuntimeError> {
+            let Some(config) = config else {
+                return Ok(None);
+            };
+            if !config.pre.is_empty()
+                || !config.post.is_empty()
+                || !config.stack.is_empty()
+                || config.policies.is_empty()
+                || config
+                    .policies
+                    .iter()
+                    .any(|p| !p.url.starts_with("file://") && !p.url.starts_with("inline:rego:"))
+            {
+                return Err(RuntimeError::InvalidConfig {
+                    message: format!("{key} needs a nonempty local policies list"),
+                });
+            }
+            crate::engine::opa::build_policy_chain(&config, "", &format!("data.mcp.{key}.allow"))
+                .map(|chain| Some(Arc::new(chain)))
+                .map_err(|message| RuntimeError::InvalidConfig { message })
+        }
+        let evaluator = policies
+            .evaluator.take()
+            .map(|source| {
+                use crate::engine::opa::LocalPolicyEvaluator;
+                let rule = source.rule.unwrap_or_else(|| "data.mcp.evaluator.allow".into());
+                if let Some(rego) = source.url.strip_prefix("inline:rego:") {
+                    LocalPolicyEvaluator::from_source("evaluator.rego".into(), rego.into(), rule)
+                } else if let Some(path) = source.url.strip_prefix("file://") {
+                    LocalPolicyEvaluator::from_file(path, rule)
+                } else {
+                    return Err(RuntimeError::InvalidConfig {
+                        message: "evaluator approval must be local Rego".into(),
+                    });
+                }
+                .map(Arc::new)
+                .map_err(|message| RuntimeError::InvalidConfig { message })
+            })
+            .transpose()?;
+        let permissions = crate::engine::hooks::HookPermissions {
+            filesystem: local(policies.hook_filesystem.take(), "hook_filesystem")?,
+            fetch: local(policies.hook_fetch.take(), "hook_fetch")?,
+            evaluator,
+        };
+        let Compiled {
+            io, fetch: fetch_hooks, websocket: websocket_hooks, http2: http2_hooks,
+            modules: modules_hooks, fs_snapshot: fs_snapshot_hooks, skills,
+            mcp_tools: mcp_tools_hooks, mcp_proxy,
+            subprocess: subprocess_hooks, run_js_file: run_js_file_hooks, oauth,
+        } = policies.compile_io(&permissions)?;
+        self.engine = self.engine.with_io_hooks(io);
+        self.engine.skills_hooks = skills;
+        self.mcp_proxy_hooks = mcp_proxy;
+        // A registry reload must not retain old proxy grants in the new
+        // snapshot, even when the caller removed the policy altogether.
+        if let Some(manager) = self.engine.mcp_client_manager() {
+            let mut manager = (*manager).clone();
+            manager.proxy.replace_hooks(self.mcp_proxy_hooks.clone(), mcp_tools_hooks.is_some());
+            manager.proxy.validate_skill_aliases(self.engine.skills_hooks.is_some())?;
+            self.engine = self.engine.with_mcp_client_manager(manager);
+        }
         let fs_policy = policies
             .filesystem
             .map(|config| -> Result<_, String> {
@@ -233,7 +359,7 @@ impl RuntimeBootstrap {
                     config.mode,
                 );
                 let policy =
-                    crate::engine::fs::NonemptyFsPolicy::from_operation_policies(config)?;
+                    crate::engine::fs::NonemptyFsPolicy::from_operation_policies(config, permissions.clone())?;
                 tracing::info!(
                     "filesystem hook chain: {} policy(ies), {} pre hook(s), {} post hook(s), {} stack layer(s), mode={:?}",
                     summary.0,
@@ -248,29 +374,9 @@ impl RuntimeBootstrap {
             .map_err(|message| RuntimeError::InvalidConfig {
                 message: format!("failed to build filesystem hook chain: {message}"),
             })?;
-        let fs_snapshot_hooks = build_op_hooks(
-            policies.fs_snapshot,
-            "fs_snapshot",
-            "mcp/fs_snapshot",
-            "data.mcp.fs_snapshot.allow",
-            CAPS_GATE_ONLY,
-        )?;
-        let mcp_tools_hooks = build_mcp_tools_hooks(policies.mcp_tools)?;
-        let subprocess_hooks = build_op_hooks(
-            policies.subprocess,
-            "subprocess",
-            "mcp/subprocess",
-            "data.mcp.subprocess.allow",
-            CAPS_FULL,
-        )?;
-        let run_js_file_hooks = build_op_hooks(
-            policies.run_js_file,
-            "run_js_file",
-            "mcp/run_js_file",
-            "data.mcp.run_js_file.allow",
-            CAPS_MUTATE,
-        )?;
-        let header_rules = capabilities.fetch_header_rules;
+        let header_rules: Vec<_> = capabilities.fetch_header_rules.into_iter()
+            .map(|rule| rule.with_oauth_hooks(oauth.clone()))
+            .collect();
 
         if let Some(chain) = fetch_hooks {
             self.engine = self.engine.with_fetch_config(
@@ -330,12 +436,7 @@ impl RuntimeBootstrap {
             );
         }
         match capabilities.run_js_file_access {
-            RunJsFileAccess::AllowAll => {
-                self.engine = self
-                    .engine
-                    .with_run_js_file_policy(crate::engine::run_js_file::RunJsFilePolicy::AllowAll);
-            }
-            RunJsFileAccess::Policy => {
+            RunJsFileAccess::AllowAll | RunJsFileAccess::Policy => {
                 let chain = run_js_file_hooks.ok_or_else(|| RuntimeError::InvalidConfig {
                     message: "run_js_file_access=Policy requires a run_js_file policy".to_string(),
                 })?;
@@ -358,11 +459,20 @@ impl RuntimeBootstrap {
     }
 
     pub async fn with_upstream_mcp_config(
-        mut self,
+        self,
         servers: Vec<McpServerConfig>,
         stubs: StubConfig,
     ) -> Result<Self, RuntimeError> {
-        if servers.is_empty() {
+        self.with_upstream_mcp_sources(servers.into_iter().map(Into::into).collect(), stubs)
+            .await
+    }
+
+    pub async fn with_upstream_mcp_sources(
+        mut self,
+        sources: Vec<McpSourceConfig>,
+        stubs: StubConfig,
+    ) -> Result<Self, RuntimeError> {
+        if sources.is_empty() {
             return Ok(self);
         }
         if stubs.prefix.is_empty() {
@@ -371,6 +481,15 @@ impl RuntimeBootstrap {
             });
         }
 
+        let proxy = ProxyConfig::new(
+            &sources,
+            self.mcp_proxy_hooks.clone(),
+            self.engine.service_io.clone(),
+            self.engine.mcp_tools_hooks.is_some(),
+            self.cluster_node.is_none(),
+        )?;
+        proxy.validate_skill_aliases(self.engine.skills_hooks.is_some())?;
+        let servers: Vec<_> = sources.into_iter().map(|source| source.server).collect();
         let mut names = HashSet::new();
         for server in &servers {
             if !names.insert(server.name.clone()) {
@@ -393,12 +512,35 @@ impl RuntimeBootstrap {
             }
         }
 
-        let manager = crate::engine::mcp_client::McpClientManager::connect(servers)
+        let durable = proxy
+            .servers()
+            .any(|alias| proxy.enabled(alias, "tasks") || proxy.enabled(alias, "events"));
+        let shared_pages = self.cluster_node.is_none()
+            && (self.storage.dynamodb_table.is_some() || self.storage.sqlite_path.is_some())
+            && proxy
+                .servers()
+                .any(|alias| proxy.enabled(alias, "resources") || proxy.enabled(alias, "prompts"));
+        let manager = crate::engine::mcp_client::McpClientManager::connect_with_proxy(
+            servers,
+            self.engine.service_io.clone(),
+            proxy,
+        )
             .await
             .map_err(|message| RuntimeError::Initialization {
                 message: format!("MCP server connection failed: {message}"),
             })?
             .with_stub_config(stubs);
+        // A hook may deny every operation requiring storage. Defer opening
+        // it until a request or configured webhook worker needs it.
+        if durable || shared_pages {
+            use futures::FutureExt;
+            let config = self.storage.clone();
+            let owner = self.engine.storage_owner.clone();
+            let io = self.engine.service_io.clone();
+            manager.state().store.defer(shared_pages, Box::new(move || {
+                mcp::open_store(config.clone(), owner.clone(), io.clone()).boxed()
+            }));
+        }
         self.engine = self.engine.with_mcp_client_manager(manager);
         Ok(self)
     }
@@ -412,28 +554,10 @@ impl RuntimeBootstrap {
     }
 }
 
-/// Guest upstream tools must have a gate that can authorize the call before dispatch.
-fn build_mcp_tools_hooks(
-    config: Option<OperationPolicies>,
-) -> Result<Option<Arc<crate::engine::hooks::HookChain>>, RuntimeError> {
-    let hooks = build_op_hooks(
-        config,
-        "mcp_tools",
-        "mcp/tools",
-        "data.mcp.tools.allow",
-        crate::engine::hooks::HookCaps { input_mutation: true, post: true },
-    )?;
-    if hooks.as_ref().is_some_and(|chain| !chain.has_pre_authorizer()) {
-        return Err(RuntimeError::InvalidConfig {
-            message: "mcp_tools configuration must declare policies, pre hooks, or an authorizing stack layer".to_owned(),
-        });
-    }
-    Ok(hooks)
-}
-
 /// Build a hook chain (pre hooks → policies-as-final-pre-hook → post hooks,
 /// or a layered stack) for one operation from its parsed config.
-fn build_op_hooks(
+pub(crate) fn build_op_hooks(
+    permissions: &crate::engine::hooks::HookPermissions,
     policies: Option<OperationPolicies>,
     operation: &str,
     default_remote_path: &str,
@@ -450,6 +574,11 @@ fn build_op_hooks(
         default_local_rule,
         caps,
     )
+    .and_then(|chain| {
+        crate::engine::hooks::HookBuilder::from_chain(chain, caps)
+            .permissions(permissions.clone())
+            .build()
+    })
     .map_err(|message| RuntimeError::InvalidConfig {
         message: format!("failed to build {operation} hook chain: {message}"),
     })?;
@@ -577,23 +706,34 @@ pub async fn build_storage_engine(
     config: StorageBootstrapConfig,
     cluster_node: Option<Arc<ClusterNode>>,
 ) -> Result<RuntimeBootstrap> {
-    build_storage_engine_with_artifact_blobs(config, cluster_node, None).await
+    build_storage_engine_with_service(config, cluster_node, Default::default()).await
+}
+
+pub async fn build_storage_engine_with_service(
+    config: StorageBootstrapConfig,
+    cluster_node: Option<Arc<ClusterNode>>,
+    service_io: crate::service_io::ServiceIo,
+) -> Result<RuntimeBootstrap> {
+    build_storage_engine_with_artifact_blobs(config, cluster_node, None, service_io).await
 }
 
 pub(crate) async fn build_storage_engine_with_artifact_blobs(
     config: StorageBootstrapConfig,
     cluster_node: Option<Arc<ClusterNode>>,
     artifact_blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
+    service_io: crate::service_io::ServiceIo,
 ) -> Result<RuntimeBootstrap> {
-    build_storage(config, cluster_node, OwnerStorage::default(), artifact_blobs).await
+    let owner = OwnerStorage::default().with_service_io(service_io.clone());
+    build_storage(config, cluster_node, owner, artifact_blobs, service_io).await
 }
 
 pub async fn build_storage_engine_for_owner(
     config: StorageBootstrapConfig,
     cluster_node: Option<Arc<ClusterNode>>,
     owner: OwnerStorage,
+    service_io: crate::service_io::ServiceIo,
 ) -> Result<RuntimeBootstrap> {
-    build_storage(config, cluster_node, owner, None).await
+    build_storage(config, cluster_node, owner, None, service_io).await
 }
 
 async fn build_storage(
@@ -601,6 +741,7 @@ async fn build_storage(
     cluster_node: Option<Arc<ClusterNode>>,
     owner: OwnerStorage,
     artifact_blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
+    service_io: crate::service_io::ServiceIo,
 ) -> Result<RuntimeBootstrap> {
     config.fs_dir = owner.fs_dir(config.fs_store, config.fs_dir.as_deref(), &config.session_db_path);
     config.heap_dir = owner.heap_dir(config.heap_store, config.heap_dir.as_deref());
@@ -618,7 +759,7 @@ async fn build_storage(
     let heap_enabled = config.heap_enabled();
 
     let mut engine = if heap_enabled {
-        let heap_storage = build_heap_storage(&config, &owner).await?;
+        let heap_storage = build_heap_storage(&config, &owner, &service_io).await?;
         tracing::info!("Heap persistence: ENABLED");
         Engine::new_stateful(
             heap_storage,
@@ -637,18 +778,25 @@ async fn build_storage(
         )
     };
 
+    engine.service_io = service_io.clone();
     engine.storage_owner = owner.clone();
     let cluster_storage = cluster_node.as_ref().map(|node| ClusterStorage::new(node.clone(), owner));
-    let engine = attach_session_log(engine, &config, cluster_storage.as_ref()).await?;
-    let engine = attach_heap_tags(engine, &config, cluster_storage.as_ref()).await?;
-    let engine = attach_filesystem(engine, &config, cluster_storage.as_ref()).await?;
+    let engine = attach_session_log(engine, &config, cluster_storage.as_ref(), &service_io).await?;
+    let engine = attach_heap_tags(engine, &config, cluster_storage.as_ref(), &service_io).await?;
+    let engine = attach_filesystem(engine, &config, cluster_storage.as_ref(), &service_io).await?;
     Ok(RuntimeBootstrap {
-        engine: attach_execution_registry(engine, &config, artifact_blobs).await?,
+        storage: config.clone(),
+        mcp_proxy_hooks: None,
+        engine: attach_execution_registry(engine, &config, artifact_blobs, &service_io).await?,
         cluster_node,
     })
 }
 
-async fn build_heap_storage(config: &StorageBootstrapConfig, owner: &OwnerStorage) -> Result<AnyHeapStorage> {
+async fn build_heap_storage(
+    config: &StorageBootstrapConfig,
+    owner: &OwnerStorage,
+    service_io: &crate::service_io::ServiceIo,
+) -> Result<AnyHeapStorage> {
     use crate::engine::heap_storage::BlobBackendConfig;
     let backend = match config.heap_store {
         StoreKind::S3 => BlobBackendConfig::S3 {
@@ -660,40 +808,61 @@ async fn build_heap_storage(config: &StorageBootstrapConfig, owner: &OwnerStorag
         },
         StoreKind::None => bail!("heap storage requested while heap persistence is disabled"),
     };
-    Ok(backend.build_for_owner(owner).await)
+    backend.build_guarded(owner, service_io, "heap").await.map_err(|e| anyhow!(e))
 }
 
-async fn configured_metadata(config: &StorageBootstrapConfig, domain: &str, owner: &OwnerStorage) -> Result<Option<Arc<dyn mcp_metadata_store::MetadataStore>>> {
+async fn configured_metadata(
+    config: &StorageBootstrapConfig,
+    domain: &'static str,
+    owner: &OwnerStorage,
+    service_io: &crate::service_io::ServiceIo,
+) -> Result<Option<Arc<dyn mcp_metadata_store::MetadataStore>>> {
+    use crate::engine::heap_storage::{StorageGuard, guard_metadata};
+    let backend = if config.sqlite_path.is_some() {
+        "sqlite"
+    } else if config.dynamodb_table.is_some() {
+        "dynamodb"
+    } else {
+        "sled"
+    };
+    StorageGuard::new(service_io.clone(), backend, domain)
+        .check("storageOpen")
+        .map_err(|e| anyhow!(e))?;
     if let Some(path) = &config.sqlite_path {
         let path = path.clone();
         let namespace = owner.metadata(domain);
         let store = tokio::task::spawn_blocking(move ||
             mcp_metadata_store::SqliteStore::open(path, &namespace)
         ).await?.map_err(|e| anyhow!(e))?;
-        return Ok(Some(Arc::new(store)));
+        return Ok(Some(guard_metadata(Arc::new(store), service_io.clone(), backend, domain)));
     }
     let Some(table) = &config.dynamodb_table else { return Ok(None); };
-    let sdk = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let client = crate::engine::heap_storage::dynamo_client(service_io, domain)
+        .await.map_err(|e| anyhow!(e))?;
     let namespace = owner.metadata(&format!("{}/{domain}", config.dynamodb_namespace));
-    let store = mcp_metadata_store::DynamoDbStore::new(aws_sdk_dynamodb::Client::new(&sdk), table, &namespace)
+    let store = mcp_metadata_store::DynamoDbStore::new(client, table, &namespace)
         .map_err(|e| anyhow!(e))?;
+    let store = guard_metadata(Arc::new(store), service_io.clone(), backend, domain);
     // Probe permissions/table existence now, so an explicit backend fails
     // startup rather than silently falling back to a local store.
-    mcp_metadata_store::MetadataStore::get(&store, "__probe", b"ready").await.map_err(|e| anyhow!(e))?;
-    Ok(Some(Arc::new(store)))
+    store.get("__probe", b"ready").await.map_err(|e| anyhow!(e))?;
+    Ok(Some(store))
 }
 
 async fn attach_session_log(
     engine: Engine,
     config: &StorageBootstrapConfig,
     cluster_node: Option<&ClusterStorage>,
+    service_io: &crate::service_io::ServiceIo,
 ) -> Result<Engine> {
     if !config.heap_enabled() && !config.fs_enabled() {
         return Ok(engine);
     }
-    let log = match if let Some(store) = configured_metadata(config, "sessions", &engine.storage_owner).await? {
-        Ok(SessionLog::from_store(store))
-    } else { SessionLog::new(&config.session_db_path) } {
+    let log = match if let Some(store) = configured_metadata(config, "sessions", &engine.storage_owner, service_io).await? {
+        Ok(SessionLog::from_store(store).with_service_io(service_io.clone()))
+    } else {
+        SessionLog::new(&config.session_db_path).map(|store| store.with_sled_service_io(service_io.clone()))
+    } {
         Ok(log) => log,
         Err(error) => {
             tracing::warn!(
@@ -721,14 +890,17 @@ async fn attach_heap_tags(
     engine: Engine,
     config: &StorageBootstrapConfig,
     cluster_node: Option<&ClusterStorage>,
+    service_io: &crate::service_io::ServiceIo,
 ) -> Result<Engine> {
     if !config.heap_enabled() {
         return Ok(engine);
     }
     let path = format!("{}/heap-tags", config.session_db_path);
-    match if let Some(store) = configured_metadata(config, "tags", &engine.storage_owner).await? {
-        Ok(HeapTagStore::from_store(store))
-    } else { HeapTagStore::new(&path) } {
+    match if let Some(store) = configured_metadata(config, "tags", &engine.storage_owner, service_io).await? {
+        Ok(HeapTagStore::from_store(store).with_service_io(service_io.clone()))
+    } else {
+        HeapTagStore::new(&path).map(|store| store.with_sled_service_io(service_io.clone()))
+    } {
         Ok(store) => {
             tracing::info!("Heap tag backend: {}", config.sqlite_path.as_deref().or(config.dynamodb_table.as_deref()).unwrap_or(&path));
             let store = if let Some(cluster_node) = cluster_node {
@@ -753,6 +925,7 @@ async fn attach_filesystem(
     engine: Engine,
     config: &StorageBootstrapConfig,
     cluster_node: Option<&ClusterStorage>,
+    service_io: &crate::service_io::ServiceIo,
 ) -> Result<Engine> {
     if !config.fs_enabled() {
         return Ok(engine);
@@ -772,11 +945,16 @@ async fn attach_filesystem(
             cache_dir: config.cache_dir.as_ref().map(Into::into),
         }
     } else { BlobBackendConfig::Directory { path: store_dir.clone().into() } };
-    let backend: Arc<dyn HeapStorage> = Arc::new(backend.build_for_owner(&engine.storage_owner).await);
-    let store = Arc::new(FsStore::new(backend));
-    match if let Some(store) = configured_metadata(config, "labels", &engine.storage_owner).await? {
-        Ok(LabelStore::from_store(store))
-    } else { LabelStore::new(&labels_db) } {
+    let backend: Arc<dyn HeapStorage> = Arc::new(
+        backend.build_guarded(&engine.storage_owner, service_io, "filesystem")
+            .await.map_err(|e| anyhow!(e))?,
+    );
+    let store = Arc::new(FsStore::new(backend).with_service_io(service_io.clone()));
+    match if let Some(store) = configured_metadata(config, "labels", &engine.storage_owner, service_io).await? {
+        Ok(LabelStore::from_store(store).with_service_io(service_io.clone()))
+    } else {
+        LabelStore::new(&labels_db).map(|store| store.with_sled_service_io(service_io.clone()))
+    } {
         Ok(labels) => {
             tracing::info!(
                 "FS snapshots: ENABLED (blobs at {}, labels at {})",
@@ -804,44 +982,59 @@ async fn attach_filesystem(
 
 async fn runtime_blobs(
     bucket: Option<String>, directory: std::path::PathBuf, cache_dir: Option<String>, owner: &OwnerStorage,
-) -> Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs> {
+    service_io: &crate::service_io::ServiceIo,
+) -> Result<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>, String> {
     use crate::engine::heap_storage::BlobBackendConfig;
     let config = match bucket {
         Some(bucket) => BlobBackendConfig::S3 { bucket, cache_dir: cache_dir.map(Into::into) },
         None => BlobBackendConfig::Directory { path: directory },
     };
-    Arc::new(config.build_for_owner(owner).await)
+    Ok(Arc::new(config.build_guarded(owner, service_io, "runtime").await?))
 }
 
 async fn attach_execution_registry(
     engine: Engine,
     config: &StorageBootstrapConfig,
     artifact_blobs: Option<Arc<dyn mcp_metadata_store::runtime_tree::RuntimeBlobs>>,
+    service_io: &crate::service_io::ServiceIo,
 ) -> Result<Engine> {
+    let service = service_io.clone();
     let owner = engine.storage_owner.clone();
     let payload_directory = std::path::Path::new(&config.session_db_path).join("runtime-blobs");
     let cache_dir = config.cache_dir.clone();
     if config.sqlite_path.is_some() {
-        let store = configured_metadata(config, "runtime", &engine.storage_owner)
+        let store = configured_metadata(config, "runtime", &engine.storage_owner, service_io)
             .await?
             .ok_or_else(|| anyhow!("SQLite runtime metadata backend is unavailable"))?;
         let bucket = config.s3_bucket.clone();
         let remote = mcp_metadata_store::RuntimeStore::from_factory(async move {
-            Ok((store, Some(runtime_blobs(bucket, payload_directory, cache_dir, &owner).await)))
+            Ok((store, Some(runtime_blobs(bucket, payload_directory, cache_dir, &owner, &service).await?)))
         }).map_err(|error|anyhow!(error))?;
-        return Ok(engine.with_execution_registry(Arc::new(ExecutionRegistry::from_runtime(remote))));
+        return Ok(engine.with_execution_registry(Arc::new(ExecutionRegistry::from_runtime(remote).with_service_io(service_io.clone()))));
     }
     if let Some(table) = config.dynamodb_table.clone() {
         let namespace = owner.metadata(&format!("{}/runtime", config.dynamodb_namespace));
         let bucket = config.s3_bucket.clone();
         let remote = mcp_metadata_store::RuntimeStore::from_factory(async move {
-            let sdk = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-            let store: Arc<dyn mcp_metadata_store::MetadataStore> = Arc::new(mcp_metadata_store::DynamoDbStore::new(aws_sdk_dynamodb::Client::new(&sdk), table, &namespace)?);
+            use crate::engine::heap_storage::{StorageGuard, dynamo_client, guard_metadata};
+            StorageGuard::new(service.clone(), "dynamodb", "runtime").check("storageOpen")?;
+            let client = dynamo_client(&service, "runtime").await?;
+            let store = mcp_metadata_store::DynamoDbStore::new(client, table, &namespace)?;
+            let store = guard_metadata(Arc::new(store), service.clone(), "dynamodb", "runtime");
             store.get("__probe", b"ready").await?;
-            let blobs = Some(runtime_blobs(bucket, payload_directory, cache_dir, &owner).await);
+            let blobs = Some(runtime_blobs(bucket, payload_directory, cache_dir, &owner, &service).await?);
             Ok((store, blobs))
         }).map_err(|e|anyhow!(e))?;
-        return Ok(engine.with_execution_registry(Arc::new(ExecutionRegistry::from_runtime(remote))));
+        return Ok(engine.with_execution_registry(Arc::new(ExecutionRegistry::from_runtime(remote).with_service_io(service_io.clone()))));
+    }
+    let optional = !config.heap_enabled() && !config.fs_enabled() && config.s3_bucket.is_none();
+    if optional && (!service_io.is_configured()
+        || (config.execution_db_path.is_none() && config.session_db_path.is_empty()))
+    {
+        let registry = ExecutionRegistry::in_memory()
+            .and_then(|registry| registry.with_local_artifact_blobs(artifact_blobs))
+            .map_err(|e| anyhow!(e))?;
+        return Ok(engine.with_execution_registry(Arc::new(registry)));
     }
     let path = config
         .execution_db_path
@@ -851,24 +1044,19 @@ async fn attach_execution_registry(
             None => format!("{}/executions", config.session_db_path),
         });
     let bucket = config.s3_bucket.clone();
-    match ExecutionRegistry::new(&path).and_then(|registry| registry.with_local_blob_factory(async move {
-        Ok(Some(runtime_blobs(bucket, payload_directory, cache_dir, &owner).await))
-    })) {
-        Ok(registry) => {
-            let registry = registry.with_local_artifact_blobs(artifact_blobs).map_err(|e| anyhow!(e))?;
-            tracing::info!("Execution registry opened at {}", path);
-            Ok(engine.with_execution_registry(Arc::new(registry)))
+    // A stateless host can run entirely in memory. In particular, a transport
+    // grant does not require (or implicitly grant) a persistent execution DB.
+    let registry = match ExecutionRegistry::new_with_service_io(&path, service_io.clone()) {
+        Err(e) if optional && e.starts_with("service.storageOpen") => {
+            ExecutionRegistry::in_memory()
         }
-        Err(error) if artifact_blobs.is_some() => Err(anyhow!(error)),
-        Err(error) => {
-            tracing::warn!(
-                "Failed to open execution registry at {}: {}. Async execution disabled.",
-                path,
-                error
-            );
-            Ok(engine)
-        }
-    }
+        Err(e) => Err(format!("{e}. Check whether another engine is using the data directory")),
+        Ok(registry) => registry.with_local_blob_factory(async move {
+            Ok(Some(runtime_blobs(bucket, payload_directory, cache_dir, &owner, &service).await?))
+        }),
+    }.and_then(|registry| registry.with_local_artifact_blobs(artifact_blobs))
+        .map_err(|e| anyhow!(e))?;
+    Ok(engine.with_execution_registry(Arc::new(registry)))
 }
 
 async fn fork_session(log: &SessionLog, from: &str, to: Option<&str>) -> Result<()> {
@@ -943,7 +1131,7 @@ mod tests {
         config.heap_store = StoreKind::Dir;
         config.heap_dir = Some(data_dir.path().join("heaps").to_string_lossy().into_owned());
         config.fs_store = StoreKind::Dir;
-        let library = build_storage_engine(config, None)
+        let library = build_storage_engine_with_service(config, None, crate::service_io::ServiceIo::for_tests())
             .await
             .unwrap()
             .with_policy_config(
@@ -972,7 +1160,7 @@ mod tests {
         if fs_store == StoreKind::Dir {
             storage.fs_dir = Some(data_dir.join("fs-blobs").to_string_lossy().into_owned());
         }
-        build_storage_engine(storage, None)
+        build_storage_engine_with_service(storage, None, crate::service_io::ServiceIo::for_tests())
             .await
             .unwrap()
             .with_policy_config(
@@ -1009,7 +1197,7 @@ mod tests {
             if heap_store == StoreKind::Dir {
                 storage.heap_dir = Some(data_dir.path().join("heaps").to_string_lossy().into_owned());
             }
-            let library = build_storage_engine(storage, None)
+            let library = build_storage_engine_with_service(storage, None, crate::service_io::ServiceIo::for_tests())
                 .await
                 .unwrap()
                 .with_policy_config(
@@ -1112,23 +1300,73 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let mut heap = config(data_dir.path());
         heap.heap_store = StoreKind::S3;
-        assert!(build_storage_engine(heap, None).await.is_err());
+        assert!(build_storage_engine_with_service(heap, None, crate::service_io::ServiceIo::for_tests()).await.is_err());
 
         let mut fs = config(data_dir.path());
         fs.fs_store = StoreKind::S3;
-        assert!(build_storage_engine(fs, None).await.is_err());
+        assert!(build_storage_engine_with_service(fs, None, crate::service_io::ServiceIo::for_tests()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn configured_io_requires_a_possible_grant_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = build_storage_engine(config(dir.path()), None)
+            .await
+            .unwrap();
+        let registry = RuntimeRegistry::new(base, Default::default(), Default::default()).unwrap();
+        let original = registry.snapshot();
+        for &op in crate::engine::hooks::inventory::RUNTIME_KEYS {
+            for invalid in [
+                serde_json::json!({}),
+                serde_json::json!({"policies": [], "pre": []}),
+                serde_json::json!({"post": [{"url": "inline:rego:package test\npost := true"}]}),
+                serde_json::json!({"stack": ["@execute"]}),
+            ] {
+                let policies = serde_json::from_value(serde_json::json!({(op): invalid})).unwrap();
+                let error = registry.reload(policies, Default::default()).unwrap_err();
+                assert!(error.to_string().contains(op), "{op} {invalid}: {error}");
+                assert!(Arc::ptr_eq(&original, &registry.snapshot()));
+            }
+        }
+        let external = CapabilityBootstrapConfig {
+            allow_external_modules: true,
+            ..Default::default()
+        };
+        assert!(registry.reload(Default::default(), external).is_err());
+        let modules = serde_json::from_value(serde_json::json!({
+            "modules": {"policies": [{"url": "inline:rego:package mcp.modules\ndefault allow = false"}]}
+        })).unwrap();
+        registry
+            .reload(
+                modules,
+                CapabilityBootstrapConfig {
+                    allow_external_modules: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(WasmReader::new(Some(OperationPolicies::default())).is_err());
     }
 
     #[tokio::test]
     async fn mcp_tools_requires_pre_dispatch_authority() {
-        assert!(build_mcp_tools_hooks(None).unwrap().is_none());
+        let build = |mcp_tools| {
+            PolicyBootstrapConfig { mcp_tools, ..Default::default() }
+                .compile_io(&Default::default())
+                .map(|chains| chains.mcp_tools)
+        };
+        assert!(
+            build(None)
+                .unwrap()
+                .is_none()
+        );
         for config in [
             r#"{}"#,
             r#"{"post":[{"url":"https://policy.example/mcp/post"}]}"#,
             r#"{"stack":["@execute"]}"#,
         ] {
             let config = serde_json::from_str(config).unwrap();
-            assert!(build_mcp_tools_hooks(Some(config)).is_err());
+            assert!(build(Some(config)).is_err());
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -1137,7 +1375,7 @@ mod tests {
         let virtual_only = serde_json::from_value(serde_json::json!({
             "stack": [{"execute": {"url": format!("file://{}", executor.display())}}]
         })).unwrap();
-        assert!(build_mcp_tools_hooks(Some(virtual_only)).is_err());
+        assert!(build(Some(virtual_only)).is_err());
 
         for config in [
             r#"{"pre":[{"url":"https://policy.example/mcp/pre"}]}"#,
@@ -1145,7 +1383,33 @@ mod tests {
             r#"{"stack":[{"url":"https://policy.example/mcp/layer"},"@execute"]}"#,
         ] {
             let config = serde_json::from_str(config).unwrap();
-            assert!(build_mcp_tools_hooks(Some(config)).unwrap().is_some());
+            assert!(
+                build(Some(config))
+                    .unwrap()
+                    .is_some()
+            );
         }
     }
+    #[tokio::test]
+    async fn runtime_reload_replaces_all_chains_and_preserves_old_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = build_storage_engine(config(dir.path()), None).await.unwrap();
+        let policy = |source: &str| serde_json::from_value::<PolicyBootstrapConfig>(
+            serde_json::json!({"console":{"pre":[{"url":source}]}})
+        ).unwrap();
+        let registry = RuntimeRegistry::new(base, policy("inline:js:function pre() {return {allow:true}}"), Default::default()).unwrap();
+        let old = registry.snapshot();
+        for invalid in ["inline:js:invalid !", "inline:js:fs.writeFile('x','y'); function pre() {}", "inline:rego:not valid"] {
+            assert!(registry.reload(policy(invalid), Default::default()).is_err());
+            assert!(Arc::ptr_eq(&old, &registry.snapshot()));
+        }
+        registry.reload(Default::default(), Default::default()).unwrap();
+        assert!(!Arc::ptr_eq(&old, &registry.snapshot()));
+        for (engine, allowed) in [(old,true), (registry.snapshot(),false)] {
+            let result = engine.call_tool_async("run_js".into(), r#"{"code":"console.log(42)"}"#.into(), None, None).await.unwrap();
+            let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(value["output"] == "42", allowed, "{result}");
+        }
+    }
+
 }

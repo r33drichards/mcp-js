@@ -4,10 +4,12 @@ Recipes for enabling external ES module imports and restricting which modules ar
 
 ## Enable external module imports
 
+Install `policies/service.rego` as `/etc/mcp/service.rego` for the local
+loopback server, and install a `modules` policy as described below.
 Pass `--allow-external-modules` when starting the server. Without this flag every `import` statement that resolves to an external URL is rejected immediately at the resolve step — no network traffic is attempted.
 
 ```bash
-mcp-v8 --http-port=3000 --allow-external-modules
+mcp-v8 --bind-host 127.0.0.1 --http-port=3000 --allow-external-modules --policies-json /etc/mcp/policies.json
 ```
 
 The server logs `External module imports: ENABLED` on startup.
@@ -24,7 +26,7 @@ Relative specifiers (`./utils.js`) are resolved against the referring module's U
 
 ## Restrict importable modules with a policy
 
-Use a `modules` OPA/Rego policy to allowlist specific packages, hosts, or URL patterns. The policy is evaluated at load time; if it returns `false` the fetch is blocked and execution fails with a policy-denial error.
+Use a `modules` OPA/Rego policy to allowlist specific packages, hosts, or URL patterns. The policy checks each resolution, load, redirect and transport step independently.
 
 ### Step 1 — Write the Rego policy
 
@@ -47,9 +49,9 @@ allow if {
 Pass the policy file path or inline JSON to `--policies-json`:
 
 ```bash
-mcp-v8 --http-port=3000 \
+mcp-v8 --bind-host 127.0.0.1 --http-port=3000 \
   --allow-external-modules \
-  --policies-json '{"modules":{"policies":[{"url":"file:///path/to/policies/modules.rego"}]}}'
+  --policies-json '{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},"modules":{"policies":[{"url":"file:///etc/mcp/modules.rego"}]}}'
 ```
 
 The server logs how many policies were loaded for the `modules` chain.
@@ -59,12 +61,12 @@ The server logs how many policies were loaded for the `modules` chain.
 An import not matched by the policy returns:
 
 ```
-Module import denied by policy: 'https://esm.sh/axios' is not allowed by the module policy
+modules.resolve denied by policy
 ```
 
 ## Use the docker-compose.module-policy.yml pattern
 
-The repo ships `docker-compose.module-policy.yml`, which runs an OPA server alongside two mcp-v8 instances — one with modules disabled (the default) and one with `--allow-external-modules` and a remote OPA policy:
+The repository's `docker-compose.module-policy.yml` shows the network layout for OPA and two mcp-v8 instances. Add the service policies described below before starting the containers.
 
 ```bash
 docker compose -f docker-compose.module-policy.yml up
@@ -73,11 +75,11 @@ docker compose -f docker-compose.module-policy.yml up
 - `mcp-default` (port 3001) — modules disabled; demonstrates the default posture.
 - `mcp-opa-policy` (port 3002) — modules enabled, all imports gated by the OPA server.
 
-The `mcp-opa-policy` service is configured with:
+To use this compose pattern with explicit grants, mount your policies into both services, set an appropriate listener policy for the container network, and configure `mcp-opa-policy` with the following options.
 
 ```
 --allow-external-modules
---policies-json={"modules":{"policies":[{"url":"http://opa:8181","policy_path":"mcp/modules"}]}}
+--policies-json={"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},"evaluator":{"url":"file:///etc/mcp/evaluator.rego"},"modules":{"policies":[{"url":"http://opa:8181","policy_path":"mcp/modules"}]}}
 ```
 
 This points the modules policy chain at the OPA server's `mcp/modules` decision endpoint (`data.mcp.modules.allow`). The OPA server is loaded with the files in `policies/` at startup.
@@ -86,26 +88,26 @@ To test the allowlisted packages against the OPA-gated instance:
 
 ```bash
 mcp-v8-cli --url http://localhost:3002 run_js \
-  --code 'import { v4 } from "npm:uuid"; console.log(v4());'
+  --code 'import { v4 } from "npm:uuid"; if (typeof v4 !== "function") throw Error("missing function");'
 ```
 
 To confirm a blocked package is denied:
 
 ```bash
 mcp-v8-cli --url http://localhost:3002 run_js \
-  --code 'import axios from "npm:axios"; console.log("ok");'
-# => Module import denied by policy
+  --code 'import axios from "npm:axios";'
+# => modules.resolve denied by policy
 ```
 
 ## Use a remote OPA server independently
 
 ```bash
-mcp-v8 --http-port=3000 \
+mcp-v8 --bind-host 127.0.0.1 --http-port=3000 \
   --allow-external-modules \
-  --policies-json '{"modules":{"policies":[{"url":"http://opa:8181","policy_path":"mcp/modules"}]}}'
+  --policies-json '{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]},"evaluator":{"url":"file:///etc/mcp/evaluator.rego"},"modules":{"policies":[{"url":"http://opa:8181","policy_path":"mcp/modules"}]}}'
 ```
 
-The `url` entry delegates every module-allow decision to the remote OPA server. You can combine a local Rego file with a remote OPA entry in the same `policies` array; both must allow for the import to proceed.
+The local `evaluator.rego` grants POST requests to `http://opa:8181/v1/data/mcp/modules`. The `url` entry delegates each module decision to that OPA server. You can combine a local Rego file with a remote OPA entry in the same `policies` array; both must allow for the import to proceed.
 
 ## See also
 

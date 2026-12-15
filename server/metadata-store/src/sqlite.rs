@@ -15,6 +15,15 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// Entirely memory-backed, including temporary tables used during scans.
+    pub fn in_memory(namespace: &str) -> Result<Self> {
+        let store = Self::open(":memory:", namespace)?;
+        store.connection.lock().map_err(|e| e.to_string())?
+            .execute_batch("PRAGMA temp_store=MEMORY")
+            .map_err(|e| e.to_string())?;
+        Ok(store)
+    }
+
     /// Open a local database file. Its parent directory must already exist.
     /// Namespaces isolate sessions, tags, labels and runtime records in one file.
     pub fn open(path: impl AsRef<Path>, namespace: &str) -> Result<Self> {

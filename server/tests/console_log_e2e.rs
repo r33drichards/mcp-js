@@ -9,6 +9,9 @@
 ///   GET  /api/executions     → list executions
 ///   POST /api/executions/:id/cancel → cancel a running execution
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -30,6 +33,8 @@ impl HttpServer {
         let port = find_available_port();
 
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--policies-json")
+            .arg(approval::cli())
             .args(&["--http-port", &port.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())

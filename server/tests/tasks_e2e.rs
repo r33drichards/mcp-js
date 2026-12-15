@@ -8,6 +8,9 @@
 //! for clients that declare the extension (`tools/call` returns a
 //! `CreateTaskResult`), and `tasks/get` / `tasks/cancel`.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::process::Stdio;
@@ -28,6 +31,7 @@ impl HttpServer {
     async fn start() -> Result<Self, Box<dyn std::error::Error>> {
         let port = find_available_port();
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--policies-json").arg(approval::cli())
             .args(["--http-port", &port.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
