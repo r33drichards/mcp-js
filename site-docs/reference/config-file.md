@@ -449,7 +449,7 @@ Prefix applied to stub tool names. Defaults to `runjs__` so it is obvious to a c
 
 ### `allow_external_modules`
 
-Allow external module imports (npm:, jsr:, and URL imports). When disabled (the default), code using import declarations for external packages will be rejected. Enable with --allow-external-modules
+Allow external module imports (npm:, jsr:, and URL imports). Enabling imports requires a modules policy or pre-hook at startup
 
 - CLI flag: `--allow-external-modules`
 - Environment: `MCP_V8_ALLOW_EXTERNAL_MODULES`
