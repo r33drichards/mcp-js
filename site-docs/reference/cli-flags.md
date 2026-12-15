@@ -20,6 +20,7 @@ using the same help headings exposed by the CLI itself.
 - [Prompt](#prompt)
 - [Run JS File](#run-js-file)
 - [Sandbox](#sandbox)
+- [Skills](#skills)
 - [Storage (S3)](#storage-s3)
 - [WASM](#wasm)
 
@@ -490,6 +491,15 @@ Remove `globalThis.SharedArrayBuffer` + `globalThis.Atomics` — the high-resolu
 
 - Environment: `MCP_V8_HARDEN_REMOVE_SHARED_MEMORY`
 - Default: `false`
+
+## Skills
+
+### `--skills-config`
+
+Serve host or snapshot skill bundles. Accepts a JSON file path or inline JSON, also settable as the skills section of --config. Edits default off
+
+- Environment: `MCP_V8_SKILLS_CONFIG`
+- Value: `PATH_OR_JSON`
 
 ## Storage (S3)
 

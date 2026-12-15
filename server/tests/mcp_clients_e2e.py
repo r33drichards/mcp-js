@@ -60,7 +60,7 @@ class ClientTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mcp-clients-")))
         self.env = {"HOME": str(self.root), "PATH": os.environ["PATH"]}
 
-    def args(self, *, jobs=False):
+    def args(self, *, jobs=False, host_dir=None):
         def source(alias, script, *args):
             return {
                 "name": alias,
@@ -74,27 +74,36 @@ class ClientTests(unittest.TestCase):
         else:
             sources = [source(alias, "mcp_proxy.py", alias) for alias in ("east", "west")]
             sources.append(source("tools", "direct_tools.py", "tools"))
-        config = self.root / "config.json"
-        config.write_text(
-            json.dumps(
-                {
-                    "mcp_servers": sources,
-                    "policies": {
-                        "service": {"policies": [{"url": "inline:rego:" + SERVICE}]},
-                        "mcp_proxy": {"pre": [{"url": PROXY}]},
-                        "mcp_tools": {
-                            "pre": [
-                                {
-                                    "url": """inline:js:function pre(i) {
+        tools = """inline:js:function pre(i) {
                     return {allow: i.tool === "search" || i.tool === "finish"}
                 }"""
-                                }
-                            ]
-                        },
-                    },
-                }
-            )
-        )
+        policies = {
+            "service": {"policies": [{"url": "inline:rego:" + SERVICE}]},
+            "mcp_proxy": {"pre": [{"url": PROXY}]},
+            "mcp_tools": {"pre": [{"url": tools}]},
+        }
+        settings = {"mcp_servers": sources, "policies": policies}
+        if host_dir is not None:
+            settings["skills"] = {"host_dir": str(host_dir)}
+            policies["service"]["policies"][0]["url"] += f"""
+allow if {{
+    input.caller == "service"
+    input.operation in {{"skills.readdir", "skills.read"}}
+    startswith(input.metadata.path, {json.dumps(str(self.root) + "/")})
+}}
+"""
+            local = """inline:rego:package mcp.skills
+default allow = false
+allow if {
+    input.principal.transport == "stdio"
+    input.source == "host"
+    input.operation in {"discover", "read"}
+    input.uri != "skill://host/private/SKILL.md"
+}
+"""
+            policies["skills"] = {"policies": [{"url": local}]}
+        config = self.root / "config.json"
+        config.write_text(json.dumps(settings))
         return [
             "--config",
             str(config),
@@ -243,6 +252,63 @@ class ClientTests(unittest.TestCase):
 
     def test_fastmcp_streamable_http(self):
         asyncio.run(self.round_trip(self.http()))
+
+    def test_fastmcp_local_and_proxied_skills(self):
+        # Cross the host's 32-item page boundary and both remote cursors.
+        host = self.root / "skills"
+        names = ["review", *(f"guide-{i}" for i in range(32))]
+        for name in [*names, "private"]:
+            directory = host / name
+            directory.mkdir(parents=True)
+            (directory / "SKILL.md").write_text(
+                f"---\nname: {name}\ndescription: Local guide\n---\nRead the guide.\n"
+            )
+        references = host / "review/references"
+        references.mkdir()
+        (references / "checklist.md").write_text("Checklist for host\n")
+
+        async def run():
+            async with (
+                asyncio.timeout(60),
+                Client(
+                    self.stdio(host_dir=host),
+                    extensions=[SkillsClientExtension()],
+                    timeout=15,
+                    init_timeout=30,
+                ) as client,
+            ):
+                local = {f"skill://host/{name}/SKILL.md" for name in names}
+                remote = {
+                    f"skill://{alias}/{name}/SKILL.md"
+                    for alias in ("east", "west")
+                    for name in ("review", "dynamic")
+                }
+                listed = await client.list_skills()
+                self.assertCountEqual([s.uri for s in listed], local | remote)
+                resources = [str(r.uri) for r in await client.list_resources()]
+                self.assertEqual(len(resources), len(set(resources)))
+                self.assertTrue(local | {"docs://readme", "east+memo:insights"} <= set(resources))
+                denied = "skill://host/private/SKILL.md"
+                self.assertNotIn(denied, resources)
+                with self.assertRaises(MCPError) as refused:
+                    await client.read_resource(denied)
+                self.assertEqual(refused.exception.error.code, -32602)
+
+                # Each namespace has a review skill with a distinct checklist.
+                for alias in ("host", "east", "west"):
+                    uri = f"skill://{alias}/review/SKILL.md"
+                    self.assertIn(await client.get_skill(uri), listed)
+                    skill = await client.read_skill(uri)
+                    self.assertIn(alias.encode(), skill.files["references/checklist.md"])
+
+        asyncio.run(run())
+        for alias in ("east", "west"):
+            requests = self.journal(alias)
+            self.assertEqual(sum(r["method"] == "skills/list" for r in requests), 2)
+            reads = [r["params"]["uri"] for r in requests if r["method"] == "resources/read"]
+            self.assertCountEqual(
+                reads, ["skill://review/SKILL.md", "skill://review/references/checklist.md"]
+            )
 
     def test_fastmcp_tasks_and_events(self):
         from fixtures.proxy_extensions import check_extensions

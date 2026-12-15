@@ -26,7 +26,7 @@ pub mod fs_store;
 pub mod fs_tree;
 pub mod heap_storage;
 pub mod heap_tags;
-mod host_fs;
+pub(crate) mod host_fs;
 pub mod hooks;
 pub mod http2;
 pub mod mcp_client;
@@ -2179,6 +2179,7 @@ pub struct Engine {
     /// Hook chain gating fs snapshot reads, discovery, merges, and pointer
     /// moves. Gate-only: pre hooks may deny an operation but not mutate it.
     fs_snapshot_hooks: Option<Arc<hooks::HookChain>>,
+    pub(crate) skills_hooks: Option<Arc<hooks::HookChain>>,
     /// Per-mitigation sandbox hardening. Default is all-off (unhardened); each
     /// mitigation is opt-in via the `--harden-*` CLI flags.
     hardening: console::HardeningConfig,
@@ -2410,6 +2411,7 @@ impl Engine {
             fs_store: None,
             label_store: None,
             fs_snapshot_hooks: None,
+            skills_hooks: None,
             hardening: console::HardeningConfig::default(),
             tokio_runtime: None,
             cluster_node: None,
@@ -2472,6 +2474,7 @@ impl Engine {
             fs_store: None,
             label_store: None,
             fs_snapshot_hooks: None,
+            skills_hooks: None,
             hardening: console::HardeningConfig::default(),
             tokio_runtime: None,
             cluster_node: None,
@@ -2546,6 +2549,7 @@ impl Engine {
         self.http2_config = None;
         self.fs_config = None;
         self.fs_snapshot_hooks = None;
+        self.skills_hooks = None;
         self.run_js_file_policy = None;
         self.subprocess_config = None;
         self.mcp_tools_hooks = None;
@@ -2612,6 +2616,9 @@ impl Engine {
         label: &str,
         ca_id: &str,
     ) -> Result<(), String> {
+        if fs_labels::reserved(label) {
+            return Err("Reserved skill label".into());
+        }
         let id = parse_ca_hex(ca_id)
             .ok_or_else(|| "Execution worker fs label has an invalid CA id".to_string())?;
         self.label_store
@@ -2758,6 +2765,43 @@ impl Engine {
         &self,
         input: &FsSnapshotPolicyInput<'_>,
     ) -> Result<bool, String> {
+        // Every generic access path (MCP, REST, native and worker mounts)
+        // shares this gate. Only the catalog may publish its private labels.
+        if input.label.is_some_and(fs_labels::reserved) {
+            return Ok(false);
+        }
+        self.snapshot_gate(input).await
+    }
+
+    pub(crate) async fn skill_snapshot_allowed(
+        &self,
+        context: FsSnapshotPolicyContext<'_>,
+        label: Option<&str>,
+        head: Option<&str>,
+        proposed: Option<&str>,
+    ) -> Result<bool, String> {
+        let mut input = FsSnapshotPolicyInput::new("pull", label, head, context);
+        if let Some(new) = proposed {
+            input.op = "push";
+            input.ca_id = Some(new);
+            input.current_ca_id = head;
+            input.expected_ca_id = head;
+            input.force = Some(false);
+        }
+        self.snapshot_gate(&input).await
+    }
+
+    pub(crate) fn has_snapshot_policy(&self) -> bool {
+        self.fs_snapshot_hooks
+            .as_ref()
+            .is_some_and(|chain| chain.has_pre_authorizer())
+    }
+
+    pub(crate) fn skill_fs_config(&self) -> Option<&fs::FsConfig> {
+        self.fs_config.as_deref()
+    }
+
+    async fn snapshot_gate(&self, input: &FsSnapshotPolicyInput<'_>) -> Result<bool, String> {
         let Some(chain) = &self.fs_snapshot_hooks else {
             return Ok(false);
         };

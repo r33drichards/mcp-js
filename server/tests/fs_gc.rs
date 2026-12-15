@@ -106,3 +106,36 @@ async fn gc_preserves_shared_chunks_across_snapshots() {
         .unwrap();
     assert_eq!(m.read("big.bin".as_ref()).await.unwrap(), big);
 }
+
+#[tokio::test]
+async fn managed_rollback_keeps_revisions_until_reflog_retention_expires() {
+    let store = FsStore::in_memory();
+    let labels = LabelStore::in_memory();
+    let label = "__mcp_skills__/notebook";
+    let file = "/work/skills/daily/SKILL.md";
+    let original = snapshot(&store, &[(file, b"original")]).await;
+    let revised = snapshot(&store, &[(file, b"new")]).await;
+    assert!(labels.cas(label, None, original, None).await.unwrap());
+    assert!(
+        labels
+            .cas(label, Some(original), revised, None)
+            .await
+            .unwrap()
+    );
+    // Rollback is an operator action on the storage backend.
+    assert!(
+        labels
+            .cas(label, Some(revised), original, None)
+            .await
+            .unwrap()
+    );
+    collect(&store, &labels, ReflogRetention::KeepAll)
+        .await
+        .unwrap();
+    assert!(manifest_exists(&store, &revised).await);
+    collect(&store, &labels, ReflogRetention::KeepLast(1))
+        .await
+        .unwrap();
+    assert!(manifest_exists(&store, &original).await);
+    assert!(!manifest_exists(&store, &revised).await);
+}

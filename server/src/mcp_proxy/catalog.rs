@@ -326,7 +326,7 @@ impl Router<'_> {
         request: ReadResourceDirectoryRequestParams,
     ) -> Result<ReadResourceDirectoryResult, ErrorData> {
         const METHOD: &str = "resources/directory/read";
-        if !capabilities(Some(self.manager), self.modern).supports_directory_read() {
+        if !capabilities(Some(self.manager), self.modern, false).supports_directory_read() {
             return Err(unavailable());
         }
         bounded(&request, MAX_REQUEST_BYTES)?;

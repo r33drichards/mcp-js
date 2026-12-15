@@ -374,9 +374,11 @@ tokio = { version = "1.45.0", features = ["rt-multi-thread", "process"] }
 
 ### mcp_clients_e2e.py
 
-Six tests run released MCP clients against the server binary. FastMCP
+Seven tests run released MCP clients against the server binary. FastMCP
 exercises qualified resources, prompts, completions, skills and tool calls
-over stdio and Streamable HTTP. A FastMCP worker completes a remote task
+over stdio and Streamable HTTP. It also pages through local and upstream
+skills and verifies that each copy of the same skill returns its own files.
+A FastMCP worker completes a remote task
 and publishes an event that the client polls and replays over a push stream.
 MCP Inspector checks legacy stdio prompts and verifies both upstream skill
 manifests over HTTP. MCPorter checks discovery with stubs enabled, tool

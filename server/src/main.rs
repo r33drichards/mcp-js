@@ -252,6 +252,7 @@ async fn async_main(
             ("--wasm-config", cli.wasm_config.is_some()),
             ("--mcp-server", !cli.mcp_servers.is_empty()),
             ("--mcp-config", cli.mcp_config.is_some()),
+            ("--skills-config", cli.skills_config.is_some()),
             ("--allow-run-js-file", cli.allow_run_js_file),
             ("--allow-external-modules", cli.allow_external_modules),
             ("--instructions", cli.instructions.is_some()),
@@ -271,6 +272,16 @@ async fn async_main(
             );
         }
     }
+
+    let skills_config = if cli.skills_config.is_none()
+        || execution_worker
+        || server::scheduled_worker::configured()
+    {
+        policy_config.skills = None;
+        None
+    } else {
+        bootstrap::skills_config(&cli, &policy_config)?
+    };
 
     // Parse peer list (supports both "host:port" and "id@host:port" formats).
     let (peer_addrs_list, peer_addrs_map) = ClusterConfig::parse_peers(&cli.peers);
@@ -665,6 +676,18 @@ async fn async_main(
     };
 
     let runtime = runtime_builder.build();
+    let skills = match skills_config {
+        Some(config) => Some(
+            server::skills::Catalog::open(
+                config,
+                runtime.clone(),
+                service_io.clone(),
+                cli.http_port.is_some(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     if let Some((label, ca_id)) = worker_fs_label {
         runtime
             .seed_execution_worker_fs_label(&label, &ca_id)
@@ -680,6 +703,7 @@ async fn async_main(
     // McpService (session-capable) is used whenever any per-session state axis
     // is on (heap and/or fs); StatelessMcpService only when neither is.
     let bind_host = cli.bind_host.clone();
+    let authoring = skills.as_ref().is_some_and(|s| s.allows_edits());
     let transport_result: Result<()> = if let Some(port) = cli.http_port {
         tracing::info!("Starting Streamable HTTP transport on port {}", port);
         let allowed_hosts = cli::resolve_allowed_hosts(&cli.allowed_hosts);
@@ -707,7 +731,8 @@ async fn async_main(
                 allowed_hosts,
                 allowed_origins,
                 session_verifier.clone(),
-                move |e| McpService::new(e, verifier.clone()).with_task_manager(tasks.clone()),
+                authoring,
+                move |e| McpService::new(e, verifier.clone()).with_skills(skills.clone()).with_task_manager(tasks.clone()),
             )
             .await
         } else {
@@ -719,8 +744,9 @@ async fn async_main(
                 allowed_hosts,
                 allowed_origins,
                 session_verifier.clone(),
+                authoring,
                 move |e| {
-                    StatelessMcpService::new(e, verifier.clone()).with_task_manager(tasks.clone())
+                    StatelessMcpService::new(e, verifier.clone()).with_skills(skills.clone()).with_task_manager(tasks.clone())
                 },
             )
             .await
@@ -758,13 +784,18 @@ async fn async_main(
     } else {
         tracing::info!("Starting stdio transport");
         let (input, output) = stdio();
-        let streams = SubscriptionService::new(rmcp::transport::async_rw::AsyncRwTransport::new_server(
+        let mut streams = rmcp::transport::async_rw::AsyncRwTransport::new_server(
             Stream::new(input, &service_io, "stdio"),
             Stream::new(output, &service_io, "stdio"),
-        ));
+        );
+        if authoring {
+            streams = streams.with_max_line_length(SKILL_REQUEST_BYTES);
+        }
+        let streams = SubscriptionService::new(streams);
         if runtime.session_capable() || execution_worker {
             async {
                 let service = McpService::new(runtime.clone(), None)
+                    .with_skills(skills)
                     .with_session_id(cli.session_id.clone())
                     .with_mcp_headers(worker_headers);
                 let service = if execution_worker {
@@ -781,6 +812,7 @@ async fn async_main(
         } else {
             async {
                 let service = StatelessMcpService::new(runtime.clone(), None)
+                    .with_skills(skills)
                     .serve(streams)
                     .await
                     .inspect_err(|e| {
@@ -1201,6 +1233,9 @@ mod request_security_tests {
 
 // ── Streamable HTTP transport (--http-port) ─────────────────────────────
 
+// Room for a 16 MiB bundle encoded as base64 plus JSON framing.
+const SKILL_REQUEST_BYTES: usize = 24 * 1024 * 1024;
+
 async fn start_streamable_http<S, F>(
     runtime: Arc<Engine>,
     host: String,
@@ -1208,6 +1243,7 @@ async fn start_streamable_http<S, F>(
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     verifier: Option<Arc<SessionVerifier>>,
+    authoring: bool,
     make_service: F,
 ) -> Result<()>
 where
@@ -1231,10 +1267,14 @@ where
     // service is created per session — and per request for session-less
     // clients.
     let factory_runtime = runtime.clone();
+    let mut transport_config = StreamableHttpServerConfig::default();
+    if authoring {
+        transport_config = transport_config.with_max_request_body_bytes(SKILL_REQUEST_BYTES);
+    }
     let mcp_service = StreamableHttpService::new(
         move || Ok(make_service(factory_runtime.clone())),
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default()
+        transport_config
             .with_allowed_hosts(allowed_hosts.clone())
             .with_allowed_origins(allowed_origins.clone()),
     );

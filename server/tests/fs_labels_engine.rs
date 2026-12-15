@@ -329,3 +329,46 @@ async fn log_limit_returns_the_most_recent_entries_oldest_first() {
     assert_eq!(e.fs_label_log("main".to_string(), Some(100)).await.unwrap().len(), 5);
     assert_eq!(e.fs_label_log("main".to_string(), Some(0)).await.unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn reserved_skill_labels_are_private_even_with_an_allow_all_policy() {
+    let engine = engine();
+    let name = "__mcp_skills__/notebook";
+    let store = engine.label_store().unwrap();
+    assert!(store.cas(name, None, [1; 32], None).await.unwrap());
+    assert!(
+        engine
+            .fs_set_label(name.into(), hexid(2), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        engine
+            .fs_push(name.into(), hexid(2), Some(hexid(1)), false, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        engine
+            .fs_reset(name.into(), hexid(2), true, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        engine
+            .fs_resolve_label(name.into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(engine.fs_list_labels().await.unwrap().is_empty());
+    assert!(
+        engine
+            .fs_label_log(name.into(), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.resolve(name).await.unwrap(), Some([1; 32]));
+    assert_eq!(store.log(name).await.unwrap().len(), 1);
+}

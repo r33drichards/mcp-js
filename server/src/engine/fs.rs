@@ -514,6 +514,7 @@ impl FsStat {
 /// any runtime.
 #[derive(Clone)]
 pub struct FsService {
+    fixed_paths: bool,
     // Private to one method invocation, including overlay-to-host fallback.
     post_input: Option<Arc<std::sync::Mutex<Option<serde_json::Value>>>>,
     config: FsConfig,
@@ -526,7 +527,38 @@ impl FsService {
             config,
             mount,
             post_input: None,
+            fixed_paths: false,
         }
+    }
+
+    /// A manifest promises bytes at an exact path. Disable read-through
+    /// even for a guest configuration that permits it, and reject redirects.
+    pub(crate) fn skills(
+        config: &FsConfig,
+        headers: Option<serde_json::Value>,
+        mount: FsMountHandle,
+    ) -> Self {
+        let (FsAccess::ReadThrough(policy) | FsAccess::NoPassthrough(policy)) = &config.access;
+        let config = FsConfig::new_with_policy(policy.clone()).with_mcp_headers(headers);
+        Self {
+            fixed_paths: true,
+            ..Self::new(config, Some(mount))
+        }
+    }
+
+    pub(crate) fn can_cache(&self) -> bool {
+        !self.config.hooks().has_post()
+    }
+
+    pub(crate) async fn check_cached(&self, path: &str, directory: bool) -> Result<(), FsError> {
+        self.gate("lstat", path, None, None, None).await?;
+        if directory {
+            self.gate("readdir", path, None, None, None).await?;
+        } else {
+            self.gate("readFile", path, None, None, Some("buffer"))
+                .await?;
+        }
+        Ok(())
     }
 
     /// A service over the host filesystem only.
@@ -594,6 +626,12 @@ impl FsService {
             self.config.mcp_headers.as_ref(),
         )
         .await
+        .and_then(|eff| {
+            if self.fixed_paths && eff.path != path {
+                return Err("filesystem denied by fixed skill path".into());
+            }
+            Ok(eff)
+        })
         .map(|mut eff| {
             if let Some(slot) = &self.post_input {
                 *slot.lock().unwrap() = eff.input.take();

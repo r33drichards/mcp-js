@@ -310,6 +310,16 @@
     default = null;
     description = "Fixed session id for this process, used when no X-MCP-Session-Id header is available (i.e. the stdio transport). Keys per-session heap+fs state so a process spawned for a given logical session (e.g. one per thread) resumes that session's stateful heap+fs. Over HTTP the header still wins. Config-file key for the `--session-id` flag. Environment variable: `MCP_V8_SESSION_ID`.";
   };
+  skills = lib.mkOption {
+    type = lib.types.nullOr (lib.types.attrsOf lib.types.anything);
+    default = null;
+    description = "Structured `skills` section of the config file; the inline equivalent of the `--skills-config` flag (and mutually exclusive with the `skills_config` key). Serve host or snapshot skill bundles. Accepts a JSON file path or inline JSON, also settable as the skills section of --config. Edits default off.";
+  };
+  skills_config = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    description = "Serve host or snapshot skill bundles. Accepts a JSON file path or inline JSON, also settable as the skills section of --config. Edits default off. Config-file key for the `--skills-config` flag. Environment variable: `MCP_V8_SKILLS_CONFIG`.";
+  };
   sqlite_path = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
     default = null;

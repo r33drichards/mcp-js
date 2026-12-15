@@ -1,0 +1,54 @@
+# Dedicated local stdio process. Keep its data directory private.
+heap_store = "none"
+fs_store = "dir"
+
+[skills.agent]
+id = "notebook"
+allow_edits = true
+
+[[policies.service.policies]]
+url = '''inline:rego:package mcp.service
+default allow = false
+allow if {
+    input.operation in {"runtime.executable", "runtime.entropy", "transport.read",
+        "transport.write", "transport.flush", "transport.close", "diagnostics.log", "ownerRead",
+        "snapshot.resolve", "snapshot.pull", "snapshot.commit", "snapshot.push"}
+}
+allow if {
+    input.metadata.backend in {"file", "sled"}
+    input.operation in {"storageOpen", "blobRead", "blobWrite", "blobScope",
+        "metadataGet", "metadataPut", "metadataCompareAndSwap", "metadataGenerateId", "metadataFlush"}
+}
+'''
+
+[[policies.skills.policies]]
+url = '''inline:rego:package mcp.skills
+default allow = false
+allow if {
+    input.principal.transport == "stdio"
+    input.source == "agent"
+    input.operation in {"discover", "read", "register", "edit"}
+}
+'''
+
+[[policies.fs_snapshot.policies]]
+url = '''inline:rego:package mcp.fs_snapshot
+default allow = false
+allow if {
+    input.label == "__mcp_skills__/notebook"
+    input.op in {"pull", "push"}
+}
+'''
+
+[[policies.filesystem.policies]]
+url = '''inline:rego:package mcp.filesystem
+default allow = false
+allow if {
+    input.path == "/work/skills"
+    input.operation in {"lstat", "readdir"}
+}
+allow if {
+    startswith(input.path, "/work/skills/")
+    input.operation in {"lstat", "readdir", "readFile", "writeFile"}
+}
+'''

@@ -27,6 +27,9 @@ negotiates modern capabilities with each peer and checks each request
 against this hook chain. The same rules apply to compact `--mcp-server`
 entries, `--mcp-config` files and structured `mcp_servers` entries.
 Use a unique alias matching `[a-z][a-z0-9-]*` for each source.
+When local skills and the proxy are both enabled, `host`, `fs` and `agent`
+are reserved for local skill URIs. The server lists local skills first,
+then upstream skills. A denied or missing local file stays local.
 
 A [proxy hook](../how-to/mcp-client.md#control-proxy-access-with-hooks)
 can approve or veto access by source, caller, surface, method and original

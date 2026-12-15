@@ -269,12 +269,17 @@ fn supports(manager: &McpClientManager, alias: &str, info: &ServerPeerInfo, meth
     }
 }
 
-pub(crate) fn capabilities(manager: Option<&McpClientManager>, modern: bool) -> ServerCapabilities {
+pub(crate) fn capabilities(
+    manager: Option<&McpClientManager>,
+    modern: bool,
+    local_skills: bool,
+) -> ServerCapabilities {
     let mut builder = ServerCapabilities::builder()
         .enable_tools()
         .enable_resources()
         .enable_tasks();
-    let (mut prompts, mut completions, mut skills, mut directories) = (false, false, false, true);
+    let (mut prompts, mut completions, mut skills, mut directories) =
+        (false, false, modern && local_skills, true);
     if let Some(manager) = manager {
         for alias in manager.proxy().servers() {
             let Some(source) = manager.source(alias) else {

@@ -50,6 +50,7 @@ the wrong shape, and keys whose flags Clap declares as conflicting (e.g.
 - [Prompt](#prompt)
 - [Run JS File](#run-js-file)
 - [Sandbox](#sandbox)
+- [Skills](#skills)
 - [Storage (S3)](#storage-s3)
 - [WASM](#wasm)
 - [Keys not available in config files](#keys-not-available-in-config-files)
@@ -61,6 +62,12 @@ separate JSON file (or inline-JSON flag value). Each section is
 re-serialized to JSON and handed to its target flag's loader, so the
 schema is exactly the target flag's. A section and its target key (e.g.
 `wasm` and `wasm_config`) cannot both be set in the same file.
+
+### `skills`
+
+Shape: a table/object. Feeds `--skills-config` (schema below).
+
+Serve host or snapshot skill bundles. Accepts a JSON file path or inline JSON, also settable as the skills section of --config. Edits default off
 
 ### `wasm`
 
@@ -573,6 +580,15 @@ Remove `globalThis.SharedArrayBuffer` + `globalThis.Atomics` — the high-resolu
 - Default: `false`
 - Possible values: `true`, `false`
 - Type: boolean
+
+## Skills
+
+### `skills_config`
+
+Serve host or snapshot skill bundles. Accepts a JSON file path or inline JSON, also settable as the skills section of --config. Edits default off
+
+- CLI flag: `--skills-config`
+- Environment: `MCP_V8_SKILLS_CONFIG`
 
 ## Storage (S3)
 

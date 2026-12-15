@@ -255,6 +255,20 @@ impl ProxyConfig {
             .map(String::as_str)
     }
 
+    /// Local and upstream skills share the authority in skill:// URIs.
+    pub(super) fn validate_skill_aliases(&self, local_skills: bool) -> Result<(), RuntimeError> {
+        if local_skills
+            && let Some(alias) = self
+                .servers()
+                .find(|name| crate::skills::reserved_alias(name))
+        {
+            return Err(RuntimeError::InvalidConfig {
+                message: format!("MCP proxy alias '{alias}' is reserved for local skills"),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn opted_in(&self, server: &str) -> bool {
         self.hooks.is_some() && self.sources.contains_key(server)
     }
@@ -402,6 +416,21 @@ mod tests {
         .unwrap();
         let proxy = ProxyConfig::new(&[source], None, ServiceIo::default(), true, true).unwrap();
         assert_eq!(proxy.servers().count(), 0);
+    }
+
+    #[test]
+    fn local_skill_aliases_are_reserved_only_when_both_catalogs_are_enabled() {
+        for alias in ["host", "fs", "agent"] {
+            let mut proxy = ProxyConfig::for_tests(&[alias], ServiceIo::default());
+            proxy.validate_skill_aliases(false).unwrap();
+            let error = proxy.validate_skill_aliases(true).unwrap_err();
+            assert!(error.to_string().contains(alias));
+            proxy.replace_hooks(None, true);
+            proxy.validate_skill_aliases(true).unwrap();
+        }
+        ProxyConfig::for_tests(&["host-files"], ServiceIo::default())
+            .validate_skill_aliases(true)
+            .unwrap();
     }
 
     #[test]
