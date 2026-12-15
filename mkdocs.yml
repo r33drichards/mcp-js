@@ -41,7 +41,6 @@ nav:
       - Use mcp-js in a Node.js app: tutorials/node-package.md
       - Schedule your first run: tutorials/first-schedule.md
       - Create your first HTTP function: tutorials/first-http-function.md
-      - Read and verify your first MCP skill: tutorials/first-skill.md
       - Run SQLite in WebAssembly: tutorials/sqlite-wasm.md
       - Build a Linux VM tool with Docker Compose: tutorials/unkernel-docker-compose.md
       - Render charts with Chart.js: tutorials/chartjs.md
@@ -68,7 +67,6 @@ nav:
       - HTTP/2 sessions (node:http2): how-to/http2.md
       - Filesystem access: how-to/filesystem.md
       - Filesystem snapshots: how-to/fs-snapshots.md
-      - Serve skills over MCP: how-to/skills.md
       - Subprocess execution: how-to/subprocess.md
       - WebAssembly modules: how-to/wasm-modules.md
       - ES module imports: how-to/module-imports.md
@@ -94,7 +92,6 @@ nav:
       - Network access with fetch: concepts/fetch.md
       - Filesystem access: concepts/filesystem.md
       - Filesystem snapshots: concepts/fs-snapshots.md
-      - Skill catalogs and revisions: concepts/skills.md
       - Subprocess execution: concepts/subprocess.md
       - WebAssembly modules: concepts/wasm-modules.md
       - ES module imports: concepts/module-imports.md
@@ -114,7 +111,6 @@ nav:
       - Configuration file: reference/config-file.md
       - HTTP API: reference/http-api.md
       - MCP Tools: reference/mcp-tools.md
-      - Skills over MCP: reference/skills.md
       - Native UniFFI bindings: reference/uniffi-bindings.md
       - Web & Node.js compatibility: reference/compatibility.md
 markdown_extensions:

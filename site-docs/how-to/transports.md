@@ -152,9 +152,6 @@ nodes — which serve no MCP transport — ignore it entirely.
 
 Use `--sse-port` to serve MCP over the older SSE transport. This is compatible with MCP clients that do not support Streamable HTTP.
 
-The server rejects `--sse-port` when Skills are configured. For network
-access to a catalog, use [Streamable HTTP](skills.md#connect-over-streamable-http).
-
 ```bash
 mcp-v8 --sse-port=8081
 ```

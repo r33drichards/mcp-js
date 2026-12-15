@@ -44,8 +44,6 @@ can run pure computation without a policy.
 
 ## New capabilities to evaluate
 
-- [Read and verify an MCP skill](tutorials/first-skill.md), then
-  [serve your own catalog](how-to/skills.md) from a directory or filesystem snapshot.
 - [Schedule work](tutorials/first-schedule.md) with cron/timezones, cancellation,
   and fenced worker admission. The scheduler remains experimental.
 - [Create HTTP functions](tutorials/first-http-function.md) and update definitions
@@ -85,7 +83,6 @@ examples, and project discussion.
 | [Transports: stdio, HTTP, SSE](concepts/transports.md) | Connect MCP clients three ways, plus a REST sidecar |
 | [Network access with fetch](concepts/fetch.md) | Policy-gated `fetch()` with server-side header/OAuth injection |
 | [Filesystem access](concepts/filesystem.md) | Policy-gated file I/O from JS |
-| [Skills over MCP](concepts/skills.md) | Discover bundles, check file digests and [publish managed revisions](reference/skills.md#authoring-tools) |
 | [Subprocess execution](concepts/subprocess.md) | Policy-gated process spawning from JS |
 | [WebAssembly modules](concepts/wasm-modules.md) | Embed host WASM modules as JS globals |
 | [ES module imports](concepts/module-imports.md) | Optional, policy-gated external imports |

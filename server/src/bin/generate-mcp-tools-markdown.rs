@@ -241,7 +241,7 @@ fn main() {
     lines.push(String::new());
     lines.push("## Optional skill authoring".into());
     lines.push(String::new());
-    lines.push("These tools require an [agent label and explicit edit permission](../how-to/skills.md). Each file has a relative `path` and exactly one of UTF-8 `text` or base64 `blob`.".into());
+    lines.push("These tools require an agent label and explicit edit permission in the [Skills configuration](config-file.md#skills). Each file has a relative `path` and exactly one of UTF-8 `text` or base64 `blob`.".into());
     for tool in server::skills::tools() {
         let doc = server::mcp::ToolDoc::from_tool(tool);
         lines.extend([

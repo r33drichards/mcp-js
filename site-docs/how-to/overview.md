@@ -14,7 +14,6 @@ end-to-end, build-something-real walkthroughs, see the
 - [Transports: stdio, HTTP, SSE](transports.md) — configure each transport for clients.
 - [Network access with fetch](fetch.md) — enable fetch, inject static and OAuth headers.
 - [Filesystem access](filesystem.md) — enable and restrict file I/O.
-- [Serve skills over MCP](skills.md) — share a directory or snapshot, enable agent edits and recover from a conflict.
 - [Subprocess execution](subprocess.md) — enable and restrict command execution.
 - [WebAssembly modules](wasm-modules.md) — load modules and set memory caps.
 - [ES module imports](module-imports.md) — enable and gate external imports.

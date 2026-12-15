@@ -239,11 +239,6 @@ mcp-v8-cli fs label main 9f2c... -m "seed snapshot"
 
 `fs_push` advances a label to a CA id — typically the `fs` value from a completed execution. The default is **reject-and-rebase**: pass `expected` (the head you pulled before the run) and the push fails if the label moved since.
 
-To [publish skills from a shared snapshot](skills.md#publish-from-a-shared-snapshot),
-push to the configured label. For labels under `__mcp_skills__/`, use the
-[agent authoring tools](skills.md#publish-changes). Generic label operations
-reject that reserved prefix.
-
 ```json
 {
   "tool": "fs_push",
