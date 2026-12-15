@@ -83,6 +83,10 @@ jobs:
       - name: Start ${{ env.LABEL }} server(s)
         run: |
           BINARY="$(pwd)/target/release/server"
+          export MCP_V8_BIND_HOST=127.0.0.1
+          export MCP_V8_CLUSTER_BIND_HOST=127.0.0.1
+          MCP_V8_POLICIES_JSON=$(python3 server/tests/fixtures/e2e_policies.py "${{ matrix.topology }}" "${{ matrix.mode }}")
+          export MCP_V8_POLICIES_JSON
 
           if [ "${{ matrix.topology }}" = "single" ]; then
             # ── Single node ─────────────────────────────────

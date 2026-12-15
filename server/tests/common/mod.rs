@@ -25,10 +25,13 @@ pub async fn stop_server(mut child: tokio::process::Child) {
 
 /// Create a temporary directory for heap storage
 pub fn create_temp_heap_dir() -> String {
-    let temp_dir = std::env::temp_dir();
-    let heap_dir = temp_dir.join(format!("mcp-test-heap-{}", std::process::id()));
-    std::fs::create_dir_all(&heap_dir).ok();
-    heap_dir.to_string_lossy().to_string()
+    tempfile::Builder::new()
+        .prefix("mcp-test-heap-")
+        .tempdir()
+        .expect("create isolated test heap")
+        .keep()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Clean up temporary heap directory

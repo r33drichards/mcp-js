@@ -1732,6 +1732,10 @@ mod session_view_tests {
         )
         .unwrap();
         let config = EngineConfigBuilder::new()
+            .policies_json({
+                let grant = serde_json::json!({"pre":[{"url":"inline:rego:package test\npre := {\"allow\":true}","rule":"data.test.pre"}]});
+                serde_json::json!({"service":grant, "runtime":grant, "console":grant, "fs_snapshot":grant, "timers":grant}).to_string()
+            })
             .limits(
                 ExecutionLimitsBuilder::new()
                     .heap_memory_max_mb(64)
@@ -1922,7 +1926,7 @@ impl crate::scheduled_worker::Runtime for ScheduledRuntime {
 }
 pub fn scheduled_router(runtime: Arc<Engine>) -> Result<Router, String> {
     let owner = runtime.storage_owner.expected_marker();
-    let worker = crate::scheduled_worker::from_environment_for_owner(owner.as_deref())?;
+    let worker = crate::scheduled_worker::from_environment_for_owner(owner.as_deref(), runtime.service_io().clone())?;
     Ok(worker.router(Arc::new(ScheduledRuntime(runtime))))
 }
 
@@ -1940,6 +1944,7 @@ mod scheduled_runtime_tests {
         for wait_for_start in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let engine = Engine::create(crate::engine::ffi_config::EngineConfigBuilder::new()
+                .policies_json(r#"{"runtime":{"pre":[{"url":"inline:js:function pre(){return {allow:true}}"}]},"timers":{"pre":[{"url":"inline:js:function pre(input){return {allow:input.delay_ms===10}}"}]}}"#.into())
                 .limits(crate::engine::ffi_config::ExecutionLimitsBuilder::new()
                     .heap_memory_max_mb(64).execution_timeout_secs(15).build().unwrap())
                 .data_dir(dir.path().to_str().unwrap().to_string())

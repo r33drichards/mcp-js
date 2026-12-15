@@ -177,10 +177,11 @@ where
                             }
                         }
                     };
-                    let node = ClusterNode::new_authenticated(
+                    let node = ClusterNode::new_authenticated_with_io(
                         config.clone(),
                         db,
                         CLUSTER_TOKEN.into(),
+                        scheduler_raft_audit::test_cluster_io(),
                     )
                     .unwrap()
                     .with_peer_rpc(Arc::new(SimRpc));

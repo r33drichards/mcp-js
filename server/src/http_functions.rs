@@ -66,11 +66,15 @@ enum Backend {
     Cluster(ClusterStorage),
 }
 struct Registry {
+    service: crate::service_io::ServiceIo,
     backend: Backend,
     lock: Mutex<()>,
 }
 impl Registry {
     async fn load(&self) -> Result<(Option<String>, Records), Failure> {
+        self.service
+            .check("functions.read", serde_json::json!({}))
+            .map_err(|_| StatusCode::FORBIDDEN)?;
         let serialized = match &self.backend {
             Backend::Local(tree) => tree
                 .get(KEY)
@@ -110,6 +114,9 @@ impl Registry {
         Ok((serialized, records))
     }
     async fn cas(&self, old: Option<String>, records: &Records) -> Result<bool, Failure> {
+        self.service
+            .check("functions.write", serde_json::json!({}))
+            .map_err(|_| StatusCode::FORBIDDEN)?;
         let new = serde_json::to_string(records).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         match &self.backend {
             Backend::Local(tree) => {
@@ -118,6 +125,9 @@ impl Registry {
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
                     .is_ok();
                 if changed {
+                    self.service
+                        .check("functions.flush", serde_json::json!({}))
+                        .map_err(|_| StatusCode::FORBIDDEN)?;
                     tree.flush_async()
                         .await
                         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -174,6 +184,9 @@ impl Registry {
         if existing.is_none() && records.len() >= MAX_DEFINITIONS {
             return Err(StatusCode::CONFLICT);
         }
+        self.service
+            .check("runtime.entropy", serde_json::json!({"purpose":"revision"}))
+            .map_err(|_| StatusCode::FORBIDDEN)?;
         let entry = Entry {
             revision: uuid::Uuid::new_v4().to_string(),
             definition,
@@ -524,7 +537,20 @@ async fn invoke(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
-async fn request_diagnostics(request: Request, next: axum::middleware::Next) -> Response {
+async fn request_diagnostics(
+    State(service): State<crate::service_io::ServiceIo>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if service
+        .check(
+            "runtime.entropy",
+            serde_json::json!({"purpose":"requestId"}),
+        )
+        .is_err()
+    {
+        return next.run(request).await;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let span = tracing::info_span!("http_function", request_id = %id);
     let mut response = next.run(request).instrument(span.clone()).await;
@@ -547,12 +573,25 @@ pub fn configured_router(engine: Arc<Engine>) -> Result<Router, String> {
     if let Some(management) = engine.http_functions.get() {
         return Ok(management_router(engine.clone(), management.clone()));
     }
+    if engine
+        .service_io()
+        .check(
+            "runtime.environment",
+            serde_json::json!({"name":"MCP_V8_HTTP_FUNCTIONS_DIR"}),
+        )
+        .is_err()
+    {
+        return Ok(Router::new());
+    }
     let Some(dir) = std::env::var_os("MCP_V8_HTTP_FUNCTIONS_DIR") else {
         return Ok(Router::new());
     };
     if crate::scheduled_worker::configured() {
         return Err("HTTP functions forbidden on scheduled-only workers".into());
     }
+    engine
+        .service_io()
+        .check("functions.open", serde_json::json!({}))?;
     let backend = match engine.http_functions_cluster() {
         Some(node) => Backend::Cluster(ClusterStorage::new(node, engine.storage_owner.clone())),
         None => Backend::Local(
@@ -564,6 +603,7 @@ pub fn configured_router(engine: Arc<Engine>) -> Result<Router, String> {
     let management = Management {
         registry: Arc::new(Registry {
             backend,
+            service: engine.service_io().clone(),
             lock: Mutex::new(()),
         }),
         slots: Arc::new(Semaphore::new(16)),
@@ -591,7 +631,10 @@ fn management_router(engine: Arc<Engine>, management: Management) -> Router {
             get(lookup).put(put).delete(delete),
         )
         .route("/functions/v1/{name}", axum::routing::any(invoke))
-        .layer(axum::middleware::from_fn(request_diagnostics))
+        .layer(axum::middleware::from_fn_with_state(
+            management.registry.service.clone(),
+            request_diagnostics,
+        ))
         .with_state(App {
             engine,
             registry: management.registry,
@@ -826,6 +869,10 @@ mod tests {
     fn fixture(dir: &std::path::Path) -> (Arc<Engine>, Arc<Registry>, Router) {
         let engine = Engine::create(
             EngineConfigBuilder::new()
+            .policies_json({
+                let grant = serde_json::json!({"pre":[{"url":"inline:rego:package test\npre := {\"allow\":true}","rule":"data.test.pre"}]});
+                serde_json::json!({"service":grant, "runtime":grant, "console":grant, "fs_snapshot":grant, "timers":grant}).to_string()
+            })
                 .data_dir(dir.join("engine").to_str().unwrap().to_owned())
                 .limits(
                     ExecutionLimitsBuilder::new()
@@ -839,6 +886,7 @@ mod tests {
         )
         .unwrap();
         let registry = Arc::new(Registry {
+            service: crate::service_io::ServiceIo::for_tests(),
             backend: Backend::Local(
                 sled::open(dir.join("registry"))
                     .unwrap()
@@ -948,6 +996,7 @@ mod tests {
             }
         });
         let registry = Registry {
+            service: crate::service_io::ServiceIo::for_tests(),
             backend: Backend::Cluster(leader.clone().into()),
             lock: Mutex::new(()),
         };
@@ -986,6 +1035,7 @@ mod tests {
                 .success
         );
         let next = Registry {
+            service: crate::service_io::ServiceIo::for_tests(),
             backend: Backend::Cluster(follower.clone().into()),
             lock: Mutex::new(()),
         };
@@ -1060,6 +1110,7 @@ mod tests {
         let restarted = ClusterNode::new(ClusterConfig::default(), follower.db.clone());
         assert_eq!(restarted.get(KEY).await.unwrap(), committed);
         let restored = Registry {
+            service: crate::service_io::ServiceIo::for_tests(),
             backend: Backend::Cluster(restarted.clone().into()),
             lock: Mutex::new(()),
         };
@@ -1518,6 +1569,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("registry");
         let open = || Registry {
+            service: crate::service_io::ServiceIo::for_tests(),
             backend: Backend::Local(
                 sled::open(&db_path)
                     .unwrap()

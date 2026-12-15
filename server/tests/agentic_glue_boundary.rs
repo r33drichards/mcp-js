@@ -36,6 +36,9 @@
 //! resource, and a deserializer fed bytes it was designed to trust. Those are
 //! the ones exercised here and in the fetch tests.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::Once;
 
 use server::engine::{ExecutionConfig, HardeningConfig};
@@ -152,7 +155,7 @@ mod snapshot_gate {
         let (result, _) = server::engine::execute_stateful(
             "1",
             Some(vec![0; MIN_PAYLOAD]),
-            ExecutionConfig::new(16 * 1024 * 1024),
+            ExecutionConfig::new(16 * 1024 * 1024).io_hooks(approval::io()),
         );
         let error = result.expect_err("an incompatible snapshot must not reach V8's deserializer");
         assert!(error.contains("incompatible with this V8 runtime"), "{error}");
@@ -183,7 +186,7 @@ mod snapshot_gate {
         let (result, _oom) = server::engine::execute_stateful(
             "globalThis.__glue_marker = 41;",
             None,
-            ExecutionConfig::new(heap_bytes).console_tree(create_tree),
+            ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(create_tree),
         );
         let (_out, wrapped, _hash) = result.expect("stateful execution should produce a snapshot");
         let _ = std::fs::remove_dir_all(&create_tmp);
@@ -205,7 +208,7 @@ mod snapshot_gate {
         let (restore, _oom) = server::engine::execute_stateful(
             "console.log('marker=' + globalThis.__glue_marker);",
             Some(payload),
-            ExecutionConfig::new(heap_bytes).console_tree(tree.clone()),
+            ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone()),
         );
         assert!(restore.is_ok(), "restoring a valid snapshot should work: {restore:?}");
         assert!(
@@ -245,7 +248,7 @@ mod glue_boundary {
         // a catchable JS error rather than aborting the host process.
         let (result, _oom) = server::engine::execute_stateless(
             r#"Deno.core.ops.op_panic("melt the glue")"#,
-            ExecutionConfig::new(8 * 1024 * 1024),
+            ExecutionConfig::new(8 * 1024 * 1024).io_hooks(approval::io()),
         );
         let err = result.expect_err("op_panic should raise a JS error");
         assert!(err.contains("panic"), "error should mention the panic, got: {err}");
@@ -260,7 +263,7 @@ mod glue_boundary {
         let (tree, tmp) = console_tree();
         let (result, _oom) = server::engine::execute_stateless(
             r#"console.log("proto=" + (Object.getPrototypeOf(Deno.core) === null ? "null" : "reachable"));"#,
-            ExecutionConfig::new(8 * 1024 * 1024).console_tree(tree.clone()),
+            ExecutionConfig::new(8 * 1024 * 1024).io_hooks(approval::io()).console_tree(tree.clone()),
         );
         assert!(result.is_ok(), "execution should succeed: {result:?}");
         assert!(
@@ -282,7 +285,7 @@ mod glue_boundary {
             console.log("ops_frozen=" + Object.isFrozen(Deno.core.ops));
             console.log("bootstrap=" + typeof globalThis.__bootstrap);
             "#,
-            ExecutionConfig::new(8 * 1024 * 1024)
+            ExecutionConfig::new(8 * 1024 * 1024).io_hooks(approval::io())
                 .console_tree(tree.clone())
                 .hardening(HardeningConfig::all()),
         );

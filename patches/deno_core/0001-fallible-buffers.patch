@@ -1,0 +1,397 @@
+diff --git a/core/convert.rs b/core/convert.rs
+index 5f3f0ea..91f14ec 100644
+--- a/core/convert.rs
++++ b/core/convert.rs
+@@ -717,21 +717,8 @@ macro_rules! typedarray_to_v8 {
+         self,
+         scope: &mut v8::PinScope<'a, 'i>,
+       ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+-        let len = self.0.len();
+-        if self.0.is_empty() {
+-          let ab = v8::ArrayBuffer::new(scope, 0);
+-          return v8::$v8ty::new(scope, ab, 0, 0)
+-            .ok_or_else(|| {
+-              JsErrorBox::type_error("Failed to create typed array")
+-            })
+-            .map(|v| v.into());
+-        }
+-        let backing = v8::ArrayBuffer::new_backing_store_from_bytes(self.0);
+-        let backing_shared = backing.make_shared();
+-        let ab = v8::ArrayBuffer::with_backing_store(scope, &backing_shared);
+-        v8::$v8ty::new(scope, ab, 0, len)
+-          .ok_or_else(|| JsErrorBox::type_error("Failed to create typed array"))
+-          .map(|v| v.into())
++        use crate::runtime::ops_rust_to_v8::RustToV8Fallible;
++        self.0.to_v8_fallible(scope).map_err(JsErrorBox::from_err)
+       }
+     }
+ 
+diff --git a/core/modules/map.rs b/core/modules/map.rs
+index bb09790..3f31a96 100644
+--- a/core/modules/map.rs
++++ b/core/modules/map.rs
+@@ -954,7 +954,6 @@ impl ModuleMap {
+     Ok(self.new_synthetic_module(scope, name, ModuleType::Text, exports))
+   }
+ 
+-  #[allow(clippy::unnecessary_wraps)]
+   pub(crate) fn new_bytes_module(
+     &self,
+     scope: &mut v8::PinScope,
+@@ -962,23 +961,8 @@ impl ModuleMap {
+     code: ModuleCodeBytes,
+   ) -> Result<ModuleId, ModuleError> {
+     let name = name.into_module_name();
+-    let (buf_len, backing_store) = match code {
+-      ModuleCodeBytes::Static(bytes) => (
+-        bytes.len(),
+-        v8::ArrayBuffer::new_backing_store_from_vec(bytes.to_vec()),
+-      ),
+-      ModuleCodeBytes::Boxed(bytes) => (
+-        bytes.len(),
+-        v8::ArrayBuffer::new_backing_store_from_boxed_slice(bytes),
+-      ),
+-      ModuleCodeBytes::Arc(bytes) => (
+-        bytes.len(),
+-        v8::ArrayBuffer::new_backing_store_from_vec(bytes.to_vec()),
+-      ),
+-    };
+-    let backing_store_shared = backing_store.make_shared();
+-    let ab = v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared);
+-    let uint8_array = v8::Uint8Array::new(scope, ab, 0, buf_len).unwrap();
++    let uint8_array = serde_v8::slice_to_uint8array(scope, code.as_bytes())
++      .map_err(|err| ModuleError::Core(JsErrorBox::from_err(err).into()))?;
+     let value: v8::Local<v8::Value> = uint8_array.into();
+     let exports = vec![(ascii_str!("default"), value)];
+     Ok(self.new_synthetic_module(scope, name, ModuleType::Bytes, exports))
+diff --git a/core/modules/tests.rs b/core/modules/tests.rs
+index 2d1d98e..da6f0cb 100644
+--- a/core/modules/tests.rs
++++ b/core/modules/tests.rs
+@@ -969,11 +969,8 @@ fn test_custom_module_type_callback_synthetic() {
+       ModuleSourceCode::Bytes(buf) => buf.to_vec(),
+       ModuleSourceCode::String(str_) => str_.as_bytes().to_vec(),
+     };
+-    let buf_len: usize = buf.len();
+-    let backing_store = v8::ArrayBuffer::new_backing_store_from_vec(buf);
+-    let backing_store_shared = backing_store.make_shared();
+-    let ab = v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared);
+-    let uint8_array = v8::Uint8Array::new(scope, ab, 0, buf_len).unwrap();
++    let uint8_array = serde_v8::slice_to_uint8array(scope, &buf)
++      .map_err(JsErrorBox::from_err)?;
+     let value: v8::Local<v8::Value> = uint8_array.into();
+     let value_global = v8::Global::new(scope, value);
+     Ok(CustomModuleEvaluationKind::Synthetic(value_global))
+@@ -1053,11 +1050,8 @@ fn test_custom_module_type_callback_computed() {
+       ModuleSourceCode::Bytes(buf) => buf.to_vec(),
+       ModuleSourceCode::String(str_) => str_.as_bytes().to_vec(),
+     };
+-    let buf_len: usize = buf.len();
+-    let backing_store = v8::ArrayBuffer::new_backing_store_from_vec(buf);
+-    let backing_store_shared = backing_store.make_shared();
+-    let ab = v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared);
+-    let uint8_array = v8::Uint8Array::new(scope, ab, 0, buf_len).unwrap();
++    let uint8_array = serde_v8::slice_to_uint8array(scope, &buf)
++      .map_err(JsErrorBox::from_err)?;
+     let value: v8::Local<v8::Value> = uint8_array.into();
+     let value_global = v8::Global::new(scope, value);
+ 
+diff --git a/core/ops_builtin_v8.rs b/core/ops_builtin_v8.rs
+index ef892c2..cad80e0 100644
+--- a/core/ops_builtin_v8.rs
++++ b/core/ops_builtin_v8.rs
+@@ -422,13 +422,8 @@ pub fn op_encode<'s, 'i>(
+   let text = v8::Local::<v8::String>::try_from(text)
+     .map_err(|_| JsErrorBox::type_error("Invalid argument"))?;
+   let text_str = serde_v8::to_utf8(text, scope);
+-  let bytes = text_str.into_bytes();
+-  let len = bytes.len();
+-  let backing_store =
+-    v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+-  let buffer = v8::ArrayBuffer::with_backing_store(scope, &backing_store);
+-  let u8array = v8::Uint8Array::new(scope, buffer, 0, len).unwrap();
+-  Ok(u8array)
++  serde_v8::slice_to_uint8array(scope, text_str.as_bytes())
++    .map_err(JsErrorBox::from_err)
+ }
+ 
+ #[op2]
+diff --git a/core/runtime/ops_rust_to_v8.rs b/core/runtime/ops_rust_to_v8.rs
+index 2b49d76..07bf340 100644
+--- a/core/runtime/ops_rust_to_v8.rs
++++ b/core/runtime/ops_rust_to_v8.rs
+@@ -24,11 +24,11 @@
+ //! the need for explicit object handle allocation. This optimization can favorably impact performance and
+ //! memory management.
+ 
++use bytes::Bytes;
+ use bytes::BytesMut;
+ use libc::c_void;
+ use std::borrow::Cow;
+ use std::marker::PhantomData;
+-use std::rc::Rc;
+ 
+ /// Convert a value to a `v8::Local`, potentially allocating.
+ pub trait RustToV8<'a> {
+@@ -357,56 +357,42 @@ to_v8!(RustToV8Marker<ArrayBufferMarker, serde_v8::JsBuffer>: |value, scope| {
+ to_v8_fallible!(serde_v8::JsBuffer: |value, scope| {
+   value.into_parts().to_v8_fallible(scope)
+ });
+-to_v8!(RustToV8Marker<ArrayBufferMarker, BytesMut>: |value, scope| {
+-  let value = value.0;
+-  let ptr = value.as_ptr();
+-  let len = value.len() as _;
+-  let rc = Rc::into_raw(Rc::new(value)) as *const c_void;
+-
+-  extern "C" fn drop_rc(_ptr: *mut c_void, _len: usize, data: *mut c_void) {
+-    // SAFETY: We know that data is a raw Rc from above
+-    unsafe { drop(Rc::<BytesMut>::from_raw(data as _)) }
+-  }
+-
+-  // SAFETY: We are using the BytesMut backing store here
+-  let backing_store_shared = unsafe {
+-    v8::ArrayBuffer::new_backing_store_from_ptr(
+-      ptr as _, len, drop_rc, rc as _,
+-    )
+-  }
+-  .make_shared();
+-  v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared)
++to_v8_fallible!((RustToV8Marker<ArrayBufferMarker, BytesMut>, RustToV8Marker<ArrayBufferMarker, Bytes>): |buf, scope| {
++  serde_v8::slice_to_arraybuffer(scope, &buf.0)
+ });
+-to_v8_fallible!(BytesMut: |buf, scope| {
+-  let len = buf.len();
+-  let ab = unsafe { v8::Local::cast_unchecked(RustToV8Marker::<ArrayBufferMarker, _>::from(buf).to_v8(scope)) };
+-  v8::Uint8Array::new(scope, ab, 0, len).ok_or_else(|| serde_v8::Error::Message("failed to allocate array".into()))
++to_v8_fallible!((BytesMut, Bytes): |buf, scope| {
++  serde_v8::slice_to_uint8array(scope, &buf)
+ });
+ 
++trait NumericSlice {
++  fn as_bytes(&self) -> &[u8];
++}
++
+ macro_rules! typedarray {
+   ($rty:ty, $v8ty:ident) => {
+-    to_v8!(RustToV8Marker<ArrayBufferMarker, Box<[$rty]>>: |buf, scope| {
+-      let buf = buf.0;
+-      if buf.is_empty() {
+-        v8::ArrayBuffer::new(scope, 0)
+-      } else {
+-        let backing_store =
+-          v8::ArrayBuffer::new_backing_store_from_bytes(buf);
+-        let backing_store_shared = backing_store.make_shared();
+-        v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared)
++    impl NumericSlice for [$rty] {
++      fn as_bytes(&self) -> &[u8] {
++        // SAFETY: each primitive numeric type below is fully initialized
++        // with no padding. Preserve its native byte order for V8.
++        unsafe {
++          std::slice::from_raw_parts(
++            self.as_ptr().cast(),
++            std::mem::size_of_val(self),
++          )
++        }
+       }
++    }
++    to_v8_fallible!((
++      RustToV8Marker<ArrayBufferMarker, Box<[$rty]>>,
++      RustToV8Marker<ArrayBufferMarker, Vec<$rty>>
++    ): |buf, scope| {
++      serde_v8::slice_to_arraybuffer(scope, buf.0.as_bytes())
+     });
+-    to_v8_fallible!(Box<[$rty]>: |buf, scope| {
+-      let len = buf.len();
+-      let ab = unsafe {
+-        v8::Local::cast_unchecked(RustToV8Marker::<ArrayBufferMarker, _>::from(buf).to_v8(scope))
+-      };
+-      v8::$v8ty::new(scope, ab, 0, len).ok_or_else(|| serde_v8::Error::Message("failed to allocate array".into()))
+-    });
+-    to_v8!(RustToV8Marker<ArrayBufferMarker, Vec<$rty>>: |value, scope| {
+-      RustToV8Marker::<ArrayBufferMarker, _>::from(value.0.into_boxed_slice()).to_v8(scope)
++    to_v8_fallible!((Box<[$rty]>, Vec<$rty>): |buf, scope| {
++      let ab = serde_v8::slice_to_arraybuffer(scope, buf.as_bytes())?;
++      v8::$v8ty::new(scope, ab, 0, buf.len())
++        .ok_or_else(|| serde_v8::Error::Message("failed to allocate array".into()))
+     });
+-    to_v8_fallible!(Vec<$rty>: |value, scope| value.into_boxed_slice().to_v8_fallible(scope));
+   }
+ }
+ 
+diff --git a/ops/op2/signature.rs b/ops/op2/signature.rs
+index aec6d89..9b9ae82 100644
+--- a/ops/op2/signature.rs
++++ b/ops/op2/signature.rs
+@@ -527,20 +527,16 @@ impl Arg {
+           Arg::ToV8(_) => ArgSlowRetval::V8LocalFalliable,
+           // No scope required for these
+           Arg::V8Local(_) => ArgSlowRetval::V8LocalNoScope,
+-          // ArrayBuffer is infallible
+-          Arg::Buffer(.., BufferSource::ArrayBuffer) => ArgSlowRetval::V8Local,
+-          // TypedArray is fallible
+-          Arg::Buffer(.., BufferSource::TypedArray) => {
+-            ArgSlowRetval::V8LocalFalliable
+-          }
+-          // ArrayBuffer is infallible
+-          Arg::OptionBuffer(.., BufferSource::ArrayBuffer) => {
+-            ArgSlowRetval::V8Local
+-          }
+-          // TypedArray is fallible
+-          Arg::OptionBuffer(.., BufferSource::TypedArray) => {
+-            ArgSlowRetval::V8LocalFalliable
+-          }
++          // Only V8-owned ArrayBuffers can reuse their backing store.
++          Arg::Buffer(
++            BufferType::V8Slice(..) | BufferType::JsBuffer,
++            _,
++            BufferSource::ArrayBuffer,
++          ) => ArgSlowRetval::V8Local,
++          Arg::Buffer(
++            ..,
++            BufferSource::ArrayBuffer | BufferSource::TypedArray,
++          ) => ArgSlowRetval::V8LocalFalliable,
+           Arg::CppGcResource(..) | Arg::CppGcProtochain(_) => {
+             ArgSlowRetval::V8Local
+           }
+diff --git a/serde_v8/lib.rs b/serde_v8/lib.rs
+index 9fdd6f5..3d24f46 100644
+--- a/serde_v8/lib.rs
++++ b/serde_v8/lib.rs
+@@ -28,4 +28,6 @@ pub use magic::u16string::U16String;
+ pub use magic::v8slice::V8Slice;
+ pub use magic::v8slice::V8Sliceable;
+ pub use ser::Serializer;
++pub use ser::slice_to_arraybuffer;
++pub use ser::slice_to_uint8array;
+ pub use ser::to_v8;
+diff --git a/serde_v8/magic/buffer.rs b/serde_v8/magic/buffer.rs
+index 8bd3226..e62dabd 100644
+--- a/serde_v8/magic/buffer.rs
++++ b/serde_v8/magic/buffer.rs
+@@ -1,6 +1,5 @@
+ // Copyright 2018-2025 the Deno authors. MIT license.
+ 
+-use std::cell::RefCell;
+ use std::fmt::Debug;
+ use std::ops::Deref;
+ use std::ops::DerefMut;
+@@ -77,22 +76,20 @@ impl From<V8Slice<u8>> for JsBuffer {
+   }
+ }
+ 
+-// NOTE(bartlomieju): we use Option here, because `to_v8()` uses `&mut self`
+-// instead of `self` which is dictated by the `serde` API.
+ #[derive(Debug)]
+-pub struct ToJsBuffer(RefCell<Option<Box<[u8]>>>);
++pub struct ToJsBuffer(Box<[u8]>);
+ 
+ impl_magic!(ToJsBuffer);
+ 
+ impl ToJsBuffer {
+   pub fn empty() -> Self {
+-    ToJsBuffer(Some(vec![0_u8; 0].into_boxed_slice()).into())
++    ToJsBuffer(Box::default())
+   }
+ }
+ 
+ impl From<Box<[u8]>> for ToJsBuffer {
+   fn from(buf: Box<[u8]>) -> Self {
+-    ToJsBuffer(Some(buf).into())
++    ToJsBuffer(buf)
+   }
+ }
+ 
+@@ -107,26 +104,6 @@ impl ToV8 for ToJsBuffer {
+     &self,
+     scope: &mut v8::PinScope<'scope, 'i>,
+   ) -> Result<v8::Local<'scope, v8::Value>, crate::Error> {
+-    let buf: Box<[u8]> =
+-      self.0.borrow_mut().take().expect("RustToV8Buf was empty");
+-
+-    if buf.is_empty() {
+-      let ab = v8::ArrayBuffer::new(scope, 0);
+-      return Ok(
+-        v8::Uint8Array::new(scope, ab, 0, 0)
+-          .expect("Failed to create Uint8Array")
+-          .into(),
+-      );
+-    }
+-    let buf_len: usize = buf.len();
+-    let backing_store =
+-      v8::ArrayBuffer::new_backing_store_from_boxed_slice(buf);
+-    let backing_store_shared = backing_store.make_shared();
+-    let ab = v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared);
+-    Ok(
+-      v8::Uint8Array::new(scope, ab, 0, buf_len)
+-        .expect("Failed to create Uint8Array")
+-        .into(),
+-    )
++    Ok(crate::slice_to_uint8array(scope, &self.0)?.into())
+   }
+ }
+diff --git a/serde_v8/ser.rs b/serde_v8/ser.rs
+index 9fc5b83..d625cd3 100644
+--- a/serde_v8/ser.rs
++++ b/serde_v8/ser.rs
+@@ -483,7 +483,7 @@ impl<'a, 'b, 'c, 'i> ser::Serializer for Serializer<'a, 'b, 'c, 'i> {
+   }
+ 
+   fn serialize_bytes(self, v: &[u8]) -> JsResult<'a> {
+-    Ok(slice_to_uint8array(&mut self.scope.borrow_mut(), v).into())
++    Ok(slice_to_uint8array(&mut self.scope.borrow_mut(), v)?.into())
+   }
+ 
+   fn serialize_none(self) -> JsResult<'a> {
+@@ -635,25 +635,39 @@ impl<'a, 'b, 'c, 'i> ser::Serializer for Serializer<'a, 'b, 'c, 'i> {
+   }
+ }
+ 
+-pub fn slice_to_uint8array<'a, 'b>(
++/// Copy into memory owned by this isolate's ArrayBuffer allocator. Never
++/// install a Rust allocation as a backing store in a sandboxed isolate.
++pub fn slice_to_arraybuffer<'a, 'b>(
+   scope: &mut v8::PinScope<'a, 'b>,
+   buf: &[u8],
+-) -> v8::Local<'a, v8::Uint8Array> {
+-  let buffer = if buf.is_empty() {
+-    v8::ArrayBuffer::new(scope, 0)
+-  } else {
+-    let store: v8::UniqueRef<_> =
+-      v8::ArrayBuffer::new_backing_store(scope, buf.len());
+-    // SAFETY: raw memory copy into the v8 ArrayBuffer allocated above
++) -> Result<v8::Local<'a, v8::ArrayBuffer>> {
++  let failed = || {
++    Error::Message(format!(
++      "ArrayBuffer allocation failed ({} bytes)",
++      buf.len()
++    ))
++  };
++  let buffer = v8::ArrayBuffer::try_new(scope, buf.len()).ok_or_else(failed)?;
++  if !buf.is_empty() {
++    let dst = buffer.data().ok_or_else(failed)?;
++    // SAFETY: the new buffer has exactly buf.len() writable bytes, cannot
++    // overlap the source, and is not yet observable by JavaScript.
+     unsafe {
+       std::ptr::copy_nonoverlapping(
+         buf.as_ptr(),
+-        store.data().unwrap().as_ptr() as *mut u8,
++        dst.cast().as_ptr(),
+         buf.len(),
+-      )
++      );
+     }
+-    v8::ArrayBuffer::with_backing_store(scope, &store.make_shared())
+-  };
++  }
++  Ok(buffer)
++}
++
++pub fn slice_to_uint8array<'a, 'b>(
++  scope: &mut v8::PinScope<'a, 'b>,
++  buf: &[u8],
++) -> Result<v8::Local<'a, v8::Uint8Array>> {
++  let buffer = slice_to_arraybuffer(scope, buf)?;
+   v8::Uint8Array::new(scope, buffer, 0, buf.len())
+-    .expect("Failed to create UintArray8")
++    .ok_or_else(|| Error::Message("Failed to create Uint8Array".into()))
+ }

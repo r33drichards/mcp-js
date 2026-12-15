@@ -12,7 +12,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use super::hooks::{
+    inventory as ops,
+    io::{Authorized, Request},
+};
 use deno_core::{JsRuntime, OpState, op2, v8};
+use deno_error::JsErrorBox;
 use tokio::sync::mpsc;
 
 use super::execution::ExecutionRegistry;
@@ -375,16 +380,39 @@ impl HostConsoleWriter {
 /// Called from JS via `Deno.core.ops.op_console_write(msg, level)`.
 /// level: 0=log, 1=info, 2=warn, 3=error
 #[op2(fast)]
-fn op_console_write(state: &mut OpState, #[string] msg: &str, #[smi] level: i32) {
-    state.borrow::<ConsoleLogState>().write_message(msg, level);
+fn op_console_write(
+    state: &mut OpState,
+    #[string] msg: &str,
+    #[smi] level: i32,
+) -> Result<(), JsErrorBox> {
+    let input = serde_json::json!({"msg_length": msg.len(), "level": level});
+    Request::new(state, ops::ConsoleWrite, input).run_sync(|grant| write(state, grant, msg))
+}
+
+fn write(
+    state: &OpState,
+    grant: Authorized<ops::ConsoleWrite>,
+    msg: &str,
+) -> Result<(), JsErrorBox> {
+    #[derive(serde::Deserialize)]
+    struct Write {
+        msg_length: usize,
+        level: i32,
+    }
+    let input: Write = grant.into_input()?;
+    if msg.len() != input.msg_length {
+        return Err(JsErrorBox::generic("console: unexpected message length"));
+    }
+    state
+        .borrow::<ConsoleLogState>()
+        .write_message(msg, input.level);
+    Ok(())
 }
 
 #[op2]
 #[string]
 fn op_process_exec_path() -> String {
-    std::env::current_exe()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/usr/bin/node".to_owned())
+    "/usr/bin/node".to_owned() // Simulated guest path, no host query.
 }
 
 #[op2(fast)]
@@ -404,7 +432,7 @@ fn op_process_exit(scope: &mut v8::PinScope<'_, '_>, state: &mut OpState, #[smi]
 
 // ── Extension registration ───────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     console_ext,
     ops = [
         op_console_write,

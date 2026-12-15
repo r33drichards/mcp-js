@@ -14,6 +14,10 @@ on:
       - "flake.lock"
       - "shell.nix"
       - "nix/musl-sdk-shell.nix"
+      - "patches/**"
+      - "scripts/*v8*sandbox*.py"
+      - "scripts/build-embedded.sh"
+      - ".github/actions/build-embedded-library/**"
       - ".github/workflows/node-musl-package.yml"
       - ".github/workflows/npm-publish.yml"
   workflow_call:
@@ -29,7 +33,7 @@ permissions:
 jobs:
   package-consumer-musl:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -63,7 +67,6 @@ jobs:
           path: |
             ~/.cargo/git
             ~/.cargo/registry
-            target/node-musl
             target/node-bindgen
           key: node-sdk-musl-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'flake.lock', 'nix/musl-sdk-shell.nix', 'node/scripts/build-bindgen.sh', 'node/patches/**') }}
       - name: Install and audit locked dependencies
@@ -71,7 +74,14 @@ jobs:
           npm ci --include=dev --prefix node
           npm audit --omit=dev --prefix node
           npm run test:unit --prefix node
+      - id: embedded
+        uses: ./.github/actions/build-embedded-library
+        with:
+          target: x86_64-unknown-linux-musl
+          verify: "true"
       - name: Build and test the exact tarball on Alpine
+        env:
+          EMBEDDED_LIBRARY: ${{ steps.embedded.outputs.library }}
         run: bash node/scripts/package-musl.sh release-artifacts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

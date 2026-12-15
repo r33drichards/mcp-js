@@ -1,3 +1,9 @@
+mod allocator;
+mod snapshot_profile;
+#[cfg(all(test, feature = "v8-sandbox"))]
+mod embedded_v8_sandbox;
+use allocator::create_params_with_heap_limit;
+
 pub mod artifacts;
 pub mod compression;
 pub mod console;
@@ -20,7 +26,7 @@ pub mod fs_store;
 pub mod fs_tree;
 pub mod heap_storage;
 pub mod heap_tags;
-mod host_fs;
+pub(crate) mod host_fs;
 pub mod hooks;
 pub mod http2;
 pub mod mcp_client;
@@ -48,14 +54,12 @@ use deno_core::{
     JsRuntime, JsRuntimeForSnapshot, ModuleSpecifier, RuntimeOptions as DenoRuntimeOptions,
 };
 use sha2::{Digest, Sha256};
-use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use swc_core::common::{
@@ -91,6 +95,7 @@ use serde_json::{Value, json};
 use crate::cluster::ClusterNode;
 use crate::engine::fs_merge::Prefer;
 use crate::mcp::{ToolCatalog, built_in_tool_catalog};
+use crate::mcp_proxy::JS_CALLER;
 
 pub const DEFAULT_EXECUTION_TIMEOUT_SECS: u64 = 30;
 /// Default maximum native memory (bytes) a WASM module may declare when no
@@ -158,13 +163,38 @@ fn validate_node_import_attributes(scope: &mut v8::PinScope, attributes: &HashMa
 }
 
 pub fn initialize_v8() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(initialize_platform);
+}
+
+/// Report the initialized reservation, including whether V8 had to fall back.
+pub fn v8_sandbox_enabled() -> bool {
+    #[cfg(feature = "v8-sandbox")]
+    {
+        initialize_v8();
+        v8::sandbox_enabled() && v8::sandbox_configured_securely()
+    }
+    #[cfg(not(feature = "v8-sandbox"))]
+    false
+}
+
+/// Shared ABI for probing both the static and dynamic embedded libraries.
+#[cfg(any(feature = "v8-sandbox", feature = "legacy-v8"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn mcp_js_v8_sandbox_enabled() -> bool {
+    v8_sandbox_enabled()
+}
+
+fn initialize_platform() {
     // Snapshot creators and live isolates share V8's read-only heap. Keep
     // it sealed when producing a custom snapshot alongside live executions.
     v8::V8::set_flags_from_string("--js-defer-import-eval --no-extensible-ro-snapshot");
 
-    // deno_core initializes V8 automatically on first JsRuntime creation.
-    // Kept as the common process-init hook for callers (main.rs, tests, fuzz).
-    //
+    // The native bounded allocator needs V8's sandbox reservation before
+    // CreateParams can be constructed. Ordinary builds retain lazy startup.
+    #[cfg(feature = "v8-sandbox")]
+    JsRuntime::init_platform(None);
+
     // Note: V8 145 (bundled with deno_core 0.381) does not support
     // --no-harmony-sharedarraybuffer or --regexp-backtrace-limit flags.
     // SharedArrayBuffer is removed via JS in the hardening step instead.
@@ -197,7 +227,7 @@ pub fn initialize_v8() {
 /// sync — e.g., if the snapshot updates but a separately-stored checksum
 /// doesn't, or vice versa.
 ///
-/// Format: [MCPV8SNAP\0 (10 bytes)] [SHA-256 checksum (32 bytes)] [V8 snapshot payload]
+/// Format: [MCPV8SNAP\0 (10 bytes)] [SHA-256 checksum (32 bytes)] [optional sandbox profile + Deno snapshot]
 ///
 /// Defense in depth against invalid data reaching V8:
 ///   1. Magic header — rejects obviously wrong data
@@ -220,16 +250,15 @@ struct WrappedSnapshot {
     content_hash: String,
 }
 
-fn wrap_snapshot(data: &[u8]) -> WrappedSnapshot {
-    let hash = sha256_hash(data);
-    let mut wrapped = Vec::with_capacity(SNAPSHOT_HEADER_LEN + data.len());
+fn wrap_snapshot(header: &[u8], data: &[u8]) -> WrappedSnapshot {
+    let mut wrapped = Vec::with_capacity(SNAPSHOT_HEADER_LEN + header.len() + data.len());
     wrapped.extend_from_slice(SNAPSHOT_MAGIC);
-    wrapped.extend_from_slice(&hash);
+    wrapped.resize(SNAPSHOT_HEADER_LEN, 0);
+    wrapped.extend_from_slice(header);
     wrapped.extend_from_slice(data);
-    let content_hash = hash
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect::<String>();
+    let hash = sha256_hash(&wrapped[SNAPSHOT_HEADER_LEN..]);
+    wrapped[SNAPSHOT_MAGIC.len()..SNAPSHOT_HEADER_LEN].copy_from_slice(&hash);
+    let content_hash = hex::encode(hash);
     WrappedSnapshot {
         data: wrapped,
         content_hash,
@@ -286,100 +315,6 @@ fn snapshot_read_limit(heap_memory_max_bytes: usize) -> Result<usize, String> {
         .ok_or_else(|| "heap snapshot read limit is too large for this platform".to_string())
 }
 
-// ── Bounded ArrayBuffer allocator ────────────────────────────────────────
-//
-// Typed arrays (Uint8Array, etc.) allocate backing stores through V8's
-// ArrayBuffer::Allocator, which lives outside the managed JS heap. The
-// default allocator uses malloc/calloc and has no size limit — when the
-// system runs out of memory V8 calls FatalProcessOutOfMemory → abort().
-//
-// This custom allocator tracks total allocated bytes and returns null when
-// the limit is exceeded. V8 treats a null return as an allocation failure
-// and throws a JS-level RangeError instead of aborting the process.
-
-struct BoundedAllocatorState {
-    allocated: AtomicUsize,
-    limit: usize,
-}
-
-const ARRAY_BUF_ALIGN: usize = 16; // match platform malloc alignment
-
-unsafe extern "C" fn bounded_allocate(state: &BoundedAllocatorState, len: usize) -> *mut c_void {
-    if len == 0 {
-        return std::ptr::null_mut();
-    }
-    // Atomically reserve space; undo if over limit.
-    let prev = state.allocated.fetch_add(len, Ordering::SeqCst);
-    if prev.saturating_add(len) > state.limit {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    }
-    let Ok(layout) = Layout::from_size_align(len, ARRAY_BUF_ALIGN) else {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    };
-    let ptr = unsafe { alloc_zeroed(layout) };
-    if ptr.is_null() {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    }
-    ptr as *mut c_void
-}
-
-unsafe extern "C" fn bounded_allocate_uninitialized(
-    state: &BoundedAllocatorState,
-    len: usize,
-) -> *mut c_void {
-    if len == 0 {
-        return std::ptr::null_mut();
-    }
-    let prev = state.allocated.fetch_add(len, Ordering::SeqCst);
-    if prev.saturating_add(len) > state.limit {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    }
-    let Ok(layout) = Layout::from_size_align(len, ARRAY_BUF_ALIGN) else {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    };
-    let ptr = unsafe { alloc(layout) };
-    if ptr.is_null() {
-        state.allocated.fetch_sub(len, Ordering::SeqCst);
-        return std::ptr::null_mut();
-    }
-    ptr as *mut c_void
-}
-
-unsafe extern "C" fn bounded_free(state: &BoundedAllocatorState, data: *mut c_void, len: usize) {
-    if data.is_null() || len == 0 {
-        return;
-    }
-    let Ok(layout) = Layout::from_size_align(len, ARRAY_BUF_ALIGN) else {
-        return;
-    };
-    unsafe { dealloc(data as *mut u8, layout) };
-    state.allocated.fetch_sub(len, Ordering::SeqCst);
-}
-
-unsafe extern "C" fn bounded_drop(state: *const BoundedAllocatorState) {
-    drop(unsafe { Box::from_raw(state as *mut BoundedAllocatorState) });
-}
-
-static BOUNDED_VTABLE: v8::RustAllocatorVtable<BoundedAllocatorState> = v8::RustAllocatorVtable {
-    allocate: bounded_allocate,
-    allocate_uninitialized: bounded_allocate_uninitialized,
-    free: bounded_free,
-    drop: bounded_drop,
-};
-
-fn create_bounded_allocator(limit: usize) -> v8::UniqueRef<v8::Allocator> {
-    let state = Box::new(BoundedAllocatorState {
-        allocated: AtomicUsize::new(0),
-        limit,
-    });
-    unsafe { v8::new_rust_allocator(Box::into_raw(state), &BOUNDED_VTABLE) }
-}
-
 // ── V8 fatal OOM handler ─────────────────────────────────────────────────
 //
 // When V8 encounters an allocation that exceeds its internal limits (e.g.
@@ -415,14 +350,6 @@ unsafe extern "C" fn oom_error_handler(
 }
 
 // ── V8 heap / timeout helpers ───────────────────────────────────────────
-
-fn create_params_with_heap_limit(heap_memory_max_bytes: usize) -> v8::CreateParams {
-    let min_bytes = MIN_HEAP_MEMORY_MB * 1024 * 1024;
-    let clamped = heap_memory_max_bytes.max(min_bytes);
-    v8::CreateParams::default()
-        .heap_limits(0, clamped)
-        .array_buffer_allocator(create_bounded_allocator(clamped))
-}
 
 struct HeapLimitCallbackData {
     isolate_ptr: *mut v8::Isolate,
@@ -733,7 +660,7 @@ pub fn strip_typescript_types(code: &str) -> Result<String, String> {
 
     // Report non-fatal parse errors but don't fail on them
     for e in parser.take_errors() {
-        eprintln!("TypeScript parse warning: {:?}", e);
+        tracing::warn!("TypeScript parse warning: {:?}", e);
     }
 
     let globals = Globals::default();
@@ -947,7 +874,7 @@ pub fn inject_wasm_modules(
             // Module requires imports — skip auto-instantiation.
             // The compiled WebAssembly.Module is available as __wasm_<name>
             // for manual instantiation in JavaScript.
-            eprintln!(
+            tracing::debug!(
                 "WASM module '{}' has imports — available as '{}' for manual instantiation in JS",
                 m.name, module_global_name
             );
@@ -1085,6 +1012,7 @@ fn isolate_runtime() -> Result<tokio::runtime::Runtime, String> {
 }
 
 struct OperatorScripts<'a> {
+    module_namespace: String,
     init_script: Option<&'a str>,
     pre_run_script: Option<&'a str>,
 }
@@ -1093,17 +1021,17 @@ async fn evaluate_module(
     runtime: &mut JsRuntime,
     code: &str,
     name: &str,
+    module_namespace: &str,
     main_module_specifier: Option<&str>,
 ) -> Result<deno_core::ModuleId, String> {
     let main_url = if let Some(specifier) = main_module_specifier {
         ModuleSpecifier::parse(specifier)
             .map_err(|e| format!("invalid main module specifier: {}", e))?
     } else {
-        // Snapshots retain the module map across process restarts and hosts.
-        // A process-local counter can reuse a saved entry's URL, corrupting
-        // deno_core's name/handle mapping when the next snapshot is taken.
-        let id = uuid::Uuid::new_v4();
-        ModuleSpecifier::parse(&format!("file:///{name}_{id}.js"))
+        // A fresh isolate has no previous module URLs. Restored isolates use
+        // the input snapshot's digest so concurrent branches and restarts
+        // never reuse an entry in the saved module map or request OS entropy.
+        ModuleSpecifier::parse(&format!("file:///{name}_{module_namespace}.js"))
             .map_err(|e| format!("internal specifier error: {}", e))?
     };
 
@@ -1157,18 +1085,18 @@ fn execute_module(
         if let Some(script) = operator_scripts.init_script
             && !init_marker_present(runtime)?
         {
-            evaluate_module(runtime, script, "init_script", None)
+            evaluate_module(runtime, script, "init_script", &operator_scripts.module_namespace, None)
                 .await
                 .map_err(|e| format!("init script failed: {e}"))?;
             set_init_marker(runtime)?;
         }
         if let Some(script) = operator_scripts.pre_run_script {
-            evaluate_module(runtime, script, "pre_run_script", None)
+            evaluate_module(runtime, script, "pre_run_script", &operator_scripts.module_namespace, None)
                 .await
                 .map_err(|e| format!("pre-run script failed: {e}"))?;
         }
 
-        let mod_id = evaluate_module(runtime, code, "main", main_module_specifier).await?;
+        let mod_id = evaluate_module(runtime, code, "main", &operator_scripts.module_namespace, main_module_specifier).await?;
         if let Some((specifier, source, mode)) = compile_module {
             compile_source(runtime, specifier, source, mode)?;
         }
@@ -1245,6 +1173,7 @@ pub struct ExecutionConfig<'a> {
     pub fetch_config: Option<&'a fetch::FetchConfig>,
     pub websocket_config: Option<&'a websocket::WebSocketConfig>,
     pub http2_config: Option<&'a http2::Http2Config>,
+    pub io_hooks: hooks::io::IoHooks,
     /// Loopback-only TCP for `node:net` servers/clients (Node-compat
     /// harnesses). Off unless explicitly set.
     pub net_tcp_config: Option<net_tcp::NetTcpConfig>,
@@ -1288,6 +1217,7 @@ impl<'a> ExecutionConfig<'a> {
             fetch_config: None,
             websocket_config: None,
             http2_config: None,
+            io_hooks: Default::default(),
             net_tcp_config: None,
             fs_config: None,
             fs_mount: None,
@@ -1413,6 +1343,11 @@ impl<'a> ExecutionConfig<'a> {
         self
     }
 
+    pub fn io_hooks(mut self, hooks: hooks::io::IoHooks) -> Self {
+        self.io_hooks = hooks;
+        self
+    }
+
     pub fn maybe_net_tcp_config(mut self, config: Option<net_tcp::NetTcpConfig>) -> Self {
         self.net_tcp_config = config;
         self
@@ -1464,6 +1399,7 @@ pub fn execute_stateless(
         fetch_config,
         websocket_config,
         http2_config,
+        io_hooks,
         net_tcp_config,
         fs_config,
         fs_mount,
@@ -1484,13 +1420,14 @@ pub fn execute_stateless(
         pre_run_script,
     } = config;
     let operator_scripts = OperatorScripts {
+        module_namespace: "fresh".to_string(),
         init_script,
         pre_run_script,
     };
     let oom_flag = Arc::new(AtomicBool::new(false));
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let params = create_params_with_heap_limit(heap_memory_max_bytes);
+        let (params, _) = create_params_with_heap_limit(heap_memory_max_bytes);
         let native_io_budget = native_io::NativeIoBudget::default();
         let mut extensions = Vec::new();
         if console_tree.is_some() || host_console_writer.is_some() || process_exit_state.is_some() {
@@ -1526,6 +1463,7 @@ pub fn execute_stateless(
         extensions.push(crypto::create_extension());
         extensions.push(compression::create_extension());
         extensions.push(urlpattern_support::create_extension());
+        hooks::inventory::validate(&extensions)?;
 
         // Always create a module loader — all code runs as ES modules.
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
@@ -1586,6 +1524,8 @@ pub fn execute_stateless(
         if let Some(h2c) = http2_config {
             runtime.op_state().borrow_mut().put(h2c.clone());
         }
+
+        runtime.op_state().borrow_mut().put(io_hooks);
 
         // Put net config in OpState if loopback TCP is enabled.
         if let Some(ntc) = net_tcp_config.clone() {
@@ -1778,6 +1718,7 @@ pub fn execute_stateful(
         fetch_config,
         websocket_config,
         http2_config,
+        io_hooks,
         net_tcp_config,
         fs_config,
         fs_mount,
@@ -1798,6 +1739,9 @@ pub fn execute_stateful(
         pre_run_script,
     } = config;
     let operator_scripts = OperatorScripts {
+        module_namespace: raw_snapshot.as_deref()
+            .map(|snapshot| blake3::hash(snapshot).to_hex().to_string())
+            .unwrap_or_else(|| "fresh".to_string()),
         init_script,
         pre_run_script,
     };
@@ -1805,38 +1749,6 @@ pub fn execute_stateful(
     let _ = compile_module;
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // Box::leak to get &'static [u8] required by RuntimeOptions::startup_snapshot.
-        // We reclaim the memory after the runtime is consumed by snapshot().
-        let leaked_snapshot: Option<(*mut [u8], &'static [u8])> =
-            raw_snapshot.filter(|d| !d.is_empty()).map(|data| {
-                eprintln!("creating isolate from snapshot...");
-                let ptr = Box::into_raw(data.into_boxed_slice());
-                let static_ref: &'static [u8] = unsafe { &*ptr };
-                (ptr, static_ref)
-            });
-
-        if leaked_snapshot.is_none() {
-            eprintln!("snapshot not found, creating new isolate...");
-        }
-
-        if let Some((ptr, snapshot)) = leaked_snapshot {
-            // V8 aborts on a version mismatch. IsValid checks the embedded
-            // version without deserializing, but requires enough header bytes.
-            let compatible = snapshot.len() >= MIN_SNAPSHOT_PAYLOAD
-                && snapshot.len() <= i32::MAX as usize
-                && v8::StartupData::from(snapshot).is_valid();
-            if !compatible {
-                // The compatibility check has finished and no isolate owns it.
-                unsafe { drop(Box::from_raw(ptr)) };
-                return Err(
-                    "Heap snapshot is incompatible with this V8 runtime; start with a new heap"
-                        .to_string(),
-                );
-            }
-        }
-
-        let startup_snapshot = leaked_snapshot.as_ref().map(|(_, s)| *s);
-        let params = create_params_with_heap_limit(heap_memory_max_bytes);
         let native_io_budget = native_io::NativeIoBudget::default();
 
         let mut extensions = Vec::new();
@@ -1861,9 +1773,6 @@ pub fn execute_stateful(
         if fs_config.is_some() {
             extensions.push(fs::create_extension());
         }
-        if mcp_config.is_some() {
-            extensions.push(mcp_client::create_extension());
-        }
         if artifact_state.is_some() {
             extensions.push(artifacts::create_extension());
         }
@@ -1873,6 +1782,38 @@ pub fn execute_stateful(
         extensions.push(crypto::create_extension());
         extensions.push(compression::create_extension());
         extensions.push(urlpattern_support::create_extension());
+        // Keep the same op layout across grant changes. This extension is
+        // appended so existing heaps without MCP remain prefix-compatible.
+        // No op has authority without this execution's Rust config.
+        extensions.push(mcp_client::create_extension());
+        hooks::inventory::validate(&extensions)?;
+
+        #[cfg(feature = "v8-sandbox")]
+        let profile = snapshot_profile::profile(&extensions);
+        #[cfg(feature = "v8-sandbox")]
+        let expected = Some(profile.as_slice());
+        #[cfg(not(feature = "v8-sandbox"))]
+        let expected = None;
+        let limit = heap_memory_max_bytes.max(MIN_HEAP_MEMORY_MB * BYTES_PER_MEGABYTE);
+        // Check the hashed metadata before passing any bytes to V8. The box
+        // lives until after the runtime below, including on early return.
+        let input = raw_snapshot.map(Vec::into_boxed_slice);
+        let startup_snapshot = if let Some(data) = &input {
+            let offset = snapshot_profile::validate(data, expected, limit)?;
+            // SAFETY: Deno requires a static slice. It only uses these bytes
+            // during the lifetime of the runtime, consumed by snapshot() below.
+            let snapshot: &'static [u8] = unsafe { &*(&data[offset..] as *const [u8]) };
+            let blob = snapshot_profile::v8_blob(snapshot)?;
+            if !v8::StartupData::from(blob).is_valid() {
+                return Err(
+                    "Heap snapshot is incompatible with this V8 runtime; start with a new heap".into(),
+                );
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+        let (params, _budget) = create_params_with_heap_limit(limit);
 
         // Always create a module loader — all code runs as ES modules.
         let module_loader: Rc<dyn deno_core::ModuleLoader> = match module_loader_config {
@@ -1935,6 +1876,8 @@ pub fn execute_stateful(
             runtime.op_state().borrow_mut().put(h2c.clone());
         }
 
+        runtime.op_state().borrow_mut().put(io_hooks);
+
         // Put net config in OpState if loopback TCP is enabled.
         if let Some(ntc) = net_tcp_config.clone() {
             runtime.op_state().borrow_mut().put(ntc);
@@ -1977,9 +1920,12 @@ pub fn execute_stateful(
         // sandbox hardening, WASM globals) is already baked in. Re-running these
         // scripts would fail because the sandbox is locked down (Deno.core is
         // non-configurable, Deno.core.ops is frozen). Only inject on fresh runtimes.
-        let has_snapshot = leaked_snapshot.is_some();
+        let has_snapshot = startup_snapshot.is_some();
 
         let output_result = if has_snapshot {
+            // The heap's old methods must not advertise the previous run's
+            // grants. Rebuild only this wrapper, without changing frozen ops.
+            mcp_client::inject_mcp(&mut runtime)?;
             execute_module(
                 &rt,
                 &mut runtime,
@@ -2101,19 +2047,18 @@ pub fn execute_stateful(
 
         *isolate_handle.lock().unwrap() = None;
 
+        runtime.op_state().borrow_mut().try_take::<mcp_client::McpConfig>();
         // Consume runtime to create snapshot (replaces snapshot_creator.create_blob).
         let snapshot_data = runtime.snapshot();
-
-        // Reclaim leaked snapshot input memory (safe: runtime is consumed).
-        if let Some((ptr, _)) = leaked_snapshot {
-            unsafe {
-                let _ = Box::from_raw(ptr);
-            }
-        }
+        drop(input);
 
         match output_result {
             Ok(output) => {
-                let wrapped = wrap_snapshot(&snapshot_data);
+                #[cfg(feature = "v8-sandbox")]
+                let header = snapshot_profile::header(&profile, _budget.snapshot_bytes());
+                #[cfg(not(feature = "v8-sandbox"))]
+                let header = [];
+                let wrapped = wrap_snapshot(&header, &snapshot_data);
                 Ok((output, wrapped.data, wrapped.content_hash))
             }
             Err(e) => Err(e),
@@ -2176,6 +2121,7 @@ impl Drop for ExecutionActivity {
 
 #[derive(Clone, uniffi::Object)]
 pub struct Engine {
+    pub(crate) service_io: crate::service_io::ServiceIo,
     pub(crate) storage_owner: crate::owner_storage::OwnerStorage,
     pub(crate) http_functions: Arc<std::sync::OnceLock<crate::http_functions::Management>>,
     heap_storage: Option<AnyHeapStorage>,
@@ -2199,10 +2145,11 @@ pub struct Engine {
     wasm_modules: Arc<Vec<WasmModule>>,
     /// Controls whether loaded WASM modules are advertised as stub tools on
     /// the MCP surface, and under what name prefix.
-    wasm_stub_config: wasm_stub::WasmStubConfig,
+    pub(crate) wasm_stub_config: wasm_stub::WasmStubConfig,
     /// OPA-gated fetch configuration. When Some, `fetch()` is injected into the JS runtime.
     fetch_config: Option<Arc<fetch::FetchConfig>>,
     websocket_config: Option<Arc<websocket::WebSocketConfig>>,
+    io_hooks: hooks::io::IoHooks,
     net_tcp_config: Option<net_tcp::NetTcpConfig>,
     http2_config: Option<Arc<http2::Http2Config>>,
     /// Policy-gated filesystem configuration. When Some, `fs` is injected into the JS runtime.
@@ -2219,7 +2166,7 @@ pub struct Engine {
     mcp_client_manager: Option<Arc<mcp_client::McpClientManager>>,
     /// Hook chain for MCP tool calls (`mcp.callTool()`): pre hooks + policy,
     /// post hooks over the tool result.
-    mcp_tools_hooks: Option<Arc<hooks::HookChain>>,
+    pub(crate) mcp_tools_hooks: Option<Arc<hooks::HookChain>>,
     /// Policy-gated subprocess configuration. When Some, subprocess execution is injected into the JS runtime.
     subprocess_config: Option<Arc<subprocess::SubprocessConfig>>,
     /// Optional override for the MCP server `instructions` field (the "system
@@ -2244,6 +2191,7 @@ pub struct Engine {
     /// Hook chain gating fs snapshot reads, discovery, merges, and pointer
     /// moves. Gate-only: pre hooks may deny an operation but not mutate it.
     fs_snapshot_hooks: Option<Arc<hooks::HookChain>>,
+    pub(crate) skills_hooks: Option<Arc<hooks::HookChain>>,
     /// Per-mitigation sandbox hardening. Default is all-off (unhardened); each
     /// mitigation is opt-in via the `--harden-*` CLI flags.
     hardening: console::HardeningConfig,
@@ -2376,6 +2324,11 @@ impl<'a> RunJsRequest<'a> {
 }
 
 impl Engine {
+    pub fn service_io(&self) -> &crate::service_io::ServiceIo {
+        &self.service_io
+    }
+
+
     /// Deployment ceilings for HTTP-function per-invocation limits.
     pub fn http_functions_limits(&self) -> (u64, u64) {
         ((self.heap_memory_max_bytes / (1024 * 1024)) as u64, self.execution_timeout_secs)
@@ -2442,6 +2395,7 @@ impl Engine {
             fetch_config: None,
             websocket_config: None,
             http2_config: None,
+            io_hooks: Default::default(),
             net_tcp_config: None,
             fs_config: None,
             execution_registry: None,
@@ -2458,6 +2412,7 @@ impl Engine {
             }),
             mcp_client_manager: None,
             mcp_tools_hooks: None,
+            service_io: Default::default(),
             storage_owner: Default::default(),
             http_functions: Arc::new(std::sync::OnceLock::new()),
             subprocess_config: None,
@@ -2468,6 +2423,7 @@ impl Engine {
             fs_store: None,
             label_store: None,
             fs_snapshot_hooks: None,
+            skills_hooks: None,
             hardening: console::HardeningConfig::default(),
             tokio_runtime: None,
             cluster_node: None,
@@ -2502,6 +2458,7 @@ impl Engine {
             fetch_config: None,
             websocket_config: None,
             http2_config: None,
+            io_hooks: Default::default(),
             net_tcp_config: None,
             fs_config: None,
             execution_registry: None,
@@ -2518,6 +2475,7 @@ impl Engine {
             }),
             mcp_client_manager: None,
             mcp_tools_hooks: None,
+            service_io: Default::default(),
             storage_owner: Default::default(),
             http_functions: Arc::new(std::sync::OnceLock::new()),
             subprocess_config: None,
@@ -2528,6 +2486,7 @@ impl Engine {
             fs_store: None,
             label_store: None,
             fs_snapshot_hooks: None,
+            skills_hooks: None,
             hardening: console::HardeningConfig::default(),
             tokio_runtime: None,
             cluster_node: None,
@@ -2595,6 +2554,24 @@ impl Engine {
         self
     }
 
+    pub(crate) fn clear_policy_config(&mut self) {
+        self.io_hooks = Default::default();
+        self.fetch_config = None;
+        self.websocket_config = None;
+        self.http2_config = None;
+        self.fs_config = None;
+        self.fs_snapshot_hooks = None;
+        self.skills_hooks = None;
+        self.run_js_file_policy = None;
+        self.subprocess_config = None;
+        self.mcp_tools_hooks = None;
+    }
+
+    pub fn with_io_hooks(mut self, hooks: hooks::io::IoHooks) -> Self {
+        self.io_hooks = hooks;
+        self
+    }
+
     /// Enable loopback-only TCP for `node:net` servers/clients. Intended for
     /// Node-compatibility harnesses; every bind and connect is pinned to the
     /// loopback interface.
@@ -2651,6 +2628,9 @@ impl Engine {
         label: &str,
         ca_id: &str,
     ) -> Result<(), String> {
+        if fs_labels::reserved(label) {
+            return Err("Reserved skill label".into());
+        }
         let id = parse_ca_hex(ca_id)
             .ok_or_else(|| "Execution worker fs label has an invalid CA id".to_string())?;
         self.label_store
@@ -2797,8 +2777,45 @@ impl Engine {
         &self,
         input: &FsSnapshotPolicyInput<'_>,
     ) -> Result<bool, String> {
+        // Every generic access path (MCP, REST, native and worker mounts)
+        // shares this gate. Only the catalog may publish its private labels.
+        if input.label.is_some_and(fs_labels::reserved) {
+            return Ok(false);
+        }
+        self.snapshot_gate(input).await
+    }
+
+    pub(crate) async fn skill_snapshot_allowed(
+        &self,
+        context: FsSnapshotPolicyContext<'_>,
+        label: Option<&str>,
+        head: Option<&str>,
+        proposed: Option<&str>,
+    ) -> Result<bool, String> {
+        let mut input = FsSnapshotPolicyInput::new("pull", label, head, context);
+        if let Some(new) = proposed {
+            input.op = "push";
+            input.ca_id = Some(new);
+            input.current_ca_id = head;
+            input.expected_ca_id = head;
+            input.force = Some(false);
+        }
+        self.snapshot_gate(&input).await
+    }
+
+    pub(crate) fn has_snapshot_policy(&self) -> bool {
+        self.fs_snapshot_hooks
+            .as_ref()
+            .is_some_and(|chain| chain.has_pre_authorizer())
+    }
+
+    pub(crate) fn skill_fs_config(&self) -> Option<&fs::FsConfig> {
+        self.fs_config.as_deref()
+    }
+
+    async fn snapshot_gate(&self, input: &FsSnapshotPolicyInput<'_>) -> Result<bool, String> {
         let Some(chain) = &self.fs_snapshot_hooks else {
-            return Ok(true);
+            return Ok(false);
         };
         let input = serde_json::to_value(input)
             .map_err(|error| format!("fs_snapshot policy input error: {error}"))?;
@@ -2930,8 +2947,8 @@ impl Engine {
         mcp_headers: Option<&serde_json::Value>,
     ) -> Result<String, String> {
         match &self.run_js_file_policy {
-            None => Err("run_js file-path execution is disabled. Enable it with \
-                 --allow-run-js-file or configure a `run_js_file` policy in \
+            None => Err("run_js file-path execution is disabled. Please \
+                 configure a `run_js_file` policy in \
                  --policies-json."
                 .to_string()),
             Some(policy) => policy.read(path, mcp_headers).await,
@@ -3009,7 +3026,14 @@ impl Engine {
         let heap = match &heap {
             Some(h) if !h.is_empty() => heap,
             _ => match (session.as_ref(), self.session_log.as_ref()) {
-                (Some(session_name), Some(log)) => match log.get_latest(session_name).await {
+                (Some(session_name), Some(log)) => match self
+                    .io_hooks
+                    .runtime(
+                        serde_json::json!({"operation":"readSession","session":session_name}),
+                        log.get_latest(session_name),
+                    )
+                    .await
+                {
                     Ok(Some(entry)) => Some(entry.output_heap),
                     Ok(None) => None,
                     Err(e) => {
@@ -3037,7 +3061,14 @@ impl Engine {
         let fs = match &fs {
             Some(f) if !f.is_empty() => fs,
             _ if self.fs_store.is_some() => match (session.as_ref(), self.session_log.as_ref()) {
-                (Some(session_name), Some(log)) => match log.get_latest(session_name).await {
+                (Some(session_name), Some(log)) => match self
+                    .io_hooks
+                    .runtime(
+                        serde_json::json!({"operation":"readSession","session":session_name}),
+                        log.get_latest(session_name),
+                    )
+                    .await
+                {
                     Ok(Some(entry)) if entry.output_fs.is_some() => entry.output_fs,
                     Ok(_) => Some(session_name.clone()),
                     Err(e) => {
@@ -3067,8 +3098,12 @@ impl Engine {
                     // paths never reach a filesystem-backed store.
                     parse_heap_snapshot_key(h)?;
                     let max_bytes = snapshot_read_limit(heap_memory_max_bytes)?;
-                    let data = storage
-                        .get_bounded(h, max_bytes)
+                    let data = self
+                        .io_hooks
+                        .runtime(
+                            serde_json::json!({"operation":"loadHeap","heap":h}),
+                            storage.get_bounded(h, max_bytes),
+                        )
                         .await
                         .map_err(|error| format!("Failed to restore heap snapshot: {error}"))?;
                     Some(unwrap_snapshot_for_id(&data, h)?)
@@ -3079,7 +3114,15 @@ impl Engine {
             None
         };
 
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = if self.service_io.is_configured() {
+            self.service_io.check("runtime.entropy", serde_json::json!({"purpose":"executionId"}))?;
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            // Local, process-scoped handles are not credentials. There is no
+            // network listener or shared persistent namespace in this mode.
+            static LOCAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            uuid::Uuid::from_u128(LOCAL_ID.fetch_add(1, Ordering::Relaxed) as u128).to_string()
+        };
         let console_tree = registry.register(&id)?;
         let host_console_writer = self
             .host_console_bridge
@@ -3094,25 +3137,38 @@ impl Engine {
             id: id.clone(),
         });
 
+        // Task-local identity does not follow tokio::spawn. A worker must
+        // always use its supervisor's identity, never its private stdio leg.
+        let caller = if self.is_execution_worker() {
+            execution_worker::WORKER_CALLER.get().cloned()
+        } else if self.mcp_client_manager.as_ref().is_some_and(|manager| {
+            manager.proxy().servers().any(|s| manager.proxy().enabled(s, "javascript"))
+        }) {
+            JS_CALLER.try_with(|caller| caller.for_js(&id)).ok()
+        } else {
+            None
+        };
         tokio::spawn(async move {
-            engine
-                .execute_in_background(
-                    id_bg,
-                    activity,
-                    code,
-                    heap,
-                    fs,
-                    session,
-                    heap_memory_max_bytes,
-                    execution_timeout_secs,
-                    tags,
-                    raw_snapshot,
-                    console_tree,
-                    hcw_bg,
-                    mcp_headers,
-                    host_tools,
-                )
-                .await;
+            let run = engine.execute_in_background(
+                id_bg,
+                activity,
+                code,
+                heap,
+                fs,
+                session,
+                heap_memory_max_bytes,
+                execution_timeout_secs,
+                tags,
+                raw_snapshot,
+                console_tree,
+                hcw_bg,
+                mcp_headers,
+                host_tools,
+            );
+            match caller {
+                Some(caller) => JS_CALLER.scope(caller, run).await,
+                None => run.await,
+            }
         });
 
         Ok(id)
@@ -3151,10 +3207,14 @@ impl Engine {
         let Some(fm) = fm.as_ref() else {
             return Ok(None);
         };
-        match fm.0.lock().await.push().await {
-            Ok(h) => Ok(Some(ca_to_hex(h.as_bytes()))),
-            Err(e) => Err(format!("fs snapshot flush failed: {e}")),
-        }
+        self.io_hooks
+            .runtime(serde_json::json!({"operation":"pushMount"}), async {
+                match fm.0.lock().await.push().await {
+                    Ok(h) => Ok(Some(ca_to_hex(h.as_bytes()))),
+                    Err(e) => Err(format!("fs snapshot flush failed: {e}")),
+                }
+            })
+            .await
     }
 
     /// Background execution task — runs V8 on the blocking pool with timeout.
@@ -3340,14 +3400,14 @@ impl Engine {
                                     code,
                                     timestamp: chrono::Utc::now().to_rfc3339(),
                                 };
-                                if let Err(error) = log.append(session_name, entry).await {
+                                if let Err(error) = self.io_hooks.runtime(serde_json::json!({"operation":"appendSession","session":session_name}), log.append(session_name, entry)).await {
                                     tracing::warn!("Failed to log session entry: {}", error);
                                 }
                             }
                             if let (Some(tags), Some(output_heap), Some(tag_store)) =
                                 (tags, outcome.heap.as_ref(), &self.heap_tag_store)
                             {
-                                if let Err(error) = tag_store.set_tags(output_heap, tags).await {
+                                if let Err(error) = self.io_hooks.runtime(serde_json::json!({"operation":"setTags","heap":output_heap}), tag_store.set_tags(output_heap, tags)).await {
                                     tracing::warn!("Failed to store heap tags: {}", error);
                                 }
                             }
@@ -3409,6 +3469,19 @@ impl Engine {
             }
         };
 
+        let stopped = registry.cancellation(&id);
+        let _cancel_on_exit = stopped.clone().drop_guard();
+        let mc = host_tools
+            .clone()
+            .map(mcp_client::McpToolProvider::Host)
+            .or_else(|| self.mcp_client_manager.as_deref().cloned()
+                .map(mcp_client::McpToolProvider::Upstream))
+            .and_then(|provider| {
+                let grant = JS_CALLER.try_with(|caller| {
+                    mcp_client::ContentGrant::new(caller.clone(), stopped.clone(), max_bytes)
+                }).ok();
+                mcp_client::McpConfig::for_execution(provider, self.mcp_tools_hooks.clone(), grant)
+            });
         match &self.heap_storage {
             None => {
                 // Stateless mode
@@ -3419,6 +3492,7 @@ impl Engine {
                 let fc = self.fetch_config.clone();
                 let wsc = self.websocket_config.clone();
                 let h2c = self.http2_config.clone();
+                let io_hooks = self.io_hooks.clone();
                 let ntc = self.net_tcp_config.clone();
                 let fsc = self.fs_config.clone();
                 let mh = mcp_headers.clone();
@@ -3426,21 +3500,6 @@ impl Engine {
                 let ct = console_tree;
                 let hcw = host_console_writer;
                 let mlc = self.module_loader_config.clone();
-                let mc = host_tools
-                    .clone()
-                    .map(mcp_client::McpToolProvider::Host)
-                    .or_else(|| {
-                        self.mcp_client_manager
-                            .as_deref()
-                            .cloned()
-                            .map(mcp_client::McpToolProvider::Upstream)
-                    })
-                    .and_then(|provider| {
-                        mcp_client::McpConfig::for_provider(
-                            provider,
-                            self.mcp_tools_hooks.clone(),
-                        )
-                    });
                 let fm = fs_mount.clone();
                 let ast = artifact_state.clone();
                 let init = self.init_script.clone();
@@ -3463,6 +3522,7 @@ impl Engine {
                             .maybe_fetch_config(fc.as_deref())
                             .maybe_websocket_config(wsc.as_deref())
                             .maybe_http2_config(h2c.as_deref())
+                            .io_hooks(io_hooks)
                             .maybe_net_tcp_config(ntc.clone())
                             .maybe_fs_config(fsc.as_deref())
                             .mcp_headers(mh)
@@ -3503,6 +3563,7 @@ impl Engine {
                         }
                     }
                     _ = tokio::time::sleep(timeout_dur) => {
+                        stopped.cancel();
                         // An isolate can be idle while awaiting the host. Wake
                         // its pending op before waiting for the blocking task.
                         if let Some(tools) = timeout_host_tools {
@@ -3546,7 +3607,7 @@ impl Engine {
                                         code: code_for_log,
                                         timestamp: chrono::Utc::now().to_rfc3339(),
                                     };
-                                    if let Err(e) = log.append(session_name, entry).await {
+                                    if let Err(e) = self.io_hooks.runtime(serde_json::json!({"operation":"appendSession","session":session_name}), log.append(session_name, entry)).await {
                                         tracing::warn!("Failed to log session entry: {}", e);
                                     }
                                 }
@@ -3569,22 +3630,13 @@ impl Engine {
                 let fc = self.fetch_config.clone();
                 let wsc = self.websocket_config.clone();
                 let h2c = self.http2_config.clone();
+                let io_hooks = self.io_hooks.clone();
                 let ntc = self.net_tcp_config.clone();
                 let fsc = self.fs_config.clone();
                 let mh = mcp_headers.clone();
                 let sc = self.subprocess_config.clone();
                 let ct = console_tree;
                 let mlc = self.module_loader_config.clone();
-                let mc = self
-                    .mcp_client_manager
-                    .as_ref()
-                    .and_then(|m| {
-                        mcp_client::McpConfig::for_provider(
-                            mcp_client::McpToolProvider::Upstream((**m).clone()),
-                            self.mcp_tools_hooks.clone(),
-                        )
-                    });
-
                 let snap_mutex = self.snapshot_mutex.clone();
                 let fm = fs_mount.clone();
                 let ast = artifact_state.clone();
@@ -3606,6 +3658,7 @@ impl Engine {
                             .maybe_fetch_config(fc.as_deref())
                             .maybe_websocket_config(wsc.as_deref())
                             .maybe_http2_config(h2c.as_deref())
+                            .io_hooks(io_hooks)
                             .maybe_net_tcp_config(ntc.clone())
                             .maybe_fs_config(fsc.as_deref())
                             .mcp_headers(mh)
@@ -3644,6 +3697,7 @@ impl Engine {
                         }
                     }
                     _ = tokio::time::sleep(timeout_dur) => {
+                        stopped.cancel();
                         if let Some(h) = isolate_handle.lock().unwrap().as_ref() {
                             h.terminate_execution();
                         }
@@ -3661,8 +3715,9 @@ impl Engine {
 
                 match v8_result {
                     Ok((output, startup_data, content_hash)) => {
-                        if let Err(e) = storage
-                            .put_immutable(&content_hash, &startup_data)
+                        if let Err(e) = self.io_hooks.runtime(
+                            serde_json::json!({"operation":"saveHeap","heap":content_hash,"length":startup_data.len()}),
+                            storage.put_immutable(&content_hash, &startup_data))
                             .await
                         {
                             registry.fail(&id, format!("Error saving heap: {}", e));
@@ -3690,13 +3745,20 @@ impl Engine {
                                 code: code_for_log,
                                 timestamp: chrono::Utc::now().to_rfc3339(),
                             };
-                            if let Err(e) = log.append(session_name, entry).await {
+                            if let Err(e) = self.io_hooks.runtime(serde_json::json!({"operation":"appendSession","session":session_name}), log.append(session_name, entry)).await {
                                 tracing::warn!("Failed to log session entry: {}", e);
                             }
                         }
 
                         if let (Some(t), Some(tag_store)) = (tags, &self.heap_tag_store) {
-                            if let Err(e) = tag_store.set_tags(&content_hash, t).await {
+                            if let Err(e) = self
+                                .io_hooks
+                                .runtime(
+                                    serde_json::json!({"operation":"setTags","heap":&content_hash}),
+                                    tag_store.set_tags(&content_hash, t),
+                                )
+                                .await
+                            {
                                 tracing::warn!("Failed to store heap tags: {}", e);
                             }
                         }
@@ -3744,9 +3806,10 @@ impl Engine {
 
     /// Fetch an artifact stored via the `artifact(key, mime, bytes)` global.
     pub fn get_artifact(&self, key: &str) -> Result<Artifact, String> {
-        self.artifact_store()?
-            .get(key)?
-            .ok_or_else(|| format!("artifact '{}' not found", key))
+        let input = serde_json::json!({"origin":"host","key":key});
+        hooks::io::Request::from_hooks(Some(&self.io_hooks), hooks::inventory::ArtifactRead, input)
+            .run_sync(|grant| artifacts::host_read(self, grant))
+            .map_err(|error| error.to_string())
     }
 
     /// Store (or overwrite) an artifact from outside a script — the upload
@@ -3758,7 +3821,12 @@ impl Engine {
         mime_type: &str,
         bytes: &[u8],
     ) -> Result<ArtifactMeta, String> {
-        self.artifact_store()?.put(key, mime_type, bytes, None)
+        let input = serde_json::json!({
+            "origin":"host", "key":key, "mime":mime_type, "data_length":bytes.len()
+        });
+        hooks::io::Request::from_hooks(Some(&self.io_hooks), hooks::inventory::ArtifactWrite, input)
+            .run_sync(|grant| artifacts::host_write(self, grant, bytes))
+            .map_err(|error| error.to_string())
     }
 
     fn upload_grants(&self) -> Result<UploadGrants, String> {
@@ -3777,6 +3845,7 @@ impl Engine {
         mime_type: Option<&str>,
         ttl_secs: u64,
     ) -> Result<(String, UploadGrant), String> {
+        self.service_io.check("runtime.entropy", serde_json::json!({"purpose":"uploadToken"}))?;
         self.upload_grants()?.issue(key, mime_type, ttl_secs)
     }
 
@@ -3791,7 +3860,10 @@ impl Engine {
 
     /// List metadata for all stored artifacts.
     pub fn list_artifacts(&self) -> Result<Vec<ArtifactMeta>, String> {
-        self.artifact_store()?.list()
+        let input = serde_json::json!({"origin":"host"});
+        hooks::io::Request::from_hooks(Some(&self.io_hooks), hooks::inventory::ArtifactList, input)
+            .run_sync(|grant| artifacts::host_list(self, grant))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -3813,6 +3885,13 @@ mod snapshot_content_id_tests {
         let engine = Engine::new_stateful(
             AnyHeapStorage::File(heap), None, None, 16 * 1024 * 1024, 10, 1,
         )
+        .with_io_hooks(hooks::io::IoHooks {
+            runtime: Some(Arc::new(hooks::HookChain::from_policy(
+                "runtime",
+                Arc::new(opa::PolicyChain::allow_all()),
+            ))),
+            ..Default::default()
+        })
         .with_execution_registry(registry.clone());
 
         for (key, expected) in [
@@ -3829,7 +3908,7 @@ mod snapshot_content_id_tests {
     #[test]
     fn snapshot_payload_must_match_requested_content_id() {
         let payload = vec![0x5a; MIN_SNAPSHOT_PAYLOAD + 1];
-        let wrapped = wrap_snapshot(&payload);
+        let wrapped = wrap_snapshot(&[], &payload);
 
         assert_eq!(
             unwrap_snapshot_for_id(&wrapped.data, &wrapped.content_hash).unwrap(),
@@ -4019,6 +4098,7 @@ mod execution_activity_tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::create(
             EngineConfigBuilder::new()
+            .policies_json(r#"{"service":{"policies":[{"url":"inline:rego:package mcp.service\ndefault allow = true"}]}}"#.into())
                 .limits(
                     ExecutionLimitsBuilder::new()
                         .heap_memory_max_mb(64)
@@ -4057,6 +4137,7 @@ mod execution_activity_tests {
         use ffi_config::{BlobStoreBuilder, EngineConfigBuilder, ExecutionLimitsBuilder, StoreBackend};
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::create(EngineConfigBuilder::new()
+            .policies_json(r#"{"service":{"policies":[{"url":"inline:rego:package mcp.service\ndefault allow = true"}]}}"#.into())
             .limits(ExecutionLimitsBuilder::new().heap_memory_max_mb(64).execution_timeout_secs(2).build().unwrap())
             .data_dir(dir.path().to_string_lossy().to_string())
             .filesystem(deny_all_filesystem_access(dir.path()))

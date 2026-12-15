@@ -10,6 +10,9 @@
 //!   that the kernel actually denies reads outside the granted capability set
 //!   (via `run_js`'s `file` parameter pointed at an ungranted path).
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
@@ -63,6 +66,7 @@ async fn sandbox_fails_closed_when_unsupported() {
     let sessions = tmp.path().join("sessions");
     let manifest = write_manifest(tmp.path(), &[]);
     let output = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--policies-json").arg(approval::merge(serde_json::json!({"run_js_file":{"pre":[{"url":"inline:js:function pre(){return {allow:true}}"}]}})))
         .args([
             "--sandbox-manifest",
             &manifest,
@@ -98,6 +102,7 @@ async fn supervisor_only_manifest_options_abort_startup() {
     .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--policies-json").arg(approval::merge(serde_json::json!({"run_js_file":{"pre":[{"url":"inline:js:function pre(){return {allow:true}}"}]}})))
         .args([
             "--sandbox-manifest",
             file.to_str().unwrap(),
@@ -126,6 +131,7 @@ struct StdioServer {
 impl StdioServer {
     async fn start(args: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--policies-json").arg(approval::merge(serde_json::json!({"run_js_file":{"pre":[{"url":"inline:js:function pre(){return {allow:true}}"}]}})))
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

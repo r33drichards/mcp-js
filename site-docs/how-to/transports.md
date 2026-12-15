@@ -1,5 +1,21 @@
 # Transports: stdio, HTTP, SSE
 
+Install the [local service policy](policies.md#start-a-local-server) under
+`/etc/mcp/service.rego`. Save this configuration as `/etc/mcp/policies.json`.
+
+```json
+{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]}}
+```
+
+The shell examples below assume these settings. Approve any different bind
+address in the policy before exposing a server beyond loopback. Add guest
+grants for the operations you intend to run.
+
+```bash
+export MCP_V8_POLICIES_JSON=/etc/mcp/policies.json
+export MCP_V8_BIND_HOST=127.0.0.1
+```
+
 Recipes for starting mcp-v8 on each of its three transports and for locating the bundled OpenAPI spec.
 
 ## Configure stdio in an MCP client
@@ -13,7 +29,7 @@ Minimal configuration (Claude Desktop format):
   "mcpServers": {
     "mcp-v8": {
       "command": "mcp-v8",
-      "args": []
+      "args": ["--policies-json", "/etc/mcp/policies.json"]
     }
   }
 }
@@ -26,7 +42,7 @@ Pass additional flags via `args`. For example, to set a custom session database 
   "mcpServers": {
     "mcp-v8": {
       "command": "mcp-v8",
-      "args": ["--session-db-path", "/var/lib/mcp-v8/sessions"]
+      "args": ["--policies-json", "/etc/mcp/policies.json", "--session-db-path", "/var/lib/mcp-v8/sessions"]
     }
   }
 }
@@ -43,6 +59,13 @@ mcp-v8 --http-port=8080
 ```
 
 The server binds on `0.0.0.0:8080`. The MCP endpoint is `POST /mcp`. The REST sidecar endpoints (`/api/*`) and the OpenAPI spec (`/api-doc/openapi.json`) are also available on the same port.
+
+Authenticated HTTP also supports [source-specific Apps endpoints](../concepts/mcp-client.md#isolated-apps-endpoints)
+under `/mcp/apps/` and [webhook receivers](mcp-client.md#deliver-events-by-webhook)
+under `/mcp/events/webhooks/` for configured sources. Apps calls use the
+client's bearer token. Producers sign callbacks with an independent
+per-subscription secret. Preserve the original bytes and webhook headers
+when forwarding a callback through a reverse proxy.
 
 To restrict the heap size and set a custom storage directory:
 
@@ -101,8 +124,7 @@ mcp-v8 --http-port=8080 --allowed-origins=https://app.example.com
 ```
 
 Both accept `MCP_V8_ALLOWED_HOSTS` / `MCP_V8_ALLOWED_ORIGINS` and the matching
-config-file keys. Neither applies to the legacy `--sse-port` transport, which
-performs no `Host` or `Origin` validation.
+config-file keys. The same checks apply to the legacy `--sse-port` transport.
 
 ## Take the port from `PORT`
 
@@ -136,6 +158,9 @@ nodes — which serve no MCP transport — ignore it entirely.
 
 Use `--sse-port` to serve MCP over the older SSE transport. This is compatible with MCP clients that do not support Streamable HTTP.
 
+The server rejects `--sse-port` when Skills are configured. For network
+access to a catalog, use [Streamable HTTP](skills.md#connect-over-streamable-http).
+
 ```bash
 mcp-v8 --sse-port=8081
 ```
@@ -148,6 +173,35 @@ The server binds on `0.0.0.0:8081`. Two endpoints are registered:
 The REST sidecar (`/api/*`) and `GET /api-doc/openapi.json` are also available on the same port.
 
 `--sse-port` and `--http-port` are mutually exclusive.
+
+### Proxy access for legacy clients
+
+By default, SSE serves only the local tools and four documentation resources.
+For an existing SSE client, add `--sse-proxy` (`sse_proxy = true` in config)
+to a server configured with [MCP sources and policy](mcp-client.md) and
+JWT authentication. Supply the bearer token on both the GET and every POST.
+Use the exact endpoint sent by the stream. Its random session ID belongs to
+the verified issuer and subject on that open connection. Closing the stream
+cancels pending proxy requests and removes its resource watches.
+Initialize within 30 seconds. The adapter accepts up to 64 open connections.
+Each has room for 16 queued messages in either direction. If the outgoing
+queue fills or a watch loses its source or authorization, the adapter closes
+the stream. Reconnect, refresh the catalog and subscribe again.
+
+The adapter negotiates 2024-11-05 or 2025-03-26. It supports configured tools,
+resources and templates, prompts, completions, and per-URI
+`resources/subscribe` and `resources/unsubscribe` for sources that expose
+resource watches. Grant the corresponding methods and `resources/read`
+through [`policies.mcp_proxy`](mcp-client.md#control-proxy-access-with-hooks)
+and approve the remote attempts through the service policy.
+Resource links are returned as text containing the qualified URI.
+Declare `roots` or `sampling` at initialization to receive
+[authorized callbacks](mcp-client.md#compatibility-with-roots-and-sampling).
+Send each answer once on the same authenticated `/message` endpoint.
+Responses are limited to 64 KiB. Tasks, skills, elicitation and modern
+event streams are unavailable on the SSE adapter.
+To migrate, replace both SSE flags with `--http-port=8081` and point your
+Streamable HTTP client at `/mcp` on the same host.
 
 ## Find the OpenAPI doc endpoint
 

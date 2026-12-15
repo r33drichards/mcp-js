@@ -17,7 +17,7 @@ fn real_cluster_stops_acknowledging_when_sled_disk_is_full() -> turmoil::Result 
                 .segment_size(4096)
                 .cache_capacity(1024 * 1024)
                 .open()?;
-            let node = ClusterNode::new(
+            let node = ClusterNode::new_with_io(
                 ClusterConfig {
                     node_id: "follower".into(),
                     peers: vec![],
@@ -30,7 +30,8 @@ fn real_cluster_stops_acknowledging_when_sled_disk_is_full() -> turmoil::Result 
                     learner: false,
                 },
                 db,
-            );
+                scheduler_raft_audit::test_cluster_io(),
+            ).unwrap();
             let request = |index, term| AppendEntriesRequest {
                 term,
                 leader_id: "leader".into(),

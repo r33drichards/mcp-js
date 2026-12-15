@@ -69,6 +69,15 @@
       "src_path": "server/examples/node_compat_full.rs"
     },
     {
+      "name": "v8_sandbox_bench",
+      "kind": [
+        "example"
+      ],
+      "test": false,
+      "doctest": false,
+      "src_path": "server/examples/v8_sandbox_bench.rs"
+    },
+    {
       "name": "agentic_glue_boundary",
       "kind": [
         "test"
@@ -546,6 +555,24 @@
       "src_path": "server/tests/pngjs.rs"
     },
     {
+      "name": "pre_run_scripts",
+      "kind": [
+        "test"
+      ],
+      "test": true,
+      "doctest": false,
+      "src_path": "server/tests/pre_run_scripts.rs"
+    },
+    {
+      "name": "pre_run_scripts_e2e",
+      "kind": [
+        "test"
+      ],
+      "test": true,
+      "doctest": false,
+      "src_path": "server/tests/pre_run_scripts_e2e.rs"
+    },
+    {
       "name": "rss_growth",
       "kind": [
         "test"
@@ -591,6 +618,15 @@
       "src_path": "server/tests/sandbox_print_bypass.rs"
     },
     {
+      "name": "service_io",
+      "kind": [
+        "test"
+      ],
+      "test": true,
+      "doctest": false,
+      "src_path": "server/tests/service_io.rs"
+    },
+    {
       "name": "session_log",
       "kind": [
         "test"
@@ -616,6 +652,15 @@
       "test": true,
       "doctest": false,
       "src_path": "server/tests/sessionless_http_e2e.rs"
+    },
+    {
+      "name": "skills_e2e",
+      "kind": [
+        "test"
+      ],
+      "test": true,
+      "doctest": false,
+      "src_path": "server/tests/skills_e2e.rs"
     },
     {
       "name": "sqlite_integration",

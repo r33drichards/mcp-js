@@ -8,12 +8,23 @@ use [authentication](../how-to/authentication.md) for a shared deployment.
 
 ## Start the server
 
-From the repository root in terminal 1:
+In terminal 1, start in the repository root. Extend the local service policy
+with access to this lesson's function registry. The greeting returns a string
+directly, so the handler needs no guest console grant.
 
 ```sh
 cargo build --locked -p server --bin server
 export MCP_V8_HTTP_FUNCTIONS_DIR="$(mktemp -d)"
-./target/debug/server --heap-store none --http-port 8080 --bind-host 127.0.0.1
+POLICY_DIR="$(mktemp -d)"
+cp policies/service.rego "$POLICY_DIR/service.rego"
+cat >> "$POLICY_DIR/service.rego" <<'REGO'
+allow if {
+    input.caller == "service"
+    input.operation in {"functions.open", "functions.read", "functions.write", "functions.flush"}
+}
+REGO
+./target/debug/server --heap-store none --http-port 8080 --bind-host 127.0.0.1 \
+  --policies-json "{\"service\":{\"policies\":[{\"url\":\"file://$POLICY_DIR/service.rego\"}]}}"
 ```
 
 Keep the server running. Its fresh registry directory belongs to this lesson.
@@ -45,7 +56,7 @@ curl --fail-with-body http://127.0.0.1:8080/functions/v1/greeting
 ```
 
 The response body is `Hello from /functions/v1/greeting`. The handler returns
-its response object directly; `console.log` would produce execution logs instead.
+its response object directly. Logging would also require a `console` grant.
 A POST to this GET-only definition returns 405.
 
 ## Invoke the same function through MCP

@@ -2,6 +2,63 @@
 
 This guide covers the common tasks for running mcp-v8 in a multi-node Raft cluster: configuring individual nodes, joining an existing cluster, fronting the cluster with a load balancer, and tuning timing parameters.
 
+## Authorize cluster and scheduled-worker operations
+
+Set `MCP_V8_POLICIES_JSON` or pass `--policies-json` on every server.
+The local `service` chain evaluates each internal operation separately.
+The cluster token authenticates peers. The chain decides which peers a
+node may contact and which local effects it may perform. For a metadata
+voter, start with this entry in the policies file.
+
+```json
+{"service":{"policies":[{"url":"file:///etc/mcp/cluster.rego"}]}}
+```
+
+The following example permits outbound Raft calls to two specific peers.
+Inbound requests still require the cluster token. Change the peer addresses
+for each voter. Add the storage and transport operations required by your
+deployment if the same node also serves guest code.
+
+```rego
+package mcp.service
+default allow = false
+allow if {
+    input.operation in {
+        "cluster_open", "cluster_read", "cluster_scan", "cluster_write",
+        "cluster_flush", "cluster_bind", "cluster_accept", "cluster_receive",
+        "cluster_respond", "cluster_entropy", "runtime.signal", "diagnostics.log"
+    }
+}
+allow if {
+    input.operation == "cluster_rpc"
+    input.metadata.peer in {"node2:4000", "node3:4000"}
+}
+```
+
+```bash
+export MCP_V8_POLICIES_JSON=/etc/mcp/policies.json
+```
+
+Each election, heartbeat, forwarded request and retry checks `cluster_rpc`
+with the peer and action. The policy sees neither bearer tokens nor message
+bodies. Persistence checks include the store name. A denied durable write
+or flush stops the voter before it can acknowledge uncommitted state.
+
+| Caller | Additional service operations |
+|---|---|
+| Scheduled worker startup | `runtime.environment`, `scheduler_secret` with the reference name, `scheduler_open`, `scheduler_entropy` |
+| Worker admission and execution | `scheduler_reserve`, `scheduler_admit` per origin, `scheduler_submit`, `scheduler_status`, `scheduler_cancel` |
+| Worker ledger and admission receipts | `scheduler_read`, `scheduler_write`, `scheduler_flush` |
+| Disposable execution process | `worker_prepare`, `worker_launch`, `worker_request`, `worker_response`, `worker_read`, `worker_write` and the corresponding MCP operations |
+
+The standalone scheduler runner has no V8 dependency. Its configuration
+accepts a `service_operations` array of exact operation names. Include
+`runtime.signal` for shutdown, `scheduler_bind` for its admission and
+management listeners and `diagnostics.log` for stderr. List
+each required scheduler and cluster operation above. Missing grants deny
+the operation. Host-supplied native callbacks can further restrict each
+attempt by metadata.
+
 ## Configure a node with cluster flags
 
 Every node needs the same `MCP_V8_CLUSTER_TOKEN`. Generate it once with
@@ -75,7 +132,9 @@ At startup the node sends a `POST /raft/join` to the seed address. The leader re
 
 ## Run a metadata-only node
 
-Pass `--metadata-only` to run a node that only participates in Raft replication of session metadata (the session log, heap tags, and fs labels). No V8 engine is created, no MCP transport or `/api` REST sidecar is started, and no policies are needed — the node cannot run JavaScript at all. Its only HTTP surface is the Raft server (`/raft/*`, `/data/*`) on `--cluster-port`:
+Pass `--metadata-only` to participate only in Raft metadata replication.
+The service policy still applies. Guest execution, MCP and the REST sidecar
+are disabled. The node serves Raft HTTP routes on `--cluster-port`.
 
 ```bash
 mcp-v8 --metadata-only --cluster-port=4000 --node-id=meta1 \
@@ -83,7 +142,7 @@ mcp-v8 --metadata-only --cluster-port=4000 --node-id=meta1 \
        --peers=meta2@meta2:4000,meta3@meta3:4000
 ```
 
-`--metadata-only` requires `--cluster-port` and rejects `--http-port`, `--sse-port`, and all JS-execution configuration (`--policies-json`, `--wasm-module`, `--mcp-server`, `--allow-run-js-file`, and so on) at startup — whether set on the command line, via `MCP_V8_*` environment variables, or in a `--config` file — so a metadata node cannot be misconfigured into executing code.
+`--metadata-only` requires `--cluster-port` and rejects `--http-port`, `--sse-port`, and all JS-execution configuration (`--wasm-module`, `--mcp-server`, `--allow-run-js-file`, and so on) at startup — whether set on the command line, via `MCP_V8_*` environment variables, or in a `--config` file — so a metadata node cannot be misconfigured into executing code.
 
 A typical topology anchors the metadata quorum on a small set of stable metadata-only voters and lets the JS-executing nodes join and leave as non-voting learners, so worker churn never affects availability:
 

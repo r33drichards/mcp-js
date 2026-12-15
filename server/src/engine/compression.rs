@@ -419,7 +419,7 @@ fn op_compression_finish(state: &mut OpState, rid: u32) -> Result<Vec<u8>, JsErr
         .map_err(|e| JsErrorBox::type_error(format!("Compression error: {}", e)))
 }
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     compression_ext,
     ops = [
         op_compression_new,

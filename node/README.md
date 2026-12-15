@@ -51,6 +51,11 @@ bun add '@wholelottahoopla/mcp-js-node@https://github.com/r33drichards/mcp-js/re
 The package embeds the engine in-process through UniFFI. For remote execution, use the
 [HTTP client](../clients/typescript/README.md) together with a server.
 
+The default Linux x64 packages require a full V8 Sandbox reservation.
+Use `engine.v8SandboxEnabled()` to check the linked engine. Before upgrading
+persistent stores, follow the [legacy heap migration guide](https://github.com/r33drichards/mcp-js/blob/main/docs/embedded-v8-sandbox/README.md#upgrade-existing-heaps).
+Use a process boundary if fatal V8 errors must never terminate the host.
+
 ## Build and validate
 
 To build the musl asset on a Linux x64 host with Nix, Node.js, and Docker:
@@ -60,30 +65,26 @@ npm ci --include=dev --prefix node
 bash node/scripts/package-musl.sh release-artifacts
 ```
 
-This builds against the pinned upstream musl V8 archive, then packs and
+This builds the patched musl V8 archive and matching Rust bindings, then packs and
 installs the SDK inside Alpine. Both Node.js and Bun must execute JavaScript
 and call a host tool successfully before the script copies out the tarball.
 
 ### glibc
 
-From the repository root on Linux x64, use the pinned glibc V8 archive supplied by
-the default Nix shell. The published V8 crate omits ICU data needed to rebuild
-V8 itself from source.
+From the repository root on Linux x64, run the commands below. Set
+`MCP_JS_V8_BUNDLE` to a matching extracted release kit to skip the V8
+source build on either target.
 
 ```sh
-nix develop --command bash -euc '
-  test -s "$RUSTY_V8_ARCHIVE"
-  export CARGO_TARGET_DIR="$PWD/target/node-sdk-gnu"
-  cargo build --locked --release -p mcp-v8-uniffi-python
-'
+nix develop --command bash scripts/build-embedded.sh
 nix develop --command bash node/scripts/build-bindgen.sh
 npm ci --include=dev --prefix node
 npm run test:unit --prefix node
 nix develop --command bash node/scripts/generate.sh \
-  target/node-sdk-gnu/release/libmcp_v8_uniffi.so
+  target/embedded/release/libmcp_v8_uniffi.so
 npm run typecheck --prefix node
 timeout 90s npm test --prefix node
-npm run build --prefix node
+nix develop --command npm run build --prefix node
 # Run outside nix develop, with readelf/ldd available on the target host:
 npm run test:package --prefix node
 # Keep a tarball only after the checks above pass:
@@ -116,14 +117,20 @@ import { Engine } from '@wholelottahoopla/mcp-js-node';
 const engine = Engine.createStateless(64n, 1n);
 try {
   const result = JSON.parse(await engine.callToolAsync(
-    "run_js", JSON.stringify({ code: "console.log(6 * 7)" }),
+    "run_js", JSON.stringify({ code: "if (6 * 7 !== 42) throw Error('unexpected product')" }),
     undefined, undefined,
   ));
-  console.log(result.output); // 42
+  console.log(result.error ?? "Calculation passed");
 } finally {
   engine.dispose();
 }
 ```
+
+The engine permits pure computation with an empty policy map. Use
+`EngineConfigBuilder.policiesJson(JSON.stringify(policies))` to configure
+[per-operation hooks](https://r33drichards.github.io/mcp-js/concepts/hooks/).
+Keep the policy map under host control. A pre hook must return
+`{ allow: true }` to grant permission. Returning `true` only observes.
 
 `engine.dispose()` shuts down the runtime and releases the native handle.
 Call it when your application is finished with the engine. Repeated calls are safe.
@@ -158,9 +165,18 @@ second argument to `runJs` to cancel the execution. Validate arguments and
 enforce permissions in the handler.
 
 ```js
-import { Engine, ToolRuntimeBuilder } from '@wholelottahoopla/mcp-js-node';
+import {
+  Engine, EngineConfigBuilder, ExecutionLimitsBuilder, ToolRuntimeBuilder,
+} from '@wholelottahoopla/mcp-js-node';
 
-const engine = Engine.createStateless(64n, 5n);
+const config = new EngineConfigBuilder()
+  .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+  .policiesJson(JSON.stringify({
+    console: { pre: [{ url: 'inline:js:function pre(i){return {allow:i.operation==="write"}}' }] },
+    mcp_tools: { pre: [{ url: 'inline:js:function pre(i){return {allow:i.server==="host" && i.tool==="echo"}}' }] },
+  }))
+  .build();
+const engine = Engine.create(config);
 try {
   const runtime = new ToolRuntimeBuilder(engine)
     .server("host")
@@ -193,11 +209,15 @@ try {
 }
 ```
 
-Guest code can also discover tools with `mcp.listTools("host")`. The stub
+Guest discovery with `mcp.listTools("host")` needs a separate grant for
+`list_tools` with `server_name` set to `host`. The stub
 definitions use the server's stub format and default `runjs__` prefix. Call
 `.stubs(false)` to hide them, or call `.stubPrefix(prefix)` to change the prefix.
 `runtime.stubInstructions(name, args)` returns the server-style redirect for a
-direct call to a known stub. The wrapper runs on engines without heap snapshots or upstream MCP.
+direct call to a known stub. The wrapper requires an engine without heap
+snapshots. For a run with host tools, the host supplies the entire guest
+MCP catalog. A missing tool never falls through to a connected server,
+and connected resource, skill and prompt methods are unavailable.
 Serialized host-tool arguments and responses are limited to 256 KiB each by
 default. Use `.maxPayloadBytes(8 * 1024 * 1024)` to set an 8 MiB limit in UTF-8 bytes.
 Keep the limit as low as the application's data allows. The override does not
@@ -208,6 +228,9 @@ To use the same MCP authorization and hooks as the standalone server, set
 contents of the server's `mcp_tools` config entry. The shared chain runs the
 pre-hooks and policy before dispatch, and post-hooks can redact or change the
 MCP result. The same setting also accepts the server's layered `stack` form.
+The standalone server uses [`mcp_proxy` hooks](https://github.com/r33drichards/mcp-js/blob/main/site-docs/how-to/mcp-client.md#control-proxy-access-with-hooks)
+for connected content and native proxy requests. A host-tool run always
+uses its own catalog.
 
 ```js
 const config = new EngineConfigBuilder()
@@ -237,6 +260,11 @@ import {
 async function imageForModel(png: ArrayBuffer) {
   const config = new EngineConfigBuilder()
     .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(30n).build())
+    .policiesJson(JSON.stringify({
+      console: { pre: [{ url: 'inline:js:function pre(i){return {allow:i.operation==="write"}}' }] },
+      mcp_tools: { pre: [{ url: 'inline:js:function pre(i){return {allow:i.server==="images" && i.tool==="chart"}}' }] },
+      artifacts: { pre: [{ url: 'inline:js:function pre(i){return {allow:["read","write","meta"].includes(i.operation)}}' }] },
+    }))
     .artifactStore(ArtifactStoreBackend.Memory)
     .build();
   const engine = Engine.create(config);
@@ -308,6 +336,11 @@ unset required field, the same shape in every generated language:
 ```ts
 const config = new EngineConfigBuilder()
   .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+  .policiesJson(JSON.stringify({
+    service: { policies: [{ url: "file:///etc/mcp/service.rego" }] },
+    runtime: { policies: [{ url: "file:///etc/mcp/runtime.rego" }] },
+    fs_snapshot: { policies: [{ url: "file:///etc/mcp/fs_snapshot.rego" }] },
+  }))
   .dataDir("/var/lib/pi/mcp-js")                         // omit for a temporary directory
   .filesystem(new FilesystemAccessBuilder().policiesJson(policies).build())
   .heapStore(new BlobStoreBuilder().backend(StoreBackend.Directory).build())
@@ -315,6 +348,11 @@ const config = new EngineConfigBuilder()
   .build();
 const engine = Engine.create(config);
 ```
+
+The persistent example needs separate approvals for backend access
+(`service`), session and heap operations (`runtime`), and snapshot operations
+(`fs_snapshot`). Configure each category once. For example, omit
+`filesystem` from the JSON map when using `FilesystemAccessBuilder`.
 
 The axes are independent, as they are for the server: limits are required;
 `filesystem` enables hook-gated `fs.*` and the native `fs*` methods; `heapStore`

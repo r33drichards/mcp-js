@@ -51,10 +51,18 @@ So the example supplies the canvas in JavaScript:
 
 ## Step 1 — Start the server with module imports enabled
 
-SVG output needs nothing but external imports:
+From the repo root, grant the service its local startup permissions, allow
+module loads from esm.sh over HTTPS, and allow the script to log the SVG.
+Keep this shell open to reuse the policy when generating PNG files.
 
 ```bash
-mcp-v8 --http-port 8080 --allow-external-modules
+CHART_POLICIES=$(jq -nc --arg service "file://$PWD/policies/service.rego" '{
+  service:{policies:[{url:$service}]},
+  modules:{pre:[{url:"inline:js:function pre(i){return {allow:i.resolved_url.startsWith(\"https://esm.sh/\")}}"}]},
+  console:{pre:[{url:"inline:js:function pre(i){return {allow:i.level===0}}"}]}
+}')
+mcp-v8 --bind-host 127.0.0.1 --http-port 8080 --allow-external-modules \
+  --policies-json "$CHART_POLICIES"
 ```
 
 `chart.js` and `svgcanvas` are fetched from `esm.sh` at import time. The example
@@ -173,9 +181,12 @@ Start the server with both policies — the `url` fields must be absolute
 
 ```bash
 mkdir -p /tmp/chart-out
-mcp-v8 --http-port 8080 --allow-external-modules \
-  --policies-json "{\"fetch\":{\"policies\":[{\"url\":\"file://$PWD/examples/chartjs/policies/fetch.rego\"}]},
-                    \"filesystem\":{\"policies\":[{\"url\":\"file://$PWD/examples/chartjs/policies/fs.rego\"}]}}"
+PNG_POLICIES=$(jq -c --arg base "file://$PWD/examples/chartjs/policies" '
+  .fetch = {policies:[{url:($base + "/fetch.rego")}]} |
+  .filesystem = {policies:[{url:($base + "/fs.rego")}]}
+' <<< "$CHART_POLICIES")
+mcp-v8 --bind-host 127.0.0.1 --http-port 8080 --allow-external-modules \
+  --policies-json "$PNG_POLICIES"
 ```
 
 Submit the script the same way as before. resvg runs as WebAssembly inside the

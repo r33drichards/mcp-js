@@ -13,13 +13,13 @@ trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/source" "$stage/artifacts"
 cd "$root"
 
-export CARGO_TARGET_DIR="$root/target/node-musl"
 target=x86_64-unknown-linux-musl
-nix develop .#musl-sdk --command cargo build --locked --release \
-  --target "$target" -p mcp-v8-uniffi-python
+if [[ -z "${EMBEDDED_LIBRARY:-}" ]]; then
+  TARGET="$target" nix develop .#musl-sdk --command bash scripts/build-embedded.sh
+  EMBEDDED_LIBRARY="${CARGO_TARGET_DIR:-$root/target/embedded}/$target/release/libmcp_v8_uniffi.so"
+fi
 nix develop --command bash node/scripts/build-bindgen.sh
-nix develop --command bash node/scripts/generate.sh \
-  "$CARGO_TARGET_DIR/$target/release/libmcp_v8_uniffi.so"
+nix develop --command bash node/scripts/generate.sh "$EMBEDDED_LIBRARY"
 nix develop --command npm run build --prefix node
 
 tar --exclude=node/node_modules --exclude=node/generated -cf - LICENSE node |

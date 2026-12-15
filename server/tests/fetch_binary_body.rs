@@ -9,6 +9,9 @@
 /// which makes the corruption deterministic and detectable without a network
 /// call or a real binary asset.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::{Arc, Once};
 
 use axum::{
@@ -145,7 +148,7 @@ fn build_engine() -> Engine {
     let registry =
         ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
 
-    Engine::new_stateless(64 * 1024 * 1024, 30, 4)
+    Engine::new_stateless(64 * 1024 * 1024, 30, 4).with_io_hooks(approval::io())
         .with_fetch_config(FetchConfig::new_with_chain(allow_all_chain()))
         .with_execution_registry(Arc::new(registry))
 }

@@ -4,7 +4,7 @@ JavaScript inside the sandbox has no host access of its own. Every effect it can
 
 For each operation category, an ordered **hook chain** runs around execution:
 
-- **Pre hooks** see the operation's input and may **deny** it or **rewrite** it.
+- **Pre hooks** see the operation's input and may observe, approve, deny or rewrite it.
 - **Post hooks** see the input and the output and may **deny** the result or **rewrite** the output.
 
 Policies — the allow/deny gates documented in [Security policies](policies.md) — are not a separate mechanism. Internally a policy chain *is* a pre hook: it is appended as the **last** pre hook, so it always evaluates the effective (post-mutation) input. The `policies` config key is the compatibility spelling of a gate-only hook, and the long-term direction is for hooks to be the primary vocabulary.
@@ -14,7 +14,9 @@ flowchart LR
     G[guest JS<br/>fetch / fs / exec / …] --> P1[pre hook 1]
     P1 --> P2[pre hook 2]
     P2 --> POL[policy<br/>final pre hook]
-    POL --> X[execute<br/>effective input]
+    POL --> A{Explicit approval?}
+    A -- no --> D
+    A -- yes --> X[execute<br/>effective input]
     X --> Q1[post hook 1]
     Q1 --> Q2[post hook 2]
     Q2 --> R[result back to guest]
@@ -25,7 +27,26 @@ flowchart LR
     Q2 -. deny .-> D
 ```
 
-Each hook receives what the previous hook produced, so chains compose left to right: a rewrite made by `pre[0]` is the input `pre[1]` sees, and the policy — running last — approves what will actually execute. A pre hook can rewrite a request *into* compliance; nothing can rewrite one out from under an approval.
+Each attempt starts without approval. Pre hooks run once in declaration order.
+A veto, malformed result, exception or timeout stops the chain immediately.
+A post hook cannot grant access. An observer-only fetch fails with
+`fetch denied because no pre-hook approved the operation` before dispatch.
+
+For example, these four functions can be registered as successive pre hooks.
+
+```js
+function observe(input) { return true }
+function first(input) { if (input.operation === "fetch") return { input: { ...input, method: "GET" } } }
+function check(input) {
+  const expected = input.operation === "fetch" ? "GET" : "HEAD"
+  return { allow: input.method === expected && input.url_parsed.host === "example.org" }
+}
+function last(input) { if (input.operation === "fetch") return { input: { ...input, method: "HEAD" } } }
+```
+
+For a request to `example.org`, the executor receives HEAD. Each subsequent transport step checks the effective method and host again. Approval survives the last rewrite. The host owns
+the composition of trusted hooks. Put destination checks last if they must
+see the final destination. A configured policy chain always runs last.
 
 ## Configuration
 
@@ -39,7 +60,10 @@ Hooks are configured per operation in `--policies-json`, alongside (or instead o
                  {"url": "file:///etc/policies/fetch_hooks.rego"}],
     "post":     [{"url": "http://opa:8181", "policy_path": "mcp/fetch/post"}]
   },
+  "evaluator": {"url":"file:///etc/policies/evaluator.rego"},
+  "hook_filesystem": {"policies":[{"url":"file:///etc/policies/audit.rego"}]},
   "filesystem": {
+    "policies":[{"url":"file:///etc/policies/filesystem.rego"}],
     "pre": [{"url": "file:///etc/policies/audit_fs_hooks.js",
              "capabilities": ["fs"]}]
   }
@@ -62,9 +86,9 @@ Rego, JavaScript, and remote hooks can return these results:
 
 | Result | Meaning |
 |---|---|
-| *nothing* (undefined Rego rule, JS `undefined`/`null`, absent remote result) | **Abstain** — allow, change nothing |
-| bare `true` / `false` | Allow / deny (pure policy behavior) |
-| `{"allow": bool, "reason": "...", "input"\|"output": {...}}` | Deny with a reason, or replace the input (pre) / output (post) |
+| *nothing* (undefined Rego rule, JS `undefined`, absent remote result) | Abstain without granting permission |
+| bare `true` / `false` | Abstain / veto |
+| `{"allow": bool, "reason": "...", "input"\|"output": {...}}` | Explicit true approves, false vetoes. A replacement alone abstains. |
 
 Abstention is what makes partial hooks compose: a hook only speaks when its condition matches, and silence costs nothing. Denials surface in the guest as thrown errors carrying the reason — `denied by pre hook (credentials in query string)` — and the first denial short-circuits the rest of the chain.
 
@@ -115,6 +139,7 @@ Cedar reads the same effective operation document that Rego sees, under `context
 | `fetch` | `operation`, `url`, `method`, `headers`, `url_parsed` (`scheme`, `host`, `port`, `path`, `query`) | `status`, `statusText`, `url`, `headers`, base64 `body`, `bodyEncoding`, `redirected` |
 | `subprocess` | `operation`, `command`, `args`, `stdin`, optional `cwd` and `env` | `code`, `stdout`, `stderr` |
 | `mcp_tools` | `operation`, `server`, `tool`, `arguments` | MCP tool result |
+| [`mcp_proxy`](policies.md#mcp_proxy) | `surface`, `operation`, `method`, `server`, `caller` except for background watches, optional `uri`, `name`, `arguments` and webhook `destination` | — |
 | `filesystem` | `operation`, `path`, optional `destination`, `recursive`, `encoding`, `mcp_headers` | — |
 | `run_js_file` | `operation`, `path`, optional `mcp_headers` | — |
 | `websocket` | `operation`, `url`, `protocols`, `headers`, `url_parsed` | — |
@@ -154,7 +179,7 @@ async function pre(input) {
 }
 ```
 
-Hook-issued operations are **ungated** — they run through no hook chain and no policy. The hook file is operator-trusted configuration (the same trust level as the policy files themselves), and gating its operations would recurse into the very chain the hook runs inside: the audit hook above would trigger itself on every `appendFile`, forever.
+Use `hook_filesystem` and `hook_fetch` for independent local policy checks. A missing policy for a requested capability fails initialization. See the [audit example](../how-to/policies.md#observer-migration).
 
 ## Per-operation capabilities
 
@@ -163,34 +188,39 @@ Mutation is honored only where the executor can apply it; everywhere else the sy
 | Operation | Input mutation applied | Post hooks |
 |---|---|---|
 | `fetch` | `url`, `method`, `headers` (`url_parsed` re-derived after every rewrite) | response `{status, headers, body, …}` |
-| `filesystem` | `path`, `destination` (a hook that drops a required `destination` errors) | — |
+| `filesystem` | `path`, `destination` (a hook that drops a required `destination` errors) | `{result}` |
 | `subprocess` | `command`, `args`, `cwd`, `env` | `{code, stdout, stderr}` |
 | `mcp_tools` | `server`, `tool`, `arguments` | tool result |
-| `run_js_file` | `path` (re-canonicalized after rewrite) | — |
-| `websocket`, `http2`, `modules`, `fs_snapshot` | gate-only — a mutating hook fails the operation | rejected at startup |
+| `run_js_file` | `path` (re-canonicalized after rewrite) | `{code}` |
+| `websocket`, `http2` | fixed | connection metadata or `{result}` |
+| `modules` | fixed | HTTP status per hop or embedded shim name |
+| `fs_snapshot` | gate-only — a mutating hook fails the operation | rejected at startup |
 
 Operations with derived input fields keep them consistent through mutation: fetch re-parses `url_parsed` from a rewritten `url` before the next hook runs, and `run_js_file` re-canonicalizes a rewritten path — so the policy, which runs last, never sees a stale derivation.
 
 The `operation` discriminator is likewise pinned: the executor performs the operation it was invoked for regardless of the JSON field, so a hook that rewrites `operation` (say `writeFile` → `readFile`) could only make the policy evaluate something other than what will run. Such a mutation fails the operation closed.
 
-Fetch's native `--fetch-header` hook injects static or OAuth credentials after configured pre hooks finish rewriting the request. It matches the final origin. The policy evaluates the headers that the executor will receive. A configured post hook sees the caller's original value for an overwritten header, and an operator-only header is absent from its input.
+Fetch matches native header rules against the rewritten origin. Policy
+inputs carry `credential_headers` and `[redacted]` values. Only the real
+executor resolves these references after approval. The final response post
+hook sees the pre-injection input.
 
 ## Policies are hooks
 
-The `policies` key is implemented *in terms of* hooks: `build_hook_chain` wraps the configured `PolicyChain` in a `Hook::Policy` variant and appends it as the final pre hook. A policy is precisely a pre hook that only ever answers with a boolean and never mutates. These two configurations gate identically:
+The `policies` key appends a final pre hook. Its nonempty aggregate boolean
+decision counts as approval or denial. A boolean Rego rule belongs under
+`policies`. Under `pre`, a bare true abstains. Wrap the decision explicitly
+to use it as an approving pre hook.
 
-```json
-{"fetch": {"policies": [{"url": "file:///etc/policies/fetch.rego"}]}}
+```rego
+package mcp.fetch
+default allow = false
+allow if { input.url_parsed.host == "api.example.com" }
+pre := {"allow": allow}
 ```
 
-```json
-{"fetch": {"pre": [{"url": "file:///etc/policies/fetch.rego",
-                     "rule": "data.mcp.fetch.allow"}]}}
-```
-
-(The one behavioral difference today: multiple entries under `policies` combine under the chain's `mode` — `all`/`any` — while `pre` hooks always run in order with first-denial short-circuit. An `any`-mode policy chain has no direct `pre` spelling yet.)
-
-The direction of travel is to phase out the separate policies vocabulary: `policies` remains supported as the compatibility spelling, but new gating, rewriting, and observing behavior should be written as hooks, and the deny messages already distinguish `denied by policy` from `denied by pre hook (reason)` only for continuity.
+The `all` and `any` modes apply only within the aggregate. An earlier veto
+always stops the chain.
 
 ## Layered stacks
 
@@ -234,7 +264,7 @@ A rejected `next` (an inner deny, a failed request) is an ordinary exception the
 ### Guarantees
 
 - **Every descent is re-checked.** `normalize` re-derives computed fields (`url_parsed`) and the `operation` discriminator is pinned on every `next` — a retry cannot slip a different operation past the final policy, which gates each input immediately before execution.
-- **Credential recipients.** Configured middleware runs before `"@inject"`. The final policy and executor receive the injected headers. A virtual fetch executor occupies that same position, so use one you trust with the configured credentials.
+- **Credential recipients.** Configured middleware runs before `"@inject"`. The final policy and virtual executor see redacted header references. The real HTTP client receives the credentials.
 - **Timeout is per layer call**, terminating runaway script and abandoning hung descents (fail closed).
 - **One worker per file.** Calls through one JS file are serialized on its warm isolate; the same file may appear only once per stack (a nested self-call would deadlock — enforced at startup).
 
@@ -244,9 +274,11 @@ How much of the layer contract an operation supports follows from whether its ex
 
 | Operations | Mode | `next()` resolves to | Short-circuit / retry | Rewrite |
 |---|---|---|---|---|
-| `fetch`, `subprocess`, `mcp_tools` | **full** | the real output document | ✅ | ✅ |
-| `filesystem`, `run_js_file` | **gate** | `null` | ❌ (fails closed) | ✅ |
-| `websocket`, `http2`, `modules`, `fs_snapshot` | **gate** | `null` | ❌ (fails closed) | ❌ (fails closed) |
+| `fetch`, `subprocess`, guest `mcp_tools` | **full** | the real output document | ✅ | ✅ |
+| `filesystem`, `run_js_file`, direct `mcp_tools` | **gate** | `null` | ❌ (fails closed) | ✅ |
+| `websocket`, `http2` | fixed | connection metadata or `{result}` |
+| `modules` | fixed | HTTP status per hop or embedded shim name |
+| `fs_snapshot`, `mcp_proxy` | **gate** | `null` | ❌ (fails closed) | ❌ (fails closed) |
 
 In **gate mode** the operation has no layered output: layers gate, rewrite (where the executor applies mutations), and observe with full `next` mechanics, but the terminal position captures the effective input and resolves `next` to `null` — the operation then executes with the captured input. A layer returning a synthetic non-null output, reaching the terminal twice, or never calling `next` fails the operation closed, as does a rewrite on an operation without input-mutation support. A gate-mode pass-through layer is simply `return next(input)`.
 

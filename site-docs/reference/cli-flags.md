@@ -20,6 +20,7 @@ using the same help headings exposed by the CLI itself.
 - [Prompt](#prompt)
 - [Run JS File](#run-js-file)
 - [Sandbox](#sandbox)
+- [Skills](#skills)
 - [Storage (S3)](#storage-s3)
 - [WASM](#wasm)
 
@@ -49,7 +50,7 @@ IP address for the cluster listener. Defaults to IPv4 loopback; set an explicit 
 
 ### `--metadata-only`
 
-Run as a metadata-only cluster node: serve Raft replication of session metadata (session log, heap tags, fs labels) and nothing else. No V8 engine is created, no MCP transport or REST sidecar is started, and no policies are needed — the node's only surface is the Raft HTTP server on --cluster-port, where it acts purely as a leader or replica for the replicated metadata store. Requires --cluster-port and conflicts with the MCP transports and all JS-execution configuration
+Run as a metadata-only cluster node: serve Raft replication of session metadata (session log, heap tags, fs labels) without guest execution. The service policy must authorize the node’s Raft HTTP server on --cluster-port, where it acts purely as a leader or replica for the replicated metadata store. Requires --cluster-port and conflicts with the MCP transports and all JS-execution configuration
 
 - Environment: `MCP_V8_METADATA_ONLY`
 - Default: `false`
@@ -197,6 +198,13 @@ SSE port using the legacy HTTP+SSE transport (served by a vendored rmcp 0.1.5; n
 
 - Environment: `MCP_V8_SSE_PORT`
 - Value: `SSE_PORT`
+
+### `--sse-proxy`
+
+Enable configured MCP proxy features for legacy HTTP+SSE clients. Requires `--sse-port` and JWT authentication with `--jwks-url`
+
+- Environment: `MCP_V8_SSE_PROXY`
+- Default: `false`
 
 ### `--bind-host`
 
@@ -352,7 +360,7 @@ Directory for the heap-snapshot store when `--heap-store dir`. Defaults to /tmp/
 
 ### `--mcp-config`
 
-JSON config for MCP server modules (a path to a JSON file, or inline JSON — also settable as the `mcp_servers` section of a --config file). Format: [{"name": "srv", "transport": "stdio", "command": "cmd", "args": ["a"]}, {"name": "srv2", "transport": "sse", "url": "http://..."}, {"name": "srv3", "transport": "http", "url": "https://...", "auth": {"type": "oauth_browser", "scope": ["read"], "client_id": "...", "client_secret": "...", "authorization_server": "https://issuer.example.com", "redirect_port": 48123, "token_cache": "/path/to/cache.json"}}] `oauth_browser` is supported for HTTP only through `--mcp-config` and structured JSON/TOML `mcp_servers` configuration; compact `--mcp-server` syntax does not support it. A static client_secret requires authorization_server; discovery must return that issuer and a same-origin token endpoint. Protected-resource and discovered OAuth endpoints require HTTPS unless loopback. It prints an authorization URL only when no cached credential can provide a token; cached refresh tokens renew access on connection or reconnect without opening a browser. The callback binds to localhost on redirect_port (or an available port). See the README for headless authorization and cache-file security
+JSON config for MCP server modules (a path to a JSON file, or inline JSON — also settable as the `mcp_servers` section of a --config file). Format: [{"name": "srv", "transport": "stdio", "command": "cmd", "args": ["a"]}, {"name": "srv2", "transport": "sse", "url": "http://..."}, {"name": "srv3", "transport": "http", "url": "https://...", "auth": {"type": "oauth_browser", "scope": ["read"], "client_id": "...", "client_secret": "...", "authorization_server": "https://issuer.example.com", "redirect_port": 48123, "token_cache": "/path/to/cache.json"}}] `oauth_browser` is supported for HTTP only through `--mcp-config` and structured JSON/TOML `mcp_servers` configuration; compact `--mcp-server` syntax does not support it. A static client_secret requires authorization_server; discovery must return that issuer and a same-origin token endpoint. Protected-resource and discovered OAuth endpoints require HTTPS unless loopback. It prints an authorization URL only when no cached credential can provide a token; cached refresh tokens renew access on connection or reconnect without opening a browser. The callback binds to localhost on redirect_port (or an available port). See the README for headless authorization and cache-file security. Compact and structured sources use the same `policies.mcp_proxy` hooks. Every operation needs explicit approval. A pre hook returning `{allow: true}` approves all eligible proxy requests. Return `{allow: false}` to veto, or check `input.server`, `input.surface` and `input.method` to narrow access. With no proxy hook or policy, only the existing upstream tool and stub configuration applies. Use a lowercase alias. The host service must approve each attempt. Direct tools require `policies.mcp_tools`, Apps require `trusted = true` and webhooks need explicit callback configuration. The separate `compatibility` array accepts `roots`, `sampling` and `logging`
 
 - Environment: `MCP_V8_MCP_CONFIG`
 - Value: `PATH_OR_JSON`
@@ -383,7 +391,7 @@ Connect to an external MCP server as a module; JS can call its tools via the `mc
 
 ### `--allow-external-modules`
 
-Allow external module imports (npm:, jsr:, and URL imports). When disabled (the default), code using import declarations for external packages will be rejected. Enable with --allow-external-modules
+Allow external module imports (npm:, jsr:, and URL imports). Enabling imports requires a modules policy or pre-hook at startup
 
 - Environment: `MCP_V8_ALLOW_EXTERNAL_MODULES`
 - Default: `false`
@@ -401,7 +409,7 @@ Confine the whole server process with an OS-enforced sandbox (nono: Landlock on 
 
 ### `--policies-json`
 
-JSON policy and hook configuration (inline JSON or path to a JSON file). Enables per-operation gating (fetch, modules, filesystem, …) via local Rego files and/or remote OPA servers, plus composable pre/post hooks that can deny or mutate operation inputs and outputs. Policies run as the final pre hook, so they always evaluate the effective (post-mutation) input. Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}' Schema per operation: { "mode": "all"|"any", "policies": [{"url": "...", "policy_path": "...", "rule": "..."}], "pre": [{"url": "...", ...}], "post": [{"url": "...", ...}] }. Hook sources: file://*.cedar (Cedar authorization gate), file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] grants the guest environment's APIs, ungated, for observing hooks like write-audit logs), or http(s):// (OPA-style REST). A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; an undefined result abstains. Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; post hooks to fetch, subprocess, and mcp_tools. Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed). The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
+JSON policy and hook configuration (inline JSON or path to a JSON file). Enables per-operation gating (fetch, modules, filesystem, …) via local Rego files and/or remote OPA servers, plus composable pre/post hooks that can deny or mutate operation inputs and outputs. Policies run as the final pre hook, so they always evaluate the effective (post-mutation) input. Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}' Schema per operation: { "mode": "all"|"any", "policies": [{"url": "...", "policy_path": "...", "rule": "..."}], "pre": [{"url": "...", ...}], "post": [{"url": "...", ...}] }. Hook sources: file://*.cedar (Cedar authorization gate), file://*.rego (Rego rule; "rule" names it), file://*.js (JavaScript in its own V8 isolate — "rule" names the function, default pre/post; "timeout_ms" bounds a call, default 5000; hooks may be async; "capabilities": ["fs","fetch"] requires separate local hook_filesystem or hook_fetch policies), or http(s):// (OPA-style REST). A hook evaluates to a bool, or to {"allow": bool, "reason": "...", "input"|"output": {...}} to deny or rewrite; undefined and bare true abstain. Each attempt requires explicit approval via {"allow":true} or a policy. Input mutation applies to fetch, filesystem, subprocess, mcp_tools, and run_js_file; see the hook reference for post results. Every operation also accepts "stack": an ordered layered form replacing pre/post — hook sources plus the built-ins "@inject" (fetch only), "@policy", and "@execute" (required, last). Injection and policy are final gates, in that order; configured layers may not follow them. JS stack sources export handle(input, next). fetch/subprocess/guest mcp_tools run full mode (short-circuit, retry, response transforms); the other operations run gate mode (next resolves to null, layers gate/rewrite/observe, synthetic outputs fail closed). The last stack entry may instead be {"execute": {"url": "file://*.js", ...}} — a virtual executor replacing "@execute": the file is called as handle(input) with no next and must return the operation's output document (full-mode operations only; mocked/recorded backends).
 
 - Environment: `MCP_V8_POLICIES_JSON`
 - Value: `JSON_OR_PATH`
@@ -442,7 +450,7 @@ Override the description advertised for the `run_js` tool in `tools/list`. The v
 
 ### `--allow-run-js-file`
 
-Allow the `run_js` tool to read its code from a file on the server's own filesystem (the `file` parameter). OFF by default. When set, ANY path the server process can read is allowed — this is the easy "allow all" switch. For finer control, leave this off and configure a `run_js_file` policy in --policies-json instead (a Rego/OPA chain decides which paths are allowed); the policy input is `{ "operation": "read", "path": "<canonical path>" }`. This flag takes precedence over a configured run_js_file policy
+The legacy flag requires a run_js_file policy. It never overrides the decision
 
 - Environment: `MCP_V8_ALLOW_RUN_JS_FILE`
 - Default: `false`
@@ -483,6 +491,15 @@ Remove `globalThis.SharedArrayBuffer` + `globalThis.Atomics` — the high-resolu
 
 - Environment: `MCP_V8_HARDEN_REMOVE_SHARED_MEMORY`
 - Default: `false`
+
+## Skills
+
+### `--skills-config`
+
+Serve host or snapshot skill bundles. Accepts a JSON file path or inline JSON, also settable as the skills section of --config. Edits default off
+
+- Environment: `MCP_V8_SKILLS_CONFIG`
+- Value: `PATH_OR_JSON`
 
 ## Storage (S3)
 

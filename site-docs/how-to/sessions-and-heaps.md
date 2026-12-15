@@ -4,6 +4,20 @@ Recipes for resuming a heap, tagging snapshots, querying by tag, naming a sessio
 Heap persistence is disabled by default. Filesystem-only sessions can still keep
 history when `--fs-store` and a validated nonempty `filesystem` policy are enabled.
 
+Add a `runtime` entry alongside the [service policy](policies.md#start-a-local-server).
+Heap restore and persistence require `loadHeap` and `saveHeap`. Named
+sessions also use `readSession` and `appendSession`. Tag access requires
+separate permissions for the requested tag operations and their backing
+[service operations](../concepts/policies.md#service-operations).
+The following guest entry covers an unnamed heap and log output.
+
+```json
+{
+  "runtime":{"pre":[{"url":"inline:js:function pre(i) { return {allow:['loadHeap','saveHeap'].includes(i.operation)} }"}]},
+  "console":{"pre":[{"url":"inline:js:function pre(i) { return {allow:i.level===0} }"}]}
+}
+```
+
 ## Resume a heap from a previous execution
 
 Pass the `heap` content hash returned by `get_execution` as the `heap` parameter of `run_js`. The V8 isolate is restored to the exact state that produced that snapshot before the new code runs.

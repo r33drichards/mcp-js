@@ -115,7 +115,7 @@ async fn test_5_node_cluster_crash_and_recovery() {
         let config = make_config(i, &ports);
         let db = temp_sled(&format!("node{}", i + 1));
         let node =
-            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
+            ClusterNode::new_authenticated_with_io(config, db, "cluster-test-only".into(), test_cluster_io()).unwrap();
         node.start().await;
         nodes.push(node);
     }
@@ -266,7 +266,7 @@ async fn test_5_node_cluster_crash_and_recovery() {
         let config = make_config(idx, &ports);
         let db = temp_sled(&format!("node{}-restart", idx + 1));
         let node =
-            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
+            ClusterNode::new_authenticated_with_io(config, db, "cluster-test-only".into(), test_cluster_io()).unwrap();
         node
     };
 
@@ -332,7 +332,7 @@ async fn test_full_cluster_crash_and_restart() {
         let config = make_config(i, &ports);
         let db = temp_sled(&format!("full-crash-node{}", i + 1));
         let node =
-            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
+            ClusterNode::new_authenticated_with_io(config, db, "cluster-test-only".into(), test_cluster_io()).unwrap();
         node.start().await;
         nodes.push(node);
     }
@@ -366,7 +366,7 @@ async fn test_full_cluster_crash_and_restart() {
         let config = make_config(i, &ports);
         let db = temp_sled(&format!("full-crash-restart-node{}", i + 1));
         let node =
-            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
+            ClusterNode::new_authenticated_with_io(config, db, "cluster-test-only".into(), test_cluster_io()).unwrap();
         node.start().await;
         new_nodes.push(node);
     }
@@ -413,7 +413,7 @@ async fn test_election_timing() {
         let config = make_config(i, &ports);
         let db = temp_sled(&format!("timing-node{}", i + 1));
         let node =
-            ClusterNode::new_authenticated(config, db, "cluster-test-only".into()).unwrap();
+            ClusterNode::new_authenticated_with_io(config, db, "cluster-test-only".into(), test_cluster_io()).unwrap();
         node.start().await;
         nodes.push(node);
     }
@@ -436,3 +436,7 @@ async fn test_election_timing() {
     }
     sleep(Duration::from_millis(200)).await;
 }
+
+#[path = "support/cluster.rs"]
+mod cluster_io_fixture;
+use cluster_io_fixture::test_cluster_io;

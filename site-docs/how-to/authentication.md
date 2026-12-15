@@ -10,10 +10,25 @@ exact token issuer, service audience, owner subject, and accepted signature
 algorithm. The server refuses to start if any of these settings is missing.
 Use HTTPS for the JWKS endpoint. The local example below opts into HTTP on a literal loopback address.
 
-**CLI flag:**
+Add a local hook to the `service.pre` array in your server's
+`policies.json`. The following hook approves key retrieval from one
+origin. Keep the service grants for server transport and storage in
+the same file. The local verifier needs a new approval on each fetch,
+including a key refresh. Signature verification with a cached key runs
+in memory.
+
+```js
+function pre({ operation, metadata }) {
+  if (operation === "identity.jwks") {
+    return { allow: metadata.origin === "https://idp.example.com" }
+  }
+}
+```
+
+Run the server with the configured policies and issuer.
 
 ```bash
-mcp-v8 --http-port=3000 \
+mcp-v8 --policies-json policies.json --http-port=3000 \
        --jwks-url=https://idp.example.com/.well-known/jwks.json \
        --jwks-issuer=https://idp.example.com/ \
        --jwks-audience=mcp-v8 \
@@ -29,7 +44,7 @@ export JWKS_ISSUER=https://idp.example.com/
 export JWKS_AUDIENCE=mcp-v8
 export JWKS_SUBJECT=service-account-mcp-v8
 export JWKS_ALGORITHM=RS256
-mcp-v8 --http-port=3000
+mcp-v8 --policies-json policies.json --http-port=3000
 ```
 
 The server fetches keys from the JWKS endpoint at startup. If a token arrives
@@ -41,6 +56,33 @@ single-principal model: all admitted sessions, executions, artifacts, and
 stored state belong to that configured issuer/subject pair.
 
 For local development, plain HTTP can be enabled with `--allow-insecure-loopback-jwks` (or `MCP_V8_ALLOW_INSECURE_LOOPBACK_JWKS=true`). This exception accepts only literal loopback IPs such as `http://127.0.0.1:8080/...` and `http://[::1]:8080/...`; remote addresses and hostnames remain rejected.
+
+## Browser OAuth for upstream MCP
+
+Use `oauth_browser` in a configured HTTP upstream's `auth` section.
+The [upstream MCP client](../concepts/mcp-client.md#service-operations)
+checks each connection and send. The following **additional** operations
+run under `service`, including during automatic reconnects. Grant the
+minimum set for the configured issuer and token cache.
+
+| Operation | Fixed metadata and timing |
+| --- | --- |
+| `identity.discover`, `identity.register` | `origin` on each discovery or client registration request, including redirects |
+| `identity.exchange`, `identity.refresh` | `origin` of the token endpoint on each exchange or refresh |
+| `identity.cachePath` | `name` of a default cache location source, such as `HOME`. An explicit `token_cache` path skips this lookup |
+| `identity.readCredential` | `path` and `action` of `metadata` or `read`, including during invalidation |
+| `identity.writeCredential` | Target `path` and `action` of `mkdir`, `create`, `write`, `sync`, `rename` or `permissions` |
+| `identity.clearCredential` | `path` before deleting credentials |
+| `identity.nonce` | `purpose` of `oauth_state` or `cache_write` |
+| `identity.listen` | Requested loopback `port`, with zero selecting an available port |
+| `identity.accept`, `identity.readCallback`, `identity.writeCallback` | Empty metadata before each callback operation |
+| `identity.prompt`, `identity.launch` | Authorization endpoint `origin` before printing the login link or opening the browser |
+
+Network metadata omits queries, tokens, state, authorization codes and
+client secrets. Cache actions expose the configured path. A denied write
+may still remove its own unpublished temporary file. The separate
+[`oauth` chain for fetch](fetch.md#inject-oauth-client-credentials-tokens)
+controls client-credentials header injection.
 
 ## Pass a token via Authorization: Bearer
 

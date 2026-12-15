@@ -298,6 +298,7 @@ impl Engine {
                 passthrough: None,
             }),
             mcp_tools_policies_json: None,
+            policies_json: None,
             heap_store: None,
             fs_snapshot_store: None,
             fs_labels_db: None,
@@ -456,6 +457,7 @@ impl Engine {
             artifact_max_total_bytes: None,
             filesystem: None,
             mcp_tools_policies_json: None,
+            policies_json: None,
             heap_store: None,
             fs_snapshot_store: None,
             fs_labels_db: None,
@@ -469,6 +471,12 @@ impl Engine {
     /// when unset. The engine owns a Tokio runtime for foreign callers.
     #[uniffi::constructor]
     pub fn create(config: EngineConfig) -> Result<Arc<Self>, RuntimeError> {
+        #[cfg(feature = "v8-sandbox")]
+        if !super::v8_sandbox_enabled() {
+            return Err(RuntimeError::Initialization {
+                message: "Embedded V8 requires a full sandbox reservation".into(),
+            });
+        }
         if config.artifact_max_total_bytes == Some(0) {
             return Err(RuntimeError::InvalidConfig {
                 message: "artifact_max_total_bytes must be positive".into(),
@@ -503,6 +511,17 @@ impl Engine {
                 message: "heap limit exceeds platform capacity".into(),
             })?;
 
+        let mut policies = config
+            .policies_json
+            .as_deref()
+            .map(serde_json::from_str::<PolicyBootstrapConfig>)
+            .transpose()
+            .map_err(|error| RuntimeError::InvalidConfig {
+                message: format!("policies_json: {error}"),
+            })?
+            .unwrap_or_default();
+        let service_io = crate::service_io::ServiceIo::new(policies.service.take())?;
+        let reader = crate::bootstrap::WasmReader::new(policies.wasm.take())?;
         // WASM modules are engine-level: heap snapshots bake the compiled
         // modules in, so an engine has either a heap store or modules.
         let wasm_modules = config
@@ -510,8 +529,13 @@ impl Engine {
             .unwrap_or_default()
             .into_iter()
             .map(|module| {
-                let bytes = std::fs::read(&module.path).map_err(|e| RuntimeError::InvalidConfig {
-                    message: format!("failed to read WASM module '{}' from {}: {e}", module.name, module.path),
+                let bytes = reader.read(&module.name, &module.path).map_err(|e| {
+                    RuntimeError::InvalidConfig {
+                        message: format!(
+                            "failed to read WASM module '{}' from {}: {e}",
+                            module.name, module.path
+                        ),
+                    }
                 })?;
                 let max_memory_bytes = module
                     .max_memory_bytes
@@ -558,9 +582,25 @@ impl Engine {
                 message: format!("mcp_tools_policies_json: {error}"),
             })?;
 
+        if (filesystem.is_some() && policies.filesystem.is_some())
+            || (mcp_tools.is_some() && policies.mcp_tools.is_some())
+        {
+            return Err(RuntimeError::InvalidConfig {
+                message: "Duplicate filesystem or mcp_tools policy".into(),
+            });
+        }
+        policies.filesystem = filesystem.or(policies.filesystem);
+        policies.mcp_tools = mcp_tools.or(policies.mcp_tools);
+
         let (data_dir, ephemeral) = match config.data_dir {
+            Some(path) if path.trim().is_empty() => return Err(RuntimeError::InvalidConfig {
+                message: "data_dir must not be empty".into(),
+            }),
             Some(path) => (path, None),
+            None if config.heap_store.is_none() && config.fs_snapshot_store.is_none() => (String::new(), None),
             None => {
+                service_io.check("storageOpen", json!({"backend":"temporary","domain":"engine"}))
+                    .map_err(operation_message)?;
                 let directory = tempfile::tempdir().map_err(|e| RuntimeError::Initialization {
                     message: e.to_string(),
                 })?;
@@ -595,7 +635,7 @@ impl Engine {
             cache_dir,
             session_db_path: data_dir.clone(),
             http_port: None,
-            execution_db_path: Some(format!("{data_dir}/executions")),
+            execution_db_path: (!data_dir.is_empty()).then(|| format!("{data_dir}/executions")),
             heap_memory_max_bytes,
             execution_timeout_secs: limits.execution_timeout_secs,
             max_concurrent_executions: usize::try_from(max_concurrent).unwrap_or(1),
@@ -626,6 +666,7 @@ impl Engine {
                             storage,
                             None,
                             artifact_blobs,
+                            service_io,
                         ))
                     })
                     .join()
@@ -643,11 +684,7 @@ impl Engine {
                     ..FeatureBootstrapConfig::default()
                 })?
                 .with_policy_config(
-                    PolicyBootstrapConfig {
-                        filesystem,
-                        mcp_tools,
-                        ..PolicyBootstrapConfig::default()
-                    },
+                    policies,
                     CapabilityBootstrapConfig {
                         filesystem_passthrough,
                         ..CapabilityBootstrapConfig::default()
@@ -764,6 +801,11 @@ impl Engine {
         }
     }
 
+    /// True only for a full sandbox reservation in the linked V8 runtime.
+    pub fn v8_sandbox_enabled(&self) -> bool {
+        super::v8_sandbox_enabled()
+    }
+
     pub fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
             heap: self.heap_enabled(),
@@ -859,30 +901,51 @@ impl Engine {
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<String>, RuntimeError> {
-        self.session_log()?
-            .list_sessions()
-            .await
-            .map_err(operation_message)
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.io_hooks
+                .runtime(
+                    json!({"operation":"listSessions"}),
+                    engine.session_log()?.list_sessions(),
+                )
+                .await
+                .map_err(operation_message)
+        })
+        .await
     }
 
     pub async fn list_session_snapshots(
         &self,
         session: String,
     ) -> Result<Vec<session_log::SessionSnapshotView>, RuntimeError> {
-        self.session_log()?
-            .list_entries(&session)
-            .await
-            .map_err(operation_message)
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.io_hooks
+                .runtime(
+                    json!({"operation":"readSession","session":session}),
+                    engine.session_log()?.list_entries(&session),
+                )
+                .await
+                .map_err(operation_message)
+        })
+        .await
     }
 
     pub async fn get_heap_tags(
         &self,
         heap: String,
     ) -> Result<HashMap<String, String>, RuntimeError> {
-        self.heap_tag_store()?
-            .get_tags(&heap)
-            .await
-            .map_err(operation_message)
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.io_hooks
+                .runtime(
+                    json!({"operation":"getTags","heap":heap}),
+                    engine.heap_tag_store()?.get_tags(&heap),
+                )
+                .await
+                .map_err(operation_message)
+        })
+        .await
     }
 
     pub async fn set_heap_tags(
@@ -890,10 +953,17 @@ impl Engine {
         heap: String,
         tags: HashMap<String, String>,
     ) -> Result<(), RuntimeError> {
-        self.heap_tag_store()?
-            .set_tags(&heap, tags)
-            .await
-            .map_err(operation_message)
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.io_hooks
+                .runtime(
+                    json!({"operation":"setTags","heap":heap}),
+                    engine.heap_tag_store()?.set_tags(&heap, tags),
+                )
+                .await
+                .map_err(operation_message)
+        })
+        .await
     }
 
     pub async fn delete_heap_tags(
@@ -901,32 +971,54 @@ impl Engine {
         heap: String,
         keys: Option<Vec<String>>,
     ) -> Result<(), RuntimeError> {
-        self.heap_tag_store()?
-            .delete_tags(&heap, keys)
-            .await
-            .map_err(operation_message)
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.io_hooks
+                .runtime(
+                    json!({"operation":"deleteTags","heap":heap}),
+                    engine.heap_tag_store()?.delete_tags(&heap, keys),
+                )
+                .await
+                .map_err(operation_message)
+        })
+        .await
     }
 
     pub async fn query_heaps_by_tags(
         &self,
         tags: HashMap<String, String>,
     ) -> Result<Vec<HeapTagEntry>, RuntimeError> {
-        self.heap_tag_store()?
-            .query_by_tags(tags)
-            .await
-            .map_err(operation_message)
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.io_hooks
+                .runtime(
+                    json!({"operation":"queryTags"}),
+                    engine.heap_tag_store()?.query_by_tags(tags),
+                )
+                .await
+                .map_err(operation_message)
+        })
+        .await
     }
 
     /// List every label and its current head CA id (hex).
     pub async fn fs_list_labels(&self) -> Result<Vec<FsLabelView>, RuntimeError> {
-        self.fs_list_labels_with_context(FsSnapshotPolicyContext::default())
-            .await
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.fs_list_labels_with_context(FsSnapshotPolicyContext::default())
+                .await
+        })
+        .await
     }
 
     /// Resolve a label to its current head CA id (hex), if it exists.
     pub async fn fs_resolve_label(&self, name: String) -> Result<Option<String>, RuntimeError> {
-        self.fs_resolve_label_with_context(name, FsSnapshotPolicyContext::default())
-            .await
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.fs_resolve_label_with_context(name, FsSnapshotPolicyContext::default())
+                .await
+        })
+        .await
     }
 
     /// Create a label, or repoint an existing one, to a CA id. `message` is an
@@ -937,12 +1029,16 @@ impl Engine {
         ca_id: String,
         message: Option<String>,
     ) -> Result<(), RuntimeError> {
-        self.fs_set_label_with_context(
-            name,
-            ca_id,
-            message,
-            FsSnapshotPolicyContext::default(),
-        )
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.fs_set_label_with_context(
+                name,
+                ca_id,
+                message,
+                FsSnapshotPolicyContext::default(),
+            )
+            .await
+        })
         .await
     }
 
@@ -953,8 +1049,12 @@ impl Engine {
         name: String,
         limit: Option<u64>,
     ) -> Result<Vec<FsRefLogView>, RuntimeError> {
-        self.fs_label_log_with_context(name, limit, FsSnapshotPolicyContext::default())
-            .await
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.fs_label_log_with_context(name, limit, FsSnapshotPolicyContext::default())
+                .await
+        })
+        .await
     }
 
     /// Advance a label to a CA id. Default is reject-and-rebase: the move only
@@ -968,14 +1068,18 @@ impl Engine {
         force: bool,
         message: Option<String>,
     ) -> Result<FsPushOutcome, RuntimeError> {
-        self.fs_push_with_context(
-            label,
-            ca_id,
-            expected,
-            force,
-            message,
-            FsSnapshotPolicyContext::default(),
-        )
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.fs_push_with_context(
+                label,
+                ca_id,
+                expected,
+                force,
+                message,
+                FsSnapshotPolicyContext::default(),
+            )
+            .await
+        })
         .await
     }
 
@@ -989,13 +1093,17 @@ impl Engine {
         allow_unlogged: bool,
         message: Option<String>,
     ) -> Result<(), RuntimeError> {
-        self.fs_reset_with_context(
-            label,
-            ca_id,
-            allow_unlogged,
-            message,
-            FsSnapshotPolicyContext::default(),
-        )
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.fs_reset_with_context(
+                label,
+                ca_id,
+                allow_unlogged,
+                message,
+                FsSnapshotPolicyContext::default(),
+            )
+            .await
+        })
         .await
     }
 
@@ -1009,13 +1117,17 @@ impl Engine {
         base: Option<String>,
         prefer: Prefer,
     ) -> Result<FsMergeResult, RuntimeError> {
-        self.fs_merge_with_context(
-            ours,
-            theirs,
-            base,
-            prefer,
-            FsSnapshotPolicyContext::default(),
-        )
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine.fs_merge_with_context(
+                ours,
+                theirs,
+                base,
+                prefer,
+                FsSnapshotPolicyContext::default(),
+            )
+            .await
+        })
         .await
     }
 
@@ -1530,9 +1642,11 @@ impl Engine {
         let async_surface = self.session_capable() || self.is_execution_worker();
         if request.name == "run_js" && (host_tools.is_some() || async_surface && wait) {
             let _host_tool_guard = if let Some(channel) = host_tools.as_deref() {
-                if self.heap_enabled() || self.mcp_client_manager().is_some() {
+                // A host run replaces the entire guest MCP provider for this
+                // invocation, including when a connected tool has the same name.
+                if self.heap_enabled() {
                     return Err(RuntimeError::InvalidConfig {
-                        message: "Host tools require an engine without heap snapshots or upstream MCP".into(),
+                        message: "Host tools require an engine without heap snapshots".into(),
                     });
                 }
                 channel.start()?;
@@ -1652,7 +1766,14 @@ impl Engine {
             message: "filesystem access is not configured".into(),
         })?;
         let _serial = self.native_fs_session_lock.lock().await;
-        let latest = log.get_latest(&session).await.map_err(operation_message)?;
+        let latest = self
+            .io_hooks
+            .runtime(
+                json!({"operation":"readSession","session":session}),
+                log.get_latest(&session),
+            )
+            .await
+            .map_err(operation_message)?;
         let base = latest.as_ref().and_then(|entry| entry.output_fs.clone());
         self.check_fs_snapshot_policy(&FsSnapshotPolicyInput::new(
             "pull",
@@ -1671,14 +1792,11 @@ impl Engine {
         let handle = fs::FsMountHandle::new(mount);
         let value = op(fs::FsService::new((*config).clone(), Some(handle.clone()))).await?;
         if let Some(description) = mutation {
-            let root = handle
-                .0
-                .lock()
+            let output_fs = self
+                .push_mount(&Some(handle))
                 .await
-                .push()
-                .await
-                .map_err(|e| operation_message(format!("fs snapshot flush failed: {e}")))?;
-            let output_fs = ca_to_hex(root.as_bytes());
+                .map_err(operation_message)?
+                .ok_or_else(|| operation_message("Missing session mount".into()))?;
             // A no-op mutation (a mkdir on the overlay, say) folds to the same
             // root and needs no log entry.
             if base.as_deref() != Some(output_fs.as_str()) {
@@ -1690,19 +1808,27 @@ impl Engine {
                 ))
                 .await
                 .map_err(operation_message)?;
-                let output_heap = latest.as_ref().map(|entry| entry.output_heap.clone()).unwrap_or_default();
-                log.append(
-                    &session,
-                    SessionLogEntry {
-                        input_heap: Some(output_heap.clone()).filter(|heap| !heap.is_empty()),
-                        output_heap,
-                        output_fs: Some(output_fs),
-                        code: description,
-                        timestamp: chrono::Utc::now().to_rfc3339(),
-                    },
-                )
-                .await
-                .map_err(operation_message)?;
+                let output_heap = latest
+                    .as_ref()
+                    .map(|entry| entry.output_heap.clone())
+                    .unwrap_or_default();
+                self.io_hooks
+                    .runtime(
+                        json!({"operation":"appendSession","session":session}),
+                        log.append(
+                            &session,
+                            SessionLogEntry {
+                                input_heap: Some(output_heap.clone())
+                                    .filter(|heap| !heap.is_empty()),
+                                output_heap,
+                                output_fs: Some(output_fs),
+                                code: description,
+                                timestamp: chrono::Utc::now().to_rfc3339(),
+                            },
+                        ),
+                    )
+                    .await
+                    .map_err(operation_message)?;
             }
         }
         Ok(value)
@@ -1794,6 +1920,11 @@ impl Engine {
 
     pub fn mcp_tools(&self) -> Vec<rmcp::model::Tool> {
         let mut tools = self.core_mcp_tools();
+        if self.run_js_description_override.is_none()
+            && let Some(manager) = &self.mcp_client_manager
+        {
+            manager.append_guest_help(&mut tools);
+        }
         tools.extend(self.upstream_mcp_stub_tools());
         tools.extend(self.wasm_stub_tools());
         tools
@@ -2015,6 +2146,63 @@ mod tests {
         assert!(error.to_string().contains("expected a JSON object"));
     }
 
+    fn test_io_policies() -> String {
+        let grant = json!({"pre":[{"url":"inline:rego:package test\npre := {\"allow\":true}", "rule":"data.test.pre"}]});
+        json!({"service":grant,"timers":grant,"wasm":grant,"console":grant,"artifacts":grant,"runtime":grant,"fs_snapshot":grant}).to_string()
+    }
+
+    pub(super) fn test_engine_config(timeout: u64) -> EngineConfig {
+        EngineConfigBuilder::new()
+            .limits(
+                ExecutionLimitsBuilder::new()
+                    .heap_memory_max_mb(64)
+                    .execution_timeout_secs(timeout)
+                    .build()
+                    .unwrap(),
+            )
+            .policies_json(test_io_policies())
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn embedded_startup_rejects_executor_only_policies() {
+        for op in ["subprocess", "run_js_file"] {
+            let mut config = test_engine_config(5);
+            let mut policies: Value = serde_json::from_str(&test_io_policies()).unwrap();
+            policies[op] = json!({"stack": ["@execute"]});
+            config.policies_json = Some(policies.to_string());
+            match Engine::create(config) {
+                Err(RuntimeError::InvalidConfig { message }) => {
+                    assert!(message.contains(op), "{message}");
+                }
+                Err(error) => panic!("unexpected startup error for {op}: {error}"),
+                Ok(_) => panic!("accepted executor-only {op}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pure_computation_needs_no_policy_but_output_does() {
+        let engine = Engine::create_stateless(64, 5).unwrap();
+        for (code, denied) in [("6*7", false), ("console.log(42)", true)] {
+            let response = engine
+                .call_tool(
+                    "run_js".into(),
+                    json!({"code":code}).to_string(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let result: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(result["error"].is_string(), denied, "{response}");
+            if denied {
+                assert!(response.contains("no pre-hook approved"), "{response}");
+            }
+        }
+        engine.close().unwrap();
+    }
+
     #[tokio::test]
     async fn stateless_engine_runs_js_through_the_exported_surface() {
         initialize_v8();
@@ -2023,6 +2211,13 @@ mod tests {
             ExecutionRegistry::new(data_dir.path().join("reg").to_str().unwrap()).unwrap();
         let engine = Engine::from_engine(
             Engine::new_stateless(64 * 1024 * 1024, 30, 2)
+                .with_io_hooks(hooks::io::IoHooks {
+                    console: Some(Arc::new(hooks::HookChain::from_policy(
+                        "console",
+                        Arc::new(opa::PolicyChain::allow_all()),
+                    ))),
+                    ..Default::default()
+                })
                 .with_execution_registry(Arc::new(registry)),
         );
 
@@ -2051,13 +2246,19 @@ mod tests {
             &hook,
             format!(
                 "package mcp.filesystem\n\
-                 pre := {{\"input\": object.union(input, {{\"path\": \"{redirected}\"}})}} if {{ input.path == \"{alias}\" }}\n\
+                 default pre := {{\"allow\": true}}\n\
+                 pre := {{\"allow\": true, \"input\": object.union(input, {{\"path\": \"{redirected}\"}})}} if {{ input.path == \"{alias}\" }}\n\
                  pre := {{\"allow\": false, \"reason\": \"outside sandbox\"}} if {{ not startswith(input.path, \"{root}\") }}\n"
             ),
         )
         .unwrap();
         let config = serde_json::json!({"pre": [{"url": format!("file://{}", hook.display())}]}).to_string();
-        let engine = Engine::create_with_filesystem(64, 5, config).unwrap();
+        let mut options = test_engine_config(5);
+        options.filesystem = Some(FilesystemAccess {
+            policies_json: config,
+            passthrough: None,
+        });
+        let engine = Engine::create(options).unwrap();
         assert!(engine.host_filesystem_enabled());
 
         // A pre-hook path rewrite applies to native writes and reads alike, and
@@ -2170,6 +2371,7 @@ mod tests {
     async fn in_memory_artifacts_do_not_use_persistent_engine_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let config = EngineConfigBuilder::new()
+            .policies_json(test_io_policies())
             .limits(
                 ExecutionLimitsBuilder::new()
                     .heap_memory_max_mb(64)
@@ -2209,7 +2411,9 @@ mod tests {
             .build()
             .unwrap();
         for backend in [None, Some(ArtifactStoreBackend::Memory)] {
-            let mut builder = EngineConfigBuilder::new().limits(limits.clone())
+            let mut builder = EngineConfigBuilder::new()
+                .policies_json(test_io_policies())
+                .limits(limits.clone())
                 .artifact_max_total_bytes(4);
             if let Some(backend) = backend {
                 builder = builder.artifact_store(backend);
@@ -2251,13 +2455,13 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(limits.max_concurrent_executions, None);
-        let bucketless = EngineConfigBuilder::new()
+        let bucketless = EngineConfigBuilder::new().policies_json(test_io_policies())
             .limits(limits.clone())
             .heap_store(BlobStoreBuilder::new().backend(StoreBackend::S3).build().unwrap())
             .build()
             .unwrap();
         assert!(matches!(Engine::create(bucketless), Err(RuntimeError::InvalidConfig { .. })));
-        let missing_snapshot_authority = EngineConfigBuilder::new()
+        let missing_snapshot_authority = EngineConfigBuilder::new().policies_json(test_io_policies())
             .limits(limits.clone())
             .fs_snapshot_store(
                 BlobStoreBuilder::new()
@@ -2275,7 +2479,7 @@ mod tests {
             error.to_string().contains("snapshot storage requires"),
             "{error}"
         );
-        let empty_authority = EngineConfigBuilder::new()
+        let empty_authority = EngineConfigBuilder::new().policies_json(test_io_policies())
             .limits(limits.clone())
             .filesystem(FilesystemAccessBuilder::new().policies_json("{}".into()).build().unwrap())
             .fs_snapshot_store(
@@ -2292,7 +2496,7 @@ mod tests {
         };
         assert!(error.to_string().contains("must declare"), "{error}");
 
-        let executor_only = EngineConfigBuilder::new()
+        let executor_only = EngineConfigBuilder::new().policies_json(test_io_policies())
             .limits(limits)
             .filesystem(
                 FilesystemAccessBuilder::new()
@@ -2326,7 +2530,7 @@ mod tests {
         };
 
         let engine = Engine::create(
-            EngineConfigBuilder::new()
+            EngineConfigBuilder::new().policies_json(test_io_policies())
                 .limits(limits())
                 .build()
                 .unwrap(),
@@ -2338,7 +2542,7 @@ mod tests {
 
         let heap_dir = tempfile::tempdir().unwrap();
         let engine = Engine::create(
-            EngineConfigBuilder::new()
+            EngineConfigBuilder::new().policies_json(test_io_policies())
                 .limits(limits())
                 .data_dir(heap_dir.path().to_string_lossy().into_owned())
                 .heap_store(
@@ -2364,7 +2568,7 @@ mod tests {
         )
         .unwrap();
         let engine = Engine::create(
-            EngineConfigBuilder::new()
+            EngineConfigBuilder::new().policies_json(test_io_policies())
                 .limits(limits())
                 .data_dir(snapshot_dir.path().to_string_lossy().into_owned())
                 .filesystem(
@@ -2398,7 +2602,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let policy = dir.path().join("policy.rego");
         std::fs::write(&policy, "package mcp.filesystem\ndefault allow = false\n").unwrap();
-        let config = EngineConfigBuilder::new()
+        let config = EngineConfigBuilder::new().policies_json(test_io_policies())
             .limits(
                 ExecutionLimitsBuilder::new()
                     .heap_memory_max_mb(64)
@@ -2456,7 +2660,7 @@ mod tests {
             "package mcp.filesystem\ndefault allow = false\nallow if { startswith(input.path, \"/work\") }\n",
         )
         .unwrap();
-        let mut builder = EngineConfigBuilder::new()
+        let mut builder = EngineConfigBuilder::new().policies_json(test_io_policies())
             .limits(
                 ExecutionLimitsBuilder::new()
                     .heap_memory_max_mb(64)
@@ -2579,6 +2783,7 @@ mod tests {
             .build()
             .unwrap();
         let conflict = EngineConfigBuilder::new()
+            .policies_json(test_io_policies())
             .limits(limits.clone())
             .heap_store(BlobStoreBuilder::new().backend(StoreBackend::Directory).build().unwrap())
             .wasm_modules(vec![wasm.clone()])
@@ -2590,6 +2795,7 @@ mod tests {
             Ok(_) => panic!("heap store and wasm modules must be rejected together"),
         }
         let missing = EngineConfigBuilder::new()
+            .policies_json(test_io_policies())
             .limits(limits.clone())
             .wasm_modules(vec![WasmModuleFileBuilder::new()
                 .name("nope".into())
@@ -2601,6 +2807,7 @@ mod tests {
         assert!(matches!(Engine::create(missing), Err(RuntimeError::InvalidConfig { .. })));
         let engine = Engine::create(
             EngineConfigBuilder::new()
+                .policies_json(test_io_policies())
                 .limits(limits)
                 .wasm_modules(vec![wasm])
                 .build()
@@ -2650,7 +2857,7 @@ mod embedded_python_tests {
 
     #[test]
     fn synchronous_engine_executes_and_closes() {
-        let engine = Engine::create_stateless(64, 1).unwrap();
+        let engine = Engine::create(super::tests::test_engine_config(1)).unwrap();
         let run = |code: &str| -> Value {
             serde_json::from_str(
                 &engine

@@ -2,8 +2,7 @@
 
 This repo ships a [`railway.json`](./railway.json) config-as-code file, so a
 Railway service pointed at this repository builds from the [`Dockerfile`](./Dockerfile)
-and health-checks the public `GET /api-doc/openapi.json` route with no dashboard
-configuration. The image requires JWT verification on Railway from the first startup, including
+and health-checks the public `GET /api-doc/openapi.json` route. The image requires JWT verification on Railway from the first startup, including
 while the service is private. This page covers the one-off deploy,
 plus the recipe for packaging it as a reusable [Railway
 template](https://docs.railway.com/templates/create).
@@ -38,6 +37,45 @@ automatically, so no start command is needed. Its entrypoint recognizes Railway 
 `MCP_V8_ALLOWED_HOSTS=*`, which the variables below narrow back down to the
 service's own Railway domains.
 
+## Configure service permissions
+
+The Dockerfile installs a published server binary and bakes a packaged
+default policy map at `/etc/mcp-v8/policies.json` (the loopback/stdio
+development profile plus a wildcard-listener grant), which the entrypoint
+passes unless you supply your own. For a public Railway service, replace it
+with a map scoped to your deployment: mount it over
+`/etc/mcp-v8/policies.json` or put the complete JSON in
+`MCP_V8_POLICIES_JSON` with local `inline:rego:` policies. Keep the map and
+its referenced files outside guest-writable directories.
+
+Start with the [development policy](./policies/service.rego) and save an
+adapted copy at `/etc/mcp-v8/service.rego`. Replace the loopback checks in
+`transport.resolve` and `transport.bind` with the configured host and exact
+listener address, such as `0.0.0.0` and `0.0.0.0:8080`. Use the actual
+numeric Railway port. Retain the local storage, ownership and worker checks.
+Add this rule for the exact origin of the issuer's key endpoint.
+
+```rego
+allow if {
+    input.caller == "service"
+    input.operation == "identity.jwks"
+    input.metadata.origin == "https://issuer.example.org"
+}
+```
+
+For the console example and local heap and session operations, use this map.
+
+```json
+{
+  "service": {"policies":[{"url":"file:///etc/mcp-v8/service.rego"}]},
+  "runtime": {"pre":[{"url":"inline:js:function pre(i) { return {allow: ['loadHeap','saveHeap','readSession','appendSession'].includes(i.operation)} }"}]},
+  "console": {"pre":[{"url":"inline:js:function pre(i) { return {allow: i.level === 0} }"}]}
+}
+```
+
+The OpenAPI health check verifies startup. Run the authenticated execution
+example below to verify the guest permissions.
+
 ## One-off deploy (no template)
 
 1. **New Project → Deploy from GitHub repo** and pick this repository
@@ -49,6 +87,7 @@ service's own Railway domains.
 
    ```env
    RAILWAY_RUN_UID=0
+   MCP_V8_POLICIES_JSON=/etc/mcp-v8/policies.json
    MCP_V8_HEAP_STORE=dir
    MCP_V8_HEAP_DIR=/data/heaps
    MCP_V8_FS_STORE=none
@@ -56,6 +95,10 @@ service's own Railway domains.
    MCP_V8_ALLOWED_HOSTS=${{RAILWAY_PUBLIC_DOMAIN}},${{RAILWAY_PRIVATE_DOMAIN}}
    MCP_V8_SANDBOX_MANIFEST={"version":"0.1.0","network":{"mode":"unrestricted"}}
    JWKS_URL=https://<issuer-domain>/.well-known/jwks.json
+   JWKS_ISSUER=https://<issuer-domain>
+   JWKS_AUDIENCE=<service-audience>
+   JWKS_SUBJECT=<owner-subject>
+   JWKS_ALGORITHM=RS256
    ```
 
    Provision the identity provider first and use its actual JWKS endpoint. The
@@ -111,6 +154,7 @@ enforces that ordering at startup.
 
 | Variable | Value | Why |
 | --- | --- | --- |
+| `MCP_V8_POLICIES_JSON` | `/etc/mcp-v8/policies.json` | Provision the complete [policy map](#configure-service-permissions) inside the container. |
 | `RAILWAY_RUN_UID` | `0` | Railway mounts volumes owned by `root`; the image runs as a non-root user, so without this the server cannot write to `/data`. |
 | `MCP_V8_HEAP_STORE` | `dir` | Persist V8 heap snapshots (stateful mode) instead of the default no-persistence mode. |
 | `MCP_V8_HEAP_DIR` | `/data/heaps` | Keep heap snapshots on the volume. |
@@ -131,9 +175,9 @@ Notes:
 - Heap persistence uses a V8 `SnapshotCreator` isolate, which disables
   WebAssembly — drop the three heap/fs variables (and the volume) for a
   stateless, WASM-capable deployment.
-- **The manifest owns outbound egress.** The default above leaves the
-  network `unrestricted`, so `JWKS_URL`, S3 stores, `fetch()` policies,
-  remote OPA, `--allow-external-modules`, and SSE MCP servers all just work.
+- **Network restrictions apply alongside policies.** The default above leaves
+  the OS network `unrestricted`. JWKS, S3, fetch, remote OPA, external modules
+  and upstream MCP connections still need their own explicit grants.
   To lock egress down, switch to
   `{"version":"0.1.0","network":{"mode":"blocked"}}` (nothing dials out) or
   allow HTTPS only with
