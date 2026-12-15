@@ -105,22 +105,11 @@ engine and generated code is then compiled, stripped of RPATH, and packed by
 source-V8 build is not currently an independently substitutable Nix output.
 Never describe the GitHub Actions source-V8 cache as a Nix binary cache.
 
-The ordinary pinned rusty_v8 release archive is not usable here: run 34153857783
-failed while linking a shared object because the archive contains
-`R_X86_64_TPOFF32` relocations. Keep the source build with:
-
-```sh
-unset RUSTY_V8_ARCHIVE
-export V8_FROM_SOURCE=1
-export GN_ARGS="v8_monolithic=true v8_monolithic_for_shared_library=true"
-```
-
-GitHub Actions uses a compatible cache identity beginning with
-`python-uniffi-v8-145-e6a88b35-shared-v3-Linux-`, keyed by the pinned V8/toolchain
-and linker inputs rather than application or JavaScript edits. A local machine
-will still perform a potentially long source build unless it already has a
-compatible Cargo target tree; the Actions cache is not automatically available
-as a local or Nix substitute.
+The ordinary Linux build now uses the pinned rusty_v8 152.2.0 archive
+from the default Nix shell. This version supports shared libraries. The
+shared build action caches Cargo outputs under `target/python-uniffi`.
+The [opt-in sandbox build](docs/embedded-v8-sandbox/README.md) compiles
+a separately patched V8 and has its own cache.
 
 Native portability must remain fail-closed. Do not mutate arbitrary binary bytes
 to hide build paths. Remove RPATH through normal ELF tooling, inspect dynamic
@@ -162,14 +151,11 @@ npm run build --prefix clients/typescript
 timeout 180s node clients/typescript/scripts-test-package.mjs result/*.tgz
 cp --dereference result/*.tgz "$OUT/client/"
 
-# Native engine: force the PIC-compatible source-V8 configuration.
-nix develop --command bash -c '
-  unset RUSTY_V8_ARCHIVE
-  export V8_FROM_SOURCE=1
-  export GN_ARGS="v8_monolithic=true v8_monolithic_for_shared_library=true"
+# Build the native engine with the pinned shared-library-compatible archive.
+nix develop --command bash -euc '
+  test -s "$RUSTY_V8_ARCHIVE"
   export CARGO_TARGET_DIR="$PWD/target/python-uniffi"
-  cargo build -p mcp-v8-uniffi-python --release \
-    --config mcp-v8-uniffi-python/cargo-config.toml
+  cargo build --locked -p mcp-v8-uniffi-python --release
 '
 
 nix develop --command bash node/scripts/build-bindgen.sh

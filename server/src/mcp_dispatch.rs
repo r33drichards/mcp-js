@@ -41,6 +41,17 @@ impl From<Value> for ToolResponse {
     }
 }
 
+/// This entry point requires a caller constructed by the public transport.
+/// Native ToolCallRequest fields cannot establish an agent identity.
+pub(crate) async fn author_skill(
+    catalog: &crate::skills::Catalog,
+    caller: &crate::skills::Caller,
+    name: &str,
+    args: Value,
+) -> Result<Value, String> {
+    catalog.publish(caller, name, args).await
+}
+
 /// Dispatch a tool call by name. `args` is the arguments object (may be null).
 pub async fn call_tool(
     runtime: &Engine,

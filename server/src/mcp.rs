@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::engine::{Engine, McpRequestHeaders, ToolCallRequest};
+use crate::skills::Catalog;
 use crate::session::{AuthenticatedPrincipal, SessionVerifier};
 
 // ── Embedded documentation resources ───────────────────────────────────
@@ -32,7 +33,7 @@ pub struct ToolDoc {
 }
 
 impl ToolDoc {
-    fn from_tool(tool: Tool) -> Self {
+    pub fn from_tool(tool: Tool) -> Self {
         Self {
             name: tool.name.to_string(),
             description: tool.description.as_ref().map(|value| value.to_string()),
@@ -114,13 +115,14 @@ fn doc_resources(_heap: bool, _fs: bool) -> Vec<Resource> {
 
 /// Read a single documentation resource by URI.
 /// Returns `None` when the URI is not recognised.
-fn read_doc_resource(uri: &str, heap: bool, fs: bool) -> Option<ReadResourceResult> {
+fn read_doc_resource(uri: &str, heap: bool, fs: bool, extra: Vec<Tool>) -> Option<ReadResourceResult> {
     use crate::api::ApiDoc;
     use utoipa::OpenApi as _;
 
     let openapi_json = serde_json::to_string_pretty(&ApiDoc::openapi()).unwrap_or_default();
-    let tools_json =
-        serde_json::to_string_pretty(&built_in_tool_catalog(heap, fs)).unwrap_or_default();
+    let mut catalog = built_in_tool_catalog(heap, fs);
+    catalog.tools.extend(extra.into_iter().map(ToolDoc::from_tool));
+    let tools_json = serde_json::to_string_pretty(&catalog).unwrap_or_default();
 
     let text = match uri {
         "docs://readme" => (README_MD.to_string(), "text/markdown"),
@@ -550,6 +552,7 @@ fn filter_tools_by_capability(tools: &mut Vec<Tool>, heap: bool, fs: bool) {
 #[derive(Clone)]
 pub struct McpService {
     runtime: Arc<Engine>,
+    skills: Option<Arc<Catalog>>,
     verifier: Option<Arc<SessionVerifier>>,
     /// Set once during `initialize` from X-MCP-Session-Id header.
     session_id: Arc<OnceLock<String>>,
@@ -593,6 +596,7 @@ impl McpService {
         Self {
             runtime,
             verifier,
+            skills: None,
             session_id: Arc::new(OnceLock::new()),
             mcp_headers: Arc::new(OnceLock::new()),
             tool_router: Self::tool_router(),
@@ -626,6 +630,12 @@ impl McpService {
     #[doc(hidden)]
     pub fn with_execution_worker_mode(mut self) -> Self {
         self.execution_worker = true;
+        self.skills = None;
+        self
+    }
+
+    pub fn with_skills(mut self, skills: Option<Arc<Catalog>>) -> Self {
+        self.skills = skills;
         self
     }
 
@@ -861,6 +871,193 @@ impl McpService {
     }
 }
 
+impl McpService {
+    fn skill_session(&self) -> Option<&str> {
+        self.session_id.get().map(String::as_str)
+    }
+}
+
+// Both engine modes share the same resource surface and authorization.
+// Legacy clients without the inline lifecycle retain their docs and tools.
+macro_rules! catalog_handlers {
+    () => {
+        async fn discover(
+            &self,
+            context: RequestContext<RoleServer>,
+        ) -> Result<DiscoverResult, McpError> {
+            if let Some(catalog) = &self.skills {
+                catalog.caller(&context, self.skill_session())?;
+            }
+            Ok(DiscoverResult::from_server_info(
+                self.supported_protocol_versions().into_owned(),
+                self.get_info(),
+            ))
+        }
+
+        async fn list_skills(
+            &self,
+            request: Option<PaginatedRequestParams>,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ListSkillsResult, McpError> {
+            let catalog = self
+                .skills
+                .as_ref()
+                .ok_or_else(McpError::method_not_found::<ListSkillsRequestMethod>)?;
+            let caller = catalog.caller(&context, self.skill_session())?;
+            catalog
+                .view(&caller, None)
+                .await?
+                .list(request.and_then(|p| p.cursor))
+        }
+
+        async fn get_skill(
+            &self,
+            request: GetSkillRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<GetSkillResult, McpError> {
+            let catalog = self
+                .skills
+                .as_ref()
+                .ok_or_else(McpError::method_not_found::<GetSkillRequestMethod>)?;
+            let caller = catalog.caller(&context, self.skill_session())?;
+            catalog
+                .view(&caller, Some(&request.uri))
+                .await?
+                .get(&request.uri)
+        }
+
+        async fn read_resource_directory(
+            &self,
+            request: ReadResourceDirectoryRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ReadResourceDirectoryResult, McpError> {
+            let catalog = self
+                .skills
+                .as_ref()
+                .ok_or_else(McpError::method_not_found::<ReadResourceDirectoryRequestMethod>)?;
+            let caller = catalog.caller(&context, self.skill_session())?;
+            catalog.view(&caller, Some(&request.uri)).await?.resources(
+                vec![],
+                Some(&request.uri),
+                request.cursor,
+            )
+        }
+
+        async fn list_resources(
+            &self,
+            request: Option<PaginatedRequestParams>,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ListResourcesResult, McpError> {
+            let docs = doc_resources(self.runtime.heap_enabled(), self.runtime.fs_enabled());
+            if let Some(catalog) = &self.skills
+                && inline(&context)
+            {
+                let caller = catalog.caller(&context, self.skill_session())?;
+                return catalog.view(&caller, None).await?.resources(
+                    docs,
+                    None,
+                    request.and_then(|p| p.cursor),
+                );
+            }
+            Ok(ListResourcesResult::with_all_items(docs))
+        }
+
+        async fn read_resource(
+            &self,
+            request: ReadResourceRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ReadResourceResponse, McpError> {
+            let docs = |extra| {
+                read_doc_resource(
+                    &request.uri,
+                    self.runtime.heap_enabled(),
+                    self.runtime.fs_enabled(),
+                    extra,
+                )
+            };
+            let is_doc = request.uri.starts_with("docs://");
+            if let Some(catalog) = &self.skills
+                && (inline(&context) || !is_doc)
+            {
+                let caller = catalog.caller(&context, self.skill_session())?;
+                if !is_doc {
+                    return catalog
+                        .view(&caller, Some(&request.uri))
+                        .await?
+                        .read(&request.uri)
+                        .map(Into::into);
+                }
+                let extra = if request.uri == "docs://tools" {
+                    catalog.author_tools(&caller).await?
+                } else {
+                    vec![]
+                };
+                let result = docs(extra)
+                    .ok_or_else(|| McpError::invalid_params("Unknown resource URI", None))?;
+                return Ok(result
+                    .with_ttl_ms(0)
+                    .with_cache_scope(CacheScope::Private)
+                    .into());
+            }
+            docs(vec![]).map(Into::into).ok_or_else(|| {
+                McpError::resource_not_found(format!("Unknown resource URI: {}", request.uri), None)
+            })
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, McpError> {
+            let mut tools = self.runtime.mcp_tools();
+            if let Some(catalog) = &self.skills {
+                tools.retain(|t| !matches!(t.name.as_ref(), "register_skill" | "edit_skill"));
+                if inline(&context) {
+                    let caller = catalog.caller(&context, self.skill_session())?;
+                    tools.extend(catalog.author_tools(&caller).await?);
+                }
+            }
+            Ok(ListToolsResult::with_all_items(tools))
+        }
+    };
+}
+
+fn inline(context: &RequestContext<RoleServer>) -> bool {
+    context.meta.protocol_version() == Some(ProtocolVersion::V_2026_07_28)
+}
+
+async fn call_author_tool(
+    catalog: Option<&Catalog>,
+    context: &RequestContext<RoleServer>,
+    session: Option<&str>,
+    request: CallToolRequestParams,
+) -> Result<CallToolResponse, McpError> {
+    let catalog = catalog
+        .filter(|c| c.allows_edits())
+        .ok_or_else(|| McpError::invalid_params("Unknown tool", None))?;
+    let caller = catalog.caller(context, session)?;
+    let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
+    let result =
+        match crate::mcp_dispatch::author_skill(catalog, &caller, &request.name, args).await {
+            Ok(value) => CallToolResult::success(vec![ContentBlock::json(value)?]),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(error)]),
+        };
+    Ok(result.into())
+}
+
+fn capabilities(skills: bool) -> ServerCapabilities {
+    let builder = ServerCapabilities::builder()
+        .enable_tools()
+        .enable_resources()
+        .enable_tasks();
+    if skills {
+        builder.enable_skills_with_directory_read().build()
+    } else {
+        builder.build()
+    }
+}
+
+
 impl ServerHandler for McpService {
     fn get_info(&self) -> ServerConfig {
         let instructions = self.runtime.instructions_override()
@@ -879,50 +1076,15 @@ impl ServerHandler for McpService {
                 )
             });
         ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .enable_tasks()
-                .build(),
+            capabilities(self.skills.is_some()),
         )
         .with_instructions(instructions)
     }
 
-    async fn list_resources(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult::with_all_items(doc_resources(
-            self.runtime.heap_enabled(),
-            self.runtime.fs_enabled(),
-        )))
-    }
+    catalog_handlers!();
 
-    async fn read_resource(
-        &self,
-        request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResponse, McpError> {
-        read_doc_resource(
-            &request.uri,
-            self.runtime.heap_enabled(),
-            self.runtime.fs_enabled(),
-        )
-        .map(Into::into)
-        .ok_or_else(|| {
-            McpError::resource_not_found(format!("Unknown resource URI: {}", request.uri), None)
-        })
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(self.runtime.mcp_tools()))
-    }
-
+    // rmcp's synchronous schema lookup has no verified request context.
+    // Authoring tools are resolved only by the guarded handlers above.
     fn get_tool(&self, name: &str) -> Option<Tool> {
         self.tool_router.get(name).cloned().or_else(|| {
             self.runtime.http_functions.get()?;
@@ -948,6 +1110,9 @@ impl ServerHandler for McpService {
                 self.verifier.as_ref(),
             )
             .await;
+        }
+        if self.skills.is_some() && matches!(request.name.as_ref(), "register_skill" | "edit_skill") {
+            return call_author_tool(self.skills.as_deref(), &context, self.skill_session(), request).await;
         }
         if crate::http_functions::is_management_tool(&request.name) {
             let args = request.arguments.clone()
@@ -1053,6 +1218,7 @@ impl ServerHandler for McpService {
 #[derive(Clone)]
 pub struct StatelessMcpService {
     runtime: Arc<Engine>,
+    skills: Option<Arc<Catalog>>,
     verifier: Option<Arc<SessionVerifier>>,
     /// X-MCP-* headers from the initialize request, available for policy evaluation.
     mcp_headers: Arc<OnceLock<McpRequestHeaders>>,
@@ -1068,10 +1234,16 @@ impl StatelessMcpService {
         Self {
             runtime,
             verifier,
+            skills: None,
             mcp_headers: Arc::new(OnceLock::new()),
             tool_router: Self::tool_router(),
             tasks: TaskManager::new(),
         }
+    }
+
+    pub fn with_skills(mut self, skills: Option<Arc<Catalog>>) -> Self {
+        self.skills = skills;
+        self
     }
 
     /// Share a `TaskManager` across service instances (see
@@ -1151,6 +1323,12 @@ impl StatelessMcpService {
     }
 }
 
+impl StatelessMcpService {
+    fn skill_session(&self) -> Option<&str> {
+        None
+    }
+}
+
 impl ServerHandler for StatelessMcpService {
     fn get_info(&self) -> ServerConfig {
         let instructions = self
@@ -1164,45 +1342,15 @@ impl ServerHandler for StatelessMcpService {
                     .to_string()
             });
         ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .enable_tasks()
-                .build(),
+            capabilities(self.skills.is_some()),
         )
         .with_instructions(instructions)
     }
 
-    async fn list_resources(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult::with_all_items(doc_resources(
-            false, false,
-        )))
-    }
+    catalog_handlers!();
 
-    async fn read_resource(
-        &self,
-        request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResponse, McpError> {
-        read_doc_resource(&request.uri, false, false)
-            .map(Into::into)
-            .ok_or_else(|| {
-                McpError::resource_not_found(format!("Unknown resource URI: {}", request.uri), None)
-            })
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(self.runtime.mcp_tools()))
-    }
-
+    // rmcp's synchronous schema lookup has no verified request context.
+    // Authoring tools are resolved only by the guarded handlers above.
     fn get_tool(&self, name: &str) -> Option<Tool> {
         self.tool_router.get(name).cloned().or_else(|| {
             self.runtime.http_functions.get()?;
@@ -1221,6 +1369,9 @@ impl ServerHandler for StatelessMcpService {
         // this request's headers on the fresh per-request service instance.
         if self.mcp_headers.get().is_none() {
             capture_mcp_headers(&context, None, &self.mcp_headers, self.verifier.as_ref()).await;
+        }
+        if self.skills.is_some() && matches!(request.name.as_ref(), "register_skill" | "edit_skill") {
+            return call_author_tool(self.skills.as_deref(), &context, self.skill_session(), request).await;
         }
         if crate::http_functions::is_management_tool(&request.name) {
             let args = request.arguments.clone()

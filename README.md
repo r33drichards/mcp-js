@@ -1,6 +1,7 @@
 # mcp-v8 — a JavaScript/TypeScript runtime for AI agents
 
 [![Docs](https://img.shields.io/badge/docs-mkdocs-blue)](https://r33drichards.github.io/mcp-js/)
+[![Rust line coverage](https://raw.githubusercontent.com/r33drichards/mcp-js/coverage/coverage.svg)](https://app.codecov.io/gh/r33drichards/mcp-js)
 [![Release](https://img.shields.io/github/v/release/r33drichards/mcp-js)](https://github.com/r33drichards/mcp-js/releases)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](./LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/BqjerAUDzC)
@@ -356,6 +357,16 @@ nix develop      # then: cargo build -p server
 Nix and Cargo both use the workspace `Cargo.lock` for the server. To build with
 your own toolchain and V8 dependencies, run `cargo build --locked --release -p server`
 from the repository root.
+
+## Rust test coverage
+
+[Browse coverage by line](https://r33drichards.github.io/mcp-js/coverage/) ·
+[Read the summary in GitHub](https://github.com/r33drichards/mcp-js/tree/coverage) ·
+[View trends on Codecov](https://app.codecov.io/gh/r33drichards/mcp-js)
+
+The badge combines measured Rust lines across the main workspace, scheduler core
+and scheduler runner. Pull requests include a downloadable HTML report in
+GitHub Actions. See [how to run coverage locally](./docs/coverage.md).
 
 ## Limitations
 
