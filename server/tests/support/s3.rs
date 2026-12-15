@@ -17,6 +17,7 @@ use std::{
 
 #[derive(Clone, Default)]
 pub struct Objects {
+    pub gets: Arc<Mutex<Vec<String>>>,
     pub values: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub fail_put: Arc<AtomicBool>,
     pub hide_missing_owner: Arc<AtomicBool>,
@@ -66,6 +67,7 @@ impl S3 {
             (StatusCode::OK, [("etag", "\"test\"")]).into_response()
         }
         async fn fetch(State(objects): State<Objects>, OriginalUri(uri): OriginalUri) -> Response {
+            objects.gets.lock().unwrap().push(uri.path().to_owned());
             match objects.values.lock().unwrap().get(uri.path()).cloned() {
                 Some(value) => {
                     let tag = format!("\"{}\"", blake3::hash(&value));
