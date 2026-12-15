@@ -283,6 +283,9 @@ impl Catalog {
                 );
             }
         }
+        // A stdio client may terminate the server immediately after the reply.
+        // A visible head (including a reconciled CAS) can still be buffered.
+        labels.flush_local().map_err(|_| Failure::Ambiguous)?;
         Ok(json!({"uri":skill.uri,"revision":revision(&new,&skill.uri)}))
     }
 }

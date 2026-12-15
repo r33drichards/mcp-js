@@ -554,6 +554,61 @@ fn edit(rev: &Value, text: &str) -> Value {
         {"path":"references/format.md","text":text}]})
 }
 
+#[tokio::test]
+async fn acknowledged_skill_edit_survives_immediate_stdio_termination() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = json!({"agent":{"id":"notebook","allow_edits":true}});
+    let mut server = Server::start(dir.path(), false, config.clone(), false, None).await;
+    let created = server.tool("register_skill", registration(b"asset")).await;
+    let updated = server
+        .tool("edit_skill", edit(&created["revision"], "updated"))
+        .await;
+    // A stdio client can terminate its child as soon as it receives the reply.
+    // Do not give sled a graceful shutdown or rely on its periodic flush.
+    server.child.kill().await.unwrap();
+
+    let reader = Server::start(dir.path(), false, config, false, None).await;
+    let manifest = reader.rpc("skills/get", json!({"uri":AGENT})).await;
+    assert_eq!(manifest["skill"]["_meta"][REV], updated["revision"]);
+    assert_eq!(
+        reader.read(AGENT).await,
+        format!("{DAILY}updated").as_bytes()
+    );
+    reader.stop().await;
+}
+
+#[tokio::test]
+async fn failed_label_flush_reports_an_uncertain_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut policy: Value = serde_json::from_str(&policies(true)).unwrap();
+    policy["service"] = json!({"policies":[{"url":r#"inline:rego:package mcp.service
+default allow = true
+allow = false if {
+    input.operation == "metadataFlush"
+    input.metadata.domain == "labels"
+}
+"#}]});
+    fs::write(dir.path().join("policies.json"), policy.to_string()).unwrap();
+    let config = json!({"agent":{"id":"notebook","allow_edits":true}});
+    let server = Server::start(dir.path(), false, config, false, None).await;
+    let result = server
+        .rpc(
+            "tools/call",
+            json!({"name":"register_skill","arguments":registration(b"asset")}),
+        )
+        .await;
+    assert_eq!(result["isError"], true);
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("outcome unknown")
+    );
+    // The CAS took effect. Callers must reconcile instead of replaying it.
+    assert_eq!(server.read(AGENT).await, DAILY.as_bytes());
+    server.stop().await;
+}
+
 async fn seed(server: &Server, version: &str) -> String {
     let text = serde_json::to_string(&format!("{DAILY}{version}")).unwrap();
     let code = format!("await fs.writeFile('/work/skills/daily/SKILL.md', {text});");

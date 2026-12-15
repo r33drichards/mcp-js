@@ -189,6 +189,11 @@ host paths. The `fs` and `agent` sources require a filesystem store,
 label metadata, storage grants, a `filesystem` policy and an `fs_snapshot`
 policy. Snapshot reads use `pull`, `lstat`, `readdir` and `readFile`.
 Managed writes additionally require `writeFile` and a conditional `push`.
+For standalone publication, grant the service `metadataFlush` for the
+`labels` domain. The server flushes the label head and its history before
+reporting success. If the flush fails, the write may already be visible.
+[Check the current skill](../how-to/skills.md#recover-from-a-conflict-or-a-lost-reply)
+before retrying.
 
 ## Authoring tools
 

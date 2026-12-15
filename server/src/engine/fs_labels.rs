@@ -233,6 +233,15 @@ impl LabelStore {
         Ok(())
     }
 
+    /// Persist the standalone head and reflog before acknowledging a publication.
+    /// Cluster moves commit through Raft and never write the local label store.
+    pub(crate) fn flush_local(&self) -> Result<(), String> {
+        if self.cluster_node.is_none() {
+            self.db.flush()?;
+        }
+        Ok(())
+    }
+
     pub async fn resolve(&self, label: &str) -> Result<Option<CaId>, String> {
         self.policy.check("snapshot.resolve", serde_json::json!({"label":label}))?;
         if let Some(cluster) = &self.cluster_node {
