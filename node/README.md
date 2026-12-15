@@ -51,6 +51,11 @@ bun add '@wholelottahoopla/mcp-js-node@https://github.com/r33drichards/mcp-js/re
 The package embeds the engine in-process through UniFFI. For remote execution, use the
 [HTTP client](../clients/typescript/README.md) together with a server.
 
+The default Linux x64 packages require a full V8 Sandbox reservation.
+Use `engine.v8SandboxEnabled()` to check the linked engine. Before upgrading
+persistent stores, follow the [legacy heap migration guide](https://github.com/r33drichards/mcp-js/blob/main/docs/embedded-v8-sandbox/README.md#upgrade-existing-heaps).
+Use a process boundary if fatal V8 errors must never terminate the host.
+
 ## Build and validate
 
 To build the musl asset on a Linux x64 host with Nix, Node.js, and Docker:
@@ -60,30 +65,26 @@ npm ci --include=dev --prefix node
 bash node/scripts/package-musl.sh release-artifacts
 ```
 
-This builds against the pinned upstream musl V8 archive, then packs and
+This builds the patched musl V8 archive and matching Rust bindings, then packs and
 installs the SDK inside Alpine. Both Node.js and Bun must execute JavaScript
 and call a host tool successfully before the script copies out the tarball.
 
 ### glibc
 
-From the repository root on Linux x64, use the pinned glibc V8 archive supplied by
-the default Nix shell. The published V8 crate omits ICU data needed to rebuild
-V8 itself from source.
+From the repository root on Linux x64, run the commands below. Set
+`MCP_JS_V8_BUNDLE` to a matching extracted release kit to skip the V8
+source build on either target.
 
 ```sh
-nix develop --command bash -euc '
-  test -s "$RUSTY_V8_ARCHIVE"
-  export CARGO_TARGET_DIR="$PWD/target/node-sdk-gnu"
-  cargo build --locked --release -p mcp-v8-uniffi-python
-'
+nix develop --command bash scripts/build-embedded.sh
 nix develop --command bash node/scripts/build-bindgen.sh
 npm ci --include=dev --prefix node
 npm run test:unit --prefix node
 nix develop --command bash node/scripts/generate.sh \
-  target/node-sdk-gnu/release/libmcp_v8_uniffi.so
+  target/embedded/release/libmcp_v8_uniffi.so
 npm run typecheck --prefix node
 timeout 90s npm test --prefix node
-npm run build --prefix node
+nix develop --command npm run build --prefix node
 # Run outside nix develop, with readelf/ldd available on the target host:
 npm run test:package --prefix node
 # Keep a tarball only after the checks above pass:

@@ -25,8 +25,9 @@ cd mcp-js
 nix develop          # then: cargo run -p server -- --help
 ```
 
-The default dev shell provides the pinned `RUSTY_V8_ARCHIVE`. Building the
-project does not require rebuilding V8 from source; keep that archive configured.
+The default dev shell provides the standalone server's pinned
+`RUSTY_V8_ARCHIVE`. The [embedded libraries](embedded-libraries.md) use a
+separate sandbox build.
 
 ## Prebuilt binary (install scripts)
 
@@ -111,9 +112,10 @@ mcp-v8 --print-openapi   # prints the REST OpenAPI spec
 
 ## Embed instead of running a server
 
-The [native JavaScript SDK](../how-to/native-javascript-sdk.md) runs the engine
-in-process on supported Linux x64 hosts. Choose the glibc or Alpine/musl release
-asset explicitly. The separate TypeScript HTTP client connects to a server.
+Choose the [Node.js SDK, Python SDK or static UniFFI library](embedded-libraries.md)
+to run the engine in-process on Linux x64. Check the
+[memory limits and buffer transfer cost](../reference/embedded-runtime.md).
+The separate TypeScript HTTP client connects to a server.
 See [upgrade notes](../reference/release-upgrade.md) before changing persistence
 formats or runtime versions.
 

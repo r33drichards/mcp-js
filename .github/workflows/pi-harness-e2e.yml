@@ -29,7 +29,7 @@ env:
 jobs:
   pi-harness-e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

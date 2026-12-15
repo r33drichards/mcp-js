@@ -471,6 +471,12 @@ impl Engine {
     /// when unset. The engine owns a Tokio runtime for foreign callers.
     #[uniffi::constructor]
     pub fn create(config: EngineConfig) -> Result<Arc<Self>, RuntimeError> {
+        #[cfg(feature = "v8-sandbox")]
+        if !super::v8_sandbox_enabled() {
+            return Err(RuntimeError::Initialization {
+                message: "Embedded V8 requires a full sandbox reservation".into(),
+            });
+        }
         if config.artifact_max_total_bytes == Some(0) {
             return Err(RuntimeError::InvalidConfig {
                 message: "artifact_max_total_bytes must be positive".into(),
@@ -793,6 +799,11 @@ impl Engine {
             cluster_shutdown,
             already_shutdown: false,
         }
+    }
+
+    /// True only for a full sandbox reservation in the linked V8 runtime.
+    pub fn v8_sandbox_enabled(&self) -> bool {
+        super::v8_sandbox_enabled()
     }
 
     pub fn capabilities(&self) -> RuntimeCapabilities {

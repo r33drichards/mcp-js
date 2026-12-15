@@ -167,10 +167,22 @@ pub fn initialize_v8() {
     INIT.call_once(initialize_platform);
 }
 
-#[cfg(feature = "v8-sandbox")]
+/// Report the initialized reservation, including whether V8 had to fall back.
 pub fn v8_sandbox_enabled() -> bool {
-    initialize_v8();
-    v8::sandbox_enabled() && v8::sandbox_configured_securely()
+    #[cfg(feature = "v8-sandbox")]
+    {
+        initialize_v8();
+        v8::sandbox_enabled() && v8::sandbox_configured_securely()
+    }
+    #[cfg(not(feature = "v8-sandbox"))]
+    false
+}
+
+/// Shared ABI for probing both the static and dynamic embedded libraries.
+#[cfg(any(feature = "v8-sandbox", feature = "legacy-v8"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn mcp_js_v8_sandbox_enabled() -> bool {
+    v8_sandbox_enabled()
 }
 
 fn initialize_platform() {

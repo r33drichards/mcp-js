@@ -1,6 +1,6 @@
 //! A sandbox snapshot's profile and restore charge are part of the hashed
 //! payload. A legacy reader sees a non-V8 header and fails its version check.
-//! The ordinary build continues to read and produce the original format.
+//! The legacy build continues to read and produce the original format.
 use super::MIN_SNAPSHOT_PAYLOAD;
 #[cfg(feature = "v8-sandbox")]
 use sha2::Digest;
@@ -71,7 +71,7 @@ pub(super) fn validate(
         }
         (None, Some(_)) => {
             return Err(format!(
-                "{INCOMPATIBLE}: use the original build for legacy heaps"
+                "{INCOMPATIBLE}: reopen legacy heaps with the matching legacy-v8 build and export the application state"
             ));
         }
         (Some(_), None) => {

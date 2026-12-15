@@ -12,13 +12,17 @@ edited by hand:
 - [HTTP API](http-api.md) — the REST surface (from `openapi.json` via Widdershins).
 - [MCP tools](mcp-tools.md) — the built-in MCP tools (from the tool registry).
 
+## Platform
+
 - [Release upgrade notes](release-upgrade.md) — selectors, format compatibility, SDK targets, and experimental boundaries.
-
-
-Hand-written platform reference:
-
 - [Skills over MCP](skills.md) — source configuration, methods, manifests, policy inputs, authoring tools and limits.
-- [Native UniFFI bindings](uniffi-bindings.md) — artifacts, exported API groups, and platform constraints.
+
+## Embedded libraries
+
+- [Runtime limits and overhead](embedded-runtime.md) covers supported builds, memory budgets, measured latency and fatal errors.
+- [Node.js SDK](node-sdk.md) lists engine methods and host-tool limits.
+- [Python SDK](python-sdk.md) lists constructor arguments, results and exceptions.
+- [Static UniFFI library](uniffi-bindings.md) lists native artifacts, generated wrappers and Swift signatures.
 
 For feature-level explanations and behaviour, see the
 [Concepts](../concepts/overview.md) section; for task recipes, see the

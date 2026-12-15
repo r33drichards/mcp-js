@@ -37,6 +37,7 @@ require_symbol "$ruby_file" 'class McpRequestHeaders'
 # Check the engine-level policy map separately from the existing filesystem setter.
 for binding in "$swift_file" "$kotlin_file" "$python_file" "$ruby_file"; do
   require_symbol "$binding" 'engineconfigbuilder_policies_json'
+  require_symbol "$binding" 'engine_v8_sandbox_enabled'
 done
 
 if grep -R -Fq 'mcpHeadersJson' "$out_root"; then

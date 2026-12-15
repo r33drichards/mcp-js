@@ -4,6 +4,22 @@ from unittest.mock import patch
 
 
 class EngineTests(unittest.TestCase):
+    def test_sandbox_handles_sparse_fill_and_keeps_running(self):
+        from mcp_js import Engine, EngineError
+
+        with Engine() as engine:
+            self.assertTrue(engine.v8_sandbox_enabled())
+            result = engine.run_js("const arr = new Array(1e9).fill(0); arr.length")
+            self.assertIn("RangeError", result.error or "")
+            partial = engine.run_js(
+                "const a = new Array(1e9).fill(42, 3, 5);"
+                "if (a[3] !== 42 || a[4] !== 42 || 2 in a || 5 in a) throw Error()"
+            )
+            self.assertTrue(partial.ok, partial.error)
+            self.assertTrue(engine.run_js("if (6 * 7 !== 42) throw Error()").ok)
+        with self.assertRaises(EngineError):
+            engine.v8_sandbox_enabled()
+
     def test_permissions_are_opt_in(self):
         from mcp_js import Engine, EngineError
 

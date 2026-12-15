@@ -1,9 +1,16 @@
 # How-to guides
 
 These are **task-oriented** recipes for getting specific things done, organized by
-feature. They assume you already have the server installed and running. For
+feature. Server guides assume a running server. For
 end-to-end, build-something-real walkthroughs, see the
 [Tutorials](../tutorials/overview.md) instead.
+
+## Embedded libraries
+
+- [Embed the Node.js SDK](native-javascript-sdk.md) and register a host tool.
+- [Embed the Python SDK](python-sdk.md) and handle errors and permissions.
+- [Generate native UniFFI bindings](generate-uniffi-bindings.md) and verify a static link.
+- [Measure and upgrade an embedded runtime](embedded-runtime.md) and recover saved state.
 
 ## Guides by feature
 
@@ -23,10 +30,8 @@ end-to-end, build-something-real walkthroughs, see the
 - [OS sandboxing (--sandbox-manifest)](os-sandbox.md) — confine the whole process with a nono capability manifest (Landlock/Seatbelt).
 - [Authentication (JWT/JWKS)](authentication.md) — enable JWKS verification, use Keycloak.
 - [Clustering & replication (Raft)](clustering.md) — configure nodes, join, load-balance.
-- [Generate native UniFFI bindings](generate-uniffi-bindings.md) — build the static library and generate Swift, Kotlin, Python, or Ruby wrappers.
 
 - [Metadata backends](metadata-backends.md) — configure SQLite or DynamoDB independently of blobs.
-- [Native JavaScript SDK](native-javascript-sdk.md) — embed the engine and bind host tools.
 - [Development validation](development-validation.md) — cached builds, fault replay, and filesystem benchmarks.
 
 ## See also

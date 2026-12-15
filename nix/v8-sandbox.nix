@@ -1,4 +1,4 @@
-# Linux x86-64 development shell for the opt-in in-process build.
+# Linux x86-64 development shell for the embedded source build.
 { pkgs, rustToolchain }:
 let
   manifest = ../patches/v8-sandbox.json;

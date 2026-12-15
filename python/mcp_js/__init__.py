@@ -79,6 +79,13 @@ class Engine:
         except _bindings.RuntimeError as error:
             raise EngineError(str(error)) from error
 
+    def v8_sandbox_enabled(self) -> bool:
+        """Return whether the linked V8 runtime has a full sandbox reservation."""
+        with self._lock:
+            if self._native is None:
+                raise EngineError("engine is closed")
+            return self._native.v8_sandbox_enabled()
+
     def run_js(self, code: str) -> ExecutionResult:
         if not isinstance(code, str):
             raise TypeError("code must be a string")

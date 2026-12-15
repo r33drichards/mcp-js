@@ -15,30 +15,19 @@ cd mcp-js-node-demo
 npm init -y
 ```
 
-This tutorial uses the `v0.23.2` release. Choose the tarball for the environment
-where Node.js runs. Both install under the same package name.
-[v0.23.2 release assets](https://github.com/r33drichards/mcp-js/releases/tag/v0.23.2)
-
-### Alpine Linux x64 (musl)
-
-Install `libstdc++` with `apk add --no-cache libstdc++` if your Alpine
-environment lacks it.
+Choose a [release](https://github.com/r33drichards/mcp-js/releases) with
+sandboxed embedded kits and matching Node.js packages. Replace `VERSION` with
+the published version without the leading `v`. Keep optional dependencies
+enabled so npm installs the matching native package.
 
 ```sh
-npm install '@wholelottahoopla/mcp-js-node@https://github.com/r33drichards/mcp-js/releases/download/v0.23.2/wholelottahoopla-mcp-js-node-0.23.2-linux-x64-musl.tar.gz'
+npm install --save-exact '@wholelottahoopla/mcp-js-node@VERSION'
 ```
 
-### Linux x64 with glibc 2.39 or newer
-
-Run `getconf GNU_LIBC_VERSION` to check the glibc version in your Linux
-environment.
-
-```sh
-npm install '@wholelottahoopla/mcp-js-node@https://github.com/r33drichards/mcp-js/releases/download/v0.23.2/wholelottahoopla-mcp-js-node-0.23.2.tar.gz'
-```
-
-For a different version, choose a release that lists the SDK asset for your
-platform. [GitHub Releases](https://github.com/r33drichards/mcp-js/releases)
+Use glibc 2.39+ or Alpine with `libstdc++`. If installing from a tarball,
+select the [asset for your libc](../install/github-release-packages.md#native-javascript-engine-sdk).
+The old v0.23.2 tutorial used `createToolRuntime`. The following examples
+use the current `ToolRuntimeBuilder`, explicit policies and sandbox query.
 
 ## 2. Run JavaScript from Node.js
 
@@ -46,11 +35,21 @@ Save this as `run-js.mjs` in the project directory. The `.mjs` extension lets
 Node.js load the example as an ES module.
 
 ```js
-import { Engine } from '@wholelottahoopla/mcp-js-node';
+import {
+  Engine, EngineConfigBuilder, ExecutionLimitsBuilder,
+} from '@wholelottahoopla/mcp-js-node';
 
-const engine = Engine.createStateless(64n, 5n);
+const limits = new ExecutionLimitsBuilder()
+  .heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build();
+const engine = Engine.create(new EngineConfigBuilder()
+  .limits(limits)
+  .policiesJson(JSON.stringify({
+    console: { pre: [{ url: 'inline:js:function pre(i) { return {allow:i.level===0} }' }] },
+  }))
+  .build());
 
 try {
+  if (!engine.v8SandboxEnabled()) throw new Error('Sandbox unavailable');
   const result = JSON.parse(await engine.callToolAsync(
     'run_js',
     JSON.stringify({ code: 'console.log(6 * 7)' }),
@@ -70,8 +69,8 @@ try {
 
 Run `node run-js.mjs`. It prints `42`.
 
-`Engine.createStateless(64n, 5n)` takes two BigInts for the guest heap limit in
-MiB and the execution timeout in seconds. `callToolAsync` returns a promise
+The limits are BigInts for the heap in MiB and the deadline in seconds.
+The console policy grants level-zero writes so the guest can use `console.log`. `callToolAsync` returns a promise
 for a JSON string. For this snippet, the decoded result contains `output` and
 includes an `error` string if the guest code fails.
 `dispose()` shuts down the engine and releases its native handle.
@@ -82,7 +81,9 @@ Save this as `wiki-search.mjs`. The `noisy` registry binds the schema and
 Node.js handler for `wiki_search`. The handler validates `query` when it runs.
 
 ```js
-import { Engine, createToolRuntime } from '@wholelottahoopla/mcp-js-node';
+import {
+  Engine, EngineConfigBuilder, ExecutionLimitsBuilder, ToolRuntimeBuilder,
+} from '@wholelottahoopla/mcp-js-node';
 
 const pages = [
   { page: 'Laser Cutter', url: 'https://wiki.example/Laser_Cutter' },
@@ -105,10 +106,23 @@ const tools = {
     },
   },
 };
-const engine = Engine.createStateless(64n, 5n);
+const limits = new ExecutionLimitsBuilder()
+  .heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build();
+const engine = Engine.create(new EngineConfigBuilder()
+  .limits(limits)
+  .policiesJson(JSON.stringify({
+    console: { pre: [{ url: 'inline:js:function pre(i) { return {allow:i.level===0} }' }] },
+    mcp_tools: { pre: [{
+      url: 'inline:js:function pre(i) { return {allow:i.server==="noisy" && i.tool==="wiki_search"} }',
+    }] },
+  }))
+  .build());
 
 try {
-  const runtime = createToolRuntime(engine, { server: 'noisy', tools });
+  const runtime = new ToolRuntimeBuilder(engine)
+    .server('noisy')
+    .tools(tools)
+    .build();
 
   const [stub] = runtime.listTools();
   console.log(stub.name);
@@ -141,16 +155,10 @@ Laser Cutter
 `mcp.callTool` returns an MCP result whose first text block contains the
 handler's JSON response. Try changing `laser` to `missing` to see `No match`.
 
-The pinned v0.23.2 package uses the deprecated `createToolRuntime` factory.
-With a package that exports `ToolRuntimeBuilder`, import it in place of
-`createToolRuntime` and use this builder chain for the same registry.
-
-```js
-const runtime = new ToolRuntimeBuilder(engine)
-  .server('noisy')
-  .tools(tools)
-  .build();
-```
+The registry makes the function available and the `mcp_tools` policy
+permits the specific server and tool. Change the tool name in the policy
+only, then rerun the script to see the guest call denied. Restore the name
+before continuing.
 
 ## 4. Connect the runtime to an agent
 
@@ -165,4 +173,7 @@ For a long-running app, reuse the engine and dispose of it at shutdown. Bind a
 registry per request if the available tools depend on request permissions.
 Pass the request's abort signal as the second argument to `runtime.runJs` for
 cancellation. The host handler receives a signal it can pass to work it starts.
-For configuration and runtime limits, see the [native JavaScript SDK guide](../how-to/native-javascript-sdk.md).
+See [host tools and cancellation](../how-to/native-javascript-sdk.md),
+[host and guest execution](../concepts/node-sdk.md), the
+[Node.js API](../reference/node-sdk.md) and
+[runtime limits and overhead](../reference/embedded-runtime.md).

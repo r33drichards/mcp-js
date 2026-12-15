@@ -5,17 +5,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
-
-const { values } = parseArgs({ options: { 'require-v8-sandbox': { type: 'boolean' } } });
-
 // Imports and calls may not use a CLI/server/Python fallback.
 for (const method of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
   childProcess[method] = () => { throw new Error('Unexpected subprocess'); };
 }
 syncBuiltinESMExports();
 const {
-  Engine, EngineConfigBuilder, ExecutionLimitsBuilder, RuntimeError,
+  BlobStoreBuilder, Engine, EngineConfigBuilder, ExecutionLimitsBuilder, RuntimeError, StoreBackend,
   ToolCallRequestBuilder, ToolRuntimeBuilder, createToolRuntime,
 } = await import('@wholelottahoopla/mcp-js-node');
 const grant = { pre: [{ url: 'inline:js:function pre() { return {allow:true} }' }] };
@@ -24,6 +20,8 @@ const engine = Engine.create(new EngineConfigBuilder()
   .policiesJson(JSON.stringify({ console: grant, mcp_tools: grant }))
   .build());
 try {
+  // Only a patched build can safely exercise the full sparse fill below.
+  assert.equal(engine.v8SandboxEnabled(), true, 'The installed library needs a full V8 reservation');
   const result = JSON.parse(engine.callTool('run_js', JSON.stringify({ code: 'console.log(await Promise.resolve(6 * 7))' }), undefined, undefined));
   assert.equal(result.error, undefined);
   assert.equal(result.output.trim(), '42');
@@ -32,17 +30,14 @@ try {
   }), undefined, undefined));
   // V8 can reject the length directly or invoke the engine's heap-limit callback.
   assert.match(refused.error ?? '', /RangeError|Out of memory: V8 heap limit exceeded/);
-  // Only the patched V8 build rejects a full sparse-array fill up front.
-  // Keep the buffer limit and the successful partial fill on both builds.
-  if (values['require-v8-sandbox']) {
-    const oversized = JSON.parse(engine.callTool('run_js', JSON.stringify({
-      code: 'const arr = new Array(1e9).fill(0); arr.length',
-    }), undefined, undefined));
-    assert.match(oversized.error ?? '', /RangeError/);
-  }
+  const oversized = JSON.parse(engine.callTool('run_js', JSON.stringify({
+    code: 'const arr = new Array(1e9).fill(0); arr.length',
+  }), undefined, undefined));
+  assert.match(oversized.error ?? '', /RangeError/);
   const partial = JSON.parse(engine.callTool('run_js', JSON.stringify({
     code: 'console.log(new Array(1e9).fill(9, 3, 5)[4])',
   }), undefined, undefined));
+  assert.equal(partial.error, undefined);
   assert.equal(partial.output.trim(), '9');
   const request = new ToolCallRequestBuilder()
     .name('run_js')
@@ -179,6 +174,25 @@ try {
   engine.dispose();
 }
 assert.throws(() => engine.lifecycleState(), "dispose must release the native handle");
+
+const persistent = Engine.create(new EngineConfigBuilder()
+  .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+  .policiesJson(JSON.stringify({ console: grant, runtime: grant, service: grant }))
+  .heapStore(new BlobStoreBuilder().backend(StoreBackend.Directory).build())
+  .build());
+try {
+  const run = (code, options = {}) => JSON.parse(persistent.callTool(
+    'run_js', JSON.stringify({ code, wait: true, ...options }), undefined, undefined,
+  ));
+  const saved = run('globalThis.data = new Uint16Array([42, 65535]); globalThis.grow = new ArrayBuffer(1, {maxByteLength: 16777216});');
+  assert.ok(saved.heap, JSON.stringify(saved));
+  const refused = run('data[0] = 0', { heap: saved.heap, heap_memory_max_mb: 16 });
+  assert.match(refused.error ?? '', /budget/);
+  const restored = run('console.log(data.join())', { heap: saved.heap });
+  assert.equal(restored.output.trim(), '42,65535', JSON.stringify(restored));
+} finally {
+  persistent.dispose();
+}
 
 const hookDirectory = mkdtempSync(join(tmpdir(), 'mcp-host-hooks-'));
 try {

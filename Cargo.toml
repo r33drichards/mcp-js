@@ -6,8 +6,10 @@ members = [
     "mcp-v8-uniffi",
     "mcp-v8-uniffi-python",
 ]
-# The prepared copy of this manifest has a nested Deno workspace.
-exclude = [".v8-sandbox", "sandbox-deps", "vendor/rmcp"]
+# The standalone server and CLI use upstream V8. Embedded builds use the
+# patched workspace selected by scripts/build-embedded.sh.
+default-members = ["server/metadata-store", "server", "mcp-v8-client"]
+exclude = [".v8-sandbox", ".v8-bundle", "sandbox-deps", "vendor/rmcp"]
 resolver = "2"
 
 # V8-linked binaries with full debug info are ~600MB each and slow to link;

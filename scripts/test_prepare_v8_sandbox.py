@@ -1,9 +1,10 @@
-"""Offline tests for the opt-in V8 workspace preparation."""
+"""Offline tests for the embedded V8 workspace and native kit."""
 
 import hashlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -42,6 +43,69 @@ class PrepareSandboxTests(unittest.TestCase):
         (self.root / f"rusty_v8-{pin['sha256']}").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "expected SHA-256"):
             prepare.download("rusty_v8", pin, self.root)
+
+    def test_kit_is_specific_to_target_pins_archive_and_bindings(self):
+        for name in prepare.KIT_FILES:
+            (self.root / name).write_text(name)
+        metadata = {
+            "target": prepare.MUSL,
+            "pins": prepare.digest(prepare.MANIFEST),
+            "sha256": {name: prepare.digest(self.root / name) for name in prepare.KIT_FILES},
+        }
+        manifest = self.root / "v8.json"
+        manifest.write_text(json.dumps(metadata))
+        self.assertEqual(prepare.check_bundle(self.root, prepare.MUSL), metadata)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            prepare.check_bundle(self.root, prepare.GNU)
+        for name in prepare.KIT_FILES:
+            with self.subTest(name=name):
+                (self.root / name).write_text("other build")
+                with self.assertRaisesRegex(ValueError, "expected SHA-256"):
+                    prepare.check_bundle(self.root, prepare.MUSL)
+                (self.root / name).write_text(name)
+        metadata["pins"] = "0" * 64
+        manifest.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            prepare.check_bundle(self.root, prepare.MUSL)
+
+    def test_uniffi_profiles_are_explicit_and_forwarded(self):
+        for package in ("mcp-v8-uniffi", "mcp-v8-uniffi-python"):
+            cargo = prepare.tomllib.loads((prepare.ROOT / package / "Cargo.toml").read_text())
+            self.assertEqual(cargo["features"]["default"], ["v8-sandbox"])
+            for feature in ("legacy-v8", "v8-sandbox"):
+                self.assertEqual(cargo["features"][feature], [f"server/{feature}"])
+
+    def test_export_requires_a_sandboxed_release_for_the_requested_libc(self):
+        gn = self.root / prepare.MUSL / "release/build/gn_out"
+        (gn / "obj").mkdir(parents=True)
+        (gn / "obj/librusty_v8.a").touch()
+        flags = """is_debug = false
+v8_enable_sandbox = true
+v8_enable_pointer_compression = true
+use_allocator_shim = false
+use_partition_alloc_as_malloc = false
+use_musl = true
+"""
+        with patch.dict(os.environ, CARGO_TARGET_DIR=str(self.root)):
+            for name in ("is_debug", "v8_enable_sandbox", "v8_enable_pointer_compression",
+                         "use_allocator_shim", "use_partition_alloc_as_malloc", "use_musl"):
+                with self.subTest(name=name):
+                    (gn / "args.gn").write_text(flags.replace(name, "other_" + name))
+                    with self.assertRaisesRegex(ValueError, "GN configuration"):
+                        prepare.export_native(self.root / "kit", prepare.MUSL)
+
+    def test_glibc_export_accepts_explicit_target_and_rejects_ambiguous_builds(self):
+        with patch.dict(os.environ, CARGO_TARGET_DIR=str(self.root)):
+            for path, message in (
+                (f"{prepare.GNU}/release/build/gn_out", "GN configuration"),
+                ("release/gn_out", "exactly one"),
+            ):
+                gn = self.root / path
+                (gn / "obj").mkdir(parents=True)
+                (gn / "obj/librusty_v8.a").touch()
+                (gn / "args.gn").touch()
+                with self.assertRaisesRegex(ValueError, message):
+                    prepare.export_native(self.root / "kit", prepare.GNU)
 
     def test_only_matching_pins_reuse_build_outputs(self):
         stage = self.root / "stage"

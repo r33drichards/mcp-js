@@ -111,6 +111,11 @@ def main() -> int:
     checks = [
         ("/", ["mcp-v8", "Install", "Releases", "https://github.com/r33drichards/mcp-js/releases"]),
         ("/install/overview/", ["Install"]),
+        ("/install/embedded-libraries/", ["mcp-js-node", "mcp_js", "libmcp_v8_uniffi.a", "Explanation"]),
+        ("/tutorials/node-package/", ["wiki_search", "v8SandboxEnabled"]),
+        ("/tutorials/python-sdk/", ["v8_sandbox_enabled", "Total: 42"]),
+        ("/tutorials/static-uniffi/", ["serverFFI.modulemap", "swiftc", "libmcp_v8_uniffi.a"]),
+        ("/reference/embedded-runtime/", ["1 MiB transfer", "glibc", "musl", "ArrayBuffer", "Peak RSS"]),
         ("/install/github-release-packages/", ["npm install", "linux-x64-musl.tar.gz", "mcp-js-client"]),
         (
             "/tutorials/first-skill/",
