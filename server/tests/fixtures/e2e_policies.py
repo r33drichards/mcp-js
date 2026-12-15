@@ -1,6 +1,7 @@
 """Build explicit grants for CI servers bound to loopback."""
 
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -10,10 +11,16 @@ ROOT = Path(__file__).resolve().parents[3]
 def policies(suite, mode=None):
     service = (ROOT / "policies/service.rego").read_text()
     config = {}
-    if suite in ("cli", "chartjs", "tools", "python", "single", "cluster"):
+    if suite in ("cli", "chartjs", "tools", "python", "single", "cluster", "sqlite-wasm"):
         config["console"] = {
             "pre": [{"url": "inline:js:function pre(i) { return {allow: i.level === 0} }"}]
         }
+    if suite == "sqlite-wasm":
+        path = json.dumps(os.environ["SQLITE_WASM_PATH"])
+        config["wasm"] = {"pre": [{"url": (
+            "inline:js:function pre(i) { return {allow: i.operation === 'load' "
+            "&& i.name === 'sqlite' && i.path === " + path + "} }"
+        )}]}
     if suite in ("tools", "python"):
         service += """
 allow if {
