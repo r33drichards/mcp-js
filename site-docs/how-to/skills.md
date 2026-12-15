@@ -114,7 +114,7 @@ the pinned version unchanged.
 ## Enable agent editing
 
 Use a dedicated stdio process for one trusted owner. The
-[authoring configuration](https://github.com/r33drichards/mcp-js/blob/6ddc47f5f5314ab92110200ce85e10063382af56/examples/skills-over-mcp/author.toml)
+[authoring configuration](https://github.com/r33drichards/mcp-js/blob/v0.24.0/examples/skills-over-mcp/author.toml)
 assigns the ID `notebook`, sets `allow_edits = true` and grants the
 necessary operations on its managed label. Save the file as `author.toml`
 in the client's working directory. Use a private data directory and reuse it

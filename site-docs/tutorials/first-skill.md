@@ -10,15 +10,13 @@ Python standard library.
 
 ## 1. Install mcp-v8
 
-Use a [release with Skills support](https://github.com/r33drichards/mcp-js/releases).
-Versions through `v0.23.6` predate Skills.
-
-If you already have a compatible `mcp-v8` on your `PATH`, skip the installation
-command. Otherwise, use the [server installer](../install/overview.md#prebuilt-binary-install-scripts)
-to install the latest release in `/usr/local/bin`. It may ask for `sudo`.
+Skills require [mcp-v8 v0.24.0](https://github.com/r33drichards/mcp-js/releases/tag/v0.24.0)
+or later. If you already have a compatible version on your `PATH`, skip to the
+flag check below. Otherwise, use the [server installer](../install/overview.md#prebuilt-binary-install-scripts)
+to install v0.24.0 in `/usr/local/bin`. It may ask for `sudo`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/r33drichards/mcp-js/ae070840b629dfd893139e55c5c676220830b858/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/r33drichards/mcp-js/v0.24.0/install.sh | MCP_V8_VERSION=v0.24.0 bash
 ```
 
 Check that your installed server supports Skills.
@@ -27,8 +25,8 @@ Check that your installed server supports Skills.
 mcp-v8 --help | grep -- '--skills-config'
 ```
 
-Look for `--skills-config <PATH_OR_JSON>`. If nothing prints, stop here
-until you have a release that includes this flag.
+Look for `--skills-config <PATH_OR_JSON>`. If nothing prints, run
+`command -v mcp-v8` to check whether an older copy comes first on your `PATH`.
 
 ## 2. Download the example
 
@@ -39,7 +37,7 @@ files in the skill bundle. Keep the paths below so the server can find
 ```sh
 mkdir mcp-skill-demo
 cd mcp-skill-demo
-base=https://raw.githubusercontent.com/r33drichards/mcp-js/6ddc47f5f5314ab92110200ce85e10063382af56
+base=https://raw.githubusercontent.com/r33drichards/mcp-js/v0.24.0
 for file in examples/skills-over-mcp/read-only.toml \
             examples/skills/javascript-workflow/SKILL.md \
             examples/skills/javascript-workflow/references/execution.md
