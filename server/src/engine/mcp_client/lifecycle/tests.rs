@@ -275,7 +275,7 @@ async fn tool_watch_refreshes_js_and_stubs_without_an_upstream_listener() {
             Ok(ListToolsResult::with_all_items(vec![Tool::new(
                 format!("v{version}"),
                 "",
-                rmcp::model::JsonObject::new(),
+                json!({"type":"object"}).as_object().unwrap().clone(),
             )]))
         }
 

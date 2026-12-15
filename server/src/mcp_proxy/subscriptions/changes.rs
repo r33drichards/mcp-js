@@ -4,7 +4,7 @@ use super::{Child, LISTEN, MAX_SOURCES, interrupted};
 use crate::{
     engine::{
         Engine,
-        mcp_client::{McpClientManager, ProxySource, model_visible},
+        mcp_client::{McpClientManager, ProxySource, stub_candidates},
     },
     mcp_proxy::{Route, Router, catalog::Catalog, events, supports},
 };
@@ -82,7 +82,7 @@ impl Kind {
     fn has_stubs(self, manager: &McpClientManager, source: &ProxySource) -> bool {
         self == Self::Tools
             && manager.stub_config().enabled
-            && source.tools.iter().any(model_visible)
+            && stub_candidates(&source.tools).next().is_some()
             && manager
                 .service_io()
                 .check("mcp.listStubs", serde_json::json!({}))

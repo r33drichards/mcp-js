@@ -459,7 +459,7 @@ impl McpClientManager {
         }
     }
 
-    /// Generate stub `Tool` definitions for every upstream tool. These are
+    /// Generate stub `Tool` definitions for eligible upstream tools. These are
     /// intended to be served by MCPJS's own MCP server so that an external
     /// agent can discover the tool via MCP tool-list/search but invoke it
     /// through the JavaScript runtime (`run_js` → `mcp.callTool(...)`).
@@ -470,7 +470,7 @@ impl McpClientManager {
         }
         let mut out = Vec::new();
         for (server, tools) in self.servers.as_ref() {
-            for tool in tools.tools().iter().filter(|t| model_visible(t)) {
+            for tool in stub_candidates(&tools.tools()) {
                 out.push(make_stub_tool(&self.stub_config.prefix, server, tool));
             }
         }
@@ -495,10 +495,7 @@ impl McpClientManager {
             .check("mcp.stub", json!({"server":server, "tool":tool}))
             .ok()?;
         let tools = self.servers.get(&server)?.tools();
-        if !tools
-            .iter()
-            .any(|t| t.name.as_ref() == tool && model_visible(t))
-        {
+        if !stub_candidates(&tools).any(|t| t.name == tool) {
             return None;
         }
         Some(CallToolResult::success(vec![ContentBlock::text(
@@ -621,6 +618,42 @@ impl McpClientManager {
 // can plan a `run_js` call with correct arguments.
 
 const STUB_SEPARATOR: &str = "__";
+
+/// MCP clients validate these fields on the entire tools/list response.
+/// Stubs only mirror the schema, so avoid compiling a validator on each read.
+pub(crate) fn has_object_input(tool: &Tool) -> bool {
+    let schema = &tool.input_schema;
+    schema.get("type").is_some_and(|ty| ty == "object")
+        && schema.get("properties").is_none_or(|props| {
+            props
+                .as_object()
+                .is_some_and(|map| map.values().all(serde_json::Value::is_object))
+        })
+        && schema.get("required").is_none_or(|required| {
+            required
+                .as_array()
+                .is_some_and(|names| names.iter().all(serde_json::Value::is_string))
+        })
+}
+
+/// Count all names in this source before filtering. An app-only or malformed
+/// descriptor sharing the name still makes the target ambiguous.
+pub(crate) fn unique_tools(tools: &[Tool]) -> impl Iterator<Item = &Tool> {
+    let mut unique = HashMap::with_capacity(tools.len());
+    for tool in tools {
+        unique
+            .entry(tool.name.as_ref())
+            .and_modify(|only| *only = false)
+            .or_insert(true);
+    }
+    tools
+        .iter()
+        .filter(move |tool| !tool.name.is_empty() && unique[tool.name.as_ref()])
+}
+
+pub(crate) fn stub_candidates(tools: &[Tool]) -> impl Iterator<Item = &Tool> {
+    unique_tools(tools).filter(|tool| model_visible(tool) && has_object_input(tool))
+}
 
 /// Build the stub tool name for `server.tool` under the given `prefix`.
 pub fn stub_tool_name(prefix: &str, server: &str, tool: &str) -> String {
@@ -1472,6 +1505,66 @@ mod tests {
                 "runjs__github__create_issue".to_string(),
                 "runjs__infra__ping".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn malformed_stub_inputs_do_not_break_valid_siblings_or_yield_instructions() {
+        for input in [
+            json!({}),
+            json!({"type":"bad-type"}),
+            json!({"type":"string"}),
+            json!({"type":"object","properties":[]}),
+            json!({"type":"object","properties":{"query":null}}),
+            json!({"type":"object","required":"query"}),
+            json!({"type":"object","required":[1]}),
+        ] {
+            let bad = Tool::new("broken", "", input.as_object().unwrap().clone());
+            let manager = McpClientManager::from_tools_for_test(HashMap::from([(
+                "east".into(),
+                vec![bad, tool("search", "")],
+            )]));
+            let listed = manager.stub_tools();
+            assert_eq!(listed.len(), 1, "{input}");
+            assert_eq!(listed[0].name, "runjs__east__search");
+            assert!(
+                manager
+                    .stub_call_response("runjs__east__broken", None)
+                    .is_none()
+            );
+            assert!(
+                manager
+                    .stub_call_response("runjs__east__search", None)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_stub_names_are_excluded_before_visibility_filtering_per_source() {
+        let mut hidden = tool("mixed", "");
+        hidden.meta = Some(serde_json::from_value(json!({"ui":{"visibility":["app"]}})).unwrap());
+        let east = vec![
+            tool("duplicate", ""),
+            tool("mixed", ""),
+            tool("duplicate", ""),
+            hidden,
+        ];
+        assert!(stub_candidates(&east).next().is_none());
+        let manager = McpClientManager::from_tools_for_test(HashMap::from([
+            ("east".into(), east),
+            ("west".into(), vec![tool("mixed", "")]),
+        ]));
+        let listed = manager.stub_tools();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "runjs__west__mixed");
+        for name in ["runjs__east__duplicate", "runjs__east__mixed"] {
+            assert!(manager.stub_call_response(name, None).is_none());
+        }
+        assert!(
+            manager
+                .stub_call_response("runjs__west__mixed", None)
+                .is_some()
         );
     }
 

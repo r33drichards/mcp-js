@@ -212,7 +212,7 @@ The proxy leaves bundled HTML and callback names unchanged.
 
 ## The stub/proxy model
 
-Upstream tool discovery also uses *stub tools*. When stubs are enabled (the default) and `mcp.listStubs` is approved, mcp-v8 adds an entry to its own `list_tools` response for every model-visible upstream tool it knows about. The stub tool name follows this pattern:
+Upstream tool discovery also uses *stub tools*. When stubs are enabled (the default) and `mcp.listStubs` is approved, mcp-v8 lists stubs for model-visible upstream tools. Each tool needs a nonempty name that is unique on its source and an object input schema. Filtering out ambiguous names and malformed schema fields lets clients validate the rest of the catalog. The stub tool name follows this pattern:
 
 ```
 {prefix}{server}__{tool}

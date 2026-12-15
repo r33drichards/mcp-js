@@ -3,7 +3,10 @@
 //! in its parameters can select another source or the aggregate dispatcher.
 pub(crate) mod bridge;
 use super::*;
-use crate::engine::{Engine, mcp_client::AuthorizedCall};
+use crate::engine::{
+    Engine,
+    mcp_client::{AuthorizedCall, unique_tools},
+};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -155,17 +158,7 @@ impl AppService {
     async fn visible(runtime: &Engine, route: &Route<'_>) -> Result<Vec<Tool>, ErrorData> {
         bridge::check(route, "tools/list", None, None).await?;
         let mut tools = Vec::new();
-        let mut seen = HashSet::new();
-        let duplicates: HashSet<_> = route
-            .source
-            .tools
-            .iter()
-            .filter_map(|t| (!seen.insert(&t.name)).then_some(&t.name))
-            .collect();
-        for tool in route.source.tools.iter() {
-            if duplicates.contains(&tool.name) {
-                continue;
-            }
+        for tool in unique_tools(&route.source.tools) {
             let app = route.router.caller.app_source.is_some();
             if !app && tools::publish(runtime, route.router.manager, route.alias, tool).is_none() {
                 continue;
@@ -566,7 +559,8 @@ mod tests {
 
     #[test]
     fn app_metadata_requires_valid_visibility_and_a_single_ui_address() {
-        let mut tool = Tool::new_with_raw("view", None, JsonObject::new());
+        let schema = json!({"type":"object"}).as_object().unwrap().clone();
+        let mut tool = Tool::new_with_raw("view", None, schema);
         assert!(descriptor(&tool).is_some());
         for meta in [
             json!({"ui": {"visibility": ["model"]}}),

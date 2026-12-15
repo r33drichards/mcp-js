@@ -4,7 +4,10 @@
 use super::*;
 use crate::engine::{
     Engine,
-    mcp_client::{AuthorizedCall, DEFAULT_STUB_PREFIX, model_visible, transport_failed},
+    mcp_client::{
+        AuthorizedCall, DEFAULT_STUB_PREFIX, has_object_input, model_visible, transport_failed,
+        unique_tools,
+    },
 };
 use std::{collections::HashSet, sync::Arc};
 
@@ -48,6 +51,9 @@ fn validator(schema: &JsonObject) -> Option<jsonschema::Validator> {
 }
 
 pub(super) fn valid_tool(tool: &Tool) -> Option<()> {
+    if !has_object_input(tool) {
+        return None;
+    }
     bounded(tool, MAX_RESPONSE_BYTES).ok()?;
     validator(&tool.input_schema)?;
     if let Some(output) = &tool.output_schema {
@@ -141,19 +147,11 @@ pub(crate) async fn list(
                     continue;
                 }
                 let mut ui = apps::bridge::metadata(runtime, &route).await;
-                let mut seen = HashSet::new();
-                let duplicates: HashSet<_> = route
-                    .source
-                    .tools
-                    .iter()
-                    .filter_map(|t| (!seen.insert(&t.name)).then_some(&t.name))
-                    .collect();
-                for tool in route.source.tools.iter() {
-                    if duplicates.contains(&tool.name)
-                        || route
-                            .check("tools/list", Some(&tool.name), None)
-                            .await
-                            .is_err()
+                for tool in unique_tools(&route.source.tools) {
+                    if route
+                        .check("tools/list", Some(&tool.name), None)
+                        .await
+                        .is_err()
                     {
                         continue;
                     }
