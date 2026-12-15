@@ -2,6 +2,8 @@
 server/src/bootstrap.rs 5adbeaad525fb1e2
   std::fs::read x1
   std::fs::read_to_string x1
+server/src/bootstrap/mcp.rs 5fc764ff53d02ac0
+  tokio::fs::create_dir_all x1
 server/src/cli.rs 68946022968a50ac
   std::env::var x1
 server/src/cluster.rs a1f983c27e990fae
@@ -28,9 +30,9 @@ server/src/engine/crypto.rs 346a432f4ab04ae4
 server/src/engine/execution.rs 9e344939a4128d4f
   chrono::Utc::now x5
   sled::open x1
-server/src/engine/execution_worker.rs 127dded5efa3ed4e
-  std::env::remove_var x6
-  std::env::var x3
+server/src/engine/execution_worker.rs fd61b246d11d0175
+  std::env::remove_var x7
+  std::env::var x4
   std::env::var_os x3
   std::fs::create_dir_all x1
   std::time::Instant::now x2
@@ -105,10 +107,15 @@ server/src/engine/host_fs.rs 00bc021121d3dcff
 server/src/engine/http2.rs cc02698b1177c953
   tokio::net::TcpStream x2
   tokio::net::TcpStream::connect x1
-server/src/engine/mcp_client.rs 33a9bd5c17d96c17
-  tokio::process::Command x1
+server/src/engine/mcp_client/lifecycle.rs c654eb7cb748b519
+  tokio::process::Command x2
   tokio::process::Command::new x1
   tokio::time::sleep x1
+server/src/engine/mcp_client/lifecycle/http.rs d0e4e1f5a784e2df
+  reqwest::Client x3
+  reqwest::Client::builder x1
+server/src/engine/mcp_client/lifecycle/watch.rs e9038286616f1e2b
+  tokio::time::sleep x2
 server/src/engine/mcp_oauth.rs 9a0a35c2e84190a0
   reqwest::Client x9
   reqwest::Client::builder x1
@@ -195,6 +202,56 @@ server/src/http_functions.rs 14e78649dfc526a2
   uuid::Uuid::new_v4 x2
 server/src/mcp_dispatch.rs 4d0fb3848643c818
   tokio::time::sleep x2
+server/src/mcp_proxy/catalog.rs 8d8db12158cef360
+  chrono::Utc::now x2
+  tokio::time::Instant::now x2
+  uuid::Uuid::new_v4 x2
+server/src/mcp_proxy/elicitation.rs 549309e184ca6ead
+  tokio::time::Instant::now x4
+  tokio::time::sleep_until x1
+  uuid::Uuid::new_v4 x1
+server/src/mcp_proxy/elicitation/guest.rs 3cb502eeca309920
+  tokio::time::Instant::now x1
+server/src/mcp_proxy/events/stream.rs 5a92ce971690cd76
+  tokio::time::Instant::now x2
+  tokio::time::sleep_until x1
+server/src/mcp_proxy/events/webhooks.rs 4763f7bd57f7a729
+  chrono::Utc::now x1
+  std::env::var x1
+server/src/mcp_proxy/events/webhooks/storage.rs 29371d06b670bb1e
+  rand::random x1
+server/src/mcp_proxy/events/webhooks/transport.rs a8ac4a23293f9c51
+  reqwest::Client x3
+  reqwest::Client::builder x1
+  reqwest::RequestBuilder::send x1
+  tokio::net::lookup_host x1
+server/src/mcp_proxy/events/webhooks/wire.rs a0bf6a7e811e7a73
+  rand::random x2
+  uuid::Uuid::new_v4 x1
+server/src/mcp_proxy/events/webhooks/worker.rs 43e867260adc0ae1
+  tokio::time::sleep x1
+server/src/mcp_proxy/legacy.rs 101f4b76e72f2706
+  tokio::time::sleep_until x1
+  uuid::Uuid::new_v4 x1
+server/src/mcp_proxy/mod.rs 9dd5077a2fd77c8f
+  tokio::time::Instant::now x2
+server/src/mcp_proxy/positions.rs 574c62bc870529c9
+  ring::rand::SystemRandom::new x1
+server/src/mcp_proxy/progress.rs 5c859c759f8e71ac
+  tokio::time::Instant::now x2
+server/src/mcp_proxy/subscriptions.rs 34a79ecc82629ee0
+  tokio::time::interval x1
+  tokio::time::sleep x1
+server/src/mcp_proxy/subscriptions/changes.rs f67823972da06a27
+  tokio::time::sleep x1
+server/src/mcp_proxy/subscriptions/legacy.rs 11e324d5ed378092
+  tokio::time::interval x2
+server/src/mcp_proxy/tasks.rs 95792cae68db5532
+  chrono::Utc::now x3
+  rand::random x1
+  uuid::Uuid::new_v4 x1
+server/src/mcp_sse/proxy.rs 203fd608672b979f
+  uuid::Uuid::new_v4 x1
 server/src/owner_binding.rs 4d22be5f5d33a286
   std::env::var_os x1
   std::fs::File x4

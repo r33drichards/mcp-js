@@ -30,6 +30,8 @@ http
 http-body-util
 hyper
 hyper-util
+iri-string
+jsonschema
 jsonwebtoken
 libc
 mcp-metadata-store
@@ -39,6 +41,7 @@ percent-encoding
 rand
 regorus
 reqwest
+reqwest as rmcp_reqwest
 ring
 rmcp
 rmcp as rmcp_legacy
@@ -49,6 +52,7 @@ sha1
 sha2
 shlex
 sled
+sse-stream
 subtle
 swc_core
 tempfile

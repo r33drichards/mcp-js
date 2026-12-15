@@ -5,6 +5,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+
+const { values } = parseArgs({ options: { 'require-v8-sandbox': { type: 'boolean' } } });
+
 // Imports and calls may not use a CLI/server/Python fallback.
 for (const method of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
   childProcess[method] = () => { throw new Error('Unexpected subprocess'); };
@@ -28,10 +32,14 @@ try {
   }), undefined, undefined));
   // V8 can reject the length directly or invoke the engine's heap-limit callback.
   assert.match(refused.error ?? '', /RangeError|Out of memory: V8 heap limit exceeded/);
-  const oversized = JSON.parse(engine.callTool('run_js', JSON.stringify({
-    code: 'const arr = new Array(1e9).fill(0); arr.length',
-  }), undefined, undefined));
-  assert.match(oversized.error ?? '', /RangeError/);
+  // Only the patched V8 build rejects a full sparse-array fill up front.
+  // Keep the buffer limit and the successful partial fill on both builds.
+  if (values['require-v8-sandbox']) {
+    const oversized = JSON.parse(engine.callTool('run_js', JSON.stringify({
+      code: 'const arr = new Array(1e9).fill(0); arr.length',
+    }), undefined, undefined));
+    assert.match(oversized.error ?? '', /RangeError/);
+  }
   const partial = JSON.parse(engine.callTool('run_js', JSON.stringify({
     code: 'console.log(new Array(1e9).fill(9, 3, 5)[4])',
   }), undefined, undefined));

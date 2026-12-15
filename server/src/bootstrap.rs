@@ -1,5 +1,9 @@
 //! Runtime storage bootstrap shared by the CLI and embedded library hosts.
 
+mod mcp;
+pub use mcp::McpSourceConfig;
+pub(crate) use mcp::{ProxyConfig, valid_alias};
+
 use crate::owner_storage::{ClusterStorage, OwnerStorage};
 use std::sync::Arc;
 
@@ -139,6 +143,8 @@ pub struct CapabilityBootstrapConfig {
 
 #[derive(Clone)]
 pub struct RuntimeBootstrap {
+    storage: StorageBootstrapConfig,
+    mcp_proxy_hooks: Option<Arc<crate::engine::hooks::HookChain>>,
     engine: Engine,
     cluster_node: Option<Arc<ClusterNode>>,
 }
@@ -153,6 +159,9 @@ pub struct RuntimeRegistry {
 impl RuntimeRegistry {
     pub fn new(base: RuntimeBootstrap, policies: PolicyBootstrapConfig, capabilities: CapabilityBootstrapConfig) -> Result<Self, RuntimeError> {
         let initial = base.clone().with_policy_config(policies, capabilities)?.build();
+        if let Some(manager) = initial.mcp_client_manager() {
+            manager.proxy.publish_background_hooks();
+        }
         Ok(Self { base, current: std::sync::RwLock::new(initial) })
     }
 
@@ -165,6 +174,9 @@ impl RuntimeRegistry {
         let mut current = self.current.write().map_err(|_| RuntimeError::Operation {
             message: "runtime registry poisoned".into(),
         })?;
+        if let Some(manager) = replacement.mcp_client_manager() {
+            manager.proxy.publish_background_hooks();
+        }
         *current = replacement;
         Ok(())
     }
@@ -322,11 +334,20 @@ impl RuntimeBootstrap {
         let Compiled {
             io, fetch: fetch_hooks, websocket: websocket_hooks, http2: http2_hooks,
             modules: modules_hooks, fs_snapshot: fs_snapshot_hooks, skills,
-            mcp_tools: mcp_tools_hooks,
+            mcp_tools: mcp_tools_hooks, mcp_proxy,
             subprocess: subprocess_hooks, run_js_file: run_js_file_hooks, oauth,
         } = policies.compile_io(&permissions)?;
         self.engine = self.engine.with_io_hooks(io);
         self.engine.skills_hooks = skills;
+        self.mcp_proxy_hooks = mcp_proxy;
+        // A registry reload must not retain old proxy grants in the new
+        // snapshot, even when the caller removed the policy altogether.
+        if let Some(manager) = self.engine.mcp_client_manager() {
+            let mut manager = (*manager).clone();
+            manager.proxy.replace_hooks(self.mcp_proxy_hooks.clone(), mcp_tools_hooks.is_some());
+            manager.proxy.validate_skill_aliases(self.engine.skills_hooks.is_some())?;
+            self.engine = self.engine.with_mcp_client_manager(manager);
+        }
         let fs_policy = policies
             .filesystem
             .map(|config| -> Result<_, String> {
@@ -438,11 +459,20 @@ impl RuntimeBootstrap {
     }
 
     pub async fn with_upstream_mcp_config(
-        mut self,
+        self,
         servers: Vec<McpServerConfig>,
         stubs: StubConfig,
     ) -> Result<Self, RuntimeError> {
-        if servers.is_empty() {
+        self.with_upstream_mcp_sources(servers.into_iter().map(Into::into).collect(), stubs)
+            .await
+    }
+
+    pub async fn with_upstream_mcp_sources(
+        mut self,
+        sources: Vec<McpSourceConfig>,
+        stubs: StubConfig,
+    ) -> Result<Self, RuntimeError> {
+        if sources.is_empty() {
             return Ok(self);
         }
         if stubs.prefix.is_empty() {
@@ -451,6 +481,15 @@ impl RuntimeBootstrap {
             });
         }
 
+        let proxy = ProxyConfig::new(
+            &sources,
+            self.mcp_proxy_hooks.clone(),
+            self.engine.service_io.clone(),
+            self.engine.mcp_tools_hooks.is_some(),
+            self.cluster_node.is_none(),
+        )?;
+        proxy.validate_skill_aliases(self.engine.skills_hooks.is_some())?;
+        let servers: Vec<_> = sources.into_iter().map(|source| source.server).collect();
         let mut names = HashSet::new();
         for server in &servers {
             if !names.insert(server.name.clone()) {
@@ -473,12 +512,35 @@ impl RuntimeBootstrap {
             }
         }
 
-        let manager = crate::engine::mcp_client::McpClientManager::connect_with_service(servers, self.engine.service_io.clone())
+        let durable = proxy
+            .servers()
+            .any(|alias| proxy.enabled(alias, "tasks") || proxy.enabled(alias, "events"));
+        let shared_pages = self.cluster_node.is_none()
+            && (self.storage.dynamodb_table.is_some() || self.storage.sqlite_path.is_some())
+            && proxy
+                .servers()
+                .any(|alias| proxy.enabled(alias, "resources") || proxy.enabled(alias, "prompts"));
+        let manager = crate::engine::mcp_client::McpClientManager::connect_with_proxy(
+            servers,
+            self.engine.service_io.clone(),
+            proxy,
+        )
             .await
             .map_err(|message| RuntimeError::Initialization {
                 message: format!("MCP server connection failed: {message}"),
             })?
             .with_stub_config(stubs);
+        // A hook may deny every operation requiring storage. Defer opening
+        // it until a request or configured webhook worker needs it.
+        if durable || shared_pages {
+            use futures::FutureExt;
+            let config = self.storage.clone();
+            let owner = self.engine.storage_owner.clone();
+            let io = self.engine.service_io.clone();
+            manager.state().store.defer(shared_pages, Box::new(move || {
+                mcp::open_store(config.clone(), owner.clone(), io.clone()).boxed()
+            }));
+        }
         self.engine = self.engine.with_mcp_client_manager(manager);
         Ok(self)
     }
@@ -723,6 +785,8 @@ async fn build_storage(
     let engine = attach_heap_tags(engine, &config, cluster_storage.as_ref(), &service_io).await?;
     let engine = attach_filesystem(engine, &config, cluster_storage.as_ref(), &service_io).await?;
     Ok(RuntimeBootstrap {
+        storage: config.clone(),
+        mcp_proxy_hooks: None,
         engine: attach_execution_registry(engine, &config, artifact_blobs, &service_io).await?,
         cluster_node,
     })

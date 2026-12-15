@@ -213,7 +213,10 @@ Guest discovery with `mcp.listTools("host")` needs a separate grant for
 definitions use the server's stub format and default `runjs__` prefix. Call
 `.stubs(false)` to hide them, or call `.stubPrefix(prefix)` to change the prefix.
 `runtime.stubInstructions(name, args)` returns the server-style redirect for a
-direct call to a known stub. The wrapper runs on engines without heap snapshots or upstream MCP.
+direct call to a known stub. The wrapper requires an engine without heap
+snapshots. For a run with host tools, the host supplies the entire guest
+MCP catalog. A missing tool never falls through to a connected server,
+and connected resource, skill and prompt methods are unavailable.
 Serialized host-tool arguments and responses are limited to 256 KiB each by
 default. Use `.maxPayloadBytes(8 * 1024 * 1024)` to set an 8 MiB limit in UTF-8 bytes.
 Keep the limit as low as the application's data allows. The override does not
@@ -224,6 +227,9 @@ To use the same MCP authorization and hooks as the standalone server, set
 contents of the server's `mcp_tools` config entry. The shared chain runs the
 pre-hooks and policy before dispatch, and post-hooks can redact or change the
 MCP result. The same setting also accepts the server's layered `stack` form.
+The standalone server uses [`mcp_proxy` hooks](https://github.com/r33drichards/mcp-js/blob/main/site-docs/how-to/mcp-client.md#control-proxy-access-with-hooks)
+for connected content and native proxy requests. A host-tool run always
+uses its own catalog.
 
 ```js
 const config = new EngineConfigBuilder()

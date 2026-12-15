@@ -39,8 +39,12 @@ fn compile(
     key: &str,
     caps: HookCaps,
 ) -> Result<Chain, RuntimeError> {
-    // Preserve the original policy paths for upstream MCP tools.
-    let path = if key == "mcp_tools" { "tools" } else { key };
+    // Preserve the original upstream MCP policy paths.
+    let path = match key {
+        "mcp_tools" => "tools",
+        "mcp_proxy" => "proxy",
+        _ => key,
+    };
     crate::bootstrap::build_op_hooks(
         permissions,
         config,
@@ -51,12 +55,45 @@ fn compile(
     )
 }
 
+// Resolve the source feature and enumerate fixed proxy actions from the
+// same list. Each method still goes through the per-request proxy gate.
+macro_rules! proxy_methods {
+    ($($feature:literal => [$($method:literal),+],)+) => {
+        pub(crate) fn mcp_proxy_feature(method: &str) -> Option<&'static str> {
+            match method {
+                $($($method)|+ => Some($feature),)+
+                _ => None,
+            }
+        }
+
+        const PROXY_METHODS: &[&str] = &[$($($method,)+)+];
+    };
+}
+
+proxy_methods! {
+    "resources" => ["resources/list", "resources/templates/list", "resources/read"],
+    "skills" => ["resources/directory/read", "skills/list", "skills/get"],
+    "prompts" => ["prompts/list", "prompts/get"],
+    "completions" => ["completion/complete"],
+    "direct_tools" => ["tools/list", "tools/call"],
+    "tasks" => ["tasks/get", "tasks/update", "tasks/cancel"],
+    "events" => ["events/list", "events/poll"],
+    "event_streams" => ["events/stream"],
+    "event_webhooks" => ["events/subscribe", "events/unsubscribe", "notifications/events/webhook"],
+    "subscriptions" => ["subscriptions/listen", "resources/subscribe", "resources/unsubscribe"],
+    "progress" => ["notifications/progress"],
+    "logging" => ["logging/setLevel", "notifications/message"],
+    "roots" => ["roots/list", "notifications/roots/list_changed"],
+    "sampling" => ["sampling/createMessage"],
+    "elicitation" => ["elicitation/create"],
+}
+
 // Fixed operations share OpState storage and dispatch. Specialized handlers
 // keep their own execution semantics (streaming, normalization, virtual I/O).
 macro_rules! register_io {
     (
         fixed { $( $key:ident { $( $ty:ident: $op:ident => $action:literal, )+ } )+ }
-        specialized { $( $name:ident: $caps:ident [$($handler:ident),*] => [$($step:literal),*], )+ }
+        specialized { $( $name:ident: $caps:ident [$($handler:ident),*] => $steps:expr, )+ }
         classified { $( $kind:ident: [$($other:ident),+ $(,)?], )+ }
     ) => {
         #[derive(Default, serde::Deserialize)]
@@ -136,7 +173,7 @@ macro_rules! register_io {
 
         pub(crate) const FIXED_ACTIONS: &[(&str, &[&str])] = &[
             $((stringify!($key), &[$($action),+]),)+
-            $((stringify!($name), &[$($step),*]),)+
+            $((stringify!($name), $steps),)+
             ("runtime", &["loadHeap", "saveHeap", "readSession", "appendSession",
                 "setTags", "pushMount", "getTags", "deleteTags", "queryTags", "listSessions"]),
             ("wasm", &["load"]),
@@ -201,23 +238,24 @@ register_io! {
         }
     }
     specialized {
-        fetch: FULL [op_fetch] => [],
+        fetch: FULL [op_fetch] => &[],
         websocket: FIXED [
             op_ws_close, op_ws_connect, op_ws_drop, op_ws_recv, op_ws_send
-        ] => ["connect", "send", "receive", "close", "drop"],
+        ] => &["connect", "send", "receive", "close", "drop"],
         http2: FIXED [
             op_h2_cancel_stream, op_h2_close_session, op_h2_connect, op_h2_drop_stream,
             op_h2_ping, op_h2_read, op_h2_request, op_h2_response, op_h2_send_data
-        ] => [
+        ] => &[
             "send_data", "response", "read", "cancel_stream", "drop_stream", "ping", "close_session"
         ],
-        modules: FIXED [] => ["readFile"],
-        fs_snapshot: GATE_ONLY [] => [],
-        skills: GATE_ONLY [] => [],
-        mcp_tools: FULL [op_mcp_call_tool, op_mcp_list_servers, op_mcp_list_tools] => ["list_servers", "list_tools"],
-        subprocess: FULL [op_subprocess_exec, op_subprocess_output, op_subprocess_output_sync] => [],
-        run_js_file: FULL [] => [],
-        oauth: FIXED [] => ["client_credentials", "refresh_token"],
+        modules: FIXED [] => &["readFile"],
+        fs_snapshot: GATE_ONLY [] => &[],
+        skills: GATE_ONLY [] => &[],
+        mcp_proxy: GATE_ONLY [op_mcp_proxy, op_mcp_proxy_cancel, op_mcp_proxy_event] => PROXY_METHODS,
+        mcp_tools: FULL [op_mcp_call_tool, op_mcp_list_servers, op_mcp_list_tools] => &["list_servers", "list_tools"],
+        subprocess: FULL [op_subprocess_exec, op_subprocess_output, op_subprocess_output_sync] => &[],
+        run_js_file: FULL [] => &[],
+        oauth: FIXED [] => &["client_credentials", "refresh_token"],
     }
     // These use dedicated validation or have no external effects.
     classified {
