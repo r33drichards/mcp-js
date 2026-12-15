@@ -55,15 +55,19 @@ echo "============================================================"
 echo ""
 
 # ── Start servers ──────────────────────────────────────────────────────
+export MCP_V8_BIND_HOST=127.0.0.1
+export MCP_V8_CLUSTER_BIND_HOST=127.0.0.1
+MCP_V8_POLICIES_JSON=$(python3 "${PROJECT_DIR}/server/tests/fixtures/e2e_policies.py" "$TOPOLOGY" "$MODE")
+export MCP_V8_POLICIES_JSON
+
 if [ "$TOPOLOGY" = "single" ]; then
+  ARGS=(--http-port=3001 --session-db-path="${DATA_DIR}/node1/sessions")
   if [ "$MODE" = "stateful" ]; then
-    ARGS="--http-port=3001 --directory-path=${DATA_DIR}/node1/heaps --session-db-path=${DATA_DIR}/node1/sessions"
-  else
-    ARGS="--http-port=3001 --stateless"
+    ARGS+=(--heap-store=dir --heap-dir="${DATA_DIR}/node1/heaps")
   fi
 
   echo "Starting single node on port 3001..."
-  "$BINARY" $ARGS > "${DATA_DIR}/node1.log" 2>&1 &
+  "$BINARY" "${ARGS[@]}" > "${DATA_DIR}/node1.log" 2>&1 &
   echo $! > "${DATA_DIR}/node1.pid"
 
   TARGET_URLS="http://127.0.0.1:3001"
@@ -82,14 +86,13 @@ else
       fi
     done
 
+    MODE_ARGS=(--session-db-path="${DATA_DIR}/${NODE_ID}/sessions")
     if [ "$MODE" = "stateful" ]; then
-      MODE_ARGS="--directory-path=${DATA_DIR}/${NODE_ID}/heaps --session-db-path=${DATA_DIR}/${NODE_ID}/sessions"
-    else
-      MODE_ARGS="--stateless"
+      MODE_ARGS+=(--heap-store=dir --heap-dir="${DATA_DIR}/${NODE_ID}/heaps")
     fi
 
     echo "Starting ${NODE_ID} on HTTP ${HTTP_PORT}, cluster ${CLUSTER_PORT}..."
-    "$BINARY" --http-port=${HTTP_PORT} ${MODE_ARGS} \
+    "$BINARY" --http-port=${HTTP_PORT} "${MODE_ARGS[@]}" \
       --cluster-port=${CLUSTER_PORT} \
       --node-id=${NODE_ID} \
       --peers=${PEERS} \

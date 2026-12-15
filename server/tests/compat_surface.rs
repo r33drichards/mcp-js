@@ -13,6 +13,9 @@
 //! The scan also reports coverage of the WinterTC Minimum Common Web
 //! Platform API (Ecma TC55) — the roadmap checklist for web-API compat.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 
@@ -49,7 +52,7 @@ fn run_scan() -> serde_json::Value {
     let fetch_config = FetchConfig::new_with_chain(allow_all());
     let fs_config = FsConfig::new(allow_all()).expect("explicit filesystem policy");
 
-    let config = ExecutionConfig::new(64 * 1024 * 1024)
+    let config = ExecutionConfig::new(64 * 1024 * 1024).io_hooks(approval::io())
         .console_tree(tree.clone())
         .fetch_config(&fetch_config)
         .maybe_fs_config(Some(&fs_config));

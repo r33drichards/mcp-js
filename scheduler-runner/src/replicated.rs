@@ -5,6 +5,7 @@ use crate::{
 };
 use mcp_js_scheduler_core::{Core, Definition, Invocation, Limits, Outcome, Result, Time};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 
 const KEY: &str = "scheduler/state/v1";
@@ -120,7 +121,11 @@ impl Replicated {
         if status.role != Role::Leader {
             return Err("not leader".into());
         }
+        node.io
+            .check("scheduler_write", json!({"store":"barrier"}))?;
         node.scheduler_barrier(status.term).await?;
+        node.io
+            .check("scheduler_read", json!({"store":"checkpoint"}))?;
         let expected = node.get(KEY).await?; // Stale read is only a CAS candidate.
         let old: Option<Envelope> = expected
             .as_deref()
@@ -167,6 +172,10 @@ impl Replicated {
         };
         prune_receipts(&core, &mut envelope);
         let new = checked_envelope(&envelope)?;
+        node.io.check(
+            "scheduler_write",
+            json!({"store":"checkpoint","revision":envelope.revision}),
+        )?;
         // Exact revision compare plus current-term durable commit is the authority.
         if !node
             .scheduler_cas(status.term, KEY.into(), expected, new.clone())
@@ -234,6 +243,10 @@ impl Replicated {
         let new = checked_envelope(&envelope)?;
         // Set invalid BEFORE awaiting: cancellation must not leave a reusable owner.
         self.valid = false;
+        self.node.io.check(
+            "scheduler_write",
+            json!({"store":"checkpoint","revision":revision}),
+        )?;
         if !self
             .node
             .scheduler_cas(
@@ -256,6 +269,7 @@ impl Replicated {
         self.transition(|core| core.observe(now)).await
     }
     pub async fn claim(&mut self, now: Time) -> Result<Option<Invocation>> {
+        self.node.io.check("scheduler_reserve", json!({}))?;
         self.transition(|core| core.claim(now)).await
     }
     pub async fn claim_for_worker(
@@ -263,6 +277,9 @@ impl Replicated {
         now: Time,
         remote: &RemoteConfig,
     ) -> Result<Option<(Invocation, Dispatch)>> {
+        self.node
+            .io
+            .check("scheduler_reserve", json!({"worker":remote.worker_id}))?;
         self.transition_state(|core, envelope| {
             let Some(invocation) = core.claim(now)? else {
                 return Ok(None);
@@ -301,6 +318,13 @@ impl Replicated {
         .await
     }
     pub async fn admit(&mut self, request: Admission, now: Time) -> Result<Permit> {
+        self.node.io.check(
+            "scheduler_admit",
+            json!({"worker":request.dispatch.worker_id}),
+        )?;
+        self.admit_checked(request, now).await
+    }
+    async fn admit_checked(&mut self, request: Admission, now: Time) -> Result<Permit> {
         self.transition_state(|core, envelope| {
             request.dispatch.validate()?;
             let running = core.occurrences().iter().any(|o| {
@@ -339,7 +363,11 @@ impl Replicated {
         request: Admission,
         now: Time,
     ) -> Result<AdmissionDecision> {
-        match self.admit(request.clone(), now).await {
+        self.node.io.check(
+            "scheduler_admit",
+            json!({"worker":request.dispatch.worker_id}),
+        )?;
+        match self.admit_checked(request.clone(), now).await {
             Ok(permit) => return Ok(AdmissionDecision::Granted(permit)),
             Err(error) if !self.valid => return Err(error),
             Err(_) => (),
@@ -377,6 +405,7 @@ impl Replicated {
         self.transition(|core| core.disable(id)).await
     }
     pub async fn request_cancel(&mut self, id: u64) -> Result<()> {
+        self.node.io.check("scheduler_cancel", json!({"id":id}))?;
         self.transition(|core| core.request_cancel(id)).await
     }
     /// Reconcile durable intent after restart or takeover without replaying work.

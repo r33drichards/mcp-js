@@ -81,6 +81,18 @@ RUN useradd -m -u 1000 mcpuser
 COPY --from=fetch --chown=mcpuser:mcpuser /mcp-v8 /usr/local/bin/mcp-v8
 COPY --chmod=0755 scripts/railway-entrypoint.sh /usr/local/bin/mcp-v8-entrypoint
 
+# Bake the packaged default policy map. The server refuses to start without
+# an explicit service policy; the entrypoint passes this map unless the
+# operator supplied their own (--policies-json, MCP_V8_POLICIES_JSON, or
+# --config). It is the loopback/stdio development profile
+# (policies/service.rego) plus a wildcard-listener grant for the container
+# port (policies/docker-listener.rego), heap/session runtime grants, and
+# console.log. Guest capabilities beyond that still need their own grants.
+# Mount over /etc/mcp-v8/policies.json to replace it.
+COPY docker/policies.json /etc/mcp-v8/policies.json
+COPY policies/service.rego /etc/mcp-v8/service.rego
+COPY policies/docker-listener.rego /etc/mcp-v8/docker-listener.rego
+
 # Create default data directory for stateful mode (heaps, sessions, etc.)
 RUN mkdir -p /data && chown mcpuser:mcpuser /data
 

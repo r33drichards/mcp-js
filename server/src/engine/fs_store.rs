@@ -221,19 +221,29 @@ const PREFETCH_IO_LIMIT: usize = 32;
 
 #[derive(Clone)]
 pub struct FsStore {
+    pub(crate) policy: crate::owner_storage::StorePolicy,
     blobs: Arc<dyn HeapStorage>,
     nodes: Arc<Mutex<NodeCache>>,
+    // Cloned mounts share the collector barrier and configured detached roots.
+    pub(crate) gc_roots: Arc<tokio::sync::RwLock<HashSet<[u8; 32]>>>,
     prefetch_io: Arc<tokio::sync::Semaphore>,
     lookahead_io: Arc<tokio::sync::Semaphore>,
     file_read_io: Arc<tokio::sync::Semaphore>,
 }
 
 impl FsStore {
+    pub fn with_service_io(mut self, service: crate::service_io::ServiceIo) -> Self {
+        self.policy = crate::owner_storage::StorePolicy::runtime(service);
+        self
+    }
+
     /// Reuse the same blob backend the heap store already uses.
     pub fn new(blobs: Arc<dyn HeapStorage>) -> Self {
         Self {
             blobs,
+            policy: Default::default(),
             nodes: Arc::new(Mutex::new(NodeCache::new(8192, MAX_NODE_CACHE_BYTES))),
+            gc_roots: Default::default(),
             // Shared across mounts. At most 32 maximum-size chunk payloads
             // (128 MiB before backend copies) can be fetched at once.
             prefetch_io: Arc::new(tokio::sync::Semaphore::new(PREFETCH_IO_LIMIT)),

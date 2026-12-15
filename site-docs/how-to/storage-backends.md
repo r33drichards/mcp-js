@@ -3,10 +3,33 @@
 Heap snapshots are disabled by default. Enable them explicitly; filesystem
 snapshots and runtime payload storage are separate choices.
 
+## Authorize storage
+
+Include both a `runtime` policy for the intended heap operations and a
+`service` policy for server work in `/etc/mcp-v8/policies.json`. The
+[storage operations table](../concepts/storage-backends.md#storage-permissions)
+lists each backend decision. For example, add this rule to the local service
+Rego file to permit reads and writes of heap objects on the file backend.
+
+```rego
+package mcp.service
+default allow = false
+allow if {
+    input.operation in {"blobRead", "blobWrite"}
+    input.metadata.domain == "heap"
+    input.metadata.backend == "file"
+}
+```
+
+This rule covers only the heap payloads. Authorize the required database,
+session, tag, execution and transport operations separately. For S3 or
+DynamoDB, limit `storageRequest` to the expected origin and authorize
+`storageCredentials` only for the required backend and domain.
+
 ## Store heaps in a directory
 
 ```bash
-mcp-v8 --http-port 8080 --heap-store dir \
+mcp-v8 --http-port 8080 --policies-json /etc/mcp-v8/policies.json --heap-store dir \
   --heap-dir /var/lib/mcp-v8/heaps --session-db-path /var/lib/mcp-v8/sessions
 ```
 
@@ -20,7 +43,7 @@ Use an existing bucket and the normal AWS credential chain:
 
 ```bash
 export AWS_REGION=us-east-1
-mcp-v8 --http-port 8080 --heap-store s3 --s3-bucket my-mcp-blobs
+mcp-v8 --http-port 8080 --policies-json /etc/mcp-v8/policies.json --heap-store s3 --s3-bucket my-mcp-blobs
 ```
 
 All nodes sharing heap references must access the same objects. S3 errors are
@@ -34,7 +57,7 @@ export AWS_ENDPOINT_URL=http://127.0.0.1:9000
 export AWS_S3_FORCE_PATH_STYLE=true
 export AWS_REGION=us-east-1
 # Supply the service's credentials through the normal AWS environment/profile.
-mcp-v8 --http-port 8080 --heap-store s3 --s3-bucket my-mcp-blobs
+mcp-v8 --http-port 8080 --policies-json /etc/mcp-v8/policies.json --heap-store s3 --s3-bucket my-mcp-blobs
 ```
 
 Create the bucket first. Unset the endpoint/path-style overrides when returning
@@ -43,7 +66,7 @@ to AWS S3.
 ## Add a local cache
 
 ```bash
-mcp-v8 --http-port 8080 --heap-store s3 --s3-bucket my-mcp-blobs \
+mcp-v8 --http-port 8080 --policies-json /etc/mcp-v8/policies.json --heap-store s3 --s3-bucket my-mcp-blobs \
   --cache-dir /var/cache/mcp-v8/blobs
 ```
 
@@ -55,15 +78,14 @@ treat that cache update as best-effort. See [storage behavior](../concepts/stora
 ## Disable heap persistence independently
 
 ```bash
-mcp-v8 --http-port 8080 --heap-store none
+mcp-v8 --http-port 8080 --policies-json /etc/mcp-v8/policies.json --heap-store none
 ```
 
 This is the default. To retain filesystem state while leaving heaps disabled:
 
 ```bash
-mcp-v8 --http-port 8080 --heap-store none --fs-store dir \
-  --session-db-path /var/lib/mcp-v8/sessions \
-  --policies-json /etc/mcp-v8/policies.json
+mcp-v8 --http-port 8080 --policies-json /etc/mcp-v8/policies.json --heap-store none --fs-store dir \
+  --session-db-path /var/lib/mcp-v8/sessions
 ```
 
 The policy file must contain a validated nonempty `filesystem` entry; see

@@ -7,6 +7,9 @@
 //! we assert on the durable artifact — the pushed manifest — by reading it back
 //! out of the shared `FsStore`.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::{Arc, Once};
 
 use server::engine::execution::ExecutionRegistry;
@@ -47,7 +50,9 @@ fn build_harness() -> Harness {
     let fs_config = FsConfig::new(Arc::new(PolicyChain::allow_all())).expect("explicit filesystem policy");
     let store = Arc::new(FsStore::in_memory());
     let engine = Engine::from_engine(Engine::new_stateless(64 * 1024 * 1024, 30, 4)
+        .with_fs_snapshot_policy(Arc::new(PolicyChain::allow_all()))
         .with_fs_config(fs_config)
+        .with_io_hooks(approval::io())
         .with_execution_registry(Arc::new(registry))
         .with_fs_snapshots(store.clone(), Arc::new(LabelStore::in_memory())));
     Harness { engine, store }

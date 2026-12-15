@@ -1,5 +1,7 @@
 //! Secure browser OAuth runtime for downstream HTTP MCP servers.
 
+use crate::service_io::ServiceIo;
+use serde_json::json;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -19,7 +21,16 @@ const OAUTH_BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DISCOVERY_REDIRECTS: usize = 5;
 
+/// Only an origin is exposed, never a URL query, OAuth state, code or secret.
+fn check_endpoint(io: &ServiceIo, operation: &'static str, url: &url::Url) -> Result<(), String> {
+    io.check(
+        operation,
+        json!({"origin":url.origin().ascii_serialization()}),
+    )
+}
+
 pub(crate) async fn resolve_browser_oauth(
+    io: &ServiceIo,
     server_name: &str,
     server_url: &str,
     scope: Option<&[String]>,
@@ -30,6 +41,7 @@ pub(crate) async fn resolve_browser_oauth(
     token_cache: Option<&str>,
 ) -> Result<String, String> {
     resolve_browser_oauth_with_opener(
+        io,
         server_name,
         server_url,
         scope,
@@ -44,6 +56,7 @@ pub(crate) async fn resolve_browser_oauth(
 }
 
 async fn resolve_browser_oauth_with_opener<F>(
+    io: &ServiceIo,
     server_name: &str,
     server_url: &str,
     scope: Option<&[String]>,
@@ -67,11 +80,11 @@ where
         .build()
         .map_err(|_| oauth_failure(server_name, "HTTP client setup"))?;
     let discovered = match pinned_authorization_server.as_ref() {
-        Some(expected) => discover_authorization_server(expected, &http_client)
+        Some(expected) => discover_authorization_server(io, expected, &http_client)
             .await
             .map_err(|_| oauth_failure(server_name, "metadata discovery"))?
             .ok_or_else(|| oauth_failure(server_name, "metadata discovery"))?,
-        None => discover_authorization(server_url, &http_client)
+        None => discover_authorization(io, server_url, &http_client)
             .await
             .map_err(|_| oauth_failure(server_name, "metadata discovery"))?,
     };
@@ -79,13 +92,14 @@ where
         validate_pinned_authorization_metadata(expected, &discovered)
             .map_err(|_| oauth_failure(server_name, "metadata validation"))?;
     }
-    let cache_path = token_cache
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_token_cache_path(server_name));
+    let cache_path = match token_cache {
+        Some(path) => PathBuf::from(path),
+        None => default_token_cache_path(io, server_name)?,
+    };
     let scopes = scope.unwrap_or_default();
     let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
     let binding = CacheBinding::new(server_url, scope, client_id, client_secret, &discovered);
-    let store = FileCredentialStore::new(cache_path, binding);
+    let store = FileCredentialStore::new(io, cache_path, binding);
 
     let mut manager = AuthorizationManager::new(server_url)
         .await
@@ -117,6 +131,10 @@ where
         return Ok(token);
     }
 
+    io.check(
+        "identity.listen",
+        json!({"port":redirect_port.unwrap_or(0)}),
+    )?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", redirect_port.unwrap_or(0)))
         .await
         .map_err(|_| oauth_failure(server_name, "callback listener setup"))?;
@@ -144,6 +162,7 @@ where
         }
         None => {
             let registration = register_dynamic_client(
+                io,
                 &discovered.metadata,
                 &http_client,
                 "mcp-js",
@@ -158,6 +177,7 @@ where
         }
     }
 
+    io.check("identity.nonce", json!({"purpose":"oauth_state"}))?;
     let authorization_url = manager
         .get_authorization_url(&scope_refs)
         .await
@@ -171,26 +191,35 @@ where
         })
         .ok_or_else(|| oauth_failure(server_name, "authorization state generation"))?;
 
+    let endpoint = url::Url::parse(&authorization_url)
+        .map_err(|_| oauth_failure(server_name, "authorization URL"))?;
+    check_endpoint(io, "identity.prompt", &endpoint)?;
     println!("[mcp-js] Authorize '{server_name}' by opening:\n  {authorization_url}");
+    check_endpoint(io, "identity.launch", &endpoint)?;
     if open(&authorization_url).is_err() {
         tracing::warn!(server = %server_name, "Could not open browser; use the printed authorization URL");
     }
 
     let code = tokio::time::timeout(
         OAUTH_BROWSER_TIMEOUT,
-        await_authorization_code(listener, &expected_state),
+        await_authorization_code(io, listener, &expected_state),
     )
     .await
     .map_err(|_| oauth_failure(server_name, "browser authorization timeout"))??;
 
-    manager
+    let token_endpoint = url::Url::parse(&discovered.metadata.token_endpoint)
+        .map_err(|_| oauth_failure(server_name, "token endpoint"))?;
+    check_endpoint(io, "identity.exchange", &token_endpoint)?;
+    let token = manager
         .exchange_code_for_token(&code, &expected_state)
         .await
         .map_err(|_| oauth_failure(server_name, "authorization code exchange"))?;
-    manager
-        .get_access_token()
-        .await
-        .map_err(|_| oauth_failure(server_name, "access token retrieval"))
+    // Read the direct exchange result. The manager's convenience accessor
+    // can initiate its own implicit refresh outside our refresh gate.
+    serde_json::to_value(token)
+        .ok()
+        .and_then(|value| value["access_token"].as_str().map(str::to_owned))
+        .ok_or_else(|| oauth_failure(server_name, "access token retrieval"))
 }
 
 #[derive(Clone)]
@@ -208,6 +237,7 @@ struct ResourceServerMetadata {
 }
 
 async fn discover_authorization(
+    io: &ServiceIo,
     protected_resource: &str,
     client: &reqwest::Client,
 ) -> Result<DiscoveredAuthorization, String> {
@@ -215,7 +245,7 @@ async fn discover_authorization(
         .map_err(|_| "OAuth protected resource URL is invalid".to_string())?;
     let mut resource_metadata_url = None;
 
-    let response = safe_get(client, base.clone(), "protected resource URL").await?;
+    let response = safe_get(io, client, base.clone(), "protected resource URL").await?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         resource_metadata_url = response
             .headers()
@@ -225,7 +255,7 @@ async fn discover_authorization(
             .find_map(|header| extract_resource_metadata_url(header, &base));
     } else if response.status().is_success() {
         if let Ok(metadata) = response.json::<ResourceServerMetadata>().await {
-            if let Some(found) = discover_from_resource_metadata(metadata, client).await? {
+            if let Some(found) = discover_from_resource_metadata(io, metadata, client).await? {
                 return Ok(found);
             }
         }
@@ -234,13 +264,14 @@ async fn discover_authorization(
     if let Some(resource_metadata_url) = resource_metadata_url {
         validate_oauth_url(&resource_metadata_url, "protected-resource metadata URL")?;
         if let Some(metadata) = fetch_json::<ResourceServerMetadata>(
+            io,
             client,
             resource_metadata_url,
             "protected-resource metadata URL",
         )
         .await?
         {
-            if let Some(found) = discover_from_resource_metadata(metadata, client).await? {
+            if let Some(found) = discover_from_resource_metadata(io, metadata, client).await? {
                 return Ok(found);
             }
         }
@@ -252,24 +283,26 @@ async fn discover_authorization(
         candidate.set_fragment(None);
         candidate.set_path(&path);
         if let Some(metadata) = fetch_json::<ResourceServerMetadata>(
+            io,
             client,
             candidate,
             "protected-resource metadata URL",
         )
         .await?
         {
-            if let Some(found) = discover_from_resource_metadata(metadata, client).await? {
+            if let Some(found) = discover_from_resource_metadata(io, metadata, client).await? {
                 return Ok(found);
             }
         }
     }
 
-    discover_authorization_server(&base, client)
+    discover_authorization_server(io, &base, client)
         .await?
         .ok_or_else(|| "OAuth authorization metadata was not found".to_string())
 }
 
 async fn discover_from_resource_metadata(
+    io: &ServiceIo,
     metadata: ResourceServerMetadata,
     client: &reqwest::Client,
 ) -> Result<Option<DiscoveredAuthorization>, String> {
@@ -282,7 +315,7 @@ async fn discover_from_resource_metadata(
         let url = url::Url::parse(&candidate)
             .map_err(|_| "OAuth authorization server URL is invalid".to_string())?;
         validate_oauth_url(&url, "authorization server URL")?;
-        if let Some(found) = discover_authorization_server(&url, client).await? {
+        if let Some(found) = discover_authorization_server(io, &url, client).await? {
             return Ok(Some(found));
         }
     }
@@ -290,12 +323,14 @@ async fn discover_from_resource_metadata(
 }
 
 async fn discover_authorization_server(
+    io: &ServiceIo,
     authorization_server: &url::Url,
     client: &reqwest::Client,
 ) -> Result<Option<DiscoveredAuthorization>, String> {
     validate_oauth_url(authorization_server, "authorization server URL")?;
     for candidate in authorization_discovery_urls(authorization_server) {
         if let Some(metadata) = fetch_json::<AuthorizationMetadata>(
+            io,
             client,
             candidate,
             "authorization-server metadata URL",
@@ -383,6 +418,7 @@ async fn refresh_cached_token(
     if !credentials.granted_scopes.is_empty() {
         form.push(("scope".to_string(), credentials.granted_scopes.join(" ")));
     }
+    check_endpoint(&store.io, "identity.refresh", &url).map_err(AuthError::InternalError)?;
     let request = apply_client_auth(client.post(url), &mut form, client_config);
     let response = match request.form(&form).send().await {
         Ok(response) => response,
@@ -458,6 +494,7 @@ struct DynamicClientRegistrationResponse {
 }
 
 async fn register_dynamic_client(
+    io: &ServiceIo,
     metadata: &AuthorizationMetadata,
     client: &reqwest::Client,
     client_name: &str,
@@ -484,6 +521,7 @@ async fn register_dynamic_client(
         if url.origin() != registration_origin {
             return Err("cross-origin OAuth registration redirect".into());
         }
+        check_endpoint(io, "identity.register", &url)?;
         let response = client
             .post(url.clone())
             .json(&body)
@@ -526,11 +564,12 @@ async fn register_dynamic_client(
 }
 
 async fn fetch_json<T: DeserializeOwned>(
+    io: &ServiceIo,
     client: &reqwest::Client,
     url: url::Url,
     label: &str,
 ) -> Result<Option<T>, String> {
-    let response = safe_get(client, url, label).await?;
+    let response = safe_get(io, client, url, label).await?;
     if response.status() != reqwest::StatusCode::OK {
         return Ok(None);
     }
@@ -538,12 +577,14 @@ async fn fetch_json<T: DeserializeOwned>(
 }
 
 async fn safe_get(
+    io: &ServiceIo,
     client: &reqwest::Client,
     mut url: url::Url,
     label: &str,
 ) -> Result<reqwest::Response, String> {
     for _ in 0..=MAX_DISCOVERY_REDIRECTS {
         validate_oauth_url(&url, label)?;
+        check_endpoint(io, "identity.discover", &url)?;
         let response = client
             .get(url.clone())
             .header("MCP-Protocol-Version", "2024-11-05")
@@ -700,14 +741,16 @@ struct DiskTokenCache {
 
 #[derive(Clone)]
 struct FileCredentialStore {
+    io: ServiceIo,
     path: PathBuf,
     binding: CacheBinding,
     registration: Arc<Mutex<Option<CachedClientRegistration>>>,
 }
 
 impl FileCredentialStore {
-    fn new(path: PathBuf, binding: CacheBinding) -> Self {
+    fn new(io: &ServiceIo, path: PathBuf, binding: CacheBinding) -> Self {
         Self {
+            io: io.clone(),
             path,
             binding,
             registration: Arc::new(Mutex::new(None)),
@@ -741,7 +784,19 @@ impl std::fmt::Debug for FileCredentialStore {
 #[async_trait]
 impl CredentialStore for FileCredentialStore {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        self.io
+            .check(
+                "identity.readCredential",
+                json!({"path":self.path, "action":"metadata"}),
+            )
+            .map_err(AuthError::InternalError)?;
         validate_cache_file(&self.path)?;
+        self.io
+            .check(
+                "identity.readCredential",
+                json!({"path":self.path, "action":"read"}),
+            )
+            .map_err(AuthError::InternalError)?;
         match std::fs::read(&self.path) {
             Ok(bytes) => {
                 let cache: DiskTokenCache = serde_json::from_slice(&bytes)
@@ -769,11 +824,14 @@ impl CredentialStore for FileCredentialStore {
             client_registration: self.loaded_registration(),
         })
         .map_err(|_| AuthError::InternalError("token cache serialization error".to_string()))?;
-        write_private_file(&self.path, &bytes)
+        write_private_file(&self.io, &self.path, &bytes)
             .map_err(|_| AuthError::InternalError("token cache write error".to_string()))
     }
 
     async fn clear(&self) -> Result<(), AuthError> {
+        self.io
+            .check("identity.clearCredential", json!({"path":self.path}))
+            .map_err(AuthError::InternalError)?;
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -785,13 +843,23 @@ impl CredentialStore for FileCredentialStore {
 }
 
 pub(crate) fn invalidate_cached_access_token(
+    io: &ServiceIo,
     server_name: &str,
     token_cache: Option<&str>,
 ) -> Result<(), String> {
-    let path = token_cache
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_token_cache_path(server_name));
+    let path = match token_cache {
+        Some(path) => PathBuf::from(path),
+        None => default_token_cache_path(io, server_name)?,
+    };
+    io.check(
+        "identity.readCredential",
+        json!({"path":path,"action":"metadata"}),
+    )?;
     validate_cache_file(&path).map_err(|_| oauth_failure(server_name, "token cache validation"))?;
+    io.check(
+        "identity.readCredential",
+        json!({"path":path,"action":"read"}),
+    )?;
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -803,7 +871,8 @@ pub(crate) fn invalidate_cached_access_token(
     cache["credentials"]["token_response"]["expires_in"] = serde_json::json!(0);
     let bytes = serde_json::to_vec_pretty(&cache)
         .map_err(|_| oauth_failure(server_name, "token cache serialization"))?;
-    write_private_file(&path, &bytes).map_err(|_| oauth_failure(server_name, "token cache write"))
+    write_private_file(io, &path, &bytes)
+        .map_err(|_| oauth_failure(server_name, "token cache write"))
 }
 
 fn configure_client_with_auth_method(
@@ -914,9 +983,7 @@ fn parse_authorization_server_pin(
     has_static_secret: bool,
 ) -> Result<Option<url::Url>, String> {
     if has_static_secret && configured.is_none() {
-        return Err(
-            "OAuth client_secret requires a pinned authorization_server".to_string(),
-        );
+        return Err("OAuth client_secret requires a pinned authorization_server".to_string());
     }
     let Some(configured) = configured else {
         return Ok(None);
@@ -952,8 +1019,8 @@ fn validate_pinned_authorization_metadata(
         .issuer
         .as_deref()
         .ok_or_else(|| "OAuth pinned authorization metadata is missing issuer".to_string())?;
-    let issuer = url::Url::parse(issuer)
-        .map_err(|_| "OAuth discovered issuer is invalid".to_string())?;
+    let issuer =
+        url::Url::parse(issuer).map_err(|_| "OAuth discovered issuer is invalid".to_string())?;
     validate_oauth_url(&issuer, "issuer URL")?;
     if &issuer != expected {
         return Err("OAuth discovered issuer does not match the configured pin".to_string());
@@ -1039,14 +1106,24 @@ fn validate_cache_file(path: &Path) -> Result<(), AuthError> {
     Ok(())
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private_file(io: &ServiceIo, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let check = |action: &str| {
+        io.check(
+            "identity.writeCredential",
+            json!({"path":path, "action":action}),
+        )
+        .map_err(std::io::Error::other)
+    };
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
+        check("mkdir")?;
         std::fs::create_dir_all(parent)?;
     }
 
+    io.check("identity.nonce", json!({"purpose":"cache_write"}))
+        .map_err(std::io::Error::other)?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -1054,12 +1131,19 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
+    check("create")?;
     let mut file = options.open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-
-    if let Err(error) = std::fs::rename(&temporary, path) {
+    let publish = (|| -> std::io::Result<()> {
+        check("write")?;
+        file.write_all(bytes)?;
+        check("sync")?;
+        file.sync_all()?;
+        drop(file);
+        check("rename")?;
+        std::fs::rename(&temporary, path)
+    })();
+    if let Err(error) = publish {
+        // Mandatory cleanup of our own temporary file cannot depend on approval.
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
@@ -1067,17 +1151,27 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        check("permissions")?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
 
-fn default_token_cache_path(server_name: &str) -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    default_token_cache_path_from(&base, server_name)
+fn default_token_cache_path(io: &ServiceIo, server_name: &str) -> Result<PathBuf, String> {
+    io.check("identity.cachePath", json!({"name":"XDG_CACHE_HOME"}))?;
+    let base = if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
+        PathBuf::from(path)
+    } else {
+        io.check("identity.cachePath", json!({"name":"HOME"}))?;
+        match std::env::var_os("HOME") {
+            Some(path) => PathBuf::from(path).join(".cache"),
+            None => {
+                io.check("identity.cachePath", json!({"name":"temp_dir"}))?;
+                std::env::temp_dir()
+            }
+        }
+    };
+    Ok(default_token_cache_path_from(&base, server_name))
 }
 
 fn default_token_cache_path_from(base: &Path, server_name: &str) -> PathBuf {
@@ -1116,35 +1210,45 @@ fn open_browser(url: &str) -> std::io::Result<()> {
 }
 
 async fn await_authorization_code(
+    io: &ServiceIo,
     listener: tokio::net::TcpListener,
     expected_state: &str,
 ) -> Result<String, String> {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(|_| "OAuth callback listener failed".to_string())?;
+            biased;
+            result = receiver.recv() => {
+                return result.ok_or_else(|| "OAuth callback listener failed".to_string())?;
+            }
+            accepted = async {
+                io.check("identity.accept", json!({}))?;
+                listener.accept().await.map_err(|_| "OAuth callback listener failed".to_string())
+            } => {
+                let (stream, _) = accepted?;
+                let io = io.clone();
                 let sender = sender.clone();
                 let expected_state = expected_state.to_string();
                 tokio::spawn(async move {
-                    if let Some(result) = handle_callback(stream, &expected_state).await {
+                    if let Some(result) = handle_callback(&io, stream, &expected_state).await {
                         let _ = sender.send(result);
                     }
                 });
-            }
-            result = receiver.recv() => {
-                return result.ok_or_else(|| "OAuth callback listener failed".to_string())?;
             }
         }
     }
 }
 
 async fn handle_callback(
+    io: &ServiceIo,
     mut stream: tokio::net::TcpStream,
     expected_state: &str,
 ) -> Option<Result<String, String>> {
     use tokio::io::AsyncReadExt;
 
+    if let Err(error) = io.check("identity.readCallback", json!({})) {
+        return Some(Err(error));
+    }
     let mut buffer = [0_u8; 8192];
     let Ok(Ok(size)) = tokio::time::timeout(CALLBACK_READ_TIMEOUT, stream.read(&mut buffer)).await
     else {
@@ -1157,6 +1261,9 @@ async fn handle_callback(
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("");
     let callback = parse_callback_target(target);
+    if let Err(error) = io.check("identity.writeCallback", json!({})) {
+        return Some(Err(error));
+    }
 
     if callback.state.as_deref() != Some(expected_state) {
         let _ = write_callback_response(&mut stream, "Waiting", "Waiting for authorization.").await;
@@ -1409,6 +1516,7 @@ mod tests {
 
     async fn save_cache(path: PathBuf, credentials: StoredCredentials) {
         FileCredentialStore::new(
+            &ServiceIo::for_tests(),
             path,
             CacheBinding::new(
                 "https://calendar.example.com/mcp",
@@ -1430,6 +1538,7 @@ mod tests {
         credentials: StoredCredentials,
     ) {
         FileCredentialStore::new(
+            &ServiceIo::for_tests(),
             path,
             CacheBinding::new(
                 server_url,
@@ -1470,7 +1579,11 @@ mod tests {
 
         assert!(error.contains("client_secret"));
         assert!(error.contains("authorization_server"));
-        assert!(parse_authorization_server_pin(None, false).unwrap().is_none());
+        assert!(
+            parse_authorization_server_pin(None, false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1581,6 +1694,7 @@ mod tests {
         )
         .await;
         let token = resolve_browser_oauth_with_opener(
+            &ServiceIo::for_tests(),
             "calendar",
             &format!("{}/mcp", server.url),
             None,
@@ -1617,6 +1731,7 @@ mod tests {
         )
         .await;
         let token = resolve_browser_oauth_with_opener(
+            &ServiceIo::for_tests(),
             "calendar",
             &format!("{}/mcp", server.url),
             None,
@@ -1654,6 +1769,7 @@ mod tests {
         .await;
 
         let token = resolve_browser_oauth_with_opener(
+            &ServiceIo::for_tests(),
             "calendar",
             &format!("{}/mcp", server.url),
             None,
@@ -1719,6 +1835,7 @@ mod tests {
         }))
         .unwrap();
         let store = FileCredentialStore::new(
+            &ServiceIo::for_tests(),
             directory.path().join("tokens.json"),
             CacheBinding::new(
                 &server_url,
@@ -1769,7 +1886,7 @@ mod tests {
             credentials("expired-access", Some("refresh-secret"), 1, 0),
         )
         .await;
-        let token = resolve_browser_oauth_with_opener("calendar", &format!("{}/mcp", server.url), None, Some("client-id"), None, None, None, cache.to_str(), |authorization_url| {
+        let token = resolve_browser_oauth_with_opener(&ServiceIo::for_tests(), "calendar", &format!("{}/mcp", server.url), None, Some("client-id"), None, None, None, cache.to_str(), |authorization_url| {
             let url = url::Url::parse(authorization_url).unwrap();
             let redirect_uri = url.query_pairs().find(|(key, _)| key == "redirect_uri").unwrap().1.into_owned();
             let state = url.query_pairs().find(|(key, _)| key == "state").unwrap().1.into_owned();
@@ -1807,7 +1924,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            discover_authorization(&protected_url, &client)
+            discover_authorization(&ServiceIo::for_tests(), &protected_url, &client)
                 .await
                 .is_err()
         );
@@ -1860,7 +1977,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            discover_authorization(&protected_url, &client)
+            discover_authorization(&ServiceIo::for_tests(), &protected_url, &client)
                 .await
                 .is_err()
         );
@@ -1915,7 +2032,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            discover_authorization(&protected_url, &client)
+            discover_authorization(&ServiceIo::for_tests(), &protected_url, &client)
                 .await
                 .is_err()
         );
@@ -1952,7 +2069,7 @@ mod tests {
             Some("client-secret"),
             &test_discovered("https://calendar.example.com/mcp"),
         );
-        FileCredentialStore::new(path.clone(), original)
+        FileCredentialStore::new(&ServiceIo::for_tests(), path.clone(), original)
             .save(credentials(
                 "access-secret",
                 Some("refresh-secret"),
@@ -1979,7 +2096,7 @@ mod tests {
             },
         );
         assert!(
-            FileCredentialStore::new(path, changed)
+            FileCredentialStore::new(&ServiceIo::for_tests(), path, changed)
                 .load()
                 .await
                 .unwrap()
@@ -2004,7 +2121,7 @@ mod tests {
             &test_discovered("https://calendar.example.com/mcp"),
         );
         assert!(
-            FileCredentialStore::new(path.clone(), binding.clone())
+            FileCredentialStore::new(&ServiceIo::for_tests(), path.clone(), binding.clone())
                 .load()
                 .await
                 .is_err()
@@ -2015,7 +2132,7 @@ mod tests {
         let link = directory.path().join("tokens-link.json");
         symlink(&target, &link).unwrap();
         assert!(
-            FileCredentialStore::new(link, binding)
+            FileCredentialStore::new(&ServiceIo::for_tests(), link, binding)
                 .load()
                 .await
                 .is_err()
@@ -2036,7 +2153,7 @@ mod tests {
             }
         });
         assert_eq!(
-            await_authorization_code(listener, "expected")
+            await_authorization_code(&ServiceIo::for_tests(), listener, "expected")
                 .await
                 .unwrap(),
             "valid-code"
@@ -2059,7 +2176,7 @@ mod tests {
 
         let code = tokio::time::timeout(
             Duration::from_millis(500),
-            await_authorization_code(listener, "expected"),
+            await_authorization_code(&ServiceIo::for_tests(), listener, "expected"),
         )
         .await
         .expect("stalled callback starved the valid callback")
@@ -2082,5 +2199,28 @@ mod tests {
         let debug = format!("{credentials:?}");
         assert!(!debug.contains("access-secret"));
         assert!(!debug.contains("refresh-secret"));
+    }
+
+    #[tokio::test]
+    async fn credential_io_requires_a_service_grant() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.json");
+        let binding = CacheBinding::new(
+            "https://calendar.example.com/mcp",
+            None,
+            None,
+            None,
+            &test_discovered("https://calendar.example.com/mcp"),
+        );
+        let store = FileCredentialStore::new(&ServiceIo::default(), path.clone(), binding);
+        assert!(
+            store
+                .save(credentials("private", None, 3600, now()))
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        assert!(store.load().await.is_err());
+        assert!(store.clear().await.is_err());
     }
 }

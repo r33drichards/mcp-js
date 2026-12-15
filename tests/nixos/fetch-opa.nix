@@ -42,7 +42,16 @@ in
         settings = {
           node_id = "test";
           http_port = 3000;
-          policies = {
+          bind_host = "127.0.0.1";
+          policies = (import ./policies.nix { inherit pkgs; console = true; }) // {
+            evaluator.url = ''inline:rego:package mcp.evaluator
+              default allow = false
+              allow if {
+                  input.operation == "evaluate"
+                  input.method == "POST"
+                  input.url == "http://localhost:8181/v1/data/mcp/fetch"
+              }
+            '';
             fetch = {
               policies = [{
                 url = "http://localhost:8181";

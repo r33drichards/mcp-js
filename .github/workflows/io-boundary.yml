@@ -1,0 +1,20 @@
+name: I/O boundary
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-nix-shell
+      - name: Check registered I/O boundaries and negative fixture
+        run: nix develop "$MCP_CI_NIX_PROFILE" --command python3 scripts/io-boundary/check.py
+      - name: Check compile-time I/O grants
+        run: nix develop "$MCP_CI_NIX_PROFILE" --command python3 scripts/check-io-capabilities.py

@@ -11,8 +11,6 @@ permissions:
   contents: read
 
 env:
-  # rusty_v8 version must match the deno_core rev in Cargo.toml
-  RUSTY_V8_VERSION: "152.2.0"
   # CLI glibc floor: 2.17 = RHEL7 / CentOS7 era (no V8, reqwest only)
   GLIBC_FLOOR: "2.17"
   # Server glibc floor: 2.27 = Ubuntu 18.04 era
@@ -150,6 +148,7 @@ jobs:
 
       - name: Fetch rusty_v8 static library
         run: |
+          RUSTY_V8_VERSION="$(jq -er '.rusty_v8.version' patches/v8-sandbox.json)"
           URL="https://github.com/denoland/rusty_v8/releases/download/v${RUSTY_V8_VERSION}/librusty_v8_release_${{ matrix.rusty_v8_target }}.a.gz"
           curl -fL "$URL" -o librusty_v8.a.gz && gunzip librusty_v8.a.gz
           echo "RUSTY_V8_ARCHIVE=$(pwd)/librusty_v8.a" >> $GITHUB_ENV
@@ -205,7 +204,8 @@ jobs:
           set -euo pipefail
           target/${{ matrix.target }}/release/server --version
           cli-bins/macos-arm64/mcp-v8-cli --version
-          target/${{ matrix.target }}/release/server --bind-host 127.0.0.1 --http-port 18080 &
+          target/${{ matrix.target }}/release/server --bind-host 127.0.0.1 --http-port 18080 \
+            --policies-json "$(python3 server/tests/fixtures/e2e_policies.py release)" &
           trap 'kill "$!" 2>/dev/null || true' EXIT
           bash scripts/verify-release-cli-downloads.sh http://127.0.0.1:18080 \
             cli-bins/linux-x86_64/mcp-v8-cli cli-bins/linux-arm64/mcp-v8-cli cli-bins/macos-arm64/mcp-v8-cli
@@ -294,10 +294,20 @@ jobs:
           docker buildx build --platform ${{ matrix.platform }} --load \
             --build-context release_assets=dist/final --build-arg MCP_V8_USE_LOCAL_ASSETS=1 \
             -t mcp-js-release-smoke .
+          # Exercise the image exactly as packaged: no arguments, so the
+          # entrypoint's baked default policy map is what lets it start.
           docker run -d --name mcp-js-release-smoke -p 127.0.0.1:18080:8080 mcp-js-release-smoke
           trap 'docker logs mcp-js-release-smoke; docker rm -f mcp-js-release-smoke' EXIT
           bash scripts/verify-release-cli-downloads.sh http://127.0.0.1:18080 \
             dist/final/mcp-v8-cli-linux-x86_64 dist/final/mcp-v8-cli-linux-arm64 dist/final/mcp-v8-cli-macos-arm64
+          # And the registry's stdio invocation from server.json (PORT
+          # cleared, --heap-store none, baked policy map): it must answer an
+          # MCP initialize instead of bailing on the service-policy
+          # requirement.
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"release-smoke","version":"0"}}}' \
+            | timeout 30 docker run --rm -i -e PORT= mcp-js-release-smoke \
+                --heap-store none --policies-json /etc/mcp-v8/policies.json \
+            | grep -q '"serverInfo"'
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

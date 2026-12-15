@@ -6,6 +6,9 @@
 //! should return instructional text telling the caller to use the module from
 //! JavaScript via `run_js` (the module is exposed as the `__wasm_math` global).
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::Duration;
@@ -44,6 +47,7 @@ impl WasmServer {
         args.extend(extra_args.iter().map(|s| s.to_string()));
 
         let mut child = Command::new(server_bin)
+            .arg("--policies-json").arg(approval::merge(serde_json::json!({"wasm":{"pre":[{"url":"inline:js:function pre(){return {allow:true}}"}]}})))
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

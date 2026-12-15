@@ -195,7 +195,7 @@ fn host_owned_engine_runs_js_on_patched_sled() {
                 .flush_every_ms(None)
                 .open()
                 .unwrap();
-            let node = ClusterNode::new_authenticated(
+            let node = ClusterNode::new_authenticated_with_io(
                 ClusterConfig {
                     node_id: "n0".into(),
                     election_timeout_min: Duration::from_millis(50),
@@ -204,6 +204,7 @@ fn host_owned_engine_runs_js_on_patched_sled() {
                 },
                 db.clone(),
                 CLUSTER_TOKEN.into(),
+                test_cluster_io(),
             )
             .unwrap();
             node.start_background_tasks().unwrap();
@@ -278,7 +279,7 @@ fn observer_runs_js_and_publishes_label_on_host() {
             .flush_every_ms(None)
             .open()
             .unwrap();
-        let node = ClusterNode::new_authenticated(
+        let node = ClusterNode::new_authenticated_with_io(
             ClusterConfig {
                 node_id: "n0".into(),
                 election_timeout_min: Duration::from_millis(50),
@@ -287,6 +288,7 @@ fn observer_runs_js_and_publishes_label_on_host() {
             },
             db.clone(),
             CLUSTER_TOKEN.into(),
+            test_cluster_io(),
         )
         .unwrap();
         node.start_background_tasks().unwrap();
@@ -367,7 +369,7 @@ fn owner_two_crashes_keep_distinct_acknowledged_js_snapshots() {
                 .open()
                 .unwrap();
             let incarnation = opened.fetch_add(1, Ordering::SeqCst) + 1;
-            let node = ClusterNode::new_authenticated(
+            let node = ClusterNode::new_authenticated_with_io(
                 ClusterConfig {
                     node_id: "n0".into(),
                     election_timeout_min: Duration::from_millis(50),
@@ -376,6 +378,7 @@ fn owner_two_crashes_keep_distinct_acknowledged_js_snapshots() {
                 },
                 db.clone(),
                 CLUSTER_TOKEN.into(),
+                test_cluster_io(),
             )
             .unwrap();
             node.start_background_tasks().unwrap();
@@ -475,10 +478,11 @@ fn invalid_snapshot_head_is_not_reported_as_absent_file() {
             .flush_every_ms(None)
             .open()
             .unwrap();
-        let node = ClusterNode::new(
+        let node = ClusterNode::new_with_io(
             ClusterConfig { node_id: "n0".into(), ..ClusterConfig::default() },
             db.clone(),
-        );
+            test_cluster_io(),
+        ).unwrap();
         let host = ScenarioHost::new(node, db);
         let listener = TcpListener::bind(("0.0.0.0", 4301)).await?;
         let (stream, _) = listener.accept().await?;
@@ -693,10 +697,11 @@ fn dropping_scenario_host_stops_its_blob_pump() {
             .flush_every_ms(None)
             .open()
             .unwrap();
-        let node = ClusterNode::new(
+        let node = ClusterNode::new_with_io(
             ClusterConfig { node_id: "n0".into(), ..ClusterConfig::default() },
             db.clone(),
-        );
+            test_cluster_io(),
+        ).unwrap();
         let host = ScenarioHost::new(node, db);
         let pump = host.pump_abort_handle();
         assert!(!pump.is_finished(), "pump should run while host is alive");
@@ -740,6 +745,7 @@ fn stalled_console_owner_fails_execution_and_releases_worker() {
         // Hold the receiver open without polling it until execution finishes.
         let (bridge, _pump) = HostConsoleBridge::new(registry.clone());
         let engine = Engine::new_stateless(64 << 20, 30, 1)
+            .with_io_hooks(engine_cluster_tests::scenario_io())
             .with_execution_registry(registry)
             .with_host_console_bridge(bridge);
         let id = engine
@@ -807,7 +813,7 @@ fn stale_console_writer_is_fenced_after_fresh_reopen() {
         async move {
             let db = sled::Config::new().path("/stale-console").flush_every_ms(None).open().unwrap();
             let incarnation = opened.fetch_add(1, Ordering::SeqCst) + 1;
-            let node = ClusterNode::new_authenticated(
+            let node = ClusterNode::new_authenticated_with_io(
                 ClusterConfig {
                     node_id: "n0".into(),
                     election_timeout_min: Duration::from_millis(50),
@@ -816,6 +822,7 @@ fn stale_console_writer_is_fenced_after_fresh_reopen() {
                 },
                 db.clone(),
                 CLUSTER_TOKEN.into(),
+                test_cluster_io(),
             )
             .unwrap();
             node.start_background_tasks().unwrap();
@@ -887,3 +894,7 @@ fn stale_console_writer_is_fenced_after_fresh_reopen() {
     assert!(fenced.is_err(),
         "a console writer captured before the crash must be fenced after the reopen: {fenced:?}");
 }
+
+#[path = "../../../server/tests/support/cluster.rs"]
+mod cluster_io_fixture;
+use cluster_io_fixture::test_cluster_io;

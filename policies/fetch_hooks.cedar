@@ -28,4 +28,4 @@ forbid (
     action == Action::"post",
     resource == HookResource::"fetch"
 )
-when { context.output.headers has "x-internal-trace" };
+when { context.output has headers && context.output.headers has "x-internal-trace" };

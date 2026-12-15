@@ -10,9 +10,16 @@ stores default to `none`.
 
 Code can be granted carefully scoped host capabilities — network (`fetch`),
 filesystem, subprocess, WebAssembly, ES-module imports, and calls to *other* MCP
-servers — each gated by **OPA/Rego policies**. The server speaks stdio, Streamable
+servers — each requiring explicit approval from **hooks or OPA/Rego policies**. The server speaks stdio, Streamable
 HTTP, or SSE, can authenticate requests with JWT/JWKS, and can form a **Raft
 cluster** that replicates session metadata.
+
+Start with the [local service policy](how-to/policies.md#start-a-local-server).
+The CLI needs authority for its own transport and storage. Grant guest
+operations separately, including console output. To run JavaScript inside
+your own application, start with the [embedded libraries](install/embedded-libraries.md)
+for Node.js, Python and static UniFFI. Embedded applications can run pure
+computation without a policy.
 
 <figure class="docs-video" markdown="span">
   <video controls preload="none" playsinline
@@ -39,14 +46,16 @@ cluster** that replicates session metadata.
 
 ## New capabilities to evaluate
 
+- [Read and verify an MCP skill](tutorials/first-skill.md), then
+  [serve your own catalog](how-to/skills.md) from a directory or filesystem snapshot.
 - [Schedule work](tutorials/first-schedule.md) with cron/timezones, cancellation,
   and fenced worker admission. The scheduler remains experimental.
 - [Create HTTP functions](tutorials/first-http-function.md) and update definitions
   without restarting, through HTTP or MCP management.
 - [Choose SQLite or DynamoDB metadata](how-to/metadata-backends.md) while keeping
   [runtime bytes in S3 or files](concepts/runtime-storage.md).
-- [Embed the native JavaScript SDK](how-to/native-javascript-sdk.md) and provide
-  host tools; Linux x64 releases have glibc and musl/Alpine variants.
+- [Compare embedded runtime limits and overhead](reference/embedded-runtime.md)
+  before moving large binary buffers into JavaScript.
 - [Validate builds and performance](how-to/development-validation.md) with cached
   compilation, fault replay, and reproducible filesystem workloads.
 
@@ -78,6 +87,7 @@ examples, and project discussion.
 | [Transports: stdio, HTTP, SSE](concepts/transports.md) | Connect MCP clients three ways, plus a REST sidecar |
 | [Network access with fetch](concepts/fetch.md) | Policy-gated `fetch()` with server-side header/OAuth injection |
 | [Filesystem access](concepts/filesystem.md) | Policy-gated file I/O from JS |
+| [Skills over MCP](concepts/skills.md) | Discover bundles, check file digests and [publish managed revisions](reference/skills.md#authoring-tools) |
 | [Subprocess execution](concepts/subprocess.md) | Policy-gated process spawning from JS |
 | [WebAssembly modules](concepts/wasm-modules.md) | Embed host WASM modules as JS globals |
 | [ES module imports](concepts/module-imports.md) | Optional, policy-gated external imports |

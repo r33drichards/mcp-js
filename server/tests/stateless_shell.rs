@@ -1,6 +1,9 @@
 /// Tests for stateless shell mode — verifies that `StatelessMcpService::run_js`
 /// executes code and returns console output directly (no execution IDs exposed).
 
+#[path = "support/approval.rs"]
+mod approval;
+use server::engine::hooks::HookChain;
 use std::sync::{Arc, Once};
 use server::engine::{initialize_v8, Engine};
 use server::engine::execution::ExecutionRegistry;
@@ -24,13 +27,15 @@ fn create_test_engine() -> Engine {
     let tmp = std::env::temp_dir().join(format!("mcp-stateless-shell-test-{}-{}", std::process::id(), rand_id()));
     let registry = ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
     Engine::new_stateless(8 * 1024 * 1024, 30, 4)
+        .with_io_hooks(approval::network())
         .with_execution_registry(Arc::new(registry))
 }
 
 /// Like `create_test_engine`, but with `run_js` file-path reads allowed for
-/// any path (`--allow-run-js-file` equivalent).
+/// any path through a test-only grant.
 fn create_test_engine_allow_file() -> Engine {
-    create_test_engine().with_run_js_file_policy(RunJsFilePolicy::AllowAll)
+    let chain = HookChain::from_policy("run_js_file", approval::policy());
+    create_test_engine().with_run_js_file_policy(RunJsFilePolicy::Policy(Arc::new(chain)))
 }
 
 /// Run stateless run_js via the shared dispatcher and return its JSON body
@@ -161,7 +166,7 @@ async fn test_stateless_shell_top_level_await_async_chain() {
 // ── run_js `file` parameter (server-side file-path execution) ────────────
 
 #[tokio::test]
-async fn test_run_js_file_allow_all_reads_and_runs() {
+async fn test_run_js_file_policy_reads_and_runs() {
     ensure_v8();
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("script.js");

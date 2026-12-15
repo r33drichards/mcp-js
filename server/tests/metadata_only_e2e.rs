@@ -1,8 +1,8 @@
 /// End-to-end tests for metadata-only mode (`--metadata-only`).
 ///
 /// A metadata-only node serves Raft replication of session metadata (session
-/// log, heap tags, fs labels) and nothing else: no V8 engine, no MCP
-/// transport, no REST API, no policies. Each test spawns the real server
+/// log, heap tags, fs labels) under a service policy. Guest execution, MCP
+/// and REST are disabled. Each test spawns the real server
 /// binary and observes the Raft HTTP surface on `--cluster-port`, which in
 /// this mode is the node's entire surface.
 
@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 
+const SERVICE_POLICY: &str = r#"{"service":{"policies":[{"url":"inline:rego:package mcp.service\ndefault allow = true"}]}}"#;
 const CLUSTER_TOKEN: &str = "metadata-e2e-cluster-token";
 
 /// Reserve a free localhost port (released before the server binds it).
@@ -29,6 +30,7 @@ fn temp_dir(tag: &str) -> tempfile::TempDir {
 
 fn spawn_server(args: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_server"))
+        .env("MCP_V8_POLICIES_JSON", SERVICE_POLICY)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -227,6 +229,7 @@ async fn full_node_joins_metadata_leader_as_learner() {
 /// `kill_on_drop` reaps the child if the timeout fires.
 async fn run_expecting_failure(args: &[&str]) -> (bool, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_server"))
+        .env("MCP_V8_POLICIES_JSON", SERVICE_POLICY)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -278,7 +281,6 @@ async fn metadata_only_conflicts_with_mcp_transports_and_js_config() {
     for conflicting in [
         vec!["--http-port", "39901"],
         vec!["--sse-port", "39902"],
-        vec!["--policies-json", "{}"],
         vec!["--allow-run-js-file"],
     ] {
         let mut args = vec![
@@ -323,4 +325,21 @@ async fn metadata_only_rejects_conflicting_config_file_values() {
         stderr.contains("--metadata-only cannot be combined with --http-port"),
         "expected the runtime conflict error, got: {stderr}"
     );
+}
+
+
+#[tokio::test]
+async fn metadata_only_observer_does_not_open_the_cluster_store() {
+    let data = temp_dir("no-approval");
+    let path = data.path().join("sessions");
+    let (success, stderr) = run_expecting_failure(&[
+        "--metadata-only",
+        "--cluster-port", "39907",
+        "--cluster-token", CLUSTER_TOKEN,
+        "--session-db-path", path.to_str().unwrap(),
+        "--policies-json", r#"{"service":{"pre":[{"url":"inline:js:function pre(){return true}"}]}}"#,
+    ]).await;
+    assert!(!success);
+    assert!(stderr.contains("cluster_open") && stderr.contains("denied"), "{stderr}");
+    assert!(!path.exists());
 }

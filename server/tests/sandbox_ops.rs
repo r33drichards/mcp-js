@@ -6,6 +6,9 @@
 /// Since all code runs as ES modules (no expression return values), tests use
 /// console.log() to capture output via sled and assert on the captured content.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::Once;
 use server::engine::{ExecutionConfig, HardeningConfig};
 
@@ -48,7 +51,7 @@ fn test_op_panic_returns_error_instead_of_crashing() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateless(
         r#"
         try {
@@ -76,7 +79,7 @@ fn test_op_panic_uncaught_is_js_error() {
     let heap_bytes = 8 * 1024 * 1024;
     let (result, _oom) = server::engine::execute_stateless(
         r#"Deno.core.ops.op_panic("deliberate panic")"#,
-        ExecutionConfig::new(heap_bytes),
+        ExecutionConfig::new(heap_bytes).io_hooks(approval::io()),
     );
     // Should be an Err (JS exception), but the process should NOT crash.
     assert!(result.is_err(), "Uncaught panic should be a JS error");
@@ -93,7 +96,7 @@ fn test_print_does_not_crash() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateless(
         r#"
         Deno.core.print("this should not appear on stdout");
@@ -117,7 +120,7 @@ fn test_print_routes_through_console_when_available() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateless(
         r#"
         Deno.core.print("captured via print");
@@ -142,7 +145,7 @@ fn test_stateful_op_panic_returns_error() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateful(
         r#"
         try {
@@ -170,7 +173,7 @@ fn test_print_prototype_bypass_is_neutralized() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateless(
         r#"
         // Attempt prototype-chain bypass: accessing the original core via prototype
@@ -202,7 +205,7 @@ fn test_core_not_reconfigurable() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateless(
         r#"
         try {
@@ -231,7 +234,7 @@ fn test_prototype_chain_severed() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateless(
         r#"
         var proto = Object.getPrototypeOf(Deno.core);
@@ -257,13 +260,13 @@ fn test_process_survives_after_panic_interception() {
     // First execution triggers the intercepted panic.
     let (result1, _) = server::engine::execute_stateless(
         r#"Deno.core.ops.op_panic("test")"#,
-        ExecutionConfig::new(heap_bytes),
+        ExecutionConfig::new(heap_bytes).io_hooks(approval::io()),
     );
     assert!(result1.is_err());
 
     // Second execution should work fine -- V8 is not corrupted.
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone());
     let (result2, _) = server::engine::execute_stateless(
         r#"console.log(1 + 1)"#,
         config,
@@ -285,7 +288,7 @@ fn test_ops_are_frozen() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes)
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io())
         .console_tree(tree.clone())
         .hardening(HardeningConfig::all());
     let (result, _oom) = server::engine::execute_stateless(
@@ -307,7 +310,7 @@ fn test_bootstrap_not_accessible() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes)
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io())
         .console_tree(tree.clone())
         .hardening(HardeningConfig::all());
     let (result, _oom) = server::engine::execute_stateless(
@@ -329,7 +332,7 @@ fn test_proxy_details_neutralized() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes)
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io())
         .console_tree(tree.clone())
         .hardening(HardeningConfig::all());
     let (result, _oom) = server::engine::execute_stateless(
@@ -356,7 +359,7 @@ fn test_ops_not_replaceable() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes)
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io())
         .console_tree(tree.clone())
         .hardening(HardeningConfig::all());
     let (result, _oom) = server::engine::execute_stateless(
@@ -386,7 +389,7 @@ fn test_shared_array_buffer_disabled() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes)
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io())
         .console_tree(tree.clone())
         .hardening(HardeningConfig::all());
     let (result, _oom) = server::engine::execute_stateless(
@@ -421,7 +424,7 @@ fn test_shared_array_buffer_available_by_default() {
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
     // No .hardening(...) — default is all-off.
-    let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateless(
         r#"
         try {
@@ -448,7 +451,7 @@ fn test_ops_not_frozen_by_default() {
     ensure_v8();
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(heap_bytes).console_tree(tree.clone());
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io()).console_tree(tree.clone());
     let (result, _oom) = server::engine::execute_stateless(
         r#"console.log("frozen=" + Object.isFrozen(Deno.core.ops));"#,
         config,
@@ -469,7 +472,7 @@ fn test_only_requested_mitigation_applies() {
     let heap_bytes = 8 * 1024 * 1024;
     let (tree, tmp) = console_tree();
     // Enable ONLY remove_shared_memory: SAB goes away but ops stay unfrozen.
-    let config = ExecutionConfig::new(heap_bytes)
+    let config = ExecutionConfig::new(heap_bytes).io_hooks(approval::io())
         .console_tree(tree.clone())
         .hardening(HardeningConfig {
             remove_shared_memory: true,

@@ -21,7 +21,7 @@ impl Runner {
         let management = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = management.local_addr().unwrap();
         let cluster_addr = cluster.local_addr().unwrap();
-        let config = json!({"node_id":"test", "advertise_addr":cluster_addr.to_string(), "cluster_port":cluster_addr.port(), "peers":[], "data_dir":dir.path().join("data"), "admission_addr":"127.0.0.1:0", "admission_bearer_env":"TEST_ADMISSION", "cluster_bearer_env":"TEST_CLUSTER", "cluster_signing_key_env":"TEST_CLUSTER_SIGNING", "cluster_public_key_envs":{"test":"TEST_CLUSTER_PUBLIC"}, "management":{"addr":addr.to_string(),"bearer_env":"TEST_OPERATOR","recovery_bearer_env":"TEST_RECOVERY"}, "remote":{"url":"http://127.0.0.1:1","namespace":"test","worker_id":"test","bearer_env":"TEST_WORKER","expires_at":Utc::now()+Delta::hours(1),"session":"test","timeout_seconds":1,"heap_mb":32}});
+        let config = json!({"service_operations":TEST_GRANTS,"node_id":"test", "advertise_addr":cluster_addr.to_string(), "cluster_port":cluster_addr.port(), "peers":[], "data_dir":dir.path().join("data"), "admission_addr":"127.0.0.1:0", "admission_bearer_env":"TEST_ADMISSION", "cluster_bearer_env":"TEST_CLUSTER", "cluster_signing_key_env":"TEST_CLUSTER_SIGNING", "cluster_public_key_envs":{"test":"TEST_CLUSTER_PUBLIC"}, "management":{"addr":addr.to_string(),"bearer_env":"TEST_OPERATOR","recovery_bearer_env":"TEST_RECOVERY"}, "remote":{"url":"http://127.0.0.1:1","namespace":"test","worker_id":"test","bearer_env":"TEST_WORKER","expires_at":Utc::now()+Delta::hours(1),"session":"test","timeout_seconds":1,"heap_mb":32}});
         let path = dir.path().join("config.json");
         std::fs::write(&path, config.to_string()).unwrap();
         drop(cluster);
@@ -412,3 +412,28 @@ async fn cancellation_after_disable_and_explicit_recovery_keep_existing_semantic
     runner.child.kill().await.unwrap();
     runner.child.wait().await.unwrap();
 }
+
+const TEST_GRANTS: &[&str] = &[
+    "runtime.signal",
+    "diagnostics.log",
+    "cluster_open",
+    "cluster_read",
+    "cluster_scan",
+    "cluster_write",
+    "cluster_flush",
+    "cluster_bind",
+    "cluster_accept",
+    "cluster_receive",
+    "cluster_respond",
+    "cluster_rpc",
+    "cluster_entropy",
+    "scheduler_read",
+    "scheduler_write",
+    "scheduler_reserve",
+    "scheduler_secret",
+    "scheduler_bind",
+    "scheduler_submit",
+    "scheduler_status",
+    "scheduler_cancel",
+    "scheduler_admit",
+];

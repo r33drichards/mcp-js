@@ -6,9 +6,11 @@ usage() {
 Usage: scripts/generate-uniffi-bindings.sh <swift|kotlin|python|ruby> [output-dir]
 
 Environment:
-  PROFILE           Cargo profile to build (default: debug)
+  PROFILE           Cargo profile to build (default: release)
   TARGET            Optional Rust target triple
   CARGO_TARGET_DIR  Optional Cargo target directory
+  MCP_JS_V8_BUNDLE  Optional directory containing the extracted target kit
+  UNIFFI_STATIC_LIB Existing verified static library (skip the build)
 USAGE
 }
 
@@ -39,31 +41,17 @@ if [[ "$uniffi_version" != "uniffi-bindgen 0.32.0" ]]; then
 fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-profile="${PROFILE:-debug}"
+profile="${PROFILE:-release}"
 out_dir="${2:-$repo_root/generated/uniffi/$language}"
-target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
-
-cargo_args=(build -p mcp-v8-uniffi)
-profile_dir="$profile"
-if [[ "$profile" == "release" ]]; then
-  cargo_args+=(--release)
-elif [[ "$profile" != "debug" ]]; then
-  cargo_args+=(--profile "$profile")
+target_dir="${CARGO_TARGET_DIR:-$repo_root/target/embedded}"
+target="${TARGET:-${CARGO_BUILD_TARGET:-}}"
+if [[ -z "$target" && "$(rustc -vV)" == *"host: x86_64-unknown-linux-musl"* ]]; then
+  target=x86_64-unknown-linux-musl
 fi
-if [[ -n "${TARGET:-}" ]]; then
-  cargo_args+=(--target "$TARGET")
-  artifact_dir="$target_dir/$TARGET/$profile_dir"
-else
-  artifact_dir="$target_dir/$profile_dir"
+library="${UNIFFI_STATIC_LIB:-$target_dir/${target:+$target/}$profile/libmcp_v8_uniffi.a}"
+if [[ -z "${UNIFFI_STATIC_LIB:-}" ]]; then
+  bash "$repo_root/scripts/build-embedded.sh"
 fi
-
-case "${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}" in
-  *-windows-*) library="$artifact_dir/mcp_v8_uniffi.lib" ;;
-  *) library="$artifact_dir/libmcp_v8_uniffi.a" ;;
-esac
-
-cd "$repo_root"
-cargo "${cargo_args[@]}"
 
 if [[ ! -f "$library" ]]; then
   echo "Expected static library was not produced: $library" >&2
@@ -72,6 +60,11 @@ fi
 
 rm -rf "$out_dir"
 mkdir -p "$out_dir"
+# UniFFI runs cargo metadata from its working directory. Preserve the caller's
+# paths before switching to the workspace that defines the interface.
+out_dir="$(realpath "$out_dir")"
+library="$(realpath "$library")"
+cd "$repo_root"
 uniffi-bindgen generate \
   --language "$language" \
   --out-dir "$out_dir" \

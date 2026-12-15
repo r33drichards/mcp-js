@@ -24,7 +24,7 @@ mcp-v8 exposes a V8 JavaScript runtime as MCP tools. Agents can run JS/TS code, 
 
 - Stateful MCP: `run_js(code, [file], [heap], [heap_memory_max_mb], [execution_timeout_secs], [tags])` submits async execution and returns `execution_id`; use `get_execution(execution_id)` and `get_execution_output(execution_id, ...)` to poll/read output.
 - Stateless MCP: `run_js(code, [file], [heap_memory_max_mb], [execution_timeout_secs])` waits internally and returns `{output, error}` directly.
-- `code` vs `file`: pass inline `code`, or `file` to read the script from a path on the server's own filesystem (provide one, not both). `file` is off by default — the server must be started with `--allow-run-js-file` or a `run_js_file` policy.
+- `code` vs `file`: pass inline `code`, or `file` to read the script from a path on the server's own filesystem (provide one, not both). `file` is off by default — the server must be started with an approving `run_js_file` policy.
 - Stateful MCP only: `cancel_execution(execution_id)` and `list_executions()`.
 
 ### Artifacts (returning images and other non-text content)

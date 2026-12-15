@@ -2,9 +2,10 @@
 //!
 //! One TOML or JSON file configures everything the CLI can. Scalar keys mirror
 //! flag names (`http_port = 8080` ≡ `--http-port 8080`; dashes and underscores
-//! are interchangeable), and four structured sections inline what is otherwise
+//! are interchangeable), and structured sections inline what is otherwise
 //! a separate JSON file or inline-JSON flag:
 //!
+//! - `skills`        → `--skills-config`       (host, snapshot and agent sources)
 //! - `wasm`          → `--wasm-config`         (table: name → path string or `{path, max_memory_bytes, description}`)
 //! - `mcp_servers`   → `--mcp-config`          (array of server objects)
 //! - `fetch_headers` → `--fetch-header-config` (array of header-rule objects)
@@ -22,6 +23,30 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillsConfig {
+    pub host_dir: Option<String>,
+    pub snapshot: Option<SkillSnapshot>,
+    pub agent: Option<SkillAgent>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillSnapshot {
+    pub label: Option<String>,
+    pub ca_id: Option<String>,
+    pub root: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillAgent {
+    pub id: String,
+    #[serde(default)]
+    pub allow_edits: bool,
+}
 
 /// Structured config-file sections. Each replaces a flag that accepts inline
 /// JSON (or a path to a JSON file): the section value is re-serialized to JSON
@@ -55,6 +80,7 @@ impl Shape {
 }
 
 pub const SECTIONS: &[Section] = &[
+    Section { key: "skills", target_arg: "skills_config", shape: Shape::Object },
     Section { key: "wasm", target_arg: "wasm_config", shape: Shape::Object },
     Section { key: "mcp_servers", target_arg: "mcp_config", shape: Shape::Array },
     Section { key: "fetch_headers", target_arg: "fetch_header_config", shape: Shape::Array },
@@ -400,6 +426,35 @@ mod tests {
 
         let policies: Value = serde_json::from_str(cli.policies_json.as_deref().unwrap()).unwrap();
         assert_eq!(policies["fetch"]["mode"], "all");
+    }
+
+    #[test]
+    fn toml_proxy_settings_reach_the_structured_loaders() {
+        let cli = parse_with_config(
+            r#"
+            [[mcp_servers]]
+            name = "east"
+            transport = "http"
+            url = "https://east.example/mcp"
+            compatibility = ["logging"]
+            trusted = true
+
+            [policies.mcp_proxy]
+            pre = [{ url = "inline:js:function pre() { return { allow: true } }" }]
+            "#,
+            &[],
+        );
+        let sources: Vec<crate::bootstrap::McpSourceConfig> =
+            serde_json::from_str(cli.mcp_config.as_deref().unwrap()).unwrap();
+        assert_eq!(sources[0].server.name, "east");
+        assert_eq!(sources[0].compatibility, ["logging"]);
+        assert!(sources[0].trusted);
+        let policies: crate::bootstrap::PolicyBootstrapConfig =
+            serde_json::from_str(cli.policies_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            policies.mcp_proxy.unwrap().pre[0].url,
+            "inline:js:function pre() { return { allow: true } }"
+        );
     }
 
     #[test]

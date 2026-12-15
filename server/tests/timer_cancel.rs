@@ -7,6 +7,9 @@
 //! wraps every async Rust call in a ~25-day `setTimeout`), which previously
 //! left the execution pending until the sleep fired.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use server::engine::execution::ExecutionRegistry;
 use server::engine::{Engine, initialize_v8};
 use std::sync::{Arc, Once};
@@ -36,6 +39,7 @@ fn create_test_engine(timeout_secs: u64) -> Engine {
     let registry =
         ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
     Engine::new_stateless(8 * 1024 * 1024, timeout_secs, 4)
+        .with_io_hooks(approval::io())
         .with_execution_registry(Arc::new(registry))
 }
 

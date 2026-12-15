@@ -372,6 +372,29 @@ tokio-test = "0.4"
 tokio = { version = "1.45.0", features = ["rt-multi-thread", "process"] }
 ```
 
+### mcp_clients_e2e.py
+
+Seven tests run released MCP clients against the server binary. FastMCP
+exercises qualified resources, prompts, completions, skills and tool calls
+over stdio and Streamable HTTP. It also pages through local and upstream
+skills and verifies that each copy of the same skill returns its own files.
+A FastMCP worker completes a remote task
+and publishes an event that the client polls and replays over a push stream.
+MCP Inspector checks legacy stdio prompts and verifies both upstream skill
+manifests over HTTP. MCPorter checks discovery with stubs enabled, tool
+results, schema errors and policy denials. The upstream journals confirm
+that denied requests never reached their targets.
+
+From the workspace root, use Node 24.22.1, npm and uv. Set `SERVER_BIN` to
+test an existing binary and skip the build. All servers run locally with
+temporary configuration and storage. No accounts or API keys are required.
+
+```sh
+cargo build --locked -p server --bin server
+npm ci --prefix server/tests/mcp_clients --ignore-scripts --no-audit --no-fund
+uv run --no-project --python 3.12 --script server/tests/mcp_clients_e2e.py
+```
+
 ### python_framework_e2e.py
 
 Exercises a Python framework integration chain using the production server

@@ -1,7 +1,9 @@
 use crate::scheduled_protocol::Dispatch;
+use crate::service_io::ServiceIo;
 use chrono::{DateTime, Utc};
 use mcp_js_scheduler_core::{Outcome, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::time::Duration;
 
 /// Operator-owned execution authority; only the credential reference is durable.
@@ -18,6 +20,7 @@ pub struct RemoteConfig {
     pub heap_mb: usize,
 }
 pub struct RemoteExecutor {
+    io: ServiceIo,
     config: RemoteConfig,
     client: reqwest::Client,
 }
@@ -25,9 +28,21 @@ impl RemoteExecutor {
     /// Cancel by the durable invocation binding, including when the submit ACK
     /// was lost. Expiry prevents new admission, not cleanup of admitted work.
     pub async fn cancel(&self, dispatch: Dispatch) -> Outcome {
+        if let Err(error) = self.io.check(
+            "scheduler_secret",
+            json!({"origin":self.config.url, "action":"cancel"}),
+        ) {
+            return Outcome::Unknown(error);
+        }
         let Ok(token) = std::env::var(&self.config.bearer_env) else {
             return Outcome::Unknown("cancellation credential unavailable".into());
         };
+        if let Err(error) = self.io.check(
+            "scheduler_cancel",
+            json!({"origin":self.config.url, "action":"cancel"}),
+        ) {
+            return Outcome::Unknown(error);
+        }
         let response = self
             .client
             .post(format!(
@@ -43,6 +58,12 @@ impl RemoteExecutor {
         };
         if !response.status().is_success() {
             return Outcome::Unknown("cancellation not confirmed".into());
+        }
+        if let Err(error) = self.io.check(
+            "scheduler_read",
+            json!({"origin":self.config.url, "action":"cancel"}),
+        ) {
+            return Outcome::Unknown(error);
         }
         let Ok(status) = response.json::<serde_json::Value>().await else {
             return Outcome::Unknown("invalid cancellation response".into());
@@ -60,6 +81,9 @@ impl RemoteExecutor {
         }
     }
     pub fn new(config: RemoteConfig) -> Result<Self> {
+        Self::new_with_io(config, ServiceIo::default())
+    }
+    pub fn new_with_io(config: RemoteConfig, io: ServiceIo) -> Result<Self> {
         let url = reqwest::Url::parse(&config.url).map_err(|e| e.to_string())?;
         if url.scheme() != "https"
             && !(url.scheme() == "http"
@@ -92,7 +116,7 @@ impl RemoteExecutor {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { config, client })
+        Ok(Self { config, client, io })
     }
     pub async fn execute_authorized(&self, dispatch: Dispatch) -> Outcome {
         if dispatch.validate().is_err()
@@ -103,6 +127,12 @@ impl RemoteExecutor {
         }
         if Utc::now() >= self.config.expires_at {
             return Outcome::Failed("operator grant expired before submission".into());
+        }
+        if let Err(error) = self.io.check(
+            "scheduler_secret",
+            json!({"origin":self.config.url, "action":"submit"}),
+        ) {
+            return Outcome::Failed(error);
         }
         let token = match std::env::var(&self.config.bearer_env) {
             Ok(token) if !token.is_empty() => token,
@@ -115,6 +145,12 @@ impl RemoteExecutor {
         let origin = self.config.url.trim_end_matches('/');
         // Exactly one submission attempt. Transport errors, non-202 and malformed
         // responses are ambiguous, never a signal to retry an external execution.
+        if let Err(error) = self.io.check(
+            "scheduler_submit",
+            json!({"origin":self.config.url, "action":"submit"}),
+        ) {
+            return Outcome::Failed(error);
+        }
         let response = self
             .client
             .post(format!("{origin}/api/scheduled/v1/exec"))
@@ -125,6 +161,12 @@ impl RemoteExecutor {
         let Ok(response) = response else {
             return Outcome::Unknown("submission response lost".into());
         };
+        if let Err(error) = self.io.check(
+            "scheduler_read",
+            json!({"origin":self.config.url, "action":"receipt"}),
+        ) {
+            return Outcome::Unknown(error);
+        }
         if response.status() == reqwest::StatusCode::GONE {
             if let Ok(value) = response.json::<serde_json::Value>().await
                 && value["not_launched"] == true
@@ -160,6 +202,12 @@ impl RemoteExecutor {
                     "observation deadline or grant expiry; execution may continue".into(),
                 );
             }
+            if let Err(error) = self.io.check(
+                "scheduler_status",
+                json!({"origin":self.config.url, "action":"poll"}),
+            ) {
+                return Outcome::Unknown(error);
+            }
             let response = self
                 .client
                 .get(format!(
@@ -181,6 +229,12 @@ impl RemoteExecutor {
                 status: String,
                 #[serde(default)]
                 stopped: bool,
+            }
+            if let Err(error) = self.io.check(
+                "scheduler_read",
+                json!({"origin":self.config.url, "action":"poll"}),
+            ) {
+                return Outcome::Unknown(error);
             }
             let Ok(status) = response.json::<Status>().await else {
                 return Outcome::Unknown("invalid execution status".into());

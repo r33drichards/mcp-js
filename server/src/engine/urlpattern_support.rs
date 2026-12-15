@@ -52,7 +52,7 @@ fn op_urlpattern_process_match_input(
     })
 }
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     urlpattern_ext,
     ops = [op_urlpattern_parse, op_urlpattern_process_match_input],
 );

@@ -7,6 +7,17 @@ result block (base64 data + `mimeType`), and `image/*` artifacts are returned
 as exactly that, so a model connected through MCP can *see* the image rather
 than read about it.
 
+Each guest `write`, `read`, `meta` or `list` call needs independent
+approval under `artifacts`. To allow only guest writes, add this entry
+alongside the [service policy](policies.md#start-a-local-server).
+
+```json
+{"artifacts":{"pre":[{"url":"inline:js:function pre(i) { return {allow:i.operation==='write'} }"}]}}
+```
+
+The server separately checks storage and upload grants. Issuing a one-time
+URL also requires `service` approval for `runtime.entropy`.
+
 ## Store an artifact from JavaScript
 
 Call the `artifact(key, mime, bytes)` global anywhere in your code:

@@ -16,15 +16,27 @@ pub struct HeapTagEntry {
 
 #[derive(Clone)]
 pub struct HeapTagStore {
+    pub(crate) policy: crate::owner_storage::StorePolicy,
     db: Arc<dyn MetadataStore>,
     cluster_node: Option<ClusterStorage>,
 }
 
 impl HeapTagStore {
+    pub fn with_service_io(mut self, service: crate::service_io::ServiceIo) -> Self {
+        self.policy = crate::owner_storage::StorePolicy::runtime(service);
+        self
+    }
+
+    pub(crate) fn with_sled_service_io(mut self, service: crate::service_io::ServiceIo) -> Self {
+        self.db = super::heap_storage::guard_metadata(self.db, service.clone(), "sled", "tags");
+        self.with_service_io(service)
+    }
+
     pub fn new(path: &str) -> Result<Self, String> {
         let db = sled::open(path).map_err(|e| format!("Failed to open sled db: {}", e))?;
         Ok(Self {
             db: Arc::new(SledStore(db)),
+            policy: Default::default(),
             cluster_node: None,
         })
     }
@@ -35,12 +47,13 @@ impl HeapTagStore {
             .map_err(|e| format!("Failed to open sled db: {}", e))?;
         Ok(Self {
             db: Arc::new(SledStore(db)),
+            policy: Default::default(),
             cluster_node: None,
         })
     }
 
     pub fn from_store(db: Arc<dyn MetadataStore>) -> Self {
-        Self { db, cluster_node: None }
+        Self { db, policy: Default::default(), cluster_node: None }
     }
 
     pub fn with_cluster(self, node: Arc<ClusterNode>) -> Self {
@@ -58,6 +71,7 @@ impl HeapTagStore {
 
     /// Replace all tags for a heap. Pass an empty map to clear tags.
     pub async fn set_tags(&self, heap: &str, tags: HashMap<String, String>) -> Result<(), String> {
+        self.policy.check("tags.write", serde_json::json!({"heap":heap}))?;
         let key = Self::make_key(heap);
         let value =
             serde_json::to_string(&tags).map_err(|e| format!("Failed to serialize tags: {}", e))?;
@@ -72,6 +86,7 @@ impl HeapTagStore {
 
     /// Get all tags for a heap. Returns empty map if no tags exist.
     pub async fn get_tags(&self, heap: &str) -> Result<HashMap<String, String>, String> {
+        self.policy.check("tags.read", serde_json::json!({"heap":heap}))?;
         let key = Self::make_key(heap);
 
         if let Some(ref cluster) = self.cluster_node {
@@ -101,6 +116,7 @@ impl HeapTagStore {
         heap: &str,
         tags: HashMap<String, String>,
     ) -> Result<(), String> {
+        self.policy.check("tags.merge", serde_json::json!({"heap":heap}))?;
         let key = Self::make_key(heap);
 
         if let Some(ref cluster) = self.cluster_node {
@@ -137,6 +153,7 @@ impl HeapTagStore {
         heap: &str,
         keys: Option<Vec<String>>,
     ) -> Result<(), String> {
+        self.policy.check("tags.delete", serde_json::json!({"heap":heap}))?;
         match keys {
             None => {
                 // Delete all tags — write empty map as tombstone
@@ -158,6 +175,7 @@ impl HeapTagStore {
         &self,
         filter: HashMap<String, String>,
     ) -> Result<Vec<HeapTagEntry>, String> {
+        self.policy.check("tags.query", serde_json::json!({}))?;
         let mut results = Vec::new();
 
         if let Some(ref cluster) = self.cluster_node {

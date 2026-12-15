@@ -93,7 +93,7 @@ async fn accepted_is_not_completion_and_submission_is_never_repeated() {
             });
         }
     });
-    let executor = RemoteExecutor::new(config(url)).unwrap();
+    let executor = RemoteExecutor::new_with_io(config(url), remote_io()).unwrap();
     assert!(matches!(
         executor.execute_authorized(invocation()).await,
         Outcome::Succeeded
@@ -118,7 +118,7 @@ async fn lost_submission_response_is_unknown_without_retry() {
         }
     });
     assert!(matches!(
-        RemoteExecutor::new(config(url))
+        RemoteExecutor::new_with_io(config(url), remote_io())
             .unwrap()
             .execute_authorized(invocation())
             .await,
@@ -132,7 +132,7 @@ async fn expired_grant_never_contacts_worker() {
     let mut c = config("http://127.0.0.1:1".into());
     c.expires_at = Utc::now() - Delta::seconds(1);
     assert!(matches!(
-        RemoteExecutor::new(c)
+        RemoteExecutor::new_with_io(c, remote_io())
             .unwrap()
             .execute_authorized(invocation())
             .await,
@@ -141,8 +141,11 @@ async fn expired_grant_never_contacts_worker() {
 }
 #[test]
 fn credential_urls_and_remote_plaintext_are_rejected() {
-    assert!(RemoteExecutor::new(config("http://example.com".into())).is_err());
-    assert!(RemoteExecutor::new(config("https://secret@example.com".into())).is_err());
+    assert!(RemoteExecutor::new_with_io(config("http://example.com".into()), remote_io()).is_err());
+    assert!(
+        RemoteExecutor::new_with_io(config("https://secret@example.com".into()), remote_io())
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -200,7 +203,7 @@ async fn terminal_status_and_malformed_ack_classification() {
                 });
             }
         });
-        let result = RemoteExecutor::new(config(url))
+        let result = RemoteExecutor::new_with_io(config(url), remote_io())
             .unwrap()
             .execute_authorized(invocation())
             .await;
@@ -214,4 +217,18 @@ async fn terminal_status_and_malformed_ack_classification() {
         assert_eq!(posts.load(Ordering::SeqCst), 1);
         server.abort();
     }
+}
+
+fn remote_io() -> mcp_js_scheduler_runner::service_io::ServiceIo {
+    mcp_js_scheduler_runner::service_io::ServiceIo::native(|_| {
+        Ok(Some(serde_json::json!({"allow":true})))
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn absent_service_grant_prevents_submission() {
+    let executor = RemoteExecutor::new(config("http://127.0.0.1:1".into())).unwrap();
+    assert!(matches!(executor.execute_authorized(invocation()).await,
+        Outcome::Failed(ref message) if message.contains("scheduler_secret denied")));
 }

@@ -17,11 +17,17 @@ use serde_json::{Value, json};
 use super::artifacts::{ArtifactMeta, ArtifactStore};
 use super::execution::ExecutionRegistry;
 use super::mcp_client::EphemeralMcpClient;
+use crate::service_io::ServiceIo;
 
 const WORKER_MODE_ENV: &str = "MCP_V8_EXECUTION_WORKER";
 const WORKER_DATA_DIR_ENV: &str = "MCP_V8_EXECUTION_WORKER_DATA_DIR";
 const WORKER_IO_POOL_ENV: &str = "MCP_V8_EXECUTION_WORKER_NATIVE_IO_POOL";
 const WORKER_HEADERS_ENV: &str = "MCP_V8_EXECUTION_WORKER_HEADERS";
+const WORKER_CALLER_ENV: &str = "MCP_V8_EXECUTION_WORKER_CALLER";
+// Each worker handles exactly one execution. The private stdio connection to
+// its supervisor is not the guest's original transport or identity.
+pub(super) static WORKER_CALLER: std::sync::OnceLock<crate::mcp_proxy::Caller> =
+    std::sync::OnceLock::new();
 const WORKER_SESSION_ENV: &str = "MCP_V8_EXECUTION_WORKER_SESSION";
 const WORKER_FS_LABEL_ENV: &str = "MCP_V8_EXECUTION_WORKER_FS_LABEL";
 const CONSOLE_PAGE_BYTES: u64 = 256 * 1024;
@@ -57,6 +63,12 @@ pub fn take_child_environment() -> Result<Option<ChildEnvironment>, String> {
                 .map_err(|error| format!("Execution worker headers are invalid: {error}"))
         })
         .transpose()?;
+    if let Ok(encoded) = std::env::var(WORKER_CALLER_ENV) {
+        let caller = serde_json::from_str(&encoded)
+            .map_err(|_| "Execution worker caller is invalid".to_string())?;
+        WORKER_CALLER.set(caller)
+            .map_err(|_| "Execution worker caller was already set".to_string())?;
+    }
     let session = std::env::var(WORKER_SESSION_ENV).ok();
     let fs_label = std::env::var(WORKER_FS_LABEL_ENV)
         .ok()
@@ -75,6 +87,7 @@ pub fn take_child_environment() -> Result<Option<ChildEnvironment>, String> {
         std::env::remove_var(WORKER_HEADERS_ENV);
         std::env::remove_var(WORKER_IO_POOL_ENV);
         std::env::remove_var(WORKER_SESSION_ENV);
+        std::env::remove_var(WORKER_CALLER_ENV);
         std::env::remove_var(WORKER_FS_LABEL_ENV);
     }
     Ok(Some(ChildEnvironment {
@@ -148,6 +161,7 @@ pub(super) enum ExecutionProcess {
 /// Launch information shared by every execution submitted to this server.
 #[derive(Clone)]
 pub struct ExecutionWorkerConfig {
+    io: ServiceIo,
     command: String,
     args: Arc<Vec<String>>,
     data_root: Arc<PathBuf>,
@@ -162,12 +176,18 @@ impl ExecutionWorkerConfig {
         data_root: impl Into<PathBuf>,
     ) -> Self {
         Self {
+            io: ServiceIo::default(),
             command: command.into(),
             args: Arc::new(args),
             data_root: Arc::new(data_root.into()),
             crashes: Arc::new(Mutex::new(CrashBudget::default())),
             io_pool: Arc::default(),
         }
+    }
+
+    pub fn with_service_io(mut self, io: ServiceIo) -> Self {
+        self.io = io;
+        self
     }
 
     fn principal(session: Option<&str>, headers: Option<&Value>) -> String {
@@ -218,18 +238,24 @@ impl ExecutionWorkerConfig {
         let principal = Self::principal(session.as_deref(), mcp_headers.as_ref());
         self.admit(&principal)?;
 
+        self.io.check("worker_prepare", json!({"resource":"data_root"}))?;
         std::fs::create_dir_all(self.data_root.as_ref()).map_err(|error| {
             format!(
                 "Failed to prepare execution worker directory '{}': {error}",
                 self.data_root.display()
             )
         })?;
+        self.io.check("worker_prepare", json!({"resource":"private_directory"}))?;
         let data_dir = private_worker_dir(&self.data_root, "worker-")
             .map_err(|error| format!("Failed to create execution worker directory: {error}"))?;
 
         let io_pool = self
             .io_pool
-            .get_or_try_init(|| super::native_io::worker_io_pool(&self.data_root))
+            .get_or_try_init(|| async {
+                self.io.check("worker_prepare", json!({"resource":"io_pool"}))
+                    .map_err(std::io::Error::other)?;
+                super::native_io::worker_io_pool(&self.data_root).await
+            })
             .await
             .map_err(|error| {
                 format!("Failed to prepare execution worker native I/O budget: {error}")
@@ -245,6 +271,11 @@ impl ExecutionWorkerConfig {
                 path_string(data_dir.path())?,
             ),
         ]);
+        // Pass only the supervisor's verified identity, independently of the
+        // caller-supplied x-mcp-* header map. No bearer token is serialized.
+        if let Ok(caller) = crate::mcp_proxy::JS_CALLER.try_with(serde_json::to_string) {
+            env.insert(WORKER_CALLER_ENV.to_string(), caller.map_err(|e| e.to_string())?);
+        }
         if let Some(headers) = &mcp_headers {
             env.insert(WORKER_HEADERS_ENV.to_string(), headers.to_string());
         }
@@ -259,13 +290,17 @@ impl ExecutionWorkerConfig {
             );
         }
 
+        // Only identify the executable. Arguments and environment can carry
+        // private policies, credential references and guest session headers.
+        self.io.check("worker_launch", json!({"executable":self.command}))?;
         let client = EphemeralMcpClient::connect_stdio(
             self.command.clone(),
             self.args.as_ref().clone(),
             env,
+            self.io.clone(),
         )
         .await?;
-        let mut seeded_artifacts = seed_artifacts(&client, artifact_store.ok()).await?;
+        let mut seeded_artifacts = seed_artifacts(&self.io, &client, artifact_store.ok()).await?;
         let request = json!({
             "code": code,
             "heap": heap,
@@ -280,8 +315,7 @@ impl ExecutionWorkerConfig {
             format!("Execution worker terminated before returning a result: {error}")
         };
         let run = async {
-            let response = client
-                .call_tool("run_js", request)
+            let response = worker_call(&self.io, &client, "run_js", request)
                 .await
                 .map_err(&disconnected)?;
             let submitted = tool_json(&response)?;
@@ -292,9 +326,8 @@ impl ExecutionWorkerConfig {
                 .get("execution_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Execution worker response omitted execution_id".to_string())?;
-            copy_console(&client, child_id, registry, execution_id, &disconnected).await?;
-            let response = client
-                .call_tool("get_execution", json!({"execution_id": child_id}))
+            copy_console(&self.io, &client, child_id, registry, execution_id, &disconnected).await?;
+            let response = worker_call(&self.io, &client, "get_execution", json!({"execution_id": child_id}))
                 .await
                 .map_err(&disconnected)?;
             let body = tool_json(&response)?;
@@ -309,6 +342,7 @@ impl ExecutionWorkerConfig {
             tokio::select! {
                 result = &mut run => break result?,
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                    self.io.check("worker_read", json!({"resource":"status"}))?;
                     if registry.get_status(execution_id).as_deref() != Some("running") {
                         return Ok(WorkerRun::Cancelled);
                     }
@@ -326,11 +360,13 @@ impl ExecutionWorkerConfig {
                 .map_err(|error| format!("Invalid execution worker artifact access list: {error}"))?;
             for key in accessed {
                 if let Some(created_at) = seeded_artifacts.get(&key) {
+                    self.io.check("worker_read", json!({"resource":"artifact_recency"}))?;
                     store.read_with_recency(&key, |meta| meta.created_at == *created_at)?;
                 }
             }
         }
-        let artifacts = copy_artifacts(&client, &body, artifact_store, execution_id).await?;
+        let artifacts = copy_artifacts(&self.io, &client, &body, artifact_store, execution_id).await?;
+        self.io.check("worker_write", json!({"resource":"artifact_list"}))?;
         registry.set_artifacts(execution_id, artifacts);
 
         Ok(WorkerRun::Finished(WorkerOutcome {
@@ -353,7 +389,20 @@ impl ExecutionWorkerConfig {
     }
 }
 
+/// Check each message, including repeated polls and each paginated body.
+async fn worker_call(
+    io: &ServiceIo,
+    client: &EphemeralMcpClient,
+    tool: &'static str,
+    params: Value,
+) -> Result<CallToolResult, String> {
+    io.check("worker_request", json!({"tool":tool}))?;
+    io.check("worker_response", json!({"tool":tool}))?;
+    client.call_tool(tool, params).await
+}
+
 async fn seed_artifacts(
+    io: &ServiceIo,
     client: &EphemeralMcpClient,
     artifact_store: Option<&ArtifactStore>,
 ) -> Result<HashMap<String, String>, String> {
@@ -361,12 +410,13 @@ async fn seed_artifacts(
     let Some(store) = artifact_store else {
         return Ok(seeded);
     };
+    io.check("worker_read", json!({"resource":"artifact_list"}))?;
     for key in store.worker_seed_keys()? {
+        io.check("worker_read", json!({"resource":"artifact"}))?;
         let Some(artifact) = store.read_with_recency(&key, |_| false)? else {
             continue; // It was evicted after listing.
         };
-        let result = client
-            .call_tool(
+        let result = worker_call(io, client,
                 "execution_worker_seed_artifact",
                 json!({
                     "key": key,
@@ -425,6 +475,7 @@ fn tool_json(result: &CallToolResult) -> Result<Value, String> {
 }
 
 async fn copy_console(
+    io: &ServiceIo,
     client: &EphemeralMcpClient,
     child_id: &str,
     registry: &ExecutionRegistry,
@@ -435,8 +486,7 @@ async fn copy_console(
     let mut sequence = 0u64;
     let mut quota_full = false;
     loop {
-        let result = client
-            .call_tool(
+        let result = worker_call(io, client,
                 "get_execution_output",
                 json!({
                     "execution_id": child_id,
@@ -452,6 +502,7 @@ async fn copy_console(
         }
         let data = body.get("data").and_then(Value::as_str).unwrap_or_default();
         if !quota_full && !data.is_empty() {
+            io.check("worker_write", json!({"resource":"console_page"}))?;
             match registry.write_console_page(execution_id, sequence, data.as_bytes()) {
                 Ok(()) => sequence += 1,
                 Err(error) if error.contains(
@@ -485,6 +536,7 @@ async fn copy_console(
 }
 
 async fn copy_artifacts(
+    io: &ServiceIo,
     client: &EphemeralMcpClient,
     body: &Value,
     artifact_store: Result<&ArtifactStore, &str>,
@@ -504,8 +556,7 @@ async fn copy_artifacts(
     })?;
     let mut stored = Vec::with_capacity(metas.len());
     for meta in metas {
-        let result = client
-            .call_tool("get_artifact", json!({ "key": meta.key }))
+        let result = worker_call(io, client, "get_artifact", json!({ "key": meta.key }))
             .await?;
         let metadata = tool_json(&result)?;
         if let Some(error) = metadata.get("error").and_then(Value::as_str) {
@@ -544,6 +595,7 @@ async fn copy_artifacts(
                     ));
                 }
             };
+        io.check("worker_write", json!({"resource":"artifact"}))?;
         stored.push(store.put(&meta.key, &meta.mime_type, &bytes, Some(execution_id))?);
     }
     Ok(stored)

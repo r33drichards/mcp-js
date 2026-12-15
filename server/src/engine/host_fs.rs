@@ -314,6 +314,10 @@ mod imp {
     }
 
     fn raw_directory_names(file: &File) -> io::Result<Vec<CString>> {
+        bounded_names(file, usize::MAX)
+    }
+
+    fn bounded_names(file: &File, limit: usize) -> io::Result<Vec<CString>> {
         // SAFETY: dup returns a separate descriptor owned by fdopendir below.
         let fd = unsafe { libc::dup(file.as_raw_fd()) };
         if fd == -1 {
@@ -347,6 +351,11 @@ mod imp {
             // SAFETY: d_name is NUL-terminated for every successful readdir.
             let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
             if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                if names.len() == limit {
+                    // SAFETY: this exits the loop and relinquishes the stream.
+                    unsafe { libc::closedir(dir) };
+                    return Err(invalid_path("too many directory entries"));
+                }
                 names.push(name.to_owned());
             }
         }
@@ -383,6 +392,64 @@ mod imp {
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn set_errno(_value: libc::c_int) {}
+
+    // All paths below this handle are single names returned by readdir.
+    // The opened root and child descriptors remain pinned during descent.
+    pub(crate) fn skill_root(path: &Path) -> io::Result<File> {
+        use std::path::Component;
+        let mut directory = open_raw(Path::new("/"), parent_dir_flags())?;
+        for component in path.components() {
+            match component {
+                Component::RootDir => continue,
+                Component::Normal(name) => {
+                    directory = openat_file(&directory, &c_name(name)?, parent_dir_flags(), 0)?;
+                }
+                _ => return Err(invalid_path("invalid skill root")),
+            }
+        }
+        openat_file(&directory, c".", libc::O_RDONLY | libc::O_DIRECTORY, 0)
+    }
+
+    pub(crate) fn skill_children(dir: &File, limit: usize) -> io::Result<Vec<(String, bool)>> {
+        bounded_names(dir, limit)?
+            .into_iter()
+            .map(|name| {
+                let mut stat = std::mem::MaybeUninit::uninit();
+                // SAFETY: live descriptor, NUL-terminated child name and writable stat.
+                if unsafe {
+                    libc::fstatat(
+                        dir.as_raw_fd(),
+                        name.as_ptr(),
+                        stat.as_mut_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: fstatat initialized stat on success.
+                let kind = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT;
+                if !matches!(kind, libc::S_IFREG | libc::S_IFDIR) {
+                    return Err(invalid_path("skills require regular files and directories"));
+                }
+                Ok((
+                    name.into_string()
+                        .map_err(|_| invalid_path("non-UTF-8 skill path"))?,
+                    kind == libc::S_IFDIR,
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn skill_child(dir: &File, name: &str, directory: bool) -> io::Result<File> {
+        let flags =
+            libc::O_RDONLY | libc::O_NONBLOCK | if directory { libc::O_DIRECTORY } else { 0 };
+        let file = openat_file(dir, &c_name(OsStr::new(name))?, flags, 0)?;
+        if !directory && !file.metadata()?.is_file() {
+            return Err(invalid_path("skill file changed type"));
+        }
+        Ok(file)
+    }
 
     pub fn read_dir(path: &str) -> io::Result<Vec<String>> {
         let directory = open_verified_dir(Path::new(path))?;

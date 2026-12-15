@@ -144,6 +144,13 @@ pub struct HeaderRule {
 }
 
 impl HeaderRule {
+    /// Token acquisition and refresh need independent decisions.
+    pub fn with_oauth_hooks(mut self, hooks: Option<Arc<HookChain>>) -> Self {
+        self.dynamic_auth_source = self.dynamic_auth_source
+            .map(|source| Arc::new(source.with_hooks(hooks)));
+        self
+    }
+
     pub fn new(host: String, methods: Vec<String>, injection: HeaderInjection) -> Result<Self> {
         let host = require_non_empty("host", host)?;
         let injection = normalize_injection(injection)?;
@@ -383,6 +390,7 @@ fn build_credential_http_client() -> reqwest::Client {
 
 fn build_http_client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .retry(reqwest::retry::never())
         .timeout(std::time::Duration::from_secs(30))
         // Never auto-follow redirects: a 3xx is returned to the caller unfollowed
         // so every URL that is actually fetched has passed the policy check in
@@ -426,6 +434,47 @@ fn normalize_methods(methods: Vec<String>) -> Vec<String> {
         .map(|method| method.trim().to_uppercase())
         .filter(|method| !method.is_empty())
         .collect()
+}
+
+/// Describe matching injected headers without resolving credentials. Even
+/// remote evaluators and virtual executors only see the placeholder.
+pub(super) fn credential_references(
+    rules: &[HeaderRule],
+    url: &url::Url,
+    method: &str,
+    headers: &mut HashMap<String, String>,
+) -> Vec<String> {
+    let host = url.host_str().unwrap_or("");
+    if headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("host")
+            && !authority_matches_origin(v, url.scheme(), host, url.port())
+    }) {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for rule in rules {
+        if !rule.matches(url.scheme(), host, url.port(), method) {
+            continue;
+        }
+        let mut record = |name: &str, replace: bool| {
+            let key = name.to_ascii_lowercase();
+            if replace || !headers.contains_key(&key) {
+                headers.insert(key.clone(), "[redacted]".into());
+                names.push(key);
+            }
+        };
+        match &rule.injection {
+            HeaderInjection::Static { headers } => {
+                for name in headers.keys() {
+                    record(name, rule.override_existing);
+                }
+            }
+            HeaderInjection::OAuthClientCredentials(config) => record(&config.header_name, false),
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Apply header injection rules to an outgoing request's headers.
@@ -534,7 +583,7 @@ pub async fn apply_header_rules_tracked(
 /// resolved once here; every answer is validated before the exact returned
 /// socket addresses are handed to reqwest's connector.
 #[derive(Debug)]
-struct PolicyDnsResolver;
+pub(crate) struct PolicyDnsResolver;
 
 impl Resolve for PolicyDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
@@ -618,7 +667,7 @@ fn validate_resolved_addresses(
     Ok(unique)
 }
 
-fn is_public_unicast(address: IpAddr) -> bool {
+pub(crate) fn is_public_unicast(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_public_ipv4(address),
         IpAddr::V6(address) => is_public_ipv6(address),
@@ -748,7 +797,7 @@ async fn op_fetch(
 
 // ── Extension registration ──────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     fetch_ext,
     ops = [op_fetch],
 );
@@ -1030,6 +1079,7 @@ fn normalize_fetch_input(input: &mut serde_json::Value) -> Result<(), String> {
 /// redirected}`. In layered-stack mode this runs at the innermost position
 /// and may be invoked more than once (a layer may retry).
 async fn execute_fetch_request(
+    hooks: &HookChain,
     http_client: &reqwest::Client,
     effective: serde_json::Value,
     body: Option<String>,
@@ -1037,9 +1087,44 @@ async fn execute_fetch_request(
     let EffectiveFetchInput {
         url: url_str,
         method,
-        headers,
-    } = serde_json::from_value(effective)
+        mut headers,
+    } = serde_json::from_value(effective.clone())
         .map_err(|e| format!("fetch: invalid effective input after pre hooks: {}", e))?;
+    let url = url::Url::parse(&url_str).map_err(|e| e.to_string())?;
+    let mut pending = Vec::new();
+    if matches!(url.host(), Some(url::Host::Domain(_))) {
+        pending.push(hooks.transport_gate(&effective, "dns").await?);
+    }
+    pending.push(hooks.transport_gate(&effective, "connect").await?);
+    if url.scheme() == "https" {
+        pending.push(hooks.transport_gate(&effective, "tls").await?);
+    }
+    pending.push(hooks.transport_gate(&effective, "send").await?);
+    if let Some(names) = effective["credential_headers"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+    {
+        let input = hooks
+            .transport_gate(&effective, "attach_credentials")
+            .await?;
+        for name in names.iter().filter_map(|v| v.as_str()) {
+            headers.remove(name);
+        }
+        let host = url.host_str().unwrap_or("");
+        apply_header_rules(
+            hooks.header_rules(),
+            url.scheme(),
+            host,
+            url.port(),
+            &method,
+            &mut headers,
+        )
+        .await
+        .map_err(|e| format!("fetch: credential injection failed for host '{host}': {e}"))?;
+        hooks
+            .check_post(&input, serde_json::json!({"attached":true}))
+            .await?;
+    }
 
     // Execute the HTTP request. The client is configured not to auto-follow
     // redirects, so a 3xx comes back here unfollowed.
@@ -1067,6 +1152,12 @@ async fn execute_fetch_request(
         .map_err(|e| format!("fetch: request failed: {}", e))?;
 
     let status = resp.status().as_u16();
+    for input in pending {
+        hooks
+            .check_post(&input, serde_json::json!({"status":status}))
+            .await?;
+    }
+    let read = hooks.transport_gate(&effective, "read_response").await?;
     let status_text = resp
         .status()
         .canonical_reason()
@@ -1090,6 +1181,9 @@ async fn execute_fetch_request(
     let resp_bytes = read_response_limited(resp, MAX_NETWORK_BODY_BYTES, "response body")
         .await
         .map_err(|error| format!("fetch: {error}"))?;
+    hooks
+        .check_post(&read, serde_json::json!({"length":resp_bytes.len()}))
+        .await?;
     let resp_body = b64_encode(&resp_bytes);
 
     Ok(serde_json::json!({
@@ -1155,11 +1249,15 @@ async fn do_fetch(
         let _native_io_permit = native_io_budget.reserve_operation("fetch").await?;
         let client = http_client.clone();
         let body = body.clone();
+        let transport = hooks.clone();
         let executor: super::hooks::StackExecutor =
             Arc::new(move |effective: serde_json::Value| {
                 let client = client.clone();
                 let body = body.clone();
-                Box::pin(async move { execute_fetch_request(&client, effective, body).await })
+                let transport = transport.clone();
+                Box::pin(async move {
+                    execute_fetch_request(&transport, &client, effective, body).await
+                })
                     as std::pin::Pin<
                         Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>,
                     >
@@ -1193,7 +1291,7 @@ async fn do_fetch(
     let _native_io_permit = native_io_budget.reserve_operation("fetch").await?;
     let post_hook_input = hooks.has_post()
         .then(|| before_injection.unwrap_or_else(|| effective.clone()));
-    let result = execute_fetch_request(&http_client, effective, body).await?;
+    let result = execute_fetch_request(&hooks, &http_client, effective, body).await?;
 
     // Post hooks see the effective request as it stood before native credential
     // injection, plus the response. The policy and HTTP executor receive the
@@ -1419,6 +1517,7 @@ mod tests {
             },
         )
         .expect("rule should be valid")
+        .with_oauth_hooks(Some(crate::engine::fetch_auth::test_hooks()))
     }
 
     fn wrap(chain: Arc<PolicyChain>) -> Arc<crate::engine::hooks::HookChain> {
@@ -1949,7 +2048,7 @@ allow if {{
         .await;
         let echo_server = start_echo_server().await;
         let policy_chain = wrap_with_rules(
-            allow_when_authorization_matches("Bearer policy-token"),
+            allow_when_authorization_matches("[redacted]"),
             vec![rule_for_url(
                 oauth_rule_for_host("127.0.0.1", token_server.token_url()),
                 &echo_server.url,
@@ -2008,7 +2107,7 @@ allow if {{
             "{}".to_string(),
             None,
             wrap_with_rules(
-                Arc::new(PolicyChain::new(vec![], EvalMode::All)),
+                Arc::new(PolicyChain::allow_all()),
                 vec![oauth_rule_for_host("example.com", token_server.token_url())
                     .with_origin("http".to_string(), None)
                     .expect("explicit HTTP origin should be valid")],
@@ -2083,7 +2182,7 @@ allow if {{
             headers_json,
             // do_fetch expects the request body base64-encoded (binary-safe).
             Some(super::b64_encode(body.as_bytes())),
-            wrap(Arc::new(PolicyChain::new(vec![], EvalMode::All))),
+            wrap(Arc::new(PolicyChain::allow_all())),
             reqwest::Client::new(),
             NativeIoBudget::default(),
         )

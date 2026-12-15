@@ -75,6 +75,12 @@ Do not deploy that image unchanged. Here we package the same closure and add
 Lambda invocations to the HTTP listener. The adapter supports non-AWS base
 images and supplies the Runtime Interface Client.
 
+The adapter reaches the server on loopback. Extend the repository’s
+[service policy](../concepts/policies.md#service-operations) for the
+snapshot lifecycle and the two AWS backends. The example scopes SDK
+requests to the regional endpoints for this bucket and DynamoDB. IAM
+limits the table and bucket operations independently.
+
 ```bash
 nix build .#default --out-link result
 mkdir -p lambda-image
@@ -91,11 +97,44 @@ allow if { input.path == "/workspace" }
 allow if { startswith(input.path, "/workspace/") }
 REGO
 
+cp policies/service.rego lambda-image/service.rego
+cat >> lambda-image/service.rego <<REGO
+allow if {
+    input.caller == "service"
+    input.operation in {"snapshot.create", "snapshot.resolve", "snapshot.pull", "snapshot.warm", "snapshot.commit", "snapshot.collect"}
+}
+allow if {
+    input.caller == "service"
+    input.metadata.backend in {"s3", "dynamodb"}
+    input.operation in {
+        "storageOpen", "storageCredentials", "blobRead", "blobWrite", "blobDelete",
+        "blobList", "blobScope", "blobCollect", "blobLease", "metadataGet", "metadataPut",
+        "metadataDelete", "metadataScan", "metadataCompareAndSwap", "metadataGenerateId",
+        "metadataTreeNames", "metadataFlush",
+    }
+}
+allow if {
+    input.caller == "service"
+    input.operation == "storageRequest"
+    input.metadata.origin in {"https://$BUCKET.s3.$AWS_REGION.amazonaws.com", "https://dynamodb.$AWS_REGION.amazonaws.com"}
+}
+REGO
+
+cat > lambda-image/policies.json <<'JSON'
+{
+  "service":{"policies":[{"url":"file:///opt/mcp/service.rego"}]},
+  "filesystem":{"policies":[{"url":"file:///opt/mcp/fs.rego"}]},
+  "fs_snapshot":{"pre":[{"url":"inline:js:function pre(i){return {allow:i.op===\"pull\"}}"}]},
+  "runtime":{"pre":[{"url":"inline:js:function pre(i){return {allow:[\"readSession\",\"appendSession\",\"pushMount\"].includes(i.operation)}}"}]},
+  "console":{"pre":[{"url":"inline:js:function pre(i){return {allow:i.level===0}}"}]}
+}
+JSON
+
 cat > lambda-image/Dockerfile <<DOCKER
 FROM debian:trixie-slim
 ADD closure.tar /
 COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:1.1.0 /lambda-adapter /opt/extensions/lambda-adapter
-COPY fs.rego /opt/mcp/fs.rego
+COPY fs.rego service.rego policies.json /opt/mcp/
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 ENV PORT=8080 AWS_LWA_PORT=8080 AWS_LWA_INVOKE_MODE=buffered \
     AWS_LWA_READINESS_CHECK_PATH=/api/version \
@@ -104,7 +143,7 @@ ENV PORT=8080 AWS_LWA_PORT=8080 AWS_LWA_INVOKE_MODE=buffered \
 WORKDIR /tmp
 LABEL org.opencontainers.image.revision="$SOURCE_SHA"
 ENTRYPOINT ["$SERVER_BIN"]
-CMD ["--http-port", "8080", "--session-db-path", "/tmp/mcp-v8", "--execution-timeout", "60", "--fs-store", "s3", "--policies-json", "{\"filesystem\":{\"policies\":[{\"url\":\"file:///opt/mcp/fs.rego\"}]}}"]
+CMD ["--bind-host", "127.0.0.1", "--http-port", "8080", "--session-db-path", "/tmp/mcp-v8", "--execution-timeout", "60", "--fs-store", "s3", "--policies-json", "/opt/mcp/policies.json"]
 DOCKER
 
 docker build --platform linux/amd64 -t "$REPOSITORY:$IMAGE_TAG" lambda-image
