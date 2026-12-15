@@ -288,6 +288,16 @@ impl RuntimeBootstrap {
                 message: "Supply service hooks before opening stores via build_storage_engine_with_service".into(),
             });
         }
+        if policies.wasm.is_some() {
+            return Err(RuntimeError::InvalidConfig {
+                message: "Supply wasm hooks to WasmReader before loading modules".into(),
+            });
+        }
+        if capabilities.allow_external_modules && policies.modules.is_none() {
+            return Err(RuntimeError::InvalidConfig {
+                message: "--allow-external-modules requires a modules policy or pre-hook".into(),
+            });
+        }
         // Missing categories in a replacement revoke the old authority.
         self.engine.clear_policy_config();
 
@@ -654,25 +664,18 @@ impl RuntimeBootstrap {
     }
 }
 
-/// Guest upstream tools must have a gate that can authorize the call before dispatch.
 fn build_mcp_tools_hooks(
     permissions: &crate::engine::hooks::HookPermissions,
     config: Option<OperationPolicies>,
 ) -> Result<Option<Arc<crate::engine::hooks::HookChain>>, RuntimeError> {
-    let hooks = build_op_hooks(
+    build_op_hooks(
         permissions,
         config,
         "mcp_tools",
         "mcp/tools",
         "data.mcp.tools.allow",
         crate::engine::hooks::HookCaps { input_mutation: true, post: true },
-    )?;
-    if hooks.as_ref().is_some_and(|chain| !chain.has_pre_authorizer()) {
-        return Err(RuntimeError::InvalidConfig {
-            message: "mcp_tools configuration must declare policies, pre hooks, or an authorizing stack layer".to_owned(),
-        });
-    }
-    Ok(hooks)
+    )
 }
 
 /// Build a hook chain (pre hooks → policies-as-final-pre-hook → post hooks,
@@ -1424,6 +1427,67 @@ mod tests {
         let mut fs = config(data_dir.path());
         fs.fs_store = StoreKind::S3;
         assert!(build_storage_engine_with_service(fs, None, crate::service_io::ServiceIo::for_tests()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn configured_io_requires_a_possible_grant_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = build_storage_engine(config(dir.path()), None)
+            .await
+            .unwrap();
+        let registry = RuntimeRegistry::new(base, Default::default(), Default::default()).unwrap();
+        let original = registry.snapshot();
+        for op in [
+            "runtime",
+            "timers",
+            "tcp",
+            "udp",
+            "console",
+            "artifacts",
+            "entropy",
+            "oauth",
+            "fetch",
+            "websocket",
+            "http2",
+            "modules",
+            "filesystem",
+            "fs_snapshot",
+            "mcp_tools",
+            "subprocess",
+            "run_js_file",
+            "hook_filesystem",
+            "hook_fetch",
+        ] {
+            for invalid in [
+                serde_json::json!({}),
+                serde_json::json!({"policies": [], "pre": []}),
+                serde_json::json!({"post": [{"url": "inline:rego:package test\npost := true"}]}),
+                serde_json::json!({"stack": ["@execute"]}),
+            ] {
+                let policies = serde_json::from_value(serde_json::json!({(op): invalid})).unwrap();
+                let error = registry.reload(policies, Default::default()).unwrap_err();
+                assert!(error.to_string().contains(op), "{op} {invalid}: {error}");
+                assert!(Arc::ptr_eq(&original, &registry.snapshot()));
+            }
+        }
+        let external = CapabilityBootstrapConfig {
+            allow_external_modules: true,
+            ..Default::default()
+        };
+        assert!(registry.reload(Default::default(), external).is_err());
+        let modules = serde_json::from_value(serde_json::json!({
+            "modules": {"policies": [{"url": "inline:rego:package mcp.modules\ndefault allow = false"}]}
+        })).unwrap();
+        registry
+            .reload(
+                modules,
+                CapabilityBootstrapConfig {
+                    allow_external_modules: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(WasmReader::new(Some(OperationPolicies::default())).is_err());
     }
 
     #[tokio::test]
