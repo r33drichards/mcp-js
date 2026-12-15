@@ -23,6 +23,48 @@ merge commit once. Remove and reapply the label to request another run.
 You can also choose **Run workflow** for an individual suite and branch
 in GitHub Actions.
 
+## Test Skills with Pi and Codex
+
+In GitHub Actions, choose **Skills agent E2E → Run workflow** and select
+`both`, `pi` or `codex`. Only a manual run starts these tests. Pushes, PRs
+and the `integration-tests` label leave them off. GitHub makes the workflow
+available once it reaches the default branch.
+
+The default run uses scripted model responses with the real clients and
+server. To also let a model decide which calls to make, configure the
+`OPENAI_API_KEY` Actions secret and check **live** on a trusted revision.
+Only the live step receives the key. Live runs incur API charges.
+
+To reproduce the checks locally, start in the repository root with Rust,
+Node.js 24 and npm installed. On Linux, run
+
+```sh
+cargo build --locked -p server --bin server
+bash tests/skills-agents/setup-pi.sh
+cli_dir="$(mktemp -d)"
+npm install --prefix "$cli_dir" --ignore-scripts @openai/codex@0.177.4
+export PATH="$cli_dir/node_modules/.bin:$PATH"
+node tests/skills-agents/run.mjs --harness both
+```
+
+For Codex alone, skip Pi setup and pass `--harness codex`. For scripted Pi
+alone, skip the CLI installation and pass `--harness pi`. Pi setup pins
+[Pi's native Skills implementation](https://github.com/r33drichards/pi/pull/13)
+in `pi-checkout/`. If that path is in use, export `PI_CHECKOUT` pointing
+to a new directory before setup and keep it set for the tests.
+
+For a live local run, sign in with `codex login` or set `CODEX_API_KEY`,
+then run `node tests/skills-agents/run.mjs --harness both --live`.
+The Pi harness uses the Codex CLI to choose actions from Pi's tools.
+Pi handles MCP discovery, consent and file access. The direct Codex
+test uses its own MCP resource tools.
+
+Each client must discover a skill, read `SKILL.md` and a supporting file
+over stdio, then produce a label containing a freshly generated route code.
+The runner checks the MCP requests and successful replies as well as the
+answer. Pi simulates consent for the fixture only. A separate scripted
+denial must produce no `resources/read` requests.
+
 ## Reuse Crane compilation artifacts
 
 The [Crane comparison pipeline](https://github.com/r33drichards/mcp-js/blob/main/nix/benchmarks/README-crane.md)

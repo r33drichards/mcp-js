@@ -232,6 +232,9 @@ curl --fail-with-body "$MCP_URL/mcp" \
 
 ## Check what a client can read
 
+To verify discovery and file access with actual clients, follow
+[Test Skills with Pi and Codex](development-validation.md#test-skills-with-pi-and-codex).
+
 - If `server/discover` advertises Skills but the list is empty, check
   [policy inputs](../reference/skills.md#policy-inputs) for the source URI,
   ancestor directories and every file in the bundle. Confirm the label

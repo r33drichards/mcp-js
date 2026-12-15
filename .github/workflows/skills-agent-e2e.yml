@@ -1,0 +1,62 @@
+name: Skills agent E2E
+
+# Agent dependencies and paid model requests are separate from the regular
+# Rust Skills suite. Only a manual dispatch can start this workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      harness:
+        description: Agent harness to run
+        type: choice
+        options: [both, pi, codex]
+        default: both
+      live:
+        description: Also use a live model (requires OPENAI_API_KEY and incurs API charges)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  skills-agents:
+    name: Skills over MCP (${{ inputs.harness }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      HARNESS: ${{ inputs.harness }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: native-server
+      - name: Build the server under test
+        run: cargo build --locked -p server --bin server
+      - name: Install Codex CLI
+        if: inputs.harness != 'pi' || inputs.live
+        run: |
+          npm install --prefix "$RUNNER_TEMP/codex-cli" --ignore-scripts --no-audit --no-fund @openai/codex@0.177.4
+          echo "$RUNNER_TEMP/codex-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Prepare Pi with native Skills support
+        if: inputs.harness != 'codex'
+        run: bash tests/skills-agents/setup-pi.sh
+      - name: Exercise the agent clients with scripted model decisions
+        run: timeout 120s node tests/skills-agents/run.mjs --harness "$HARNESS"
+      - name: Exercise live agent decisions
+        if: inputs.live
+        env:
+          CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [[ -z "$CODEX_API_KEY" ]]; then
+            echo "::error::Live Skills runs require the OPENAI_API_KEY Actions secret."
+            exit 1
+          fi
+          timeout 720s node tests/skills-agents/run.mjs --harness "$HARNESS" --live
