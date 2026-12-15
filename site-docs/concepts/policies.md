@@ -15,6 +15,7 @@ JavaScript code running inside a V8 isolate has no host access by default. Each 
 | `Deno.Command` / `child_process.exec` | subprocess policy present | `subprocess` |
 | ES `import` | `--allow-external-modules` + policy | `modules` |
 | `mcp.callTool()` | `--mcp-server` + MCP tools policy | `mcp_tools` |
+| MCP content in JavaScript | `mcp_proxy` approval on the `js` surface and service approval | `mcp_proxy` |
 | `run_js` `file` parameter | run_js_file policy | `run_js_file` |
 
 Some APIs are omitted when unconfigured. Others remain visible and deny calls without an explicit pre-hook grant. The [operation inventory](#operation-inventory) lists the gates and their limits.
@@ -188,6 +189,75 @@ The `headers` map reflects all headers sent to the upstream server, including th
 
 `arguments` is `null` when no arguments are provided.
 
+### `mcp_proxy`
+
+Configure `policies.mcp_proxy` to negotiate modern capabilities with all
+sources. Use [pre hooks](../how-to/mcp-client.md#control-proxy-access-with-hooks),
+a policy chain or an authorizing stack to decide each request. This
+operation accepts allow and deny decisions only. A pre hook must
+return `{allow: true}` to approve. Returning bare `true` or nothing
+abstains. A veto blocks the request even if another hook approves.
+
+The hook receives the original name or URI on the selected source.
+For example, when a local stdio client reads `east+docs://readme`,
+the server supplies the following fixed input.
+
+```json
+{
+  "caller": {"transport": "stdio"},
+  "surface": "mcp",
+  "server": "east",
+  "method": "resources/read",
+  "operation": "resources/read",
+  "uri": "docs://readme"
+}
+```
+
+A client request uses `surface` set to `mcp`, `js`, `app` or `bridge`.
+The `operation` and `method` both carry the MCP method name. A trusted
+[aggregate Apps host](mcp-client.md#apps-on-the-aggregate-endpoint)
+requires both `mcp` and `bridge` approval. The isolated
+[Apps endpoint](mcp-client.md#isolated-apps-endpoints) supplies a verified
+HTTP identity and a server-selected `caller.app_source`. Use separate
+grants for each surface. The server supplies `caller.transport` (`http` or
+`stdio`), verified `issuer` and `subject` when available, and `execution_id`
+for a JavaScript run. Anonymous HTTP has no verified subject. A prompt or tool
+uses `name` in place of `uri`. Operations with arguments can also supply
+`arguments`. Catalog pages receive a method-level check before dispatch,
+then each returned item receives checks with its identifier. Apply the same
+restrictions to direct reads and lookups even when a list omits a resource.
+
+The autonomous tool catalog watch has `surface == "background"` and
+**no `caller` field**. It needs approval for both `subscriptions/listen`
+with `arguments.toolsListChanged == true` and `tools/list`. For example,
+this pre hook approves just those background checks for `east`. It
+abstains on client requests, which need their own grants.
+
+```js
+function pre(i) {
+  if (i.surface !== "background") return
+  const watch = i.method === "subscriptions/listen" &&
+                i.arguments?.toolsListChanged === true
+  return {allow: i.server === "east" && (watch || i.method === "tools/list")}
+}
+```
+
+Check the surface before accessing `caller` or use optional chaining.
+A client requesting its own catalog watch still needs separate
+`subscriptions/listen` and catalog permissions.
+
+For [webhooks](../how-to/mcp-client.md#deliver-events-by-webhook),
+`events/subscribe` checks the original event name during discovery.
+Registration also checks `arguments` and the exact `destination` URL.
+Unsubscribe and `notifications/events/webhook` decisions carry both fields.
+The caller policy never receives webhook secrets or event payloads.
+
+The default local rule is `data.mcp.proxy.allow`. The example in
+`policies/mcp_proxy.rego` allows a local MCP client to open the README and
+the review skill on `east`. It grants no access to JavaScript or HTTP.
+The host must separately approve [service operations](mcp-client.md#service-operations)
+for the source, including `mcp.proxy` for each attempt.
+
 ## Security implications
 
 - Policies run on every capability call, not just at startup. A policy that accidentally returns `true` for all inputs (e.g., missing a `default allow = false`) is an allow-all policy.
@@ -223,6 +293,7 @@ value (including JSON strings, byte arrays or null for void calls).
 | `tcp`, `udp` | Embedded loopback harness only. Listen, connect and bind use host and port. Accept, read, write, shutdown, reset, close_stream, close_listener, send, receive and close use rid where applicable. | Fixed operations, net_tcp |
 | `subprocess` | Guest command_output or exec with command and args. Separate cwd, env, stdin, stdout, stderr and status checks identify parent_operation | Exit and captured streams, subprocess tests |
 | `mcp_tools` | Guest list_servers, list_tools or mcp_call_tool on upstream or host provider | Lists or tool result, mcp_client tests |
+| `mcp_proxy` | Surface, server, method, optional original identifier and arguments, plus caller except for background watches | Gate only, mcp_proxy_e2e |
 | `console`, `artifacts` | Console write level and message length, artifact write, list, meta or read with key where applicable | Fixed operations, console and artifacts |
 | `runtime` | Engine and embedded session and heap operations loadHeap, saveHeap, readSession, appendSession, listSessions, getTags, setTags, deleteTags, queryTags and pushMount | Completion metadata, embedded engine tests |
 | `wasm` | Host-selected module load with name and path | Module bytes, bootstrap and embedded tests |
@@ -369,7 +440,7 @@ last column exercise each subsystem.
 | Runtime | `runtime.environment`, `runtime.executable`, `runtime.signal`, `runtime.entropy` | Variable name, purpose or signal. bootstrap, http_functions |
 | HTTP function registry | `functions.open`, `functions.read`, `functions.write`, `functions.flush` | Registry operations. http_functions |
 | Identity and OAuth | `identity.jwks`, `identity.discover`, `identity.register`, `identity.exchange`, `identity.refresh`, `identity.readCredential`, `identity.writeCredential`, `identity.clearCredential`, `identity.cachePath`, `identity.listen`, `identity.accept`, `identity.readCallback`, `identity.writeCallback`, `identity.launch`, `identity.prompt`, `identity.nonce` | Origin, grant purpose or credential store reference. session, mcp_oauth |
-| Upstream MCP | `mcp.connect`, `mcp.attachCredential`, `mcp.discover`, `mcp.call`, `mcp.receive`, `mcp.listStubs`, `mcp.stub`, `mcp.send` | Server, transport or tool name. mcp_client, mcp_stub_e2e |
+| Upstream MCP | `mcp.connect`, `mcp.attachCredential`, `mcp.discover`, `mcp.proxy`, `mcp.call`, `mcp.webhookResolve`, `mcp.webhookDeliver`, `mcp.webhookReceive`, `mcp.receive`, `mcp.listStubs`, `mcp.stub`, `mcp.send` | Server, transport, method, continuation flag or tool name. mcp_client, mcp_stub_e2e, mcp_proxy_e2e |
 | Cluster and Raft | `cluster_open`, `cluster_read`, `cluster_scan`, `cluster_write`, `cluster_flush`, `cluster_bind`, `cluster_accept`, `cluster_receive`, `cluster_respond`, `cluster_rpc`, `cluster_entropy` | Peer, node or tree. cluster_regressions |
 | Scheduling | `scheduler_reserve`, `scheduler_submit`, `scheduler_admit`, `scheduler_cancel`, `scheduler_status`, `scheduler_read`, `scheduler_write`, `scheduler_flush`, `scheduler_open`, `scheduler_secret`, `scheduler_entropy` | Worker, job or store. scheduled_worker |
 | Execution workers | `worker_prepare`, `worker_launch`, `worker_request`, `worker_response`, `worker_read`, `worker_write` | Operation, endpoint or purpose. execution_worker |

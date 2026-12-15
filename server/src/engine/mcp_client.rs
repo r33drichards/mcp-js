@@ -12,15 +12,17 @@
 //! await mcp.callTool("server", "tool", {}) // {content: [...], isError: false} — throws McpToolError on error
 //! ```
 
+use crate::bootstrap::ProxyConfig;
+use crate::mcp_proxy::ProxyState;
 use crate::service_io::ServiceIo;
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
-use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use deno_core::{JsRuntime, OpState, op2};
@@ -29,15 +31,22 @@ use serde::{Deserialize, Serialize};
 
 use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
-use rmcp::service::Peer;
+use rmcp::service::RunningService;
+
+mod lifecycle;
+#[cfg(test)]
+use lifecycle::CheckedTransport;
+use lifecycle::{Catalog, ServerConn, connect_one};
+pub(crate) use lifecycle::{
+    EventHeaders, Isolated, LegacyFeed, ProxySource, WatchState, transport_failed,
+};
 
 // ── Configuration ────────────────────────────────────────────────────────
 
 /// Authentication configuration for HTTP-based MCP server connections.
 ///
-/// Only available via `--mcp-config` JSON file (too complex for CLI flags).
-/// HTTP and SSE connections fail closed until OAuth runtime support is added;
-/// stdio connections continue to use their existing process transport.
+/// Browser OAuth is supported on HTTP sources. SSE rejects it and stdio
+/// continues to use the configured process transport without credentials.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpServerAuth {
@@ -114,7 +123,7 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
-    /// Reject auth-bearing network transports until their OAuth runtime exists.
+    /// Check OAuth prerequisites before opening a transport.
     pub fn validate_for_connection(&self) -> Result<(), String> {
         if self.auth.is_none() {
             return Ok(());
@@ -180,15 +189,6 @@ impl ToolInfo {
 
 // ── Connected server ─────────────────────────────────────────────────────
 
-/// The result of a single `connect_one` handshake: a live peer, its tool list,
-/// and the task that holds the underlying RunningService alive.
-struct ConnectedMcpServer {
-    peer: Peer<RoleClient>,
-    tools: Vec<Tool>,
-    /// Holds the RunningService alive. Aborting this drops the connection.
-    _keep_alive: tokio::task::AbortHandle,
-}
-
 /// A single-use MCP connection used for disposable execution workers.
 ///
 /// Unlike [`McpClientManager`], this client never probes, reconnects, or
@@ -197,8 +197,8 @@ struct ConnectedMcpServer {
 /// fresh process would turn a fatal guest payload into a restart loop.
 pub(crate) struct EphemeralMcpClient {
     io: ServiceIo,
-    peer: Peer<RoleClient>,
-    keep_alive: tokio::task::AbortHandle,
+    // Dropping the service cancels its loop and closes the transport.
+    service: RunningService<RoleClient, ()>,
 }
 
 impl EphemeralMcpClient {
@@ -215,12 +215,13 @@ impl EphemeralMcpClient {
                 auth: None,
             },
             &io,
+            &Default::default(),
+            0,
         )
         .await?;
         Ok(Self {
             io,
-            peer: connected.peer,
-            keep_alive: connected._keep_alive,
+            service: connected.service,
         })
     }
 
@@ -233,123 +234,11 @@ impl EphemeralMcpClient {
         request.arguments = arguments.as_object().cloned();
         self.io
             .check("mcp.call", json!({"server":"execution-worker","tool":name}))?;
-        self.peer
+        self.service
             .call_tool(request)
             .await
             .map_err(|error| format!("execution worker call failed: {error}"))
     }
-}
-
-impl Drop for EphemeralMcpClient {
-    fn drop(&mut self) {
-        // Dropping the peer closes its stdio pipes; aborting the owner task
-        // makes that happen promptly on timeout or cancellation as well.
-        self.keep_alive.abort();
-    }
-}
-
-/// The live connection for one downstream server. Swapped wholesale by
-/// `reconnect` when the server goes unhealthy (e.g. the downstream restarted),
-/// so an established connection can self-heal without restarting MCPJS.
-struct LiveConn {
-    peer: Peer<RoleClient>,
-    /// Holds the RunningService alive; aborted when the connection is replaced.
-    keep_alive: tokio::task::AbortHandle,
-}
-
-/// A named downstream server: the config needed to reconnect, plus the current
-/// live connection behind a lock so a background liveness task (or a failed
-/// `call_tool`) can replace it in place.
-struct ServerConn {
-    io: ServiceIo,
-    config: McpServerConfig,
-    live: RwLock<LiveConn>,
-}
-
-/// How often the background liveness task probes each downstream connection.
-const LIVENESS_INTERVAL: Duration = Duration::from_secs(20);
-
-/// A cheap round-trip that fails if the transport is disconnected. Used both as
-/// the periodic liveness probe and to tell a dead connection apart from a
-/// genuine tool error inside `call_tool`.
-async fn is_healthy(peer: &Peer<RoleClient>, server: &ServerConn) -> Result<bool, String> {
-    discover_tools(peer, &server.config.name, &server.io)
-        .await
-        .map(|result| result.is_ok())
-}
-
-/// Approval covers just one page of a remote catalog. A denied probe must
-/// not trigger recovery I/O as if the transport had failed.
-async fn discover_tools(
-    peer: &Peer<RoleClient>,
-    name: &str,
-    io: &ServiceIo,
-) -> Result<Result<Vec<Tool>, String>, String> {
-    let mut tools = Vec::new();
-    let mut cursor = None;
-    loop {
-        io.check(
-            "mcp.discover",
-            json!({"server":name, "continuation":cursor.is_some()}),
-        )?;
-        let page = match peer
-            .list_tools(Some(
-                rmcp::model::PaginatedRequestParams::default().with_cursor(cursor),
-            ))
-            .await
-        {
-            Ok(page) => page,
-            Err(error) => return Ok(Err(format!("Failed to list tools from '{name}': {error}"))),
-        };
-        tools.extend(page.tools);
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            return Ok(Ok(tools));
-        }
-    }
-}
-
-/// Re-run the handshake for a server and swap in the fresh peer, aborting the
-/// stale RunningService. Tools are intentionally left as first-connect values.
-async fn reconnect(server: &ServerConn) -> Result<(), String> {
-    let fresh = connect_one(&server.config, &server.io).await?;
-    let mut live = server.live.write().await;
-    live.keep_alive.abort();
-    live.peer = fresh.peer;
-    live.keep_alive = fresh._keep_alive;
-    Ok(())
-}
-
-/// Spawn a detached task that periodically health-checks one server and
-/// reconnects it when the probe fails.
-fn spawn_liveness(server: Arc<ServerConn>, shutdown: CancellationToken) {
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = tokio::time::sleep(LIVENESS_INTERVAL) => {}
-            }
-            let peer = { server.live.read().await.peer.clone() };
-            if !matches!(is_healthy(&peer, &server).await, Ok(false)) {
-                continue;
-            }
-            if shutdown.is_cancelled() {
-                break;
-            }
-            tracing::warn!(
-                "MCP server '{}' failed liveness check; reconnecting...",
-                server.config.name
-            );
-            match reconnect(&server).await {
-                Ok(()) => tracing::info!("MCP server '{}' reconnected", server.config.name),
-                Err(e) => tracing::warn!(
-                    "MCP server '{}' reconnect attempt failed: {} (will retry)",
-                    server.config.name,
-                    e
-                ),
-            }
-        }
-    });
 }
 
 // ── McpClientManager ─────────────────────────────────────────────────────
@@ -379,15 +268,14 @@ impl Default for StubConfig {
 /// Manages connections to multiple MCP servers. Thread-safe and cloneable
 /// for sharing across V8 executions (stored in deno_core OpState).
 ///
-/// `tools_by_server` is the source of truth for tool listings (and the basis
-/// for the auto-generated MCP tool stubs that MCPJS exposes to its own
-/// clients). It is populated alongside `servers` during `connect()`, and can
-/// be populated independently for tests via `from_tools_for_test()`.
+/// Each source publishes one snapshot of its peer, negotiated capabilities,
+/// and tool catalog. JavaScript and stub reads use that same snapshot.
 #[derive(Clone)]
 pub struct McpClientManager {
     io: ServiceIo,
-    tools_by_server: Arc<HashMap<String, Vec<Tool>>>,
-    servers: Arc<HashMap<String, Arc<ServerConn>>>,
+    servers: Arc<HashMap<String, Catalog>>,
+    pub(crate) proxy: ProxyConfig,
+    state: Arc<ProxyState>,
     stub_config: StubConfig,
     /// The runtime that owns the server connections (captured at `connect()`,
     /// i.e. the multi-thread server runtime). `call_tool` bridges onto it: the
@@ -408,51 +296,87 @@ impl McpClientManager {
         configs: Vec<McpServerConfig>,
         io: ServiceIo,
     ) -> Result<Self, String> {
+        Self::connect_with_proxy(configs, io, ProxyConfig::default()).await
+    }
+
+    pub(crate) async fn connect_with_proxy(
+        configs: Vec<McpServerConfig>,
+        io: ServiceIo,
+        proxy: ProxyConfig,
+    ) -> Result<Self, String> {
         let mut servers = HashMap::new();
-        let mut tools_by_server: HashMap<String, Vec<Tool>> = HashMap::new();
         let shutdown = CancellationToken::new();
-
         for config in configs {
-            tracing::info!("Connecting to MCP server '{}'...", config.name);
-            let connected = connect_one(&config, &io).await?;
-
-            tracing::info!(
-                "MCP server '{}': {} tool(s) available",
-                config.name,
-                connected.tools.len()
-            );
-            for tool in &connected.tools {
-                tracing::info!("  - {}.{}", config.name, tool.name);
-            }
-
-            if servers.contains_key(&config.name) {
-                return Err(format!("Duplicate MCP server name: '{}'", config.name));
-            }
             let name = config.name.clone();
-            tools_by_server.insert(name.clone(), connected.tools.clone());
-            let server = Arc::new(ServerConn {
-                io: io.clone(),
-                config,
-                live: RwLock::new(LiveConn {
-                    peer: connected.peer,
-                    keep_alive: connected._keep_alive,
-                }),
-            });
-            // Self-heal: probe this connection periodically and reconnect if the
-            // downstream server restarts (the long-lived handshake otherwise
-            // stays dead until MCPJS is restarted).
-            spawn_liveness(server.clone(), shutdown.clone());
-            servers.insert(name, server);
+            if servers.contains_key(&name) {
+                return Err(format!("Duplicate MCP server name: '{name}'"));
+            }
+            let server = ServerConn::connect(config, &io, &proxy, &shutdown).await?;
+            servers.insert(name, Catalog::Live(server));
         }
-
+        // Start watchers only once the whole setup succeeded. Failed startup
+        // drops all partially opened services without leaving any probes alive.
+        let background = Arc::new(proxy.clone());
+        for (name, catalog) in &servers {
+            if let Some(server) = catalog.connection() {
+                server.spawn_liveness();
+                if proxy.opted_in(name) {
+                    server.spawn_tool_watch(background.clone());
+                }
+            }
+        }
         Ok(Self {
             io,
-            tools_by_server: Arc::new(tools_by_server),
             servers: Arc::new(servers),
+            proxy,
+            state: Arc::default(),
             stub_config: StubConfig::default(),
             runtime: Some(tokio::runtime::Handle::current()),
             shutdown,
         })
+    }
+
+    pub(crate) fn proxy(&self) -> &ProxyConfig {
+        &self.proxy
+    }
+
+    pub(crate) fn state(&self) -> &ProxyState {
+        &self.state
+    }
+
+    pub(crate) fn service_io(&self) -> &ServiceIo {
+        &self.io
+    }
+
+    pub(crate) fn runtime(&self) -> tokio::runtime::Handle {
+        self.runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current)
+    }
+
+    pub(crate) fn source(&self, name: &str) -> Option<ProxySource> {
+        if self.shutdown.is_cancelled() || !self.proxy.opted_in(name) {
+            return None;
+        }
+        Some(self.servers.get(name)?.connection()?.snapshot())
+    }
+
+    pub(crate) async fn reconnect(&self, name: &str, generation: u64) -> Result<(), String> {
+        let server = self
+            .servers
+            .get(name)
+            .and_then(Catalog::connection)
+            .ok_or("Unknown MCP server")?;
+        server.reconnect(generation).await
+    }
+
+    pub(crate) async fn refresh_tools(&self, name: &str, generation: u64) -> Result<bool, String> {
+        let server = self
+            .servers
+            .get(name)
+            .and_then(Catalog::connection)
+            .ok_or("Unknown MCP server")?;
+        server.refresh_tools(generation).await
     }
 
     /// Override the stub-tool exposure config. Builder-style; intended to be
@@ -474,8 +398,14 @@ impl McpClientManager {
     pub fn from_tools_for_test(tools_by_server: HashMap<String, Vec<Tool>>) -> Self {
         Self {
             io: ServiceIo::for_tests(),
-            tools_by_server: Arc::new(tools_by_server),
-            servers: Arc::new(HashMap::new()),
+            servers: Arc::new(
+                tools_by_server
+                    .into_iter()
+                    .map(|(name, tools)| (name, Catalog::Snapshot(tools.into())))
+                    .collect(),
+            ),
+            proxy: ProxyConfig::default(),
+            state: Arc::default(),
             stub_config: StubConfig::default(),
             runtime: None,
             shutdown: CancellationToken::new(),
@@ -488,34 +418,39 @@ impl McpClientManager {
             return 0;
         }
         self.shutdown.cancel();
-        for server in self.servers.values() {
-            server.live.read().await.keep_alive.abort();
+        for server in self.servers.values().filter_map(Catalog::connection) {
+            server.close();
         }
         self.servers.len() as u64
     }
 
     /// List connected server names.
     pub fn server_names(&self) -> Vec<String> {
-        self.tools_by_server.keys().cloned().collect()
+        self.servers.keys().cloned().collect()
     }
 
     /// List tools, optionally filtered by server name.
     pub fn list_tools(&self, server_name: Option<&str>) -> Result<Vec<ToolInfo>, String> {
         match server_name {
             Some(name) => {
-                let tools = self.tools_by_server.get(name).ok_or_else(|| {
+                let tools = self.servers.get(name).ok_or_else(|| {
                     format!(
                         "MCP server '{}' not found. Available: {:?}",
                         name,
                         self.server_names()
                     )
                 })?;
-                Ok(tools.iter().map(|t| ToolInfo::from_tool(name, t)).collect())
+                Ok(tools
+                    .tools()
+                    .iter()
+                    .filter(|t| model_visible(t))
+                    .map(|t| ToolInfo::from_tool(name, t))
+                    .collect())
             }
             None => {
                 let mut all = Vec::new();
-                for (name, tools) in self.tools_by_server.as_ref() {
-                    for tool in tools {
+                for (name, tools) in self.servers.as_ref() {
+                    for tool in tools.tools().iter().filter(|t| model_visible(t)) {
                         all.push(ToolInfo::from_tool(name, tool));
                     }
                 }
@@ -524,7 +459,7 @@ impl McpClientManager {
         }
     }
 
-    /// Generate stub `Tool` definitions for every upstream tool. These are
+    /// Generate stub `Tool` definitions for eligible upstream tools. These are
     /// intended to be served by MCPJS's own MCP server so that an external
     /// agent can discover the tool via MCP tool-list/search but invoke it
     /// through the JavaScript runtime (`run_js` → `mcp.callTool(...)`).
@@ -534,8 +469,8 @@ impl McpClientManager {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for (server, tools) in self.tools_by_server.as_ref() {
-            for tool in tools {
+        for (server, tools) in self.servers.as_ref() {
+            for tool in stub_candidates(&tools.tools()) {
                 out.push(make_stub_tool(&self.stub_config.prefix, server, tool));
             }
         }
@@ -559,8 +494,8 @@ impl McpClientManager {
         self.io
             .check("mcp.stub", json!({"server":server, "tool":tool}))
             .ok()?;
-        let tools = self.tools_by_server.get(&server)?;
-        if !tools.iter().any(|t| t.name.as_ref() == tool) {
+        let tools = self.servers.get(&server)?.tools();
+        if !stub_candidates(&tools).any(|t| t.name == tool) {
             return None;
         }
         Some(CallToolResult::success(vec![ContentBlock::text(
@@ -581,6 +516,7 @@ impl McpClientManager {
         let server = self
             .servers
             .get(server_name)
+            .and_then(Catalog::connection)
             .ok_or_else(|| {
                 format!(
                     "MCP server '{}' not found. Available: {:?}",
@@ -589,6 +525,7 @@ impl McpClientManager {
                 )
             })?
             .clone();
+        let apps = self.proxy.enabled(server_name, "apps");
         let server_name = server_name.to_string();
         let tool_name = tool_name.to_string();
 
@@ -601,23 +538,30 @@ impl McpClientManager {
             let mut req = CallToolRequestParams::new(tool_name.clone());
             req.arguments = arguments;
 
-            let peer = { server.live.read().await.peer.clone() };
+            let source = server.snapshot();
+            let mut matching = source.tools.iter().filter(|t| t.name == tool_name);
+            let visible = if apps {
+                // Require one known model-visible descriptor on a source
+                // that also serves private app callbacks.
+                matching.next().is_some_and(model_visible) && matching.next().is_none()
+            } else {
+                matching.all(model_visible)
+            };
+            if !visible {
+                return Err("mcp.callTool: tool unavailable to the model".into());
+            }
             // The request is consumed by this one physical attempt. The
             // recovery branch cannot replay it without explicitly constructing
             // a new request, keeping transparent retries out of the normal path.
             server
                 .io
                 .check("mcp.call", json!({"server":server_name, "tool":tool_name}))?;
-            let result = match peer.call_tool(req).await {
+            let result = match source.peer.call_tool(req).await {
                 Ok(r) => r,
                 Err(e) => {
-                    // A call can fail because the tool errored OR because the
-                    // downstream connection died (e.g. the server restarted).
-                    // Probe to tell them apart: if the connection is still
-                    // healthy the error is genuine. A dead connection leaves the
-                    // tool outcome ambiguous, so reconnect for future calls but
-                    // never replay this request: it may already have taken effect.
-                    if is_healthy(&peer, &server).await? {
+                    // A correlated protocol error (or an authorization denial) is
+                    // not a broken connection. Only recover from transport loss.
+                    if !transport_failed(&e) {
                         return Err(format!(
                             "mcp.callTool({}.{}): {}",
                             server_name, tool_name, e
@@ -628,7 +572,7 @@ impl McpClientManager {
                         server_name,
                         e
                     );
-                    let recovery = match reconnect(&server).await {
+                    let recovery = match server.reconnect(source.generation).await {
                         Ok(()) => "connection restored for future calls".to_string(),
                         Err(re) => format!("reconnect failed: {}", re),
                     };
@@ -674,6 +618,42 @@ impl McpClientManager {
 // can plan a `run_js` call with correct arguments.
 
 const STUB_SEPARATOR: &str = "__";
+
+/// MCP clients validate these fields on the entire tools/list response.
+/// Stubs only mirror the schema, so avoid compiling a validator on each read.
+pub(crate) fn has_object_input(tool: &Tool) -> bool {
+    let schema = &tool.input_schema;
+    schema.get("type").is_some_and(|ty| ty == "object")
+        && schema.get("properties").is_none_or(|props| {
+            props
+                .as_object()
+                .is_some_and(|map| map.values().all(serde_json::Value::is_object))
+        })
+        && schema.get("required").is_none_or(|required| {
+            required
+                .as_array()
+                .is_some_and(|names| names.iter().all(serde_json::Value::is_string))
+        })
+}
+
+/// Count all names in this source before filtering. An app-only or malformed
+/// descriptor sharing the name still makes the target ambiguous.
+pub(crate) fn unique_tools(tools: &[Tool]) -> impl Iterator<Item = &Tool> {
+    let mut unique = HashMap::with_capacity(tools.len());
+    for tool in tools {
+        unique
+            .entry(tool.name.as_ref())
+            .and_modify(|only| *only = false)
+            .or_insert(true);
+    }
+    tools
+        .iter()
+        .filter(move |tool| !tool.name.is_empty() && unique[tool.name.as_ref()])
+}
+
+pub(crate) fn stub_candidates(tools: &[Tool]) -> impl Iterator<Item = &Tool> {
+    unique_tools(tools).filter(|tool| model_visible(tool) && has_object_input(tool))
+}
 
 /// Build the stub tool name for `server.tool` under the given `prefix`.
 pub fn stub_tool_name(prefix: &str, server: &str, tool: &str) -> String {
@@ -764,253 +744,61 @@ fn emit_stdio_auth_warning(config: &McpServerConfig, emit: impl FnOnce(&'static 
     }
 }
 
-/// Wrap the transport so notifications and handshakes cannot bypass the
-/// per-message decisions. Closing a dead peer always remains possible.
-struct CheckedTransport<T> {
-    inner: T,
-    server: String,
-    io: ServiceIo,
-    authenticated: bool,
-}
-
-impl<T: rmcp::transport::Transport<RoleClient>> rmcp::transport::Transport<RoleClient>
-    for CheckedTransport<T>
-{
-    type Error = std::io::Error;
-
-    fn send(
-        &mut self,
-        item: rmcp::service::TxJsonRpcMessage<RoleClient>,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let check = self
-            .io
-            .check("mcp.send", json!({"server":self.server}))
-            .and_then(|()| {
-                if self.authenticated {
-                    self.io
-                        .check("mcp.attachCredential", json!({"server":self.server}))
-                } else {
-                    Ok(())
-                }
-            });
-        let send = check.map(|()| self.inner.send(item));
-        async move {
-            let send = send.map_err(std::io::Error::other)?;
-            send.await.map_err(std::io::Error::other)
-        }
-    }
-
-    async fn receive(&mut self) -> Option<rmcp::service::RxJsonRpcMessage<RoleClient>> {
-        self.io
-            .check("mcp.receive", json!({"server":self.server}))
-            .ok()?;
-        self.inner.receive().await
-    }
-
-    async fn close(&mut self) -> Result<(), Self::Error> {
-        self.inner.close().await.map_err(std::io::Error::other)
-    }
-}
-
-fn checked<T>(inner: T, config: &McpServerConfig, io: &ServiceIo) -> CheckedTransport<T> {
-    CheckedTransport {
-        inner,
-        server: config.name.clone(),
-        io: io.clone(),
-        authenticated: matches!(config.transport, McpServerTransport::Http { .. })
-            && config.auth.is_some(),
-    }
-}
-
-async fn connect_one(
-    config: &McpServerConfig,
-    io: &ServiceIo,
-) -> Result<ConnectedMcpServer, String> {
-    use rmcp::ServiceExt;
-
-    config.validate_for_connection()?;
-
-    match &config.transport {
-        McpServerTransport::Stdio { command, args, env } => {
-            io.check(
-                "mcp.connect",
-                json!({"server":config.name,"transport":"stdio"}),
-            )?;
-            emit_stdio_auth_warning(config, |message| {
-                tracing::warn!(server = %config.name, "{message}");
-            });
-            let mut cmd = tokio::process::Command::new(command);
-            cmd.args(args);
-            for (k, v) in env {
-                cmd.env(k, v);
-            }
-            let transport = rmcp::transport::TokioChildProcess::new(cmd)
-                .map_err(|e| format!("Failed to spawn '{}': {}", command, e))?;
-
-            let service: rmcp::service::RunningService<RoleClient, ()> =
-                ().serve(checked(transport, config, io))
-                    .await
-                    .map_err(|e| {
-                        format!("MCP client handshake with '{}' failed: {}", config.name, e)
-                    })?;
-
-            let peer = service.peer().clone();
-            let tools = discover_tools(&peer, &config.name, io).await??;
-
-            let keep_alive = tokio::spawn(async move {
-                let _ = service.waiting().await;
-            });
-
-            Ok(ConnectedMcpServer {
-                peer,
-                tools,
-                _keep_alive: keep_alive.abort_handle(),
-            })
-        }
-        McpServerTransport::Sse { url } => {
-            // The standalone SSE client transport was removed in rmcp 1.x; the
-            // Streamable HTTP client transport is its replacement and speaks to
-            // the same `/mcp`-style endpoints modern MCP servers expose.
-            io.check("mcp.connect", json!({"server":config.name,"transport":"sse",
-                "origin":url::Url::parse(url).map_err(|_|"invalid upstream URL")?.origin().ascii_serialization()}))?;
-            let transport = rmcp::transport::StreamableHttpClientTransport::from_uri(url.clone());
-
-            let service: rmcp::service::RunningService<RoleClient, ()> =
-                ().serve(checked(transport, config, io))
-                    .await
-                    .map_err(|e| {
-                        format!("MCP client handshake with '{}' failed: {}", config.name, e)
-                    })?;
-
-            let peer = service.peer().clone();
-            let tools = discover_tools(&peer, &config.name, io).await??;
-
-            let keep_alive = tokio::spawn(async move {
-                let _ = service.waiting().await;
-            });
-
-            Ok(ConnectedMcpServer {
-                peer,
-                tools,
-                _keep_alive: keep_alive.abort_handle(),
-            })
-        }
-        McpServerTransport::Http { url } => {
-            let oauth = match &config.auth {
-                Some(McpServerAuth::OauthBrowser {
-                    scope,
-                    client_id,
-                    client_secret,
-                    authorization_server,
-                    redirect_port,
-                    token_cache,
-                }) => Some((
-                    scope.as_deref(),
-                    client_id.as_deref(),
-                    client_secret.as_deref(),
-                    authorization_server.as_deref(),
-                    *redirect_port,
-                    token_cache.as_deref(),
-                )),
-                None => None,
-            };
-            let mut retried_unauthorized = false;
-
-            loop {
-                io.check("mcp.connect", json!({"server":config.name, "transport":"http",
-                    "origin":url::Url::parse(url).map_err(|_|"invalid upstream URL")?.origin().ascii_serialization()}))?;
-                let token = if let Some((
-                    scope,
-                    client_id,
-                    client_secret,
-                    authorization_server,
-                    redirect_port,
-                    token_cache,
-                )) = oauth
-                {
-                    Some(
-                        super::mcp_oauth::resolve_browser_oauth(
-                            io,
-                            &config.name,
-                            url,
-                            scope,
-                            client_id,
-                            client_secret,
-                            authorization_server,
-                            redirect_port,
-                            token_cache,
-                        )
-                        .await?,
-                    )
-                } else {
-                    None
-                };
-                let transport = match token {
-                    Some(token) => {
-                        use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-                        let transport_config =
-                            StreamableHttpClientTransportConfig::with_uri(url.clone())
-                                .auth_header(token);
-                        rmcp::transport::StreamableHttpClientTransport::from_config(
-                            transport_config,
-                        )
-                    }
-                    None => rmcp::transport::StreamableHttpClientTransport::from_uri(url.clone()),
-                };
-
-                let service: rmcp::service::RunningService<RoleClient, ()> =
-                    match ().serve(checked(transport, config, io)).await {
-                        Ok(service) => service,
-                        Err(error)
-                            if oauth.is_some()
-                                && !retried_unauthorized
-                                && is_oauth_unauthorized(&error) =>
-                        {
-                            let token_cache = oauth.and_then(|value| value.5);
-                            super::mcp_oauth::invalidate_cached_access_token(
-                                io,
-                                &config.name,
-                                token_cache,
-                            )?;
-                            retried_unauthorized = true;
-                            continue;
-                        }
-                        Err(error) => {
-                            return Err(format!(
-                                "MCP client handshake with '{}': {}",
-                                config.name, error
-                            ));
-                        }
-                    };
-
-                let peer = service.peer().clone();
-                let tools = discover_tools(&peer, &config.name, io).await??;
-
-                let keep_alive = tokio::spawn(async move {
-                    let _ = service.waiting().await;
-                });
-
-                return Ok(ConnectedMcpServer {
-                    peer,
-                    tools,
-                    _keep_alive: keep_alive.abort_handle(),
-                });
-            }
-        }
-    }
-}
-
-fn is_oauth_unauthorized(error: &rmcp::service::ClientInitializeError) -> bool {
-    let rmcp::service::ClientInitializeError::TransportError {
-        error: transport, ..
-    } = error
-    else {
-        return false;
-    };
-    transport.error.to_string() == "Auth required"
-}
-
 // ── OpState config ───────────────────────────────────────────────────────
+
+mod content;
+pub(super) use content::Grant as ContentGrant;
+
+use content::{op_mcp_proxy, op_mcp_proxy_cancel, op_mcp_proxy_event};
+
+impl McpClientManager {
+    fn guest_feature(&self, feature: &str) -> bool {
+        self.proxy.servers().any(|alias| {
+            self.proxy.enabled(alias, "javascript") && self.proxy.enabled(alias, feature)
+        })
+    }
+
+    pub(super) fn append_guest_help(&self, tools: &mut [Tool]) {
+        let Some(run) = tools.iter_mut().find(|tool| tool.name == "run_js") else {
+            return;
+        };
+        let mut methods = Vec::new();
+        for (feature, names) in [
+            (
+                "resources",
+                "listResources, listResourceTemplates, readResource",
+            ),
+            ("skills", "listSkills, getSkill"),
+            ("prompts", "listPrompts, getPrompt"),
+            ("completions", "complete"),
+        ] {
+            if self.guest_feature(feature) {
+                methods.push(names);
+            }
+        }
+        if !methods.is_empty() {
+            run.description.get_or_insert_with(Default::default).to_mut().push_str(&format!(
+                "\n\n## MCP content\n\nUse `await mcp.method(server, ...)` with the configured server alias and original source URIs or names. Available methods include {}. Caller and source policies apply on every call. Tool access requires a separate grant.",
+                methods.join(", ")
+            ));
+        }
+        let mut callbacks = Vec::new();
+        if self.guest_feature("progress") {
+            callbacks.push("onProgress({server, method, progress, total, message})");
+        }
+        if self.guest_feature("elicitation") {
+            callbacks.push(
+                "onInput({server, method, inputRequests}) returning this round's keyed answers",
+            );
+        }
+        if !callbacks.is_empty() {
+            run.description.get_or_insert_with(Default::default).to_mut().push_str(&format!(
+                "\n\nOn permitted sources the last options argument of mcp.readResource, mcp.getPrompt or mcp.callTool can provide {}. Callbacks are scoped to one Promise. Never put secrets in forms.",
+                callbacks.join(" or ")
+            ));
+        }
+    }
+}
 
 /// Configuration stored in deno_core's OpState for the MCP ops.
 #[derive(Clone)]
@@ -1019,7 +807,8 @@ pub struct McpConfig {
     /// Required hook chain for `mcp.callTool()` calls: pre hooks may deny or
     /// mutate the call (server/tool/arguments), the policy gates the
     /// effective call, post hooks may deny or mutate the tool result.
-    hooks: std::sync::Arc<super::hooks::HookChain>,
+    hooks: Option<Arc<super::hooks::HookChain>>,
+    content: Option<Arc<content::Grant>>,
 }
 
 impl McpConfig {
@@ -1031,15 +820,57 @@ impl McpConfig {
         provider: McpToolProvider,
         hooks: Option<std::sync::Arc<super::hooks::HookChain>>,
     ) -> Option<Self> {
-        let hooks = match (&provider, hooks) {
-            (McpToolProvider::Upstream(_), Some(hooks)) if hooks.has_pre_authorizer() => hooks,
-            (McpToolProvider::Upstream(_), _) => return None,
-            (McpToolProvider::Host(_), Some(hooks)) => hooks,
-            (McpToolProvider::Host(_), None) => std::sync::Arc::new(
-                super::hooks::HookChain::permissive("request-scoped host tools"),
+        Self::for_execution(provider, hooks, None)
+    }
+
+    pub(super) fn for_execution(
+        provider: McpToolProvider,
+        hooks: Option<Arc<super::hooks::HookChain>>,
+        grant: Option<content::Grant>,
+    ) -> Option<Self> {
+        // A request-scoped host provider is exclusive. Its tool misses and
+        // content requests cannot fall back to connected servers.
+        let (hooks, content) = match &provider {
+            McpToolProvider::Upstream(manager) => {
+                let proxy = manager.proxy();
+                let content = grant.filter(|_| {
+                    proxy
+                        .servers()
+                        .any(|alias| proxy.enabled(alias, "javascript"))
+                });
+                (hooks.filter(|chain| chain.has_pre_authorizer()), content)
+            }
+            McpToolProvider::Host(_) => (
+                Some(hooks.unwrap_or_else(|| {
+                    Arc::new(super::hooks::HookChain::permissive(
+                        "request-scoped host tools",
+                    ))
+                })),
+                None,
             ),
         };
-        Some(Self { provider, hooks })
+        (hooks.is_some() || content.is_some()).then_some(Self {
+            provider,
+            hooks,
+            content: content.map(Arc::new),
+        })
+    }
+
+    fn features(&self) -> serde_json::Value {
+        let enabled = |feature| match &self.provider {
+            McpToolProvider::Upstream(manager) if self.content.is_some() => {
+                manager.guest_feature(feature)
+            }
+            _ => false,
+        };
+        json!({
+            "tools": self.hooks.is_some(),
+            "callbacks": enabled("progress") || enabled("elicitation"),
+            "resources": enabled("resources"),
+            "skills": enabled("skills"),
+            "prompts": enabled("prompts"),
+            "completions": enabled("completions"),
+        })
     }
 }
 
@@ -1069,23 +900,24 @@ impl McpToolProvider {
 
 // ── Deno ops ─────────────────────────────────────────────────────────────
 
-/// OPA policy input for MCP tool calls.
-#[derive(Serialize)]
-struct McpToolPolicyInput {
-    operation: &'static str,
-    server: String,
-    tool: String,
-    arguments: serde_json::Value,
-}
+mod dispatch;
+pub(crate) use dispatch::AuthorizedCall;
 
-/// The call fields a pre hook may have mutated, extracted back out of the
-/// effective hook-chain input.
-#[derive(serde::Deserialize)]
-struct EffectiveMcpCall {
-    server: String,
-    tool: String,
-    #[serde(default)]
-    arguments: serde_json::Value,
+/// Only model-visible tools belong in the shared model and guest catalog.
+/// A tool without visibility metadata defaults to both model and app.
+pub(crate) fn model_visible(tool: &Tool) -> bool {
+    let Some(meta) = &tool.meta else { return true };
+    let Some(ui) = meta.get("ui") else {
+        return true;
+    };
+    let Some(ui) = ui.as_object() else {
+        return false;
+    };
+    ui.get("visibility").is_none_or(|visibility| {
+        visibility
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v == "model"))
+    })
 }
 
 /// Async op: call an MCP tool. Spawned on a separate tokio task to avoid
@@ -1103,7 +935,11 @@ async fn op_mcp_call_tool(
         let config = state
             .try_borrow::<McpConfig>()
             .ok_or_else(|| JsErrorBox::generic("mcp: internal error — no MCP config available"))?;
-        (config.provider.clone(), config.hooks.clone())
+        let hooks = config
+            .hooks
+            .clone()
+            .ok_or_else(|| JsErrorBox::generic("mcp.callTool: no tool grant for this execution"))?;
+        (config.provider.clone(), hooks)
     };
 
     let arguments: Option<serde_json::Map<String, serde_json::Value>> = if arguments_json.is_empty()
@@ -1118,129 +954,10 @@ async fn op_mcp_call_tool(
     // Spawn on separate tokio task (same pattern as fetch) to avoid
     // RefCell re-entrancy panic in deno_core's FuturesUnorderedDriver.
     tokio::spawn(async move {
-        let mut server_name = server_name;
-        let mut tool_name = tool_name;
-        let mut arguments = arguments;
-
-        // Layered-stack mode: the tool call is the innermost layer; layers
-        // may rewrite the call, short-circuit with a synthetic result,
-        // retry, or transform the result.
-        if hooks.has_stack() {
-            let policy_input = McpToolPolicyInput {
-                operation: "mcp_call_tool",
-                server: server_name.clone(),
-                tool: tool_name.clone(),
-                arguments: arguments
-                    .as_ref()
-                    .map(|a| serde_json::Value::Object(a.clone()))
-                    .unwrap_or(serde_json::Value::Null),
-            };
-            let input_value = serde_json::to_value(&policy_input).map_err(|e| {
-                JsErrorBox::generic(format!("mcp.callTool: failed to serialize input: {}", e))
-            })?;
-            let provider = provider.clone();
-            let executor: super::hooks::StackExecutor =
-                std::sync::Arc::new(move |effective: serde_json::Value| {
-                    let provider = provider.clone();
-                    Box::pin(async move {
-                        let eff: EffectiveMcpCall = serde_json::from_value(effective)
-                            .map_err(|e| format!("mcp.callTool: invalid effective input: {}", e))?;
-                        let arguments = match eff.arguments {
-                            serde_json::Value::Object(map) => Some(map),
-                            serde_json::Value::Null => None,
-                            other => {
-                                return Err(format!(
-                                    "mcp.callTool: layer produced non-object arguments: {}",
-                                    other
-                                ));
-                            }
-                        };
-                        provider.call_tool(&eff.server, &eff.tool, arguments).await
-                    })
-                        as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
-                });
-            let output = hooks
-                .run_stack_full(input_value, |_| Ok(()), executor)
-                .await
-                .map_err(|e| JsErrorBox::generic(e))?;
-            return Ok(output.to_string());
-        }
-
-        // Every injected MCP provider has a hook chain; run it before dispatch
-        // and let a hook rewrite the effective call when configured to do so.
-        let policy_input = McpToolPolicyInput {
-            operation: "mcp_call_tool",
-            server: server_name.clone(),
-            tool: tool_name.clone(),
-            arguments: arguments
-                .as_ref()
-                .map(|a| serde_json::Value::Object(a.clone()))
-                .unwrap_or(serde_json::Value::Null),
-        };
-        let input_value = serde_json::to_value(&policy_input).map_err(|e| {
-            JsErrorBox::generic(format!(
-                "mcp.callTool: failed to serialize policy input: {}",
-                e
-            ))
-        })?;
-        let effective =
-            match hooks.run_pre(input_value).await.map_err(|e| {
-                JsErrorBox::generic(format!("mcp.callTool: hook chain error: {}", e))
-            })? {
-                super::hooks::PreOutcome::Allow(v) => {
-                    super::hooks::verify_operation(&v, "mcp_call_tool", "mcp.callTool")
-                        .map_err(JsErrorBox::generic)?;
-                    v
-                }
-                super::hooks::PreOutcome::Deny(deny) => {
-                    return Err(JsErrorBox::generic(format!(
-                        "mcp.callTool {}: {}.{} is not allowed",
-                        deny, server_name, tool_name
-                    )));
-                }
-            };
-
-        let eff: EffectiveMcpCall = serde_json::from_value(effective.clone()).map_err(|e| {
-            JsErrorBox::generic(format!(
-                "mcp.callTool: invalid effective input after pre hooks: {}",
-                e
-            ))
-        })?;
-        server_name = eff.server;
-        tool_name = eff.tool;
-        arguments = match eff.arguments {
-            serde_json::Value::Object(map) => Some(map),
-            serde_json::Value::Null => None,
-            other => {
-                return Err(JsErrorBox::generic(format!(
-                    "mcp.callTool: pre hook produced non-object arguments: {}",
-                    other
-                )));
-            }
-        };
-
-        let result = provider
-            .call_tool(&server_name, &tool_name, arguments)
+        dispatch::guest(provider, hooks, &server_name, &tool_name, arguments)
             .await
-            .map_err(|e| JsErrorBox::generic(e))?;
-
-        // Post hooks see {"input": <effective call>, "output": <tool result>}
-        // and may mutate or deny the result.
-        if hooks.has_post() {
-            return match hooks
-                .run_post(&effective, result)
-                .await
-                .map_err(|e| JsErrorBox::generic(format!("mcp.callTool: post hook error: {}", e)))?
-            {
-                super::hooks::PostOutcome::Allow(v) => Ok(v.to_string()),
-                super::hooks::PostOutcome::Deny(deny) => Err(JsErrorBox::generic(format!(
-                    "mcp.callTool result {}: {}.{}",
-                    deny, server_name, tool_name
-                ))),
-            };
-        }
-
-        Ok(result.to_string())
+            .map(|result| result.to_string())
+            .map_err(JsErrorBox::generic)
     })
     .await
     .map_err(|e| JsErrorBox::generic(format!("mcp task join error: {}", e)))?
@@ -1255,7 +972,7 @@ fn op_mcp_list_tools(
 ) -> Result<String, JsErrorBox> {
     let chain = state
         .try_borrow::<McpConfig>()
-        .map(|config| config.hooks.clone());
+        .and_then(|config| config.hooks.clone());
     let input = serde_json::json!({"operation": "list_tools", "server_name": server_name});
     super::hooks::io::run_sync(chain, "mcp_tools", input, || {
         let config = state
@@ -1286,7 +1003,7 @@ fn op_mcp_list_tools(
 fn op_mcp_list_servers(state: &mut OpState) -> Result<String, JsErrorBox> {
     let chain = state
         .try_borrow::<McpConfig>()
-        .map(|config| config.hooks.clone());
+        .and_then(|config| config.hooks.clone());
     let input = serde_json::json!({"operation": "list_servers"});
     super::hooks::io::run_sync(chain, "mcp_tools", input, || {
         let config = state
@@ -1305,7 +1022,14 @@ fn op_mcp_list_servers(state: &mut OpState) -> Result<String, JsErrorBox> {
 
 crate::engine::hooks::inventory::registered_extension!(
     mcp_client_ext,
-    ops = [op_mcp_call_tool, op_mcp_list_tools, op_mcp_list_servers],
+    ops = [
+        op_mcp_call_tool,
+        op_mcp_list_tools,
+        op_mcp_list_servers,
+        op_mcp_proxy,
+        op_mcp_proxy_cancel,
+        op_mcp_proxy_event,
+    ],
 );
 
 /// Create the MCP client extension for use in `RuntimeOptions::extensions`.
@@ -1318,15 +1042,30 @@ pub fn create_extension() -> deno_core::Extension {
 /// Inject the `globalThis.mcp` JS wrapper. Must be called after the
 /// runtime is created (with the mcp_client extension) but before user code runs.
 pub fn inject_mcp(runtime: &mut JsRuntime) -> Result<(), String> {
+    let features = runtime
+        .op_state()
+        .borrow()
+        .try_borrow::<McpConfig>()
+        .map(McpConfig::features);
+    let script = match features {
+        Some(features) => format!("{MCP_JS_WRAPPER}({features});"),
+        None => {
+            // A restored heap may retain a wrapper from a previously granted
+            // execution. Saved references are also checked at the Rust boundary.
+            "if (globalThis.mcp?.[Symbol.for('mcp-js.wrapper')]) { delete globalThis.mcp; }".into()
+        }
+    };
     runtime
-        .execute_script("<mcp-setup>", MCP_JS_WRAPPER.to_string())
+        .execute_script("<mcp-setup>", script)
         .map_err(|e| format!("Failed to install mcp wrapper: {}", e))?;
     Ok(())
 }
 
 /// JavaScript wrapper that provides the `globalThis.mcp` API.
 const MCP_JS_WRAPPER: &str = r#"
-(function() {
+(function(features) {
+    const api = { [Symbol.for('mcp-js.wrapper')]: true };
+    globalThis.mcp = api;
     /**
      * Error thrown when an MCP tool returns an error result.
      * The original result (with content and isError) is available on the `result` property.
@@ -1343,9 +1082,9 @@ const MCP_JS_WRAPPER: &str = r#"
             this.toolName = toolName;
         }
     }
-    globalThis.McpToolError = McpToolError;
+    if (features.tools) globalThis.McpToolError = McpToolError;
 
-    globalThis.mcp = {
+    const tools = {
         /**
          * Call a tool on a connected MCP server.
          * Throws McpToolError if the tool returns an error result (isError: true).
@@ -1355,12 +1094,17 @@ const MCP_JS_WRAPPER: &str = r#"
          * @returns {Promise<{content: Array, isError: boolean}>}
          * @throws {McpToolError} When the tool returns isError: true
          */
-        callTool: async function(serverName, toolName, args) {
+        callTool: async function(serverName, toolName, args, options) {
             if (typeof serverName !== 'string') throw new TypeError('mcp.callTool: serverName must be a string');
             if (typeof toolName !== 'string') throw new TypeError('mcp.callTool: toolName must be a string');
-            var argsJson = args ? JSON.stringify(args) : '';
-            var raw = await Deno.core.ops.op_mcp_call_tool(serverName, toolName, argsJson);
-            var result = JSON.parse(raw);
+            let result;
+            if (options !== undefined) {
+                result = await request("tools/call", serverName,
+                    {name: toolName, arguments: args ?? {}}, options);
+            } else {
+                const argsJson = args ? JSON.stringify(args) : '';
+                result = JSON.parse(await Deno.core.ops.op_mcp_call_tool(serverName, toolName, argsJson));
+            }
             if (result.isError) {
                 throw new McpToolError(serverName, toolName, result);
             }
@@ -1387,7 +1131,124 @@ const MCP_JS_WRAPPER: &str = r#"
             return JSON.parse(raw);
         },
     };
-})();
+    if (features.tools) {
+        Object.defineProperties(api, Object.getOwnPropertyDescriptors(tools));
+    }
+
+    class McpProxyError extends Error {
+        constructor(code, method, server) {
+            super(method + ' on ' + server + ' failed (' + code + ')');
+            this.name = 'McpProxyError';
+            this.code = code;
+            this.method = method;
+            this.server = server;
+        }
+    }
+    if (features.resources || features.prompts || features.callbacks) {
+        globalThis.McpProxyError = McpProxyError;
+    }
+
+    // A restored heap can call an old method and a freshly injected one
+    // concurrently. Share only the counter across these wrappers. Grants,
+    // cancellation and event queues remain native and execution-local.
+    const counter = Symbol.for("mcp-js.requestCounter");
+    if (!Object.hasOwn(globalThis, counter)) {
+        let current = 0;
+        Object.defineProperty(globalThis, counter, {value: () => ++current});
+    }
+    const nextId = globalThis[counter];
+    async function request(method, server, params, options) {
+        const fail = code => new McpProxyError(code, method, server);
+        if (typeof server !== 'string' || !server) throw fail('invalid_input');
+        if (options !== undefined &&
+            (!options || typeof options !== 'object' || Array.isArray(options))) {
+            throw fail('invalid_input');
+        }
+        const signal = options?.signal;
+        if (signal !== undefined && !(signal instanceof AbortSignal)) throw fail('invalid_input');
+        const {onInput, onProgress, inputModes} = options ?? {};
+        if ((onInput !== undefined && typeof onInput !== "function") ||
+            (onProgress !== undefined && typeof onProgress !== "function") ||
+            (inputModes !== undefined && (!onInput || !Array.isArray(inputModes) ||
+                inputModes.length === 0 || inputModes.some(m => m !== "form" && m !== "url")))) {
+            throw fail("invalid_input");
+        }
+        const modes = inputModes ?? (onInput ? ["form"] : []);
+        const interactive = !!(onInput || onProgress);
+        if (method === "tools/call" && !interactive) throw fail("invalid_input");
+        let json;
+        try {
+            json = JSON.stringify(params);
+        } catch {
+            throw fail("invalid_input");
+        }
+        if (signal?.aborted) throw fail("cancelled");
+        const id = nextId();
+        const cancel = () => Deno.core.ops.op_mcp_proxy_cancel(id);
+        const callbacks = interactive ? JSON.stringify({
+            progress: !!onProgress, form: modes.includes("form"), url: modes.includes("url"),
+        }) : undefined;
+        let finished = false, callbackError;
+        async function events() {
+            let reply = "";
+            while (!finished && !signal?.aborted) {
+                const raw = await Deno.core.ops.op_mcp_proxy_event(id, reply);
+                if (!raw || finished || signal?.aborted) return;
+                const event = JSON.parse(raw);
+                if (event.kind === "progress") {
+                    await onProgress({server, method, ...event.update});
+                    reply = "null";
+                } else {
+                    const answer = await onInput({server, method, inputRequests: event.inputRequests});
+                    if (finished || signal?.aborted) return;
+                    reply = JSON.stringify(answer);
+                    if (reply === undefined) throw fail("invalid_input");
+                }
+            }
+        }
+        signal?.addEventListener('abort', cancel, {once: true});
+        try {
+            const pending = Deno.core.ops.op_mcp_proxy(id, server, method, json, callbacks);
+            if (interactive) {
+                // Await the operation independently: a callback stuck awaiting
+                // its own Promise cannot suppress cancellation or the deadline.
+                events().catch(error => {
+                    if (finished || signal?.aborted) return;
+                    cancel();
+                    callbackError = fail(error?.message === "limit" ? "limit" : "invalid_input");
+                });
+            }
+            return JSON.parse(await pending);
+        } catch (error) {
+            throw callbackError ?? fail(error.message);
+        } finally {
+            finished = true;
+            signal?.removeEventListener('abort', cancel);
+        }
+    }
+
+    const list = method => (server, options) =>
+        request(method, server, {cursor: options?.cursor}, options);
+    if (features.resources) {
+        api.listResources = list('resources/list');
+        api.listResourceTemplates = list('resources/templates/list');
+        api.readResource = (server, uri, options) =>
+            request('resources/read', server, {uri}, options);
+    }
+    if (features.skills) {
+        api.listSkills = list('skills/list');
+        api.getSkill = (server, uri, options) => request('skills/get', server, {uri}, options);
+    }
+    if (features.prompts) {
+        api.listPrompts = list('prompts/list');
+        api.getPrompt = (server, name, args, options) =>
+            request('prompts/get', server, {name, arguments: args}, options);
+    }
+    if (features.completions) {
+        api.complete = (server, ref, argument, context, options) =>
+            request('completion/complete', server, {ref, argument, context}, options);
+    }
+})
 "#;
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -1453,6 +1314,8 @@ mod tests {
             server: "origin".to_owned(),
             io: ServiceIo::default(),
             authenticated: true,
+            signals: Default::default(),
+            opted_in: false,
         };
         let message =
             serde_json::from_value(json!({"jsonrpc":"2.0","method":"ping","id":1})).unwrap();
@@ -1642,6 +1505,66 @@ mod tests {
                 "runjs__github__create_issue".to_string(),
                 "runjs__infra__ping".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn malformed_stub_inputs_do_not_break_valid_siblings_or_yield_instructions() {
+        for input in [
+            json!({}),
+            json!({"type":"bad-type"}),
+            json!({"type":"string"}),
+            json!({"type":"object","properties":[]}),
+            json!({"type":"object","properties":{"query":null}}),
+            json!({"type":"object","required":"query"}),
+            json!({"type":"object","required":[1]}),
+        ] {
+            let bad = Tool::new("broken", "", input.as_object().unwrap().clone());
+            let manager = McpClientManager::from_tools_for_test(HashMap::from([(
+                "east".into(),
+                vec![bad, tool("search", "")],
+            )]));
+            let listed = manager.stub_tools();
+            assert_eq!(listed.len(), 1, "{input}");
+            assert_eq!(listed[0].name, "runjs__east__search");
+            assert!(
+                manager
+                    .stub_call_response("runjs__east__broken", None)
+                    .is_none()
+            );
+            assert!(
+                manager
+                    .stub_call_response("runjs__east__search", None)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_stub_names_are_excluded_before_visibility_filtering_per_source() {
+        let mut hidden = tool("mixed", "");
+        hidden.meta = Some(serde_json::from_value(json!({"ui":{"visibility":["app"]}})).unwrap());
+        let east = vec![
+            tool("duplicate", ""),
+            tool("mixed", ""),
+            tool("duplicate", ""),
+            hidden,
+        ];
+        assert!(stub_candidates(&east).next().is_none());
+        let manager = McpClientManager::from_tools_for_test(HashMap::from([
+            ("east".into(), east),
+            ("west".into(), vec![tool("mixed", "")]),
+        ]));
+        let listed = manager.stub_tools();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "runjs__west__mixed");
+        for name in ["runjs__east__duplicate", "runjs__east__mixed"] {
+            assert!(manager.stub_call_response(name, None).is_none());
+        }
+        assert!(
+            manager
+                .stub_call_response("runjs__west__mixed", None)
+                .is_some()
         );
     }
 

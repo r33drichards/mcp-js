@@ -4588,8 +4588,6 @@ dependencies = [
 [[package]]
 name = "rmcp"
 version = "3.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a06d302d2b11ffd3eba944bad952c2acf98cc0b94bbe4f892fec3400bacd109b"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5217,6 +5215,8 @@ dependencies = [
  "http-body-util",
  "hyper 1.8.1",
  "hyper-util",
+ "iri-string",
+ "jsonschema",
  "jsonwebtoken",
  "libc",
  "mcp-metadata-store",
@@ -5226,6 +5226,7 @@ dependencies = [
  "rand 0.8.5",
  "regorus",
  "reqwest 0.12.28",
+ "reqwest 0.13.4",
  "ring",
  "rmcp 0.1.5",
  "rmcp 3.14.0",
@@ -5236,6 +5237,7 @@ dependencies = [
  "sha2 0.10.9",
  "shlex",
  "sled",
+ "sse-stream",
  "subtle",
  "swc_core",
  "tempfile",

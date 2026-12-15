@@ -147,11 +147,16 @@ def expected_lock(pins):
     return lock
 
 
+def link_workspace_sources(stage, manifest):
+    members = tomllib.loads(manifest)["workspace"]["members"]
+    # The server also uses the local rmcp SDK and embeds the proxy policy in tests.
+    for name in {Path(member).parts[0] for member in members} | {"vendor", "policies"}:
+        (stage / name).symlink_to(ROOT / name, target_is_directory=True)
+
+
 def prepare_workspace(stage, pins, expected):
     manifest = (ROOT / "Cargo.toml").read_text()
-    members = tomllib.loads(manifest)["workspace"]["members"]
-    for name in {Path(member).parts[0] for member in members}:
-        (stage / name).symlink_to(ROOT / name, target_is_directory=True)
+    link_workspace_sources(stage, manifest)
     (stage / "Cargo.toml").write_text(
         manifest
         + f'''
