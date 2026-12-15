@@ -112,7 +112,7 @@ export default function () {
         if (status === "completed") {
           ok = body.result !== undefined && !String(body.result).startsWith("Error:");
           break;
-        } else if (status === "failed" || status === "timedout" || status === "cancelled") {
+        } else if (["failed", "timed_out", "timedout", "cancelled"].includes(status)) {
           break;
         }
       } catch (_) {

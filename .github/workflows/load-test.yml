@@ -22,7 +22,8 @@ concurrency:
 jobs:
   load-test:
     name: Benchmark (${{ matrix.topology }}-${{ matrix.mode }})
-    runs-on: [self-hosted, railway]
+    # Use the same isolated runner image for every measured configuration.
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -33,6 +34,10 @@ jobs:
     env:
       LABEL: ${{ matrix.topology }}-${{ matrix.mode }}
       LOADTEST_RESULTS_DIR: ${{ github.workspace }}/results
+      # Per-sample JSON grows with every status poll. Reports consume the
+      # per-rate summaries, which also include dropped iterations.
+      LOADTEST_RAW: '0'
+      LOADTEST_MAX_VUS: '200'
 
     steps:
       - uses: actions/checkout@v4
@@ -57,15 +62,18 @@ jobs:
           nix build .#default --print-build-logs
           test -x result/bin/server
           echo "LOADTEST_SERVER_BIN=$PWD/result/bin/server" >> "$GITHUB_ENV"
+          echo "Benchmark host: ubuntu-24.04, $(nproc) CPUs, up to $LOADTEST_MAX_VUS VUs"
+
+      - name: Require k6 thresholds under light load
+        env:
+          LOADTEST_RESULTS_DIR: ${{ github.workspace }}/results/baseline
+          LOADTEST_STRICT: '1'
+        run: loadtest/run-local.sh "${{ matrix.topology }}" "${{ matrix.mode }}" 2 10s
 
       - name: Run load tests
         env:
           DURATION: ${{ inputs.duration || '60s' }}
           RATES: ${{ inputs.rates || (matrix.mode == 'stateful' && '100,200' || '100,200,500,1000') }}
-          # Per-sample JSON grows with every status poll. The reports consume
-          # the per-rate summaries, which also include dropped iterations.
-          LOADTEST_RAW: '0'
-          LOADTEST_MAX_VUS: '200'
         run: |
           if [[ ! "$RATES" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]]; then
             echo "Expected comma-separated positive integer rates"
@@ -89,7 +97,7 @@ jobs:
 
   report:
     name: Generate Comparison Report
-    runs-on: [self-hosted, railway]
+    runs-on: ubuntu-24.04
     needs: load-test
     steps:
       - uses: actions/checkout@v4

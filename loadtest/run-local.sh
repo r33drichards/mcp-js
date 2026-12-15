@@ -175,7 +175,7 @@ for i in $(seq 1 30); do
   STATUS=$(curl -fsS --max-time 10 "$URL/api/executions/$EXEC_ID" | jq -er '.status | ascii_downcase')
   case "$STATUS" in
     completed) break ;;
-    failed|timedout|cancelled) echo "Smoke execution $STATUS"; exit 1 ;;
+    failed|timed_out|timedout|cancelled) echo "Smoke execution $STATUS"; exit 1 ;;
   esac
   sleep 1
 done
@@ -191,7 +191,7 @@ OUTPUT=()
 if [ "${LOADTEST_RAW:-1}" = 1 ]; then
   OUTPUT+=(--out "json=${RESULTS_DIR}/raw-${LABEL}-${RATE}.json")
 fi
-# Keep the summary separate from earlier runs until it has been verified.
+# Write to a fresh directory so a previous summary cannot hide a failed run.
 status=0
 (cd "$DATA_DIR" && k6 run "${OUTPUT[@]}" \
   -e TARGET_URLS="${TARGET_URLS}" \
@@ -200,14 +200,30 @@ status=0
   -e TOPOLOGY="${LABEL}" \
   "${SCRIPT_DIR}/k6-load-test.js") || status=$?
 
-# Saturation is useful benchmark data. Only k6's threshold exit is advisory.
-if [ "$status" -eq 99 ]; then
+# Save the current measurements even when k6 fails a threshold.
+summary="results-${LABEL}-${RATE}rps.json"
+if [ -s "$DATA_DIR/$summary" ]; then
+  mv "$DATA_DIR/$summary" "$RESULTS_DIR/"
+elif [ "$status" -eq 0 ] || [ "$status" -eq 99 ]; then
+  echo "ERROR: k6 did not produce $summary" >&2
+  exit 1
+fi
+
+# Saturation is useful benchmark data. The light-load baseline is a gate.
+if [ "$status" -eq 99 ] && [ "${LOADTEST_STRICT:-0}" != 1 ]; then
   echo "WARNING: k6 thresholds missed at $RATE req/s" >&2
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    echo "::warning::k6 thresholds missed for $LABEL at $RATE req/s"
+  fi
 elif [ "$status" -ne 0 ]; then
   exit "$status"
 fi
-summary="results-${LABEL}-${RATE}rps.json"
-mv "$DATA_DIR/$summary" "$RESULTS_DIR/"
+for pidfile in "$DATA_DIR"/*.pid; do
+  if ! kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+    echo "ERROR: Server exited during the benchmark" >&2
+    exit 1
+  fi
+done
 jq -e '.metrics | .js_exec_count > 0 and .js_exec_success_rate > 0' "$RESULTS_DIR/$summary" >/dev/null || {
   echo "ERROR: No successful JS executions at $RATE req/s" >&2
   exit 1
