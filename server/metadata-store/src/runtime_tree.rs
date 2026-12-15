@@ -36,6 +36,15 @@ impl RuntimeStore {
     pub fn new(store: Arc<dyn MetadataStore>) -> Result<Self> {
         Self::from_factory(async move { Ok((store, None)) })
     }
+    /// Account for raw console pages on the thread that owns this sled database.
+    /// The host must perform all appends and evictions on that thread.
+    pub fn host_console_quota(db: sled::Db) -> Self {
+        Self {
+            metadata: MetadataWorker::HostSled(Arc::new(crate::SledStore(db))),
+            blobs: None,
+            console_check: None,
+        }
+    }
     /// Construct network clients on the metadata reactor, which is continuously
     /// driven even while the separate blob pool is awaiting those clients' I/O.
     pub fn from_factory<F>(factory: F) -> Result<Self>
