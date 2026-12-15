@@ -4,7 +4,10 @@
 //! number of milliseconds using `tokio::time::sleep`. The JS wrapper builds
 //! `setTimeout` / `clearTimeout` on top of this op.
 
-use super::hooks::{inventory as ops, io::Request};
+use super::hooks::{
+    inventory as ops,
+    io::{Authorized, Request},
+};
 use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
 use std::{cell::RefCell, rc::Rc};
@@ -21,12 +24,17 @@ async fn op_timer_sleep(
 ) -> Result<(), JsErrorBox> {
     let input = serde_json::json!({"delay_ms":delay_ms});
     let request = Request::new(&state.borrow(), ops::TimerSleep, input);
-    request
-        .run(async || {
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            Ok(())
-        })
-        .await
+    request.run(sleep).await
+}
+
+async fn sleep(grant: Authorized<ops::TimerSleep>) -> Result<(), JsErrorBox> {
+    #[derive(serde::Deserialize)]
+    struct Delay {
+        delay_ms: u64,
+    }
+    let delay: Delay = grant.into_input()?;
+    tokio::time::sleep(std::time::Duration::from_millis(delay.delay_ms)).await;
+    Ok(())
 }
 
 // ── Extension registration ──────────────────────────────────────────────

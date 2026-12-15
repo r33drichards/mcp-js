@@ -326,25 +326,45 @@ uses the shared startup and reload validator, and includes it in the
 operation tests. The default policy paths are `mcp/timers` and
 `data.mcp.timers.allow` for this example.
 
-Expose the handler in its Deno extension. Inside the handler, pass metadata
-and a closure to the registered operation. The runtime supplies the action
-name and selects the chain. Keep all I/O inside the closure.
+Expose the handler in its Deno extension. Pass the metadata and the
+registered operation to `Request::new`. The runtime selects the chain,
+supplies the action name and issues an `Authorized<Op>` grant only after
+the policy approves the operation. The backend consumes that grant.
 
 ```rust
-use super::hooks::{inventory as ops, io::Request};
+use super::hooks::{inventory as ops, io::{Authorized, Request}};
 
+// Inside op_timer_sleep
 let input = serde_json::json!({"delay_ms": delay_ms});
 let request = Request::new(&state.borrow(), ops::TimerSleep, input);
-request.run(async || {
-    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-    Ok(())
-}).await
+request.run(sleep).await
 ```
 
-Use `run_sync` for synchronous work. Both paths check approval before
-invoking the closure and run post-hooks on success. For live handles,
-`begin()` returns an approved attempt. Call `finish()` before publishing
-the result, and release any pending handle on failure.
+```rust
+async fn sleep(grant: Authorized<ops::TimerSleep>) -> Result<(), JsErrorBox> {
+    #[derive(serde::Deserialize)]
+    struct Delay { delay_ms: u64 }
+
+    let delay: Delay = grant.into_input()?;
+    tokio::time::sleep(std::time::Duration::from_millis(delay.delay_ms)).await;
+    Ok(())
+}
+```
+
+Only the authorization module can construct a grant. Rust rejects reuse
+and passing a grant to a backend for a different operation. Read targets
+from the approved metadata. When payloads stay outside the policy
+document, check their lengths against that metadata before doing I/O.
+For sockets, ports must fit in a `u16`. Values above 65535 are rejected.
+
+Use `run_sync` for synchronous work. Both paths run post-hooks on success.
+For live handles, `begin()` returns the grant and a pending attempt.
+Call `attempt.finish()` before publishing the result and release any
+pending handle on failure. Embedded artifact reads, writes and listings
+use the same grant types as JavaScript and retain the host origin field.
+
+Run `python3 scripts/check-io-capabilities.py` from the repository root to
+compile the real backend with valid and invalid calls in a temporary copy.
 
 Update the table above and test the real handler. The inventory test checks
 extension names in both directions for registered handlers. The shared

@@ -3794,11 +3794,10 @@ impl Engine {
 
     /// Fetch an artifact stored via the `artifact(key, mime, bytes)` global.
     pub fn get_artifact(&self, key: &str) -> Result<Artifact, String> {
-        self.artifact_operation(serde_json::json!({"operation":"read","key":key}), || {
-            self.artifact_store()?
-                .get(key)?
-                .ok_or_else(|| format!("artifact '{}' not found", key))
-        })
+        let input = serde_json::json!({"origin":"host","key":key});
+        hooks::io::Request::from_hooks(Some(&self.io_hooks), hooks::inventory::ArtifactRead, input)
+            .run_sync(|grant| artifacts::host_read(self, grant))
+            .map_err(|error| error.to_string())
     }
 
     /// Store (or overwrite) an artifact from outside a script — the upload
@@ -3810,9 +3809,12 @@ impl Engine {
         mime_type: &str,
         bytes: &[u8],
     ) -> Result<ArtifactMeta, String> {
-        self.artifact_operation(serde_json::json!({"operation":"write","key":key,"mime":mime_type,"data_length":bytes.len()}), || {
-            self.artifact_store()?.put(key, mime_type, bytes, None)
-        })
+        let input = serde_json::json!({
+            "origin":"host", "key":key, "mime":mime_type, "data_length":bytes.len()
+        });
+        hooks::io::Request::from_hooks(Some(&self.io_hooks), hooks::inventory::ArtifactWrite, input)
+            .run_sync(|grant| artifacts::host_write(self, grant, bytes))
+            .map_err(|error| error.to_string())
     }
 
     fn upload_grants(&self) -> Result<UploadGrants, String> {
@@ -3846,21 +3848,10 @@ impl Engine {
 
     /// List metadata for all stored artifacts.
     pub fn list_artifacts(&self) -> Result<Vec<ArtifactMeta>, String> {
-        self.artifact_operation(serde_json::json!({"operation":"list"}), || {
-            self.artifact_store()?.list()
-        })
-    }
-
-    fn artifact_operation<T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync>(
-        &self,
-        mut input: serde_json::Value,
-        execute: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
-        input["origin"] = serde_json::json!("host");
-        hooks::io::run_sync(self.io_hooks.artifacts.clone(), "artifacts", input, || {
-            execute().map_err(deno_error::JsErrorBox::generic)
-        })
-        .map_err(|e| e.to_string())
+        let input = serde_json::json!({"origin":"host"});
+        hooks::io::Request::from_hooks(Some(&self.io_hooks), hooks::inventory::ArtifactList, input)
+            .run_sync(|grant| artifacts::host_list(self, grant))
+            .map_err(|error| error.to_string())
     }
 }
 

@@ -2,7 +2,10 @@
 //! HMAC sign/verify. Randomness comes from the OS CSPRNG (rand::rngs::OsRng);
 //! digests from the RustCrypto sha1/sha2 crates.
 
-use super::hooks::{inventory as ops, io::Request};
+use super::hooks::{
+    inventory as ops,
+    io::{Authorized, Request},
+};
 use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
 use hmac::Mac;
@@ -16,34 +19,66 @@ fn op_crypto_get_random_values(
     #[buffer] out: &mut [u8],
 ) -> Result<(), JsErrorBox> {
     let input = serde_json::json!({"out_length": out.len()});
-    Request::new(state, ops::CryptoGetRandomValues, input).run_sync(|| {
-        rand::rngs::OsRng
-            .try_fill_bytes(out)
-            .map_err(|e| JsErrorBox::generic(format!("OS RNG failure: {}", e)))
-    })
+    Request::new(state, ops::CryptoGetRandomValues, input).run_sync(|grant| fill(grant, out))
+}
+
+fn fill(grant: Authorized<ops::CryptoGetRandomValues>, out: &mut [u8]) -> Result<(), JsErrorBox> {
+    #[derive(serde::Deserialize)]
+    struct Fill {
+        out_length: usize,
+    }
+    let input: Fill = grant.into_input()?;
+    if input.out_length != out.len() {
+        return Err(JsErrorBox::generic("entropy: unexpected output length"));
+    }
+    rand::rngs::OsRng
+        .try_fill_bytes(out)
+        .map_err(|e| JsErrorBox::generic(format!("OS RNG failure: {}", e)))
 }
 
 #[op2]
 #[string]
 fn op_crypto_random_uuid(state: &mut OpState) -> Result<String, JsErrorBox> {
     let input = serde_json::json!({});
-    Request::new(state, ops::CryptoRandomUuid, input).run_sync(|| {
-        let mut bytes = [0u8; 16];
-        rand::rngs::OsRng
-            .try_fill_bytes(&mut bytes)
-            .map_err(|e| JsErrorBox::generic(format!("OS RNG failure: {}", e)))?;
-        bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
-        bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
-        let h = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
-        Ok(format!(
-            "{}-{}-{}-{}-{}",
-            h(&bytes[0..4]),
-            h(&bytes[4..6]),
-            h(&bytes[6..8]),
-            h(&bytes[8..10]),
-            h(&bytes[10..16]),
-        ))
-    })
+    Request::new(state, ops::CryptoRandomUuid, input).run_sync(random_uuid)
+}
+
+fn random_uuid(_grant: Authorized<ops::CryptoRandomUuid>) -> Result<String, JsErrorBox> {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| JsErrorBox::generic(format!("OS RNG failure: {}", e)))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+    let h = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        h(&bytes[0..4]),
+        h(&bytes[4..6]),
+        h(&bytes[6..8]),
+        h(&bytes[8..10]),
+        h(&bytes[10..16]),
+    ))
+}
+
+#[test]
+fn entropy_checks_approved_length_before_filling() {
+    use crate::engine::{hooks::HookChain, opa::PolicyChain};
+    use std::sync::Arc;
+
+    let hooks = ops::IoHooks {
+        entropy: Some(Arc::new(HookChain::from_policy(
+            "entropy",
+            Arc::new(PolicyChain::allow_all()),
+        ))),
+        ..Default::default()
+    };
+    let mut out = [0u8; 2];
+    let input = serde_json::json!({"out_length": 1});
+    let request = Request::from_hooks(Some(&hooks), ops::CryptoGetRandomValues, input);
+    let error = request.run_sync(|grant| fill(grant, &mut out)).unwrap_err();
+    assert!(error.to_string().contains("unexpected output length"));
+    assert_eq!(out, [0, 0]);
 }
 
 fn digest_bytes(algorithm: &str, data: &[u8]) -> Result<Vec<u8>, JsErrorBox> {
