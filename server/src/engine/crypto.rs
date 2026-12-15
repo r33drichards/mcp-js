@@ -132,7 +132,7 @@ fn op_crypto_hmac_sign(
     }
 }
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     crypto_ext,
     ops = [
         op_crypto_get_random_values,

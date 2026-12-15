@@ -326,7 +326,20 @@ uses the shared startup and reload validator, and includes it in the
 operation tests. The default policy paths are `mcp/timers` and
 `data.mcp.timers.allow` for this example.
 
-Expose the handler in its Deno extension. Pass the metadata and the
+List the handler in its extension through the registry macro.
+
+```rust
+crate::engine::hooks::inventory::registered_extension!(
+    timers_ext, ops = [op_timer_sleep],
+);
+```
+
+The macro checks both the Rust identifier and Deno's exported name at
+compile time. A missing entry, duplicate registry name or mismatched
+alias fails the build. Use the same macro for specialized handlers and
+for operations that have no external effects. Each needs a classification.
+
+Pass the metadata and the
 registered operation to `Request::new`. The runtime selects the chain,
 supplies the action name and issues an `Authorized<Op>` grant only after
 the policy approves the operation. The backend consumes that grant.

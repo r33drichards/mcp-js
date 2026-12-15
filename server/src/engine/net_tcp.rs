@@ -195,7 +195,7 @@ async fn op_tcp_reset(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<()
 
 // ── Extension registration ──────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     net_tcp_ext,
     ops = [
         op_tcp_listen,

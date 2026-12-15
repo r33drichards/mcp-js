@@ -1020,7 +1020,7 @@ fn op_mcp_list_servers(state: &mut OpState) -> Result<String, JsErrorBox> {
 
 // ── Extension registration ──────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     mcp_client_ext,
     ops = [
         op_mcp_call_tool,

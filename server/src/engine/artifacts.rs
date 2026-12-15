@@ -1039,7 +1039,7 @@ fn artifact_list(
 
 // ── Extension registration ───────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     artifacts_ext,
     ops = [
         op_artifact_write,

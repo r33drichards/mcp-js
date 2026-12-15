@@ -39,7 +39,7 @@ async fn sleep(grant: Authorized<ops::TimerSleep>) -> Result<(), JsErrorBox> {
 
 // ── Extension registration ──────────────────────────────────────────────
 
-deno_core::extension!(timers_ext, ops = [op_timer_sleep],);
+crate::engine::hooks::inventory::registered_extension!(timers_ext, ops = [op_timer_sleep],);
 
 /// Create the timers extension for use in `RuntimeOptions::extensions`.
 pub fn create_extension() -> deno_core::Extension {
