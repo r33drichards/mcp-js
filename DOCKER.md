@@ -65,8 +65,9 @@ This starts the Streamable HTTP server on port 8080. The MCP endpoint is served
 at `/mcp` and a plain API at `/api/exec`. The default is stateless — no heap or
 filesystem persistence, so each execution starts with a fresh V8 isolate.
 
-The image's `ENTRYPOINT` is the `mcp-v8` binary, so arguments after the image
-name are passed straight to it — do not repeat the binary name.
+The image's `ENTRYPOINT` is a small guard script that execs the `mcp-v8`
+binary, so arguments after the image name are passed straight to it — do not
+repeat the binary name.
 
 ### Custom Port
 
@@ -121,6 +122,18 @@ docker run -p 8080:8080 -e MCP_V8_ALLOWED_HOSTS=mcp.example.com mcp-v8:latest
 
 See [Control `Host` and `Origin` validation](site-docs/how-to/transports.md) for
 the full rules.
+
+The server also refuses to start without an explicit service policy. The
+image bakes a packaged default at `/etc/mcp-v8/policies.json` — the
+loopback/stdio development profile ([`policies/service.rego`](policies/service.rego))
+plus a wildcard-listener grant for the container port
+([`policies/docker-listener.rego`](policies/docker-listener.rego)), heap and
+session runtime grants, and `console.log` — and the entrypoint passes it
+unless you supply your own policy with `--policies-json`,
+`MCP_V8_POLICIES_JSON`, or `--config`. Mount over
+`/etc/mcp-v8/policies.json` to replace it. Guest capabilities beyond the
+default (fetch, filesystem, subprocess, …) still need their own grants; see
+[Policies](site-docs/how-to/policies.md).
 
 ### With Persistent Storage (Volume)
 

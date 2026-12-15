@@ -562,3 +562,27 @@ Parameters:
 | `execution_timeout_secs` | `integer | null` | no | Maximum execution time in seconds for this execution (1-300, default 30), overriding the server default. |
 | `file` | `string | null` | no | Path to a JavaScript/TypeScript file on the server's own filesystem to read and execute instead of inline `code`. Disabled by default: the server must be started with `--allow-run-js-file` or a `run_js_file` policy, otherwise the call is rejected. |
 | `heap_memory_max_mb` | `integer | null` | no | Maximum V8 heap memory in megabytes for this execution (minimum 4, default 8), overriding the server default. |
+
+
+## Optional skill authoring
+
+These tools require an agent label and explicit edit permission in the [Skills configuration](config-file.md#skills). Each file has a relative `path` and exactly one of UTF-8 `text` or base64 `blob`.
+
+### `register_skill`
+
+Create a skill on the configured agent label. Returns its URI and revision.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `files` | `array<File>` | yes | Complete initial bundle including SKILL.md. |
+| `name` | `string` | yes | Skill directory name, matching the name in SKILL.md. |
+
+### `edit_skill`
+
+Publish a batch of files for an existing agent skill at the expected revision. Refresh skills/get on conflict.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `expectedRevision` | `string` | yes | Revision returned by the previous publication or skills/get. |
+| `files` | `array<File>` | yes | Files to add or replace atomically. Other files are retained. |
+| `uri` | `string` | yes | The full managed SKILL.md URI. |

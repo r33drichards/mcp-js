@@ -26,6 +26,8 @@ pub const OPERATIONS: &[&str] = &[
     "runtime.executable",
     "runtime.signal",
     "runtime.entropy",
+    "skills.readdir",
+    "skills.read",
     "functions.open",
     "functions.read",
     "functions.write",

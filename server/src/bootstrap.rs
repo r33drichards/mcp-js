@@ -58,6 +58,36 @@ impl Default for FeatureBootstrapConfig {
     }
 }
 
+/// Validate the final clap value after CLI, environment and file resolution.
+pub fn skills_config(
+    cli: &crate::cli::Cli,
+    policies: &PolicyBootstrapConfig,
+) -> Result<Option<crate::config::SkillsConfig>> {
+    let Some(value) = &cli.skills_config else {
+        return Ok(None);
+    };
+    if cli.sse_port.is_some() {
+        bail!("Skills require stdio or --http-port instead of --sse-port");
+    }
+    let contents = if value.trim_start().starts_with('{') {
+        value.clone()
+    } else {
+        std::fs::read_to_string(value).map_err(|e| anyhow!("reading --skills-config: {e}"))?
+    };
+    let config: crate::config::SkillsConfig =
+        serde_json::from_str(&contents).map_err(|e| anyhow!("invalid --skills-config: {e}"))?;
+    config.validate(cli.http_port.is_some(), cli.jwks_url.is_some())?;
+    if policies.skills.is_none() {
+        bail!("Skills require an explicit skills policy");
+    }
+    if (config.snapshot.is_some() || config.agent.is_some())
+        && (!cli.fs_enabled() || policies.filesystem.is_none() || policies.fs_snapshot.is_none())
+    {
+        bail!("Snapshot and agent skills require --fs-store, filesystem and fs_snapshot policies");
+    }
+    Ok(Some(config))
+}
+
 /// Host-selected module files have their own gate, independent of guest fs.
 pub struct WasmReader(Option<Arc<crate::engine::hooks::HookChain>>);
 
@@ -291,10 +321,12 @@ impl RuntimeBootstrap {
         };
         let Compiled {
             io, fetch: fetch_hooks, websocket: websocket_hooks, http2: http2_hooks,
-            modules: modules_hooks, fs_snapshot: fs_snapshot_hooks, mcp_tools: mcp_tools_hooks,
+            modules: modules_hooks, fs_snapshot: fs_snapshot_hooks, skills,
+            mcp_tools: mcp_tools_hooks,
             subprocess: subprocess_hooks, run_js_file: run_js_file_hooks, oauth,
         } = policies.compile_io(&permissions)?;
         self.engine = self.engine.with_io_hooks(io);
+        self.engine.skills_hooks = skills;
         let fs_policy = policies
             .filesystem
             .map(|config| -> Result<_, String> {
