@@ -13,6 +13,9 @@
 //! same drift model as the WPT harness: any change — regression OR
 //! improvement — fails until re-recorded with NODE_COMPAT_UPDATE=1.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,7 +25,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use server::engine::ExecutionConfig;
 use server::engine::fetch::FetchConfig;
-use server::engine::opa::{EvalMode, PolicyChain};
 
 const PRELUDE_JS: &str = include_str!("node_compat/runner/prelude.js");
 const RESULT_SENTINEL: &str = "__NODE_TEST_RESULT__";
@@ -199,7 +201,7 @@ fn run_file(test_path: &Path) -> Outcome {
     let tree = db.open_tree("console").expect("open tree");
 
     let fetch_config =
-        FetchConfig::new_with_chain(Arc::new(PolicyChain::new(vec![], EvalMode::All)));
+        FetchConfig::new_with_chain(approval::policy());
     // The Node test prelude intentionally exercises internal resolution helpers.
     // Expose them only to this harness, with an empty virtual-file namespace.
     let module_loader = server::engine::module_loader::ModuleLoaderConfig {
@@ -210,6 +212,7 @@ fn run_file(test_path: &Path) -> Outcome {
         virtual_files: Some(Arc::new(std::collections::HashSet::new())),
     };
     let config = ExecutionConfig::new(256 * 1024 * 1024)
+        .io_hooks(approval::network())
         .console_tree(tree.clone())
         .module_loader_config(&module_loader)
         .fetch_config(&fetch_config);

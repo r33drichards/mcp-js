@@ -8,6 +8,7 @@ on:
       - "LICENSE"
       - "server/**"
       - "mcp-v8-uniffi-python/**"
+      - ".github/actions/build-embedded-library/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "flake.nix"
@@ -69,7 +70,7 @@ jobs:
     # native shared library. Keep the other jobs automatic; dispatch for this E2E.
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -89,40 +90,12 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: ./.github/actions/use-nix-cache
-      - name: Restore native library build cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/git
-            ~/.cargo/registry
-            target/python-uniffi
-          key: python-uniffi-v8-146-81a3711c-shared-v4-${{ runner.os }}-${{ hashFiles('flake.lock', 'mcp-v8-uniffi-python/cargo-config.toml') }}
-          restore-keys: |
-            python-uniffi-v8-146-shared-v3-${{ runner.os }}-
+      - uses: ./.github/actions/build-embedded-library
       - name: Restore Node generator build cache
         uses: actions/cache@v4
         with:
           path: target/node-bindgen
           key: node-uniffi-bindgen-v1-${{ runner.os }}-${{ hashFiles('node/patches/**', 'node/scripts/build-bindgen.sh', 'flake.lock') }}
-      - name: Build the real native engine shared library
-        run: |
-          nix develop --command bash -c '
-            unset RUSTY_V8_ARCHIVE
-            export V8_FROM_SOURCE=1
-            export GN_ARGS="v8_monolithic=true v8_monolithic_for_shared_library=true"
-            export CARGO_TARGET_DIR="$PWD/target/python-uniffi"
-            cargo build -p mcp-v8-uniffi-python --release \
-              --config mcp-v8-uniffi-python/cargo-config.toml
-          '
-      - name: Save source-V8 build cache before later package checks
-        if: success()
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/git
-            ~/.cargo/registry
-            target/python-uniffi
-          key: python-uniffi-v8-146-81a3711c-shared-v4-${{ runner.os }}-${{ hashFiles('flake.lock', 'mcp-v8-uniffi-python/cargo-config.toml') }}
       - name: Build pinned UniFFI TypeScript generator
         run: nix develop --command bash node/scripts/build-bindgen.sh
       - name: Install locked Node runtime and test dependencies

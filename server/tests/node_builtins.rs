@@ -4,6 +4,9 @@
 //! builtinModules sync. (timers, console, and crypto conformance runs in
 //! the vendored Node core suite, tests/node_compat.rs.)
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::{
     collections::HashSet,
     sync::{Arc, Once},
@@ -32,7 +35,7 @@ fn create_test_engine() -> Engine {
     ));
     let registry =
         ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
-    Engine::new_stateless(64 * 1024 * 1024, 30, 4).with_execution_registry(Arc::new(registry))
+    Engine::new_stateless(64 * 1024 * 1024, 30, 4).with_io_hooks(approval::network()).with_execution_registry(Arc::new(registry))
 }
 
 fn create_test_engine_with_internals() -> Engine {
@@ -106,12 +109,11 @@ fn module_register_queues_and_installs_esm_hooks() {
 
 #[test]
 fn child_process_spawn_supports_named_import_and_buffered_stdin() {
-    use server::engine::opa::{EvalMode, PolicyChain};
     use server::engine::subprocess::SubprocessConfig;
     use server::engine::{ExecutionConfig, execute_stateless};
 
     ensure_v8();
-    let policy = Arc::new(PolicyChain::new(vec![], EvalMode::All));
+    let policy = approval::policy();
     let subprocess = SubprocessConfig::new(policy);
     let code = r#"
         import { spawn } from 'node:child_process';
@@ -130,6 +132,7 @@ fn child_process_spawn_supports_named_import_and_buffered_stdin() {
     let (result, _) = execute_stateless(
         code,
         ExecutionConfig::new(64 * 1024 * 1024)
+            .io_hooks(approval::network())
             .maybe_subprocess_config(Some(&subprocess))
             .main_module_specifier("file:///app/main.mjs"),
     );
@@ -138,12 +141,11 @@ fn child_process_spawn_supports_named_import_and_buffered_stdin() {
 
 #[test]
 fn child_process_spawn_sync_returns_buffered_result() {
-    use server::engine::opa::{EvalMode, PolicyChain};
     use server::engine::subprocess::SubprocessConfig;
     use server::engine::{ExecutionConfig, execute_stateless};
 
     ensure_v8();
-    let policy = Arc::new(PolicyChain::new(vec![], EvalMode::All));
+    let policy = approval::policy();
     let subprocess = SubprocessConfig::new(policy);
     let code = r#"
         import childProcess, { spawnSync } from 'node:child_process';
@@ -164,6 +166,7 @@ fn child_process_spawn_sync_returns_buffered_result() {
     let (result, _) = execute_stateless(
         code,
         ExecutionConfig::new(64 * 1024 * 1024)
+            .io_hooks(approval::network())
             .maybe_subprocess_config(Some(&subprocess))
             .main_module_specifier("file:///app/main.mjs"),
     );

@@ -16,6 +16,9 @@
 /// so they are evaluated via indirect eval in global scope rather than being
 /// concatenated into the (strict) ES module the engine executes.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Once};
@@ -28,7 +31,6 @@ use axum::{
     routing::any,
 };
 use server::engine::execution::ExecutionRegistry;
-use server::engine::opa::{EvalMode, PolicyChain};
 use server::engine::websocket::WebSocketConfig;
 use server::engine::{Engine, initialize_v8};
 
@@ -86,7 +88,7 @@ async fn start_echo_server() -> String {
 fn build_engine() -> Engine {
     // WPT runs against an allow-all policy: the suite tests API conformance,
     // not the policy layer (websocket_e2e.rs covers that).
-    let chain = Arc::new(PolicyChain::new(vec![], EvalMode::All));
+    let chain = approval::policy();
     let tmp = std::env::temp_dir().join(format!(
         "mcp-wpt-ws-{}-{}",
         std::process::id(),
@@ -100,6 +102,7 @@ fn build_engine() -> Engine {
 
     Engine::new_stateless(128 * 1024 * 1024, 15, 4)
         .with_websocket_config(WebSocketConfig::new_with_chain(chain))
+        .with_io_hooks(approval::network())
         .with_execution_registry(Arc::new(registry))
 }
 

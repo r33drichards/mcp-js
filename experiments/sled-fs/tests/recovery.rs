@@ -13,13 +13,15 @@ fn config() -> sled::Config {
 
 fn node() -> Result<Arc<ClusterNode>, sled::Error> {
     let db = config().open()?;
-    Ok(ClusterNode::new(ClusterConfig {
+    Ok(ClusterNode::new_with_io(ClusterConfig {
         node_id: "follower".into(), peers: vec![], peer_addrs: HashMap::new(),
         cluster_port: 0, advertise_addr: None,
         heartbeat_interval: Duration::from_millis(50),
         election_timeout_min: Duration::from_millis(100),
         election_timeout_max: Duration::from_millis(200), learner: false,
-    }, db))
+    }, db,
+        scheduler_raft_audit::test_cluster_io(),
+    ).unwrap())
 }
 
 fn append(index: u64) -> AppendEntriesRequest {

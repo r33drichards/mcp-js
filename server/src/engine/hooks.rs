@@ -20,14 +20,14 @@
 //! ## Hook result contract
 //!
 //! A hook rule (or remote endpoint) evaluates to either:
-//! - a bare boolean — `true` allows, `false` denies (pure policy behavior), or
+//! - a bare boolean — `true` abstains, `false` denies (pure policy behavior), or
 //! - an object:
-//!   - `allow` (bool, default `true`) — deny the operation when `false`
+//!   - `allow` (bool, explicit approval required somewhere in pre) — deny the operation when `false`
 //!   - `reason` (string, optional) — human-readable denial reason
 //!   - `input` (object, pre hooks only) — replacement operation input
 //!   - `output` (object, post hooks only) — replacement operation output
 //!
-//! A Rego rule that is *undefined* for a given input abstains (allow, no
+//! A Rego rule that is *undefined* for a given input abstains (no approval, no
 //! mutation), so partial rules compose naturally:
 //!
 //! ```rego
@@ -63,12 +63,17 @@ use serde_json::Value;
 use super::opa::{OperationPolicies, PolicyChain, build_policy_chain};
 
 mod cedar;
+pub mod io;
+pub(crate) mod inventory;
+mod registry;
+pub use registry::{HookBuilder, HookPermissions, HookRegistry};
 use cedar::CedarHookEvaluator;
 
 // ── Configuration ────────────────────────────────────────────────────────
 
 /// A single hook source in `--policies-json` (`pre` / `post` arrays).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HookSource {
     /// URL of the hook:
     /// - `http://` / `https://` → OPA-style REST endpoint
@@ -93,10 +98,7 @@ pub struct HookSource {
     /// wrapper) and `"fetch"` (the `fetch()` wrapper). Default: none — the
     /// hook is pure computation. Capability-bearing hooks may be `async`.
     ///
-    /// Hook-issued operations are **ungated**: they run through no hook chain
-    /// and no policy, both because the hook file is operator-trusted config
-    /// (the same trust as the policy files themselves) and because gating
-    /// them would recurse into the very chain the hook runs inside.
+    /// Each capability requires an independent local policy.
     pub capabilities: Option<Vec<String>>,
 }
 
@@ -190,7 +192,7 @@ impl Phase {
 }
 
 struct HookResult {
-    allow: bool,
+    allow: Option<bool>,
     reason: Option<String>,
     replacement: Option<Value>,
 }
@@ -199,14 +201,14 @@ struct HookResult {
 fn parse_hook_result(raw: Value, phase: &Phase) -> Result<HookResult, String> {
     match raw {
         Value::Bool(allow) => Ok(HookResult {
-            allow,
+            allow: (!allow).then_some(false),
             reason: None,
             replacement: None,
         }),
         Value::Object(map) => {
             let allow = match map.get("allow") {
-                None => true,
-                Some(Value::Bool(b)) => *b,
+                None => None,
+                Some(Value::Bool(b)) => Some(*b),
                 Some(other) => {
                     return Err(format!(
                         "hook result field 'allow' must be a boolean, got: {}",
@@ -250,6 +252,13 @@ fn parse_hook_result(raw: Value, phase: &Phase) -> Result<HookResult, String> {
                     ));
                 }
             };
+            if map
+                .keys()
+                .any(|k| !matches!(k.as_str(), "allow" | "reason" | "input" | "output"))
+                || (allow.is_none() && replacement.is_none())
+            {
+                return Err("hook result must contain a decision or a replacement and only supported fields".into());
+            }
             Ok(HookResult {
                 allow,
                 reason,
@@ -278,10 +287,16 @@ impl LocalHookEvaluator {
         let path = path.as_ref();
         let source = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read rego file '{}': {}", path.display(), e))?;
+        Self::from_source(path.display().to_string(), source, eval_rule)
+    }
+
+    pub fn from_source(name: String, source: String, eval_rule: String) -> Result<Self, String> {
         let mut engine = regorus::Engine::new();
         engine
-            .add_policy(path.display().to_string(), source)
-            .map_err(|e| format!("Failed to parse rego file '{}': {}", path.display(), e))?;
+            .add_policy(name.clone(), source)
+            .map_err(|e| format!("Failed to parse rego file '{}': {}", name, e))?;
+        engine.compile_with_entrypoint(&eval_rule.as_str().into())
+            .map_err(|e| format!("Failed to compile rule '{eval_rule}': {e}"))?;
         Ok(Self {
             engine: Mutex::new(engine),
             eval_rule,
@@ -292,7 +307,9 @@ impl LocalHookEvaluator {
         let dir = dir.as_ref();
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .map_err(|e| format!("Failed to read hook directory '{}': {}", dir.display(), e))?
-            .filter_map(|e| e.ok())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Cannot enumerate policy directory: {e}"))?
+            .into_iter()
             .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("rego"))
             .collect();
         entries.sort_by_key(|e| e.file_name());
@@ -311,6 +328,8 @@ impl LocalHookEvaluator {
                 .map_err(|e| format!("Failed to parse '{}': {}", path.display(), e))?;
         }
 
+        engine.compile_with_entrypoint(&eval_rule.as_str().into())
+            .map_err(|e| format!("Failed to compile rule '{eval_rule}': {e}"))?;
         Ok(Self {
             engine: Mutex::new(engine),
             eval_rule,
@@ -352,6 +371,7 @@ impl LocalHookEvaluator {
 #[derive(Debug)]
 pub struct RemoteHookEvaluator {
     client: reqwest::Client,
+    approval: Option<Arc<super::opa::LocalPolicyEvaluator>>,
     /// Full URL, e.g. `http://opa:8181/v1/data/mcp/fetch/pre`.
     url: String,
 }
@@ -364,20 +384,22 @@ struct RemoteHookResponse {
 impl RemoteHookEvaluator {
     pub fn new(base_url: &str, policy_path: &str) -> Self {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .expect("Failed to create hook HTTP client");
-        let url = format!(
-            "{}/v1/data/{}",
-            base_url.trim_end_matches('/'),
-            policy_path
-        );
-        Self { client, url }
+        let url = format!("{}/v1/data/{}", base_url.trim_end_matches('/'), policy_path);
+        Self {
+            client,
+            url,
+            approval: None,
+        }
     }
 
     /// Evaluate the remote hook. `Ok(None)` when the endpoint returns no
     /// `result` (the hook abstains).
     async fn evaluate(&self, payload: &Value) -> Result<Option<Value>, String> {
+        super::opa::authorize_evaluator(self.approval.as_deref(), &self.url)?;
         let body = serde_json::json!({ "input": payload });
         let resp = self
             .client
@@ -436,9 +458,7 @@ impl RemoteHookEvaluator {
 /// source's `capabilities` list opts into pieces of the guest environment,
 /// with the same JS API the sandbox sees: `"fs"` installs the `fs.*`
 /// wrapper, `"fetch"` installs `fetch()` (plus `atob`/`btoa`). Hook-issued
-/// operations run through no hook chain and no policy: the hook file is
-/// operator-trusted config, and gating them would recurse into the chain
-/// the hook runs inside.
+/// operations run only through the separate local policies supplied by the host.
 ///
 /// A call that exceeds the timeout fails the operation (fail closed):
 /// running script is terminated via V8's thread-safe handle, and a call
@@ -451,6 +471,7 @@ pub struct LocalJsHookEvaluator {
     function: String,
     timeout: std::time::Duration,
     capabilities: Vec<String>,
+    permissions: HookPermissions,
     worker: std::sync::Mutex<Option<Result<JsWorker, String>>>,
 }
 
@@ -523,7 +544,7 @@ async fn op_hook_next(
     Ok(output.to_string())
 }
 
-deno_core::extension!(hook_layer_ext, ops = [op_hook_next]);
+crate::engine::hooks::inventory::registered_extension!(hook_layer_ext, ops = [op_hook_next]);
 
 /// Capabilities a JS hook isolate can be granted.
 const JS_HOOK_CAPABILITIES: &[&str] = &["fs", "fetch"];
@@ -548,17 +569,42 @@ impl LocalJsHookEvaluator {
         }
         let source = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read JS hook file '{}': {}", path.display(), e))?;
+        Self::from_source(
+            path.display().to_string(),
+            source,
+            function,
+            timeout_ms,
+            capabilities,
+        )
+    }
+
+    pub fn from_source(
+        path: String,
+        source: String,
+        function: String,
+        timeout_ms: u64,
+        capabilities: Vec<String>,
+    ) -> Result<Self, String> {
+        if timeout_ms == 0
+            || function.is_empty()
+            || capabilities
+                .iter()
+                .any(|cap| !JS_HOOK_CAPABILITIES.contains(&cap.as_str()))
+        {
+            return Err(format!("Invalid JavaScript hook definition for {path}"));
+        }
         Ok(Self {
-            path: path.display().to_string(),
+            path,
             source,
             function,
             timeout: std::time::Duration::from_millis(timeout_ms),
             capabilities,
+            permissions: Default::default(),
             worker: std::sync::Mutex::new(None),
         })
     }
 
-    /// Get the warm worker, spawning it on first use. Spawning is lazy so
+    /// Get the warm worker. The host builder initializes this before publication. Spawning is lazy so
     /// evaluators can be constructed before V8 platform initialization.
     fn worker(&self) -> Result<JsWorker, String> {
         let mut guard = self
@@ -573,11 +619,21 @@ impl LocalJsHookEvaluator {
             let path = self.path.clone();
             let function = self.function.clone();
             let capabilities = self.capabilities.clone();
+            let permissions = self.permissions.clone();
             let timeout = self.timeout;
             let spawned = std::thread::Builder::new()
                 .name("js-hook".to_string())
                 .spawn(move || {
-                    js_hook_worker(source, path, function, capabilities, timeout, rx, setup_tx)
+                    js_hook_worker(
+                        source,
+                        path,
+                        function,
+                        capabilities,
+                        permissions,
+                        timeout,
+                        rx,
+                        setup_tx,
+                    )
                 });
             let setup = match spawned {
                 Err(e) => Err(format!("Failed to spawn JS hook thread: {}", e)),
@@ -599,7 +655,7 @@ impl LocalJsHookEvaluator {
     }
 
     /// Call the hook function with `args`. `Ok(None)` when the function
-    /// returns `undefined` or `null` (the hook abstains).
+    /// returns `undefined` (the hook abstains).
     async fn evaluate(&self, args: Vec<Value>) -> Result<Option<Value>, String> {
         let worker = self.worker()?;
         let (respond, rx) = tokio::sync::oneshot::channel();
@@ -715,6 +771,7 @@ fn js_hook_worker(
     path: String,
     function: String,
     capabilities: Vec<String>,
+    permissions: HookPermissions,
     timeout: std::time::Duration,
     rx: std::sync::mpsc::Receiver<JsCall>,
     setup_tx: std::sync::mpsc::Sender<Result<deno_core::v8::IsolateHandle, String>>,
@@ -741,18 +798,37 @@ fn js_hook_worker(
     if has("fetch") {
         extensions.push(super::fetch::create_extension());
     }
+    if let Err(error) = inventory::validate(&extensions) {
+        let _ = setup_tx.send(Err(error));
+        return;
+    }
     let mut runtime = deno_core::JsRuntime::new(deno_core::RuntimeOptions {
         extensions,
         ..Default::default()
     });
     let handle = runtime.v8_isolate().thread_safe_handle();
 
-    // Grant capabilities with the same wrappers the guest sandbox gets, but
-    // over permissive chains: hook-issued operations are ungated (see the
-    // struct docs — trusted config code, and gating would recurse).
+    // Evaluate definitions before installing any host authority.
+    // Top-level code runs before the caller receives the isolate handle.
+    // Bound synchronous initialization as well as subsequent hook calls.
+    let (initialized, waiting) = std::sync::mpsc::channel::<()>();
+    let watchdog = handle.clone();
+    let limit = timeout.min(std::time::Duration::from_secs(10));
+    let timer = std::thread::spawn(move || {
+        if waiting.recv_timeout(limit).is_err() {
+            watchdog.terminate_execution();
+        }
+    });
     let setup: Result<(), String> = rt.block_on(async {
+        runtime
+            .execute_script("<js-hook>", source)
+            .map_err(|e| format!("Failed to evaluate JS hook '{}': {}", path, e))?;
+        let name = serde_json::to_string(&function).map_err(|e| e.to_string())?;
+        runtime.execute_script("<validate-hook>", format!(
+            "if (typeof globalThis[{name}] !== 'function') throw new Error(\"JS hook function '\" + {name} + \"' is not defined\")"
+        )).map_err(|e| format!("Invalid JS hook '{path}': {e}"))?;
         if has("fs") {
-            let fs = super::fs::FsConfig::new(Arc::new(PolicyChain::allow_all()))?;
+            let fs = super::fs::FsConfig::new(permissions.filesystem.ok_or("JS fs capability requires hook_filesystem policy")?)?;
             runtime.op_state().borrow_mut().put(fs);
             super::fs::inject_fs(&mut runtime)?;
         }
@@ -761,16 +837,15 @@ fn js_hook_worker(
                 .op_state()
                 .borrow_mut()
                 .put(super::fetch::FetchConfig::new_with_hooks(Arc::new(
-                    HookChain::permissive("fetch"),
+                    HookChain::from_policy("fetch", permissions.fetch.ok_or("JS fetch capability requires hook_fetch policy")?),
                 )));
             super::console::inject_base64(&mut runtime)?;
             super::fetch::inject_fetch(&mut runtime)?;
         }
-        runtime
-            .execute_script("<js-hook>", source)
-            .map_err(|e| format!("Failed to evaluate JS hook '{}': {}", path, e))?;
         Ok(())
     });
+    let _ = initialized.send(());
+    let _ = timer.join();
     if let Err(e) = setup {
         let _ = setup_tx.send(Err(e));
         return;
@@ -890,7 +965,7 @@ async fn js_hook_call(
 
     deno_core::scope!(scope, runtime);
     let local = v8::Local::new(scope, settled);
-    if local.is_undefined() || local.is_null() {
+    if local.is_undefined() || (local.is_null() && mode != JsCallMode::Hook) {
         // Layers: null propagates (gate-mode next() resolves to null; full
         // mode rejects a null final output at the top of the stack).
         return Ok(None);
@@ -917,10 +992,21 @@ pub fn verify_operation(effective: &Value, expected: &str, op: &str) -> Result<(
 
 // ── Hook ─────────────────────────────────────────────────────────────────
 
+type Callback = dyn Fn(&Value) -> Result<Option<Value>, String> + Send + Sync;
+
+pub struct NativeHook(Arc<Callback>);
+
+impl std::fmt::Debug for NativeHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeHook")
+    }
+}
+
 /// A single hook in a chain. `Policy` wraps a whole [`PolicyChain`] as a
 /// deny-only pre hook — this is how policies *are* pre hooks.
 #[derive(Debug)]
 pub enum Hook {
+    Native(NativeHook),
     Local(LocalHookEvaluator),
     Cedar(CedarHookEvaluator),
     LocalJs(LocalJsHookEvaluator),
@@ -936,6 +1022,13 @@ pub enum Hook {
 }
 
 impl Hook {
+    /// Receives the same JSON as Rego. None abstains. Host code owns its direct I/O.
+    pub fn native(
+        f: impl Fn(&Value) -> Result<Option<Value>, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self::Native(NativeHook(Arc::new(f)))
+    }
+
     /// Run this hook in `phase` over `payload`, threading `current` (the
     /// value the hook may replace). Returns the possibly-replaced value or a
     /// deny message fragment.
@@ -946,14 +1039,18 @@ impl Hook {
         current: Value,
         op: &str,
         allow_mutation: bool,
-    ) -> Result<Result<Value, String>, String> {
+    ) -> Result<Result<(Value, bool), String>, String> {
         let raw = match self {
+            Hook::Native(callback) => (callback.0)(payload)?,
             Hook::Policy(chain) => {
+                if !chain.has_evaluators() {
+                    return Ok(Ok((current, false)));
+                }
                 // A policy evaluates the current effective input and never
                 // mutates. Its deny keeps the historical message fragment.
                 debug_assert_eq!(*phase, Phase::Pre);
                 return if chain.evaluate(payload).await? {
-                    Ok(Ok(current))
+                    Ok(Ok((current, true)))
                 } else {
                     Ok(Err("denied by policy".to_string()))
                 };
@@ -966,7 +1063,6 @@ impl Hook {
                     .ok_or_else(|| format!("{}: credential injection requires a string URL", op))?;
                 let parsed_url = url::Url::parse(url_str)
                     .map_err(|e| format!("{}: invalid URL during credential injection: {}", op, e))?;
-                let host = parsed_url.host_str().unwrap_or("");
                 let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 let mut headers: std::collections::HashMap<String, String> = payload
                     .get("headers")
@@ -975,24 +1071,12 @@ impl Hook {
                     .transpose()
                     .map_err(|e| format!("{}: invalid headers in hook input: {}", op, e))?
                     .unwrap_or_default();
-                let injected = super::fetch::apply_header_rules_tracked(
-                    rules,
-                    parsed_url.scheme(),
-                    host,
-                    parsed_url.port(),
-                    method,
-                    &mut headers,
-                )
-                .await
-                .map_err(|e| {
-                    format!("{}: credential injection failed for host '{}': {}", op, host, e)
-                })?;
-                if injected.is_empty() {
-                    return Ok(Ok(current));
-                }
+                let names =
+                    super::fetch::credential_references(rules, &parsed_url, method, &mut headers);
                 let mut replaced = current;
                 replaced["headers"] = serde_json::json!(headers);
-                return Ok(Ok(replaced));
+                replaced["credential_headers"] = serde_json::json!(names);
+                return Ok(Ok((replaced, false)));
             }
             Hook::Local(eval) => eval.evaluate(payload)?,
             Hook::Cedar(eval) => {
@@ -1005,7 +1089,7 @@ impl Hook {
                 }
                 return Ok(match result? {
                     Some(reason) => Err(format!("denied by {} ({reason})", phase.name())),
-                    None => Ok(current),
+                    None => Ok((current, true)),
                 });
             }
             Hook::LocalJs(eval) => {
@@ -1025,11 +1109,11 @@ impl Hook {
 
         let Some(raw) = raw else {
             // Undefined rule / absent result: the hook abstains.
-            return Ok(Ok(current));
+            return Ok(Ok((current, false)));
         };
 
         let result = parse_hook_result(raw, phase)?;
-        if !result.allow {
+        if result.allow == Some(false) {
             let deny = match result.reason {
                 Some(reason) => format!("denied by {} ({})", phase.name(), reason),
                 None => format!("denied by {}", phase.name()),
@@ -1037,7 +1121,7 @@ impl Hook {
             return Ok(Err(deny));
         }
         match result.replacement {
-            None => Ok(Ok(current)),
+            None => Ok(Ok((current, result.allow == Some(true)))),
             Some(replacement) => {
                 if !allow_mutation {
                     return Err(format!(
@@ -1048,7 +1132,7 @@ impl Hook {
                         phase.replacement_key(),
                     ));
                 }
-                Ok(Ok(replacement))
+                Ok(Ok((replacement, result.allow == Some(true))))
             }
         }
     }
@@ -1106,7 +1190,16 @@ pub struct HookChain {
 }
 
 impl HookChain {
-    /// A chain with no hooks at all: allows everything, mutates nothing.
+    pub(crate) fn is_service_safe(&self) -> bool {
+        self.pre.iter().all(|hook| match hook {
+            Hook::Remote(_) | Hook::FetchHeaderInject(_) => false,
+            Hook::LocalJs(js) => js.capabilities.is_empty(),
+            Hook::Policy(policy) => policy.is_local(),
+            Hook::Native(_) | Hook::Cedar(_) | Hook::Local(_) => true,
+        })
+    }
+
+    /// Legacy constructor for an empty chain. Empty chains now deny I/O.
     pub fn permissive(op: impl Into<String>) -> Self {
         Self {
             op: op.into(),
@@ -1140,14 +1233,19 @@ impl HookChain {
             match hook {
                 Hook::Policy(chain) => chain.has_evaluators(),
                 Hook::FetchHeaderInject(_) => false,
-                Hook::Local(_) | Hook::Cedar(_) | Hook::LocalJs(_) | Hook::Remote(_) => true,
+                Hook::Native(_)
+                | Hook::Local(_)
+                | Hook::Cedar(_)
+                | Hook::LocalJs(_)
+                | Hook::Remote(_) => true,
             }
         }
-        self.pre.iter().any(authorizes) || self.stack.iter().any(|layer| match layer {
-            Layer::Gate(hook) => authorizes(hook),
-            Layer::Js(_) => true,
-            Layer::InjectSlot | Layer::VirtualJs(_) => false,
-        })
+        self.pre.iter().any(authorizes)
+            || self.stack.iter().any(|layer| match layer {
+                Layer::Gate(hook) => authorizes(hook),
+                Layer::Js(_) => false,
+                Layer::InjectSlot | Layer::VirtualJs(_) => false,
+            })
     }
 
     /// Insert a system pre hook immediately before the trailing policy hook
@@ -1202,7 +1300,7 @@ impl HookChain {
     pub async fn run_stack(
         &self,
         input: Value,
-        normalize: fn(&mut Value) -> Result<(), String>,
+        normalize: impl Fn(&mut Value) -> Result<(), String> + Copy + Send + Sync,
         executor: StackExecutor,
     ) -> Result<Value, String> {
         let identity = input
@@ -1210,7 +1308,8 @@ impl HookChain {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        self.call_layer(0, input, normalize, executor, identity).await
+        self.call_layer(0, input, normalize, executor, identity, false)
+            .await
     }
 
     /// Run a layered stack in **gate mode**, for operations whose executor
@@ -1224,7 +1323,7 @@ impl HookChain {
     pub async fn run_stack_gate(
         &self,
         input: Value,
-        normalize: fn(&mut Value) -> Result<(), String>,
+        normalize: impl Fn(&mut Value) -> Result<(), String> + Copy + Send + Sync,
     ) -> Result<Value, String> {
         let original = input.clone();
         let captured = Arc::new(Mutex::new(None::<Value>));
@@ -1299,12 +1398,19 @@ impl HookChain {
         &'a self,
         idx: usize,
         input: Value,
-        normalize: fn(&mut Value) -> Result<(), String>,
+        normalize: impl Fn(&mut Value) -> Result<(), String> + Copy + Send + Sync + 'a,
         executor: StackExecutor,
         identity: String,
+        approved: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>
     {
         Box::pin(async move {
+            if !approved && matches!(self.stack.get(idx), None | Some(Layer::VirtualJs(_))) {
+                return Err(format!(
+                    "{} denied because no pre-hook approved the operation",
+                    self.op
+                ));
+            }
             let Some(layer) = self.stack.get(idx) else {
                 // Innermost position: the real executor.
                 return executor(input).await;
@@ -1313,8 +1419,15 @@ impl HookChain {
             match layer {
                 Layer::InjectSlot => {
                     // "@inject" configured but no header rules attached.
-                    self.call_layer(idx + 1, input, normalize, executor.clone(), identity)
-                        .await
+                    self.call_layer(
+                        idx + 1,
+                        input,
+                        normalize,
+                        executor.clone(),
+                        identity,
+                        approved,
+                    )
+                    .await
                 }
                 Layer::VirtualJs(eval) => {
                     // Innermost by validation: the real executor is never
@@ -1336,13 +1449,20 @@ impl HookChain {
                         .await?
                     {
                         Err(deny) => Err(format!("{}: {}", self.op, deny)),
-                        Ok(mut next_input) => {
+                        Ok((mut next_input, granted)) => {
                             if next_input != before {
                                 normalize(&mut next_input)?;
                                 verify_operation(&next_input, &identity, &self.op)?;
                             }
-                            self.call_layer(idx + 1, next_input, normalize, executor.clone(), identity)
-                                .await
+                            self.call_layer(
+                                idx + 1,
+                                next_input,
+                                normalize,
+                                executor.clone(),
+                                identity,
+                                approved || granted,
+                            )
+                            .await
                         }
                     }
                 }
@@ -1373,6 +1493,7 @@ impl HookChain {
                                         normalize,
                                         executor.clone(),
                                         identity.clone(),
+                                        false, // Each next() is a fresh attempt.
                                     )
                                     .await
                                 }
@@ -1428,6 +1549,7 @@ impl HookChain {
         F: Fn(&mut Value) -> Result<(), String>,
     {
         let mut current = input;
+        let mut approved = false;
         let mut before_injection = None;
         for hook in &self.pre {
             let before_mutation = current.clone();
@@ -1441,20 +1563,93 @@ impl HookChain {
                 .run(&Phase::Pre, &before_mutation, current, &self.op, self.input_mutation)
                 .await?
             {
-                Ok(next) => {
+                Ok((next, granted)) => {
+                    approved |= granted;
                     let mutated = next != before_mutation;
                     current = next;
                     if mutated {
+                        for key in ["operation", "mcp_headers", "origin", "caller"] {
+                            if before_mutation.get(key) != current.get(key) {
+                                return Err(format!("{}: pre hook changed '{key}'", self.op));
+                            }
+                        }
                         normalize(&mut current)?;
                     }
                 }
                 Err(deny) => return Ok(PreOutcomeWithPostInput::Deny(deny)),
             }
         }
+        if !approved {
+            return Ok(PreOutcomeWithPostInput::Deny(format!(
+                "{} denied because no pre-hook approved the operation",
+                self.op
+            )));
+        }
         Ok(PreOutcomeWithPostInput::Allow {
             effective: current,
             before_injection,
         })
+    }
+
+    pub(super) fn header_rules(&self) -> &[super::fetch::HeaderRule] {
+        self.gates()
+            .find_map(|hook| match hook {
+                Hook::FetchHeaderInject(rules) => Some(rules.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn gates(&self) -> impl Iterator<Item = &Hook> {
+        self.pre
+            .iter()
+            .chain(self.stack.iter().filter_map(|layer| match layer {
+                Layer::Gate(hook) => Some(hook),
+                _ => None,
+            }))
+    }
+
+    /// A transport step cannot recursively enter a JS middleware worker or
+    /// inject credentials. Run ordinary pre hooks or the stack's gates afresh.
+    pub(super) async fn transport_gate(
+        &self,
+        request: &Value,
+        operation: &str,
+    ) -> Result<Value, String> {
+        let mut input = request.clone();
+        input["operation"] = serde_json::json!(operation);
+        let mut approved = false;
+        for gate in self.gates() {
+            if matches!(gate, Hook::FetchHeaderInject(_)) {
+                continue;
+            }
+            match gate
+                .run(&Phase::Pre, &input, input.clone(), &self.op, false)
+                .await?
+            {
+                Ok((_, grant)) => approved |= grant,
+                Err(reason) => return Err(format!("{}.{operation} {reason}", self.op)),
+            }
+        }
+        if !approved {
+            return Err(format!(
+                "{}.{operation} denied because no pre-hook approved the operation",
+                self.op
+            ));
+        }
+        Ok(input)
+    }
+
+    /// Live host handles cannot be synthesized or redirected by a post hook.
+    pub(crate) async fn check_post(&self, input: &Value, output: Value) -> Result<(), String> {
+        if !self.has_post() {
+            return Ok(());
+        }
+        match self.run_post(input, output.clone()).await? {
+            PostOutcome::Allow(value) if value == output => Ok(()),
+            PostOutcome::Allow(_) => Err(format!("{}: cannot replace a live handle", self.op)),
+            PostOutcome::Deny(reason) => Err(format!("{}: {reason}", self.op)),
+        }
     }
 
     /// Run the post-hook chain over `output`, in the context of the operation
@@ -1469,7 +1664,7 @@ impl HookChain {
                 .run(&Phase::Post, &payload, current, &self.op, true)
                 .await?
             {
-                Ok(next) => current = next,
+                Ok((next, _)) => current = next,
                 Err(deny) => return Ok(PostOutcome::Deny(deny)),
             }
         }
@@ -1493,6 +1688,32 @@ fn build_hook(
     default_local_rule: &str,
     phase: &Phase,
 ) -> Result<Hook, String> {
+    if let Some(code) = source.url.strip_prefix("inline:js:") {
+        let function = source.rule.clone().unwrap_or_else(|| match phase {
+            Phase::Pre => "pre".into(),
+            Phase::Post => "post".into(),
+        });
+        return Ok(Hook::LocalJs(LocalJsHookEvaluator::from_source(
+            "inline.js".into(),
+            code.into(),
+            function,
+            source.timeout_ms.unwrap_or(JS_HOOK_DEFAULT_TIMEOUT_MS),
+            source.capabilities.clone().unwrap_or_default(),
+        )?));
+    }
+    if let Some(code) = source.url.strip_prefix("inline:rego:") {
+        if source.capabilities.is_some() {
+            return Err("Rego hooks do not accept capabilities".into());
+        }
+        return Ok(Hook::Local(LocalHookEvaluator::from_source(
+            "inline.rego".into(),
+            code.into(),
+            source
+                .rule
+                .clone()
+                .unwrap_or_else(|| default_local_rule.into()),
+        )?));
+    }
     let is_js = source.url.strip_prefix("file://").is_some_and(|p| {
         Path::new(p).extension().and_then(|x| x.to_str()) == Some("js")
     });
@@ -2077,7 +2298,7 @@ mod tests {
     // ── Pre hook basics ──────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn pre_hook_bool_true_allows() {
+    async fn pre_hook_bool_true_abstains() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_rego(
             dir.path(),
@@ -2095,8 +2316,8 @@ mod tests {
 
         let input = serde_json::json!({"x": 1});
         match chain.run_pre(input.clone()).await.unwrap() {
-            PreOutcome::Allow(v) => assert_eq!(v, input),
-            other => panic!("expected allow, got {:?}", other),
+            PreOutcome::Deny(msg) => assert!(msg.contains("no pre-hook approved")),
+            other => panic!("expected denial, got {:?}", other),
         }
     }
 
@@ -2147,7 +2368,7 @@ pre := {"allow": false, "reason": "quota exceeded"} if {
         }
         // Rule undefined for this input → the hook abstains.
         match chain.run_pre(serde_json::json!({"big": false})).await.unwrap() {
-            PreOutcome::Allow(_) => {}
+            PreOutcome::Deny(msg) => assert!(msg.contains("no pre-hook approved")),
             other => panic!("expected allow, got {:?}", other),
         }
     }
@@ -2160,7 +2381,7 @@ pre := {"allow": false, "reason": "quota exceeded"} if {
             "h.rego",
             r#"
 package t
-pre := {"input": object.union(input, {"tagged": true})} if {
+pre := {"allow": true, "input": object.union(input, {"tagged": true})} if {
     not input.tagged
 }
 "#,
@@ -2190,7 +2411,7 @@ pre := {"input": object.union(input, {"tagged": true})} if {
             "a.rego",
             r#"
 package a
-pre := {"input": object.union(input, {"steps": ["a"]})} if { not input.steps }
+pre := {"allow": true, "input": object.union(input, {"steps": ["a"]})} if { not input.steps }
 "#,
         );
         let b = write_rego(
@@ -2198,7 +2419,7 @@ pre := {"input": object.union(input, {"steps": ["a"]})} if { not input.steps }
             "b.rego",
             r#"
 package b
-pre := {"input": object.union(input, {"steps": array.concat(input.steps, ["b"])})} if {
+pre := {"allow": true, "input": object.union(input, {"steps": array.concat(input.steps, ["b"])})} if {
     input.steps
 }
 "#,
@@ -2699,6 +2920,10 @@ pre := {"output": {"oops": true}}
         )
         .unwrap();
 
+        let chain = HookBuilder::from_chain(chain, CAPS_FULL)
+            .pre(Hook::Policy(Arc::new(PolicyChain::allow_all())))
+            .build()
+            .unwrap();
         // http:// is upgraded to https://.
         let input = serde_json::json!({
             "url": "http://example.com/x",
@@ -2775,7 +3000,7 @@ function pre(input) {
         return { allow: false, reason: "TRACE forbidden" };
     }
     if (input.url.startsWith("http://")) {
-        return { input: { ...input, url: "https://" + input.url.slice(7) } };
+        return { allow: true, input: { ...input, url: "https://" + input.url.slice(7) } };
     }
     // undefined = abstain
 }
@@ -2806,11 +3031,11 @@ function pre(input) {
             PreOutcome::Deny(msg) => assert_eq!(msg, "denied by pre hook (TRACE forbidden)"),
             other => panic!("expected deny, got {:?}", other),
         }
-        // Abstain: input passes through untouched.
+        // Abstention alone cannot authorize a new attempt.
         let input = serde_json::json!({"url": "https://ok.example/x", "method": "GET"});
         match chain.run_pre(input.clone()).await.unwrap() {
-            PreOutcome::Allow(v) => assert_eq!(v, input),
-            other => panic!("expected allow, got {:?}", other),
+            PreOutcome::Deny(msg) => assert!(msg.contains("no pre-hook approved")),
+            other => panic!("expected denial, got {:?}", other),
         }
     }
 
@@ -2903,7 +3128,7 @@ function post(input, output) {
 let calls = 0;
 function pre(input) {
     calls += 1;
-    return { input: { ...input, call_number: calls } };
+    return { allow: true, input: { ...input, call_number: calls } };
 }
 "#,
         );
@@ -2934,7 +3159,7 @@ function pre(input) {
             r#"
 function pre(input) {
     if (input.spin) { for (;;) {} }
-    return true;
+    return { allow: true };
 }
 "#,
         );
@@ -2970,7 +3195,7 @@ function pre(input) {
             r#"
 async function pre(input) {
     if (input.block) return { allow: false, reason: "async deny" };
-    return { input: { ...input, tagged: true } };
+    return { allow: true, input: { ...input, tagged: true } };
 }
 "#,
         );
@@ -3021,6 +3246,13 @@ async function pre(input) {{
             CAPS_FULL,
         )
         .unwrap();
+        let chain = HookBuilder::from_chain(chain, CAPS_FULL)
+            .permissions(HookPermissions {
+                filesystem: Some(Arc::new(PolicyChain::allow_all())),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
 
         for (op, p) in [("writeFile", "/data/a.txt"), ("readFile", "/data/b.txt")] {
             match chain
@@ -3028,7 +3260,7 @@ async function pre(input) {{
                 .await
                 .unwrap()
             {
-                PreOutcome::Allow(_) => {}
+                PreOutcome::Deny(msg) => assert!(msg.contains("no pre-hook approved")),
                 other => panic!("expected allow, got {:?}", other),
             }
         }
@@ -3091,6 +3323,13 @@ async function pre(input) {{
             CAPS_FULL,
         )
         .unwrap();
+        let chain = HookBuilder::from_chain(chain, CAPS_FULL)
+            .permissions(HookPermissions {
+                filesystem: Some(Arc::new(PolicyChain::allow_all())),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
         // A read op is not audited (no fs access), so this exercises the
         // example's eval + call path without touching its log location.
         match chain
@@ -3098,7 +3337,7 @@ async function pre(input) {{
             .await
             .unwrap()
         {
-            PreOutcome::Allow(_) => {}
+            PreOutcome::Deny(msg) => assert!(msg.contains("no pre-hook approved")),
             other => panic!("expected allow, got {:?}", other),
         }
     }
@@ -3121,6 +3360,10 @@ async function pre(input) {{
         )
         .unwrap();
 
+        let chain = HookBuilder::from_chain(chain, CAPS_FULL)
+            .pre(Hook::Policy(Arc::new(PolicyChain::allow_all())))
+            .build()
+            .unwrap();
         // http:// is upgraded to https://.
         let input = serde_json::json!({
             "url": "http://example.com/x",
@@ -3489,6 +3732,15 @@ function handle(input) {
             "fetch",
             &stack_config(vec![
                 StackEntry::Source(js_hook(&layer, None)),
+                StackEntry::Source(file_hook(
+                    &write_rego(
+                        dir.path(),
+                        "grant.rego",
+                        r#"package test
+pre := {"allow": true}"#,
+                    ),
+                    "data.test.pre",
+                )),
                 virtual_execute(&exec),
             ]),
             "mcp/fetch",
@@ -3518,7 +3770,18 @@ function handle(input) {
         let exec = write_js(dir.path(), "exec.js", "function handle(input) {}\n");
         let chain = build_hook_chain(
             "fetch",
-            &stack_config(vec![virtual_execute(&exec)]),
+            &stack_config(vec![
+                StackEntry::Source(file_hook(
+                    &write_rego(
+                        dir.path(),
+                        "grant.rego",
+                        r#"package test
+pre := {"allow": true}"#,
+                    ),
+                    "data.test.pre",
+                )),
+                virtual_execute(&exec),
+            ]),
             "mcp/fetch",
             "data.mcp.fetch.allow",
             CAPS_FULL,
@@ -3538,7 +3801,18 @@ function handle(input) {
         let exec2 = write_js(dir.path(), "exec2.js", "function handle(input) { return 42; }\n");
         let chain = build_hook_chain(
             "fetch",
-            &stack_config(vec![virtual_execute(&exec2)]),
+            &stack_config(vec![
+                StackEntry::Source(file_hook(
+                    &write_rego(
+                        dir.path(),
+                        "grant.rego",
+                        r#"package test
+pre := {"allow": true}"#,
+                    ),
+                    "data.test.pre",
+                )),
+                virtual_execute(&exec2),
+            ]),
             "mcp/fetch",
             "data.mcp.fetch.allow",
             CAPS_FULL,
@@ -3625,6 +3899,15 @@ allow if {
         let path = write_js(dir, "layer.js", body);
         stack_config(vec![
             StackEntry::Source(js_hook(&path, None)),
+            StackEntry::Source(file_hook(
+                &write_rego(
+                    dir,
+                    "grant.rego",
+                    r#"package test
+pre := {"allow": true}"#,
+                ),
+                "data.test.pre",
+            )),
             builtin("@execute"),
         ])
     }
@@ -3798,6 +4081,29 @@ async function handle(input, next) {
         )
         .unwrap();
 
+        assert!(
+            chain
+                .run_pre(serde_json::json!({"method":"HEAD"}))
+                .await
+                .is_err()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_rego(
+            dir.path(),
+            "local.rego",
+            "package local\ndefault allow = true",
+        );
+        let local =
+            crate::engine::opa::LocalPolicyEvaluator::from_file(file, "data.local.allow".into())
+                .unwrap();
+        let chain = HookBuilder::from_chain(chain, CAPS_FULL)
+            .permissions(HookPermissions {
+                evaluator: Some(Arc::new(local)),
+                ..Default::default()
+            })
+            .pre(Hook::Policy(Arc::new(PolicyChain::allow_all())))
+            .build()
+            .unwrap();
         match chain
             .run_pre(serde_json::json!({"method": "HEAD"}))
             .await

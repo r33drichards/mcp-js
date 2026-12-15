@@ -5,6 +5,7 @@
 pub mod cluster;
 mod remote;
 mod replicated;
+pub mod service_io;
 pub use remote::*;
 pub use replicated::*;
 

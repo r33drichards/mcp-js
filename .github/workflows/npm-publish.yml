@@ -37,7 +37,7 @@ jobs:
             directory: clients/typescript
             package: '@wholelottahoopla/mcp-js-client'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 360
     steps:
       - name: Select matrix package
         id: select
@@ -109,32 +109,16 @@ jobs:
         run: |
           nix build .#npm-client
           timeout 180s node clients/typescript/scripts-test-package.mjs result/*.tgz
-      - name: Cache glibc SDK build
+      - uses: ./.github/actions/build-embedded-library
         if: steps.select.outputs.selected == 'true' && matrix.id == 'node'
-        uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            target/node-sdk-gnu
-          key: node-sdk-gnu-v1-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'flake.nix', 'flake.lock', 'shell.nix') }}
-      - name: Build the native engine against the pinned glibc V8 archive
-        if: steps.select.outputs.selected == 'true' && matrix.id == 'node'
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target/node-sdk-gnu
-        # The default Nix shell supplies RUSTY_V8_ARCHIVE for this platform.
-        # Its upstream Linux archive supports cdylibs; the crates.io source
-        # distribution does not include ICU data for a source build.
-        run: |
-          nix develop --command bash -euc '
-            test -s "$RUSTY_V8_ARCHIVE"
-            cargo build --locked --release -p mcp-v8-uniffi-python
-          '
+          verify: "true"
       - name: Build and verify native Nix tarball
         if: steps.select.outputs.selected == 'true' && matrix.id == 'node'
         run: |
           nix develop --command bash node/scripts/build-bindgen.sh
           nix develop --command bash node/scripts/generate.sh \
-            target/node-sdk-gnu/release/libmcp_v8_uniffi.so
+            target/python-uniffi/release/libmcp_v8_uniffi.so
           stage="$(mktemp -d)"
           tar --exclude=node/node_modules --exclude=node/dist -cf - LICENSE node | tar -C "$stage" -xf -
           NATIVE_NPM_SOURCE="$stage" nix build --impure --expr '
@@ -233,7 +217,7 @@ jobs:
 
   attach-release-assets:
     name: Attach tested SDKs to GitHub Release
-    needs: [build-tarballs, build-musl-tarball]
+    needs: [build-tarballs, build-musl-tarball, build-node-npm-tarball]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -245,6 +229,23 @@ jobs:
           pattern: npm-tarball-{node,node-musl,client}
           path: release-artifacts
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: embedded-x86_64-unknown-linux-*
+          path: release-artifacts
+          merge-multiple: true
+      - name: Require both verified native kits
+        run: |
+          cd release-artifacts
+          for libc in gnu musl; do
+            kit="mcp-js-embedded-x86_64-unknown-linux-$libc.tar.gz"
+            tar -tzf "$kit" > "$RUNNER_TEMP/kit-list"
+            for file in v8.json src_binding.rs librusty_v8.a rust-sources.tar.gz libmcp_v8_uniffi.a libmcp_v8_uniffi.so \
+                python/mcp_js/{__init__.py,_bindings.py,libmcp_v8_uniffi.so} benchmark.json; do
+              grep -Fx "./$file" "$RUNNER_TEMP/kit-list"
+            done
+            sha256sum "$kit" > "$kit.sha256"
+          done
       - name: Stage tar.gz release assets
         id: assets
         env:
@@ -266,7 +267,9 @@ jobs:
           mv "$musl.tgz" "$musl.tar.gz"
       - uses: softprops/action-gh-release@v2
         with:
-          files: release-artifacts/*.tar.gz
+          files: |
+            release-artifacts/*.tar.gz
+            release-artifacts/*.tar.gz.sha256
           fail_on_unmatched_files: true
           prerelease: ${{ steps.assets.outputs.prerelease == 'true' }}
           make_latest: ${{ steps.assets.outputs.make_latest }}

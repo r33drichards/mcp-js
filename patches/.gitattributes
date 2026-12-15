@@ -1,0 +1,3 @@
+# Patch checksums require LF and empty context lines have a single space.
+*.patch text eol=lf whitespace=-blank-at-eol
+*.json text eol=lf

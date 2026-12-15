@@ -1,4 +1,13 @@
 {
+  "service_operations": [
+    "runtime.signal", "diagnostics.log",
+    "cluster_open", "cluster_read", "cluster_scan", "cluster_write",
+    "cluster_flush", "cluster_bind", "cluster_accept", "cluster_receive",
+    "cluster_respond", "cluster_rpc", "cluster_entropy",
+    "scheduler_read", "scheduler_write", "scheduler_reserve", "scheduler_secret",
+    "scheduler_bind", "scheduler_submit", "scheduler_status", "scheduler_cancel",
+    "scheduler_admit"
+  ],
   "node_id": "runner-1",
   "advertise_addr": "127.0.0.1:4401",
   "cluster_port": 4401,

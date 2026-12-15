@@ -75,6 +75,7 @@ fn server_bin() -> String {
 
 struct TestServer {
     child: Child,
+    session_dir: std::path::PathBuf,
     pub base_url: String,
 }
 
@@ -84,24 +85,42 @@ impl TestServer {
         let port = free_port();
         let bin = server_bin();
 
+        let service = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../policies/service.rego")
+            .canonicalize()?;
+        let policies = serde_json::json!({
+            "service": {"policies": [{"url": format!("file://{}", service.display())}]},
+            "console": {"pre": [{"url": "inline:js:function pre(i) { return {allow: i.level === 0} }"}]}
+        });
+        let session_dir =
+            env::temp_dir().join(format!("mcp-cli-e2e-{}-{port}", std::process::id()));
+        std::fs::create_dir(&session_dir)?;
         let child = Command::new(&bin)
-            .args(["--http-port", &port.to_string()])
+            .args(["--bind-host", "127.0.0.1", "--http-port", &port.to_string()])
+            .arg("--policies-json")
+            .arg(policies.to_string())
+            .arg("--session-db-path")
+            .arg(&session_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed to spawn server '{}': {}", bin, e))?;
 
-        let base_url = format!("http://127.0.0.1:{}", port);
+        let server = TestServer {
+            child,
+            session_dir,
+            base_url: format!("http://127.0.0.1:{port}"),
+        };
 
         // Poll until the server accepts requests (up to 15 s).
         let client = Client::builder()
             .timeout(Duration::from_millis(200))
             .build()?;
-        let health = format!("{}/api/executions", base_url);
+        let health = format!("{}/api/executions", server.base_url);
         for _ in 0..150 {
             if client.get(&health).send().is_ok() {
-                return Ok(TestServer { child, base_url });
+                return Ok(server);
             }
             sleep(Duration::from_millis(100));
         }
@@ -114,6 +133,7 @@ impl Drop for TestServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.session_dir);
     }
 }
 

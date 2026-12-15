@@ -11,6 +11,9 @@
 ///
 /// Since all code runs as ES modules (no expression return values), tests use
 /// console.log() to capture output via sled and assert on the captured content.
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::{Arc, Once};
 
 use server::engine::{Engine, ExecutionConfig, execute_stateful, execute_stateless, unwrap_snapshot};
@@ -65,7 +68,7 @@ fn run_stateful(
         None => None,
     };
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(HEAP_BYTES)
+    let config = ExecutionConfig::new(HEAP_BYTES).io_hooks(approval::io())
         .console_tree(tree.clone())
         .maybe_init_script(init_script)
         .maybe_pre_run_script(pre_run_script);
@@ -87,7 +90,7 @@ fn stateless_scripts_run_every_execution_in_order() {
     ensure_v8();
     for _ in 0..2 {
         let (tree, tmp) = console_tree();
-        let config = ExecutionConfig::new(HEAP_BYTES)
+        let config = ExecutionConfig::new(HEAP_BYTES).io_hooks(approval::io())
             .console_tree(tree.clone())
             .maybe_init_script(Some("globalThis.base = 42; console.log('INIT')"))
             .maybe_pre_run_script(Some("console.log('PRE')"));
@@ -110,7 +113,7 @@ fn stateless_scripts_run_every_execution_in_order() {
 fn stateless_script_bindings_do_not_leak() {
     ensure_v8();
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(HEAP_BYTES)
+    let config = ExecutionConfig::new(HEAP_BYTES).io_hooks(approval::io())
         .console_tree(tree.clone())
         .maybe_init_script(Some("const secret = 1; globalThis.shared = 2"));
     let (result, _oom) = execute_stateless(
@@ -128,7 +131,7 @@ fn stateless_script_bindings_do_not_leak() {
 fn init_script_can_import_node_modules() {
     ensure_v8();
     let (tree, tmp) = console_tree();
-    let config = ExecutionConfig::new(HEAP_BYTES)
+    let config = ExecutionConfig::new(HEAP_BYTES).io_hooks(approval::io())
         .console_tree(tree.clone())
         .maybe_init_script(Some(
             "import path from 'node:path';\nglobalThis.joined = path.join('a', 'b');",
@@ -307,7 +310,7 @@ async fn run_and_wait(engine: &Engine, code: &str) -> Result<String, String> {
 #[tokio::test]
 async fn engine_threads_scripts_into_executions() {
     ensure_v8();
-    let engine = Engine::new_stateless(64 * 1024 * 1024, 30, 4)
+    let engine = Engine::new_stateless(64 * 1024 * 1024, 30, 4).with_io_hooks(approval::io())
         .with_execution_registry(make_registry())
         .with_init_script("globalThis.base = 42".to_string())
         .with_pre_run_script("globalThis.pre = true".to_string());
@@ -327,7 +330,7 @@ async fn engine_threads_scripts_into_executions() {
 #[tokio::test]
 async fn engine_surfaces_init_script_errors() {
     ensure_v8();
-    let engine = Engine::new_stateless(64 * 1024 * 1024, 30, 4)
+    let engine = Engine::new_stateless(64 * 1024 * 1024, 30, 4).with_io_hooks(approval::io())
         .with_execution_registry(make_registry())
         .with_init_script("throw new Error('boom')".to_string());
     let err = run_and_wait(&engine, "console.log('unreachable')")
@@ -339,7 +342,7 @@ async fn engine_surfaces_init_script_errors() {
 #[test]
 fn operator_scripts_preserve_the_main_module_and_its_structured_result() {
     ensure_v8();
-    let config = ExecutionConfig::new(HEAP_BYTES)
+    let config = ExecutionConfig::new(HEAP_BYTES).io_hooks(approval::io())
         .bootstrap_script("globalThis.steps = ['bootstrap'];")
         .maybe_init_script(Some(
             "globalThis.steps.push('init=' + import.meta.main);",

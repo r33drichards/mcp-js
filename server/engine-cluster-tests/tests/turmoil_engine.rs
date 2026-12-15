@@ -97,6 +97,8 @@ fn engine_with_cluster(node: Arc<ClusterNode>, registry_path: &std::path::Path) 
     let labels = LabelStore::in_memory().with_cluster(node);
     Engine::from_engine(
         Engine::new_stateless(64 * 1024 * 1024, 30, 4)
+            .with_io_hooks(engine_cluster_tests::scenario_io())
+            .with_fs_snapshot_policy(Arc::new(PolicyChain::allow_all()))
             .with_fs_config(fs_config)
             .with_execution_registry(Arc::new(registry))
             .with_fs_snapshots(store, Arc::new(labels)),
@@ -179,7 +181,7 @@ fn js_file_output_pushes_label_through_raft_under_partition() {
             let config = config.clone();
             async move {
                 let db = sled::Config::new().path(db_path).open().expect("sled");
-                let node = ClusterNode::new_authenticated(config, db, CLUSTER_TOKEN.into())
+                let node = ClusterNode::new_authenticated_with_io(config, db, CLUSTER_TOKEN.into(), test_cluster_io())
                     .unwrap()
                     .with_peer_rpc(Arc::new(SimRpc));
                 let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
@@ -340,3 +342,7 @@ async fn wait_head_on_all(nodes: &HashMap<String, Arc<ClusterNode>>, label: &str
         wait_head_on(&nodes[name], label, head).await;
     }
 }
+
+#[path = "../../tests/support/cluster.rs"]
+mod cluster_io_fixture;
+use cluster_io_fixture::test_cluster_io;

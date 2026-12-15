@@ -4,6 +4,39 @@ This guide describes the current `main` implementation. Check the selected
 release's notes and assets before upgrading; a merged feature is not proof that
 a particular platform artifact has finished publishing.
 
+## Explicit approval required
+
+Add a [service policy](../concepts/policies.md#service-operations) before
+upgrading any server, including a metadata-only replica. Each transport,
+persistent store and worker needs its own grants. Supply these in the same
+policy map as the guest rules. Validate the [local server example](../how-to/policies.md#start-a-local-server)
+before rollout. Update clients that rely on implicit console output, timers,
+entropy, or credential refresh.
+
+Remove empty I/O categories before upgrading. [Startup validation](../concepts/policies.md#startup-validation)
+also rejects post-only and executor-only chains. If you use
+`--allow-external-modules`, configure a `modules` chain or remove the flag.
+
+Observer-only configurations now deny I/O. Follow the [migration](../how-to/policies.md#observer-migration)
+to add a final policy and authorize audit writes separately. The legacy
+`--allow-run-js-file` flag requires a policy. External modules still require
+`--allow-external-modules`. Rebuild native bindings for the new configuration field.
+
+## Move MCP source restrictions into hooks
+
+If you used the per-source `proxy` field, replace it with
+[`policies.mcp_proxy` pre hooks](../how-to/mcp-client.md#control-proxy-access-with-hooks).
+The server rejects the former field, including an empty array. Translate
+each restriction into a decision on the source alias, method and surface
+before deleting the field. For a previously excluded source, veto every
+proxy request for its alias. Test both a known approved request and a
+request that should be denied.
+
+Without `policies.mcp_proxy`, existing tool and stub configurations keep
+their original behavior. Remove any source `webhooks` and `compatibility`
+entries if you omit the chain. When proxying, keep separate service
+approvals, tool grants, Apps trust and approved webhook destinations.
+
 ## Persistence is opt-in
 
 Heap and filesystem snapshots are separate selectors, both defaulting to `none`.
@@ -39,6 +72,12 @@ version, flags, or extensions. Keep a compatible runtime and tested restore
 procedure for retained heaps. Incompatible snapshots fail validation. Fresh
 execution module URLs avoid reusing a saved module's identity after restoration.
 
+The MCP proxy adds guest operations and changes the extension order for
+MCP-enabled heaps. Test a copy of each retained heap against the new runtime
+before upgrading. If a heap needs the previous runtime, export its application
+state there and start a fresh heap on the new release. Within this release,
+restoring a heap checks the current MCP grants again.
+
 ## Keep scheduler deployment boundaries explicit
 
 The scheduler is merged but experimental. It uses checkpoint schema v2 and
@@ -51,6 +90,20 @@ Use the [deployment guide](../how-to/scheduler-http-nixos.md),
 [recovery guide](../how-to/stop-scheduled-work.md), and
 [production-readiness tracker](https://github.com/r33drichards/mcp-js/issues/348).
 MCP Events delivery and exactly-once external effects are not implemented promises.
+
+## Upgrade embedded libraries
+
+The default [Node.js, Python and static UniFFI builds](../install/embedded-libraries.md)
+on Linux x86-64 require a full V8 Sandbox reservation. Match the host libc
+and use the bindings from the same release. Check the
+[runtime overhead](embedded-runtime.md) for applications that supply binary
+data to the guest. The standalone server and HTTP client keep their existing
+execution paths.
+
+Back up the original runtime and store before changing heap profiles.
+The new runtime rejects incompatible heaps without modifying them.
+[Export and import the application state](../how-to/embedded-runtime.md#migrate-legacy-heaps)
+with the matching runtimes in separate processes.
 
 ## Select the native SDK artifact separately
 

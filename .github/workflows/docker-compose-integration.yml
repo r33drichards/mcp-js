@@ -1,22 +1,30 @@
 name: Docker Compose Integration Test
 
 on:
-  push:
+  push: &main_compose_changes
     branches: [main]
     paths:
       - Dockerfile.source
       - docker-compose.yml
+      - examples/compose/fetch.json
       - policies/**
       - tests/docker-compose-integration.sh
+      - .github/workflows/docker-compose-integration.yml
+  pull_request: *main_compose_changes
   schedule:
     - cron: "0 6 * * *" # daily at 06:00 UTC
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   integration-test:
     name: Docker Compose Integration
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # A cold release build can take ten minutes before the tests and teardown.
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code

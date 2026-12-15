@@ -1,0 +1,35 @@
+name: PR integration tests
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+# Match only the label just added. Adding an unrelated label must never
+# restart a suite or cancel a run that is still testing this PR.
+jobs:
+  docker:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.label.name == 'integration-tests' || github.event.label.name == 'integration-docker')
+    uses: ./.github/workflows/docker-compose-integration.yml
+
+  nixos:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.label.name == 'integration-tests' || github.event.label.name == 'integration-nixos')
+    uses: ./.github/workflows/nixos-integration-test.yml
+
+  sqlite:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.label.name == 'integration-tests' || github.event.label.name == 'integration-sqlite')
+    uses: ./.github/workflows/sqlite-metadata.yml
+
+  dynamodb:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.label.name == 'integration-tests' || github.event.label.name == 'integration-dynamodb')
+    uses: ./.github/workflows/dynamodb-metadata.yml

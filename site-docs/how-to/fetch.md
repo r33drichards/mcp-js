@@ -51,31 +51,23 @@ Any `fetch()` call where the policy returns `false` raises a JS error:
 For the full policy input shape, see
 [Concepts: Security policies](../concepts/policies.md#per-category-input-documents).
 
-## Enable fetch with no per-request restrictions
+## Check approval before dispatch
 
-To allow every outbound request (useful in trusted environments), configure a
-fetch section with an empty `policies` list:
+An empty `policies` list grants nothing. For example, this configuration
+allows GET requests to one HTTPS host and the corresponding transport steps.
 
 ```json
 {
   "fetch": {
-    "policies": []
+    "pre": [{"url":"inline:js:function pre(i) { return {allow: i.method === 'GET' && i.url_parsed.scheme === 'https' && i.url_parsed.host === 'api.example.com'} }"}]
   }
 }
-```
-
-An empty chain always allows. You can also pass inline JSON directly to the
-flag:
-
-```bash
-mcp-v8 --http-port=8080 --policies-json='{"fetch":{"policies":[]}}'
 ```
 
 ## Inject a static auth header
 
 Use `--fetch-header` to attach a fixed header value to every request targeting
-a specific origin. The header is injected by the server before the policy
-evaluates, so JS code never sees or supplies the credential.
+a specific origin. The policy sees a redacted reference. The real executor resolves the header after approval.
 
 ```bash
 mcp-v8 --http-port=8080 \
@@ -120,6 +112,23 @@ mcp-v8 --http-port=8080 \
   --policies-json=/path/to/policies.json \
   --fetch-header "host=api.example.com,header=Authorization,token_url=https://auth.example.com/token,client_id=my-client,client_secret=my-secret,scope=read:all"
 ```
+
+Alongside the fetch grants, configure a separate `oauth` chain in
+`policies.json`. For example, this entry authorizes token requests to one
+issuer for the Authorization header.
+
+```json
+{
+  "oauth": {
+    "pre": [{"url":"inline:js:function pre(i) { return {allow: i.origin === 'https://auth.example.com' && i.header.toLowerCase() === 'authorization' && ['client_credentials','refresh_token'].includes(i.operation)} }"}]
+  }
+}
+```
+
+Each refresh and fallback request needs its own decision. Post hooks see
+the HTTP status as `output.result`. Tokens, secrets and request bodies stay
+private. A cache hit skips the issuer request. Credential attachment still
+requires approval for the target request.
 
 The server acquires a token via the `client_credentials` grant, caches it in
 memory, and refreshes it automatically before expiry. The default refresh

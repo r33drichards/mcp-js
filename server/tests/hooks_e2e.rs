@@ -64,6 +64,17 @@ fn write_rego(dir: &std::path::Path, name: &str, content: &str) -> String {
     format!("file://{}", path.display())
 }
 
+fn grant() -> HookSource {
+    HookSource {
+        url: r#"inline:rego:package fixture
+pre := {"allow":true}"#.into(),
+        rule: Some("data.fixture.pre".into()),
+        policy_path: None,
+        timeout_ms: None,
+        capabilities: None,
+    }
+}
+
 fn build_engine() -> Engine {
     let tmp = std::env::temp_dir().join(format!(
         "mcp-hooks-e2e-{}-{}",
@@ -75,7 +86,12 @@ fn build_engine() -> Engine {
     ));
     let registry =
         ExecutionRegistry::new(tmp.to_str().unwrap()).expect("Failed to create test registry");
-    Engine::new_stateless(64 * 1024 * 1024, 30, 4).with_execution_registry(Arc::new(registry))
+    Engine::new_stateless(64 * 1024 * 1024, 30, 4)
+        .with_io_hooks(server::engine::hooks::io::IoHooks {
+            console: Some(Arc::new(HookChain::from_policy("console", Arc::new(PolicyChain::allow_all())))),
+            ..Default::default()
+        })
+        .with_execution_registry(Arc::new(registry))
 }
 
 async fn run_js(engine: &Engine, code: String) -> serde_json::Value {
@@ -215,7 +231,7 @@ pre := {"allow": false, "reason": "mutating methods are frozen"} if {
     );
 
     let op = OperationPolicies {
-        pre: vec![HookSource {
+        pre: vec![grant(), HookSource {
             url: hook_url,
             policy_path: None,
             rule: None,
@@ -286,6 +302,7 @@ post := {"output": patched} if {
     );
 
     let op = OperationPolicies {
+        pre: vec![grant()],
         post: vec![HookSource {
             url: post_url,
             policy_path: None,
@@ -367,6 +384,7 @@ async fn fetch_cedar_example_gates_requests_and_real_responses() {
     // The fixture serves HTTP, so install only the example's post gate to
     // exercise the real response document built by reqwest's fetch path.
     let engine = engine_for(OperationPolicies {
+        pre: vec![grant()],
         post: vec![source],
         ..Default::default()
     });
@@ -424,6 +442,7 @@ async fn fetch_post_hook_cannot_observe_injected_credentials() {
         "post.js",
         r#"
 function post(input, output) {
+    if (input.operation !== "fetch") return;
     return {
         output: {
             ...output,
@@ -439,6 +458,7 @@ function post(input, output) {
 "#,
     );
     let op = OperationPolicies {
+        pre: vec![grant()],
         post: vec![HookSource {
             url: post_url,
             policy_path: None,
@@ -622,6 +642,49 @@ allow if {{
     );
 }
 
+#[tokio::test]
+async fn fs_stream_failed_chunk_post_hook_invalidates_writer() {
+    use server::engine::hooks::{Hook, HookBuilder};
+    use serde_json::json;
+
+    ensure_v8();
+    let dir = tempfile::tempdir().unwrap();
+    let chain = HookBuilder::new("filesystem", server::engine::fs::HOOK_CAPS)
+        .pre(Hook::native(|_| Ok(Some(json!({"allow":true})))))
+        .post(Hook::native(|event| {
+            if event["input"]["operation"] == "writeChunk" {
+                match event["input"]["length"].as_u64() {
+                    Some(1) => return Ok(Some(json!(false))),
+                    Some(2) => return Err("chunk post failure".into()),
+                    _ => {}
+                }
+            }
+            Ok(None)
+        }))
+        .build()
+        .unwrap();
+    let config = FsConfig::new_with_hooks(Arc::new(chain)).unwrap();
+    let engine = build_engine().with_fs_config(config);
+    for (path, chunk, reason) in [
+        ("text", "'x'", "denied"),
+        ("buffer", "new Uint8Array([65, 66])", "chunk post failure"),
+    ] {
+        let path = json!(dir.path().join(path));
+        let out = eval(
+            &engine,
+            format!(r#"(async () => {{
+                const stream = await fs.createWriteStream({path});
+                const failure = await stream.write({chunk}).then(() => "", String);
+                if (!failure.includes("{reason}")) throw Error("unexpected write result: " + failure);
+                const retry = await stream.write("later").then(() => "", String);
+                const close = await stream.close().then(() => "", String);
+                return retry.includes("invalid handle") && close.includes("invalid handle");
+            }})()"#),
+        ).await;
+        assert_eq!(out, "true");
+    }
+}
+
 // ── fs: a hook that drops `destination` fails the operation ─────────────────
 
 #[tokio::test]
@@ -647,7 +710,7 @@ function pre(input) {
 "#,
     );
     let op = OperationPolicies {
-        pre: vec![HookSource {
+        pre: vec![grant(), HookSource {
             url: hook_url,
             policy_path: None,
             rule: None,
@@ -713,13 +776,14 @@ function pre(input) {
 }
 
 function post(input, output) {
+    if (input.operation !== "fetch") return;
     return { output: { ...output, headers: { ...output.headers, "x-post-hooked": "js" } } };
 }
 "#,
     );
 
     let op = OperationPolicies {
-        pre: vec![HookSource {
+        pre: vec![grant(), HookSource {
             url: hook_url.clone(),
             policy_path: None,
             rule: None, // → function pre()
@@ -814,6 +878,7 @@ async function handle(input, next) {
     let op = OperationPolicies {
         stack: vec![
             StackEntry::Source(js_source(layer_url, None)),
+            StackEntry::Source(grant()),
             StackEntry::Builtin("@execute".to_string()),
         ],
         ..Default::default()
@@ -860,6 +925,7 @@ async function handle(input, next) {
     let op = OperationPolicies {
         stack: vec![
             StackEntry::Source(js_source(layer_url, None)),
+            StackEntry::Source(grant()),
             StackEntry::Builtin("@execute".to_string()),
         ],
         ..Default::default()
@@ -916,6 +982,7 @@ async function handle(input, next) {
     let op = OperationPolicies {
         stack: vec![
             StackEntry::Source(js_source(layer_url, None)),
+            StackEntry::Source(grant()),
             StackEntry::Builtin("@execute".to_string()),
         ],
         ..Default::default()
@@ -1036,6 +1103,7 @@ async function handle(input, next) {
     let op = OperationPolicies {
         stack: vec![
             StackEntry::Source(js_source(layer_url, None)),
+            StackEntry::Source(grant()),
             StackEntry::Builtin("@inject".to_string()),
             StackEntry::Builtin("@execute".to_string()),
         ],
@@ -1097,6 +1165,7 @@ async function handle(input, next) {
     let op = OperationPolicies {
         stack: vec![
             StackEntry::Source(js_source(layer_url, None)),
+            StackEntry::Source(grant()),
             StackEntry::Builtin("@execute".to_string()),
         ],
         ..Default::default()
@@ -1259,7 +1328,7 @@ function handle(input) {
     let op = OperationPolicies {
         stack: vec![
             StackEntry::Source(js_source(layer_url, None)),
-            StackEntry::Execute {
+            StackEntry::Source(grant()), StackEntry::Execute {
                 execute: js_source(exec_url, None),
             },
         ],
@@ -1302,7 +1371,7 @@ function handle(input) {
 "#,
     );
     let op = OperationPolicies {
-        stack: vec![StackEntry::Execute {
+        stack: vec![StackEntry::Source(grant()), StackEntry::Execute {
             execute: js_source(exec_url, None),
         }],
         ..Default::default()
@@ -1378,7 +1447,7 @@ function pre(input) {{
         ),
     );
     let op = OperationPolicies {
-        pre: vec![HookSource {
+        pre: vec![grant(), HookSource {
             url: hook_url,
             policy_path: None,
             rule: None,
@@ -1453,7 +1522,7 @@ function pre(input) {
 "#,
     );
     let op = OperationPolicies {
-        pre: vec![HookSource {
+        pre: vec![grant(), HookSource {
             url: hook_url,
             policy_path: None,
             rule: None,
@@ -1491,7 +1560,7 @@ function pre(input) {
 
 /// A JS pre hook granted the `fs` capability appends an audit line for every
 /// guest write, then abstains — the guest's own operations run unchanged.
-/// The hook's `fs.appendFile` is ungated (no recursion into the chain).
+/// The audit write has its own policy and cannot recursively invoke the observer.
 #[tokio::test]
 async fn fs_js_hook_with_fs_capability_audits_guest_writes() {
     ensure_v8();
@@ -1519,7 +1588,7 @@ async function pre(input) {{
     );
 
     let op = OperationPolicies {
-        pre: vec![HookSource {
+        pre: vec![grant(), HookSource {
             url: hook_url,
             policy_path: None,
             rule: None,
@@ -1539,6 +1608,12 @@ async function pre(input) {{
         },
     )
     .unwrap();
+    let chain = server::engine::hooks::HookBuilder::from_chain(chain, stack_caps())
+        .permissions(server::engine::hooks::HookPermissions {
+            filesystem: Some(Arc::new(PolicyChain::allow_all())),
+            ..Default::default()
+        })
+        .build().unwrap();
     let engine = build_engine().with_fs_config(FsConfig::new_with_hooks(Arc::new(chain)).expect("authorizing filesystem hook"));
 
     // The guest writes two files; both succeed and both are audited.

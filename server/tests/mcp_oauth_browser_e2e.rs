@@ -389,7 +389,10 @@ async fn browser_oauth_authorizes_reuses_cache_and_refreshes_headlessly()
     let cache_path = directory.path().join("oauth-cache.json");
     let config = browser_oauth_config(&server, &cache_path);
 
-    let mut first_connection = tokio::spawn(McpClientManager::connect(vec![config.clone()]));
+    let io = server::service_io::ServiceIo::new(Some(serde_json::from_value(json!({
+        "pre": [{"url":"inline:js:function pre(i){return {allow:i.operation.startsWith('identity.') || i.operation.startsWith('mcp.')}}"}]
+    }))?))?;
+    let mut first_connection = tokio::spawn(McpClientManager::connect_with_service(vec![config.clone()], io.clone()));
     let authorization_url = tokio::select! {
         result = &mut first_connection => match result {
             Ok(Err(error)) => return Err(error.into()),
@@ -460,7 +463,7 @@ async fn browser_oauth_authorizes_reuses_cache_and_refreshes_headlessly()
 
     let cached = tokio::time::timeout(
         Duration::from_secs(2),
-        McpClientManager::connect(vec![config.clone()]),
+        McpClientManager::connect_with_service(vec![config.clone()], io.clone()),
     )
     .await
     .map_err(|_| "cache reuse unexpectedly waited for browser authorization")??;
@@ -483,7 +486,7 @@ async fn browser_oauth_authorizes_reuses_cache_and_refreshes_headlessly()
 
     let refreshed = tokio::time::timeout(
         Duration::from_secs(2),
-        McpClientManager::connect(vec![config.clone()]),
+        McpClientManager::connect_with_service(vec![config.clone()], io.clone()),
     )
     .await
     .map_err(|_| "revoked cached token recovery unexpectedly waited for browser authorization")??;
@@ -518,7 +521,7 @@ async fn browser_oauth_authorizes_reuses_cache_and_refreshes_headlessly()
     drop(refreshed);
     let cache_before_network_failure = std::fs::read(&cache_path)?;
     drop(server);
-    assert!(McpClientManager::connect(vec![config]).await.is_err());
+    assert!(McpClientManager::connect_with_service(vec![config], io).await.is_err());
     assert_eq!(std::fs::read(&cache_path)?, cache_before_network_failure);
 
     Ok(())

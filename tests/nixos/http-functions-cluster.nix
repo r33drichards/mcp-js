@@ -11,6 +11,12 @@ let
       settings = {
         node_id = name;
         http_port = 3000;
+        bind_host = "127.0.0.1";
+        policies = import ./policies.nix {
+          inherit pkgs;
+          functions = true;
+          peers = map (peer: "${peer}:4000") (builtins.filter (peer: peer != name) names);
+        };
         cluster_port = 4000;
         cluster_bind_host = "0.0.0.0";
         cluster_token = "vm-only-raft";

@@ -1,3 +1,4 @@
+import { permissions } from "./permissions";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,6 +47,15 @@ async function runToCompletion(engine: EngineLike, code: string, heap: string | 
   }
 }
 
+test("guest and session grants cannot authorize opening a persistent heap", () => {
+  const config = new EngineConfigBuilder()
+    .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+    .policiesJson(permissions("console", "runtime"))
+    .heapStore(new BlobStoreBuilder().backend(StoreBackend.Directory).build())
+    .build();
+  throwsWith(() => Engine.create(config), /service\.storageOpen denied/);
+});
+
 test("builders assemble an engine with heap persistence and filesystem access", async () => {
   const dir = mkdtempSync(join(tmpdir(), "mcp-engine-config-"));
   const policy = join(dir, "policy.rego");
@@ -54,6 +64,7 @@ test("builders assemble an engine with heap persistence and filesystem access", 
   assert.equal(limits.maxConcurrentExecutions, undefined);
   const config = new EngineConfigBuilder()
     .limits(limits)
+    .policiesJson(permissions("console", "runtime", "fs_snapshot", "service"))
     .dataDir(dir)
     .filesystem(
       new FilesystemAccessBuilder()
@@ -102,7 +113,11 @@ test("builders assemble an engine with heap persistence and filesystem access", 
 
   throwsWith(() => new EngineConfigBuilder().build(), /EngineConfig is missing required field limits/);
   throwsWith(
-    () => Engine.create(new EngineConfigBuilder().limits(limits).heapStore(new BlobStoreBuilder().backend(StoreBackend.S3).build()).build()),
+    () => Engine.create(new EngineConfigBuilder()
+      .limits(limits)
+      .policiesJson(permissions("service"))
+      .heapStore(new BlobStoreBuilder().backend(StoreBackend.S3).build())
+      .build()),
     /bucket/,
   );
 });
@@ -113,6 +128,7 @@ test("session file views share the snapshot with guest runs", async () => {
   writeFileSync(policy, 'package mcp.filesystem\ndefault allow = false\nallow if { startswith(input.path, "/work") }\n');
   const config = new EngineConfigBuilder()
     .limits(new ExecutionLimitsBuilder().heapMemoryMaxMb(64n).executionTimeoutSecs(5n).build())
+    .policiesJson(permissions("console", "runtime", "fs_snapshot", "service"))
     .dataDir(dir)
     .filesystem(
       new FilesystemAccessBuilder()

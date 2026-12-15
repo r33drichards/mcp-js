@@ -28,6 +28,11 @@ let
         settings = {
           node_id = nodeId;
           http_port = 3000;
+          bind_host = "127.0.0.1";
+          policies = import ./policies.nix {
+            inherit pkgs;
+            peers = map (peer: pkgs.lib.last (pkgs.lib.splitString "@" peer)) (peersFor nodeId);
+          };
           cluster_port = 4000;
           cluster_bind_host = "0.0.0.0";
           cluster_token = "vm-only-raft";

@@ -26,6 +26,38 @@ The musl package is also tested with Bun on Alpine; replace `npm install` with
 native SDK matrix. See the [SDK guide](../how-to/native-javascript-sdk.md) for
 execution, host tools, and disposal.
 
+## Python and static UniFFI kits
+
+Choose a [release](https://github.com/r33drichards/mcp-js/releases) that lists
+the kit and its `.sha256` file. Download both into an empty directory. Use
+`uname -m` to check for `x86_64` and `ldd --version` in the target environment
+to identify the C library.
+
+| Linux x86-64 host | Archive |
+| --- | --- |
+| glibc | `mcp-js-embedded-x86_64-unknown-linux-gnu.tar.gz` |
+| musl (Alpine) | `mcp-js-embedded-x86_64-unknown-linux-musl.tar.gz` |
+
+On Alpine, install `libstdc++` and its `libgcc` dependency. Use the host's
+native musl Python or linker. In the download directory, change `gnu` to
+`musl` for Alpine. Stop if the checksum fails.
+
+```sh
+kit=mcp-js-embedded-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c "$kit.sha256" && mkdir embedded && tar -xzf "$kit" -C embedded
+```
+
+Keep the files together. The [Python tutorial](../tutorials/python-sdk.md)
+uses `embedded/python/`. The [static linking tutorial](../tutorials/static-uniffi.md)
+uses `embedded/libmcp_v8_uniffi.a`. For a build from a matching checkout,
+set `MCP_JS_V8_BUNDLE` to the absolute path of the extracted `embedded/`
+directory to reuse the patched V8 archive and Rust bindings.
+
+If your release predates these kits, use the matching
+[source build](../how-to/generate-uniffi-bindings.md#build-a-release-artifact)
+and [prepare the Python package](../how-to/python-sdk.md#build-a-local-package)
+if needed. See [embedded libraries](embedded-libraries.md) for the complete guide.
+
 ## TypeScript HTTP client
 
 ```bash

@@ -40,10 +40,11 @@ where
         let mut receiver = receiver.clone();
         async move {
             loop {
-                let node = ClusterNode::new_authenticated(
+                let node = ClusterNode::new_authenticated_with_io(
                     ClusterConfig::default(),
                     sled::open(&db_path)?,
                     CLUSTER_TOKEN.into(),
+                    scheduler_raft_audit::test_cluster_io(),
                 )
                 .unwrap();
                 let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;

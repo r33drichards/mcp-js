@@ -1,61 +1,45 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 REPO="r33drichards/mcp-js"
-INSTALL_DIR="/usr/local/bin"
-
-# Detect latest version if not specified
-if [ -z "$MCP_V8_VERSION" ]; then
-  MCP_V8_VERSION=$(curl -s "https://api.github.com/repos/$REPO/releases/latest" | grep '"tag_name":' | sed -E 's/.*"tag_name": "([^"]+)".*/\1/')
-fi
-
-if [ -z "$MCP_V8_VERSION" ]; then
-  echo "Could not determine latest release version. Set MCP_V8_VERSION env var to override."
+INSTALL_DIR="${MCP_V8_INSTALL_DIR:-/usr/local/bin}"
+if [[ -n "${MCP_V8_INSTALL_DIR:-}" && ! -w "$INSTALL_DIR" ]]; then
+  echo "MCP_V8_INSTALL_DIR must be an existing writable directory: $INSTALL_DIR" >&2
   exit 1
 fi
 
-echo "Installing mcp-v8 version: $MCP_V8_VERSION"
-
-# Detect OS and ARCH
+# Match the server assets published by scripts/assemble-rust-release.sh.
 OS=$(uname -s)
 ARCH=$(uname -m)
-
-case "$OS" in
-  Linux)
-    PLATFORM="linux"
-    ;;
-  Darwin)
-    if [ "$ARCH" = "arm64" ]; then
-      PLATFORM="macos-arm64"
-    else
-      PLATFORM="macos"
-    fi
-    ;;
+case "$OS-$ARCH" in
+  Linux-x86_64) BINARY_NAME="mcp-v8-linux" ;;
+  Linux-aarch64 | Linux-arm64) BINARY_NAME="mcp-v8-linux-arm64" ;;
+  Darwin-arm64) BINARY_NAME="mcp-v8-macos-arm64" ;;
   *)
-    echo "Unsupported OS: $OS"
+    echo "Unsupported platform: $OS $ARCH" >&2
     exit 1
     ;;
 esac
 
-BINARY_NAME="server-mcp-v8-$PLATFORM"
-BINARY_GZ="$BINARY_NAME.gz"
-DOWNLOAD_URL="https://github.com/$REPO/releases/download/$MCP_V8_VERSION/$BINARY_GZ"
-
-echo "Downloading $DOWNLOAD_URL"
-curl -L -o "$BINARY_GZ" "$DOWNLOAD_URL"
-
-echo "Extracting binary..."
-gunzip -f "$BINARY_GZ"
-
-# Find install dir
-if [ -w "$INSTALL_DIR" ]; then
-  TARGET="$INSTALL_DIR/mcp-v8"
-  mv "$BINARY_NAME" "$TARGET"
-  chmod +x "$TARGET"
+if [[ -n "${MCP_V8_VERSION:-}" ]]; then
+  RELEASE="download/$MCP_V8_VERSION"
 else
-  TARGET="$INSTALL_DIR/mcp-v8"
-  sudo mv "$BINARY_NAME" "$TARGET"
-  sudo chmod +x "$TARGET"
+  RELEASE="latest/download"
+fi
+DOWNLOAD_URL="https://github.com/$REPO/releases/$RELEASE/$BINARY_NAME.gz"
+
+# Avoid overwriting files in the directory where the installer was invoked.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+echo "Downloading $DOWNLOAD_URL"
+curl -fsSL "$DOWNLOAD_URL" -o "$tmp/mcp-v8.gz"
+gunzip "$tmp/mcp-v8.gz"
+
+TARGET="$INSTALL_DIR/mcp-v8"
+if [[ -w "$INSTALL_DIR" ]]; then
+  install -m 755 "$tmp/mcp-v8" "$TARGET"
+else
+  sudo install -m 755 "$tmp/mcp-v8" "$TARGET"
 fi
 
 echo "Installed mcp-v8 to $TARGET"

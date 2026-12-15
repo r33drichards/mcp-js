@@ -1,11 +1,13 @@
 name: SQLite metadata integration
 on:
-  push:
+  push: &main_sqlite_changes
     branches: [main]
     paths:
       - 'server/src/**'
       - 'server/metadata-store/**'
       - 'server/tests/sqlite_integration.rs'
+      - 'server/tests/skills_e2e.rs'
+      - 'server/tests/fixtures/skills/**'
       - 'server/tests/runtime_storage_review.rs'
       - 'server/tests/blob_contract.rs'
       - 'server/tests/write_through_cache.rs'
@@ -16,7 +18,9 @@ on:
       - 'Cargo.lock'
       - '.github/actions/**'
       - '.github/workflows/sqlite-metadata.yml'
+  pull_request: *main_sqlite_changes
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -37,4 +41,4 @@ jobs:
       - name: SQLite consumers
         run: cargo test --locked -p server --test metadata_backends sqlite -- --test-threads=1
       - name: SQLite integration and heap restore with both metadata backends
-        run: cargo test --locked -p server --test sqlite_integration -- --test-threads=1
+        run: cargo test --locked -p server --test sqlite_integration --test skills_e2e -- --test-threads=1

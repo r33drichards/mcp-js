@@ -10,6 +10,15 @@ Isolates do not share memory. Any JavaScript state that must survive across call
 
 A Tokio semaphore limits simultaneous active isolates to `--max-concurrent-executions` (default: logical CPU count). Calls that arrive while the semaphore is full are queued, not rejected.
 
+## Embedded runtime overhead
+
+The [Node.js SDK, Python SDK and static UniFFI library](../install/embedded-libraries.md)
+share the sandboxed engine. Converting a Rust-owned buffer into a guest typed
+array allocates V8 storage and copies the bytes. A calculation that stays in
+JavaScript does not incur this transfer. The standalone server keeps its
+own V8 build. See [runtime limits and measured overhead](../reference/embedded-runtime.md)
+for the glibc and musl results and the limits of in-process isolation.
+
 ## TypeScript transpilation
 
 Before code reaches V8, the function `strip_typescript_types()` parses it with the SWC TypeScript parser configured with `TsSyntax { tsx: false }`. The transformation pipeline applies the resolver, the TypeScript type-strip transform (`strip`), hygiene normalization, and a fixer pass, then emits plain JavaScript.

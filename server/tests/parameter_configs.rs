@@ -4,6 +4,9 @@
 /// tokio::select! timeout). OOM tests call execute_stateless/execute_stateful
 /// directly since they don't need timeout management.
 
+#[path = "support/approval.rs"]
+mod approval;
+
 use std::sync::{Arc, Once};
 use server::engine::{Engine, ExecutionConfig, initialize_v8};
 use server::engine::execution::ExecutionRegistry;
@@ -51,7 +54,7 @@ async fn run_and_wait(engine: &Engine, code: &str) -> Result<String, String> {
 async fn test_timeout_produces_descriptive_error() {
     ensure_v8();
 
-    let engine = Engine::from_engine(Engine::new_stateless(64 * 1024 * 1024, 2, 4)
+    let engine = Engine::from_engine(Engine::new_stateless(64 * 1024 * 1024, 2, 4).with_io_hooks(approval::io())
         .with_execution_registry(make_registry()));
     let result = run_and_wait(&engine, "while (true) {}").await;
 
@@ -71,7 +74,7 @@ async fn test_timeout_stateful_produces_descriptive_error() {
     let heap_storage = server::engine::heap_storage::AnyHeapStorage::File(
         server::engine::heap_storage::FileHeapStorage::new("/tmp/mcp-v8-test-timeout-stateful"),
     );
-    let engine = Engine::from_engine(Engine::new_stateful(heap_storage, None, None, 64 * 1024 * 1024, 2, 4)
+    let engine = Engine::from_engine(Engine::new_stateful(heap_storage, None, None, 64 * 1024 * 1024, 2, 4).with_io_hooks(approval::io())
         .with_execution_registry(make_registry()));
     let result = run_and_wait(&engine, "while (true) {}").await;
 
@@ -99,7 +102,7 @@ fn test_oom_produces_descriptive_error_not_crash() {
     "#;
     let heap_bytes = 16 * 1024 * 1024; // 16MB
 
-    let (result, _oom) = server::engine::execute_stateless(code, ExecutionConfig::new(heap_bytes));
+    let (result, _oom) = server::engine::execute_stateless(code, ExecutionConfig::new(heap_bytes).io_hooks(approval::io()));
 
     assert!(result.is_err(), "Huge allocation with small heap should fail, got: {:?}", result);
     let err = result.unwrap_err();
@@ -123,7 +126,7 @@ fn test_oom_stateful_produces_descriptive_error_not_crash() {
     "#;
     let heap_bytes = 16 * 1024 * 1024; // 16MB
 
-    let (result, _oom) = server::engine::execute_stateful(code, None, ExecutionConfig::new(heap_bytes));
+    let (result, _oom) = server::engine::execute_stateful(code, None, ExecutionConfig::new(heap_bytes).io_hooks(approval::io()));
 
     assert!(result.is_err(), "Huge allocation with small heap should fail, got: {:?}", result);
     let err = result.unwrap_err();
@@ -147,7 +150,7 @@ fn test_fast_computation_succeeds() {
     "#;
     let heap_bytes = 64 * 1024 * 1024;
 
-    let (result, _oom) = server::engine::execute_stateless(code, ExecutionConfig::new(heap_bytes));
+    let (result, _oom) = server::engine::execute_stateless(code, ExecutionConfig::new(heap_bytes).io_hooks(approval::io()));
 
     assert!(result.is_ok(), "Fast computation should succeed, got: {:?}", result);
 }
@@ -159,7 +162,7 @@ fn test_bare_call_default_params() {
 
     let heap_bytes = 8 * 1024 * 1024;
 
-    let (result, _oom) = server::engine::execute_stateless("1 + 1;", ExecutionConfig::new(heap_bytes));
+    let (result, _oom) = server::engine::execute_stateless("1 + 1;", ExecutionConfig::new(heap_bytes).io_hooks(approval::io()));
 
     assert!(result.is_ok(), "Simple expression should succeed, got: {:?}", result);
 }

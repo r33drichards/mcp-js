@@ -48,7 +48,8 @@ in
         settings = {
           node_id = "test";
           http_port = 3000;
-          policies = {
+          bind_host = "127.0.0.1";
+          policies = (import ./policies.nix { inherit pkgs; console = true; }) // {
             filesystem = {
               policies = [{
                 url = "file://${regoPolicy}";

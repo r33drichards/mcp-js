@@ -13,7 +13,7 @@ nix run github:r33drichards/mcp-js -- --help
 
 # Or build it into ./result/bin/server
 nix build github:r33drichards/mcp-js
-./result/bin/server --http-port=8080 --heap-store none
+./result/bin/server --help
 ```
 
 For local development, enter the dev shell (provides the Rust toolchain and the
@@ -25,13 +25,14 @@ cd mcp-js
 nix develop          # then: cargo run -p server -- --help
 ```
 
-The default dev shell provides the pinned `RUSTY_V8_ARCHIVE`. Building the
-project does not require rebuilding V8 from source; keep that archive configured.
+The default dev shell provides the standalone server's pinned
+`RUSTY_V8_ARCHIVE`. The [embedded libraries](embedded-libraries.md) use a
+separate sandbox build.
 
 ## Prebuilt binary (install scripts)
 
-The install scripts download the matching release binary from GitHub and drop it in
-`/usr/local/bin`:
+The install scripts download the matching release binary from GitHub and
+install it in `/usr/local/bin`.
 
 ```bash
 # Server
@@ -41,8 +42,29 @@ curl -fsSL https://raw.githubusercontent.com/r33drichards/mcp-js/main/install.sh
 curl -fsSL https://raw.githubusercontent.com/r33drichards/mcp-js/main/install-cli.sh | bash
 ```
 
-Set `MCP_V8_VERSION` to pin a specific release. Supported platforms: Linux x86_64,
-Linux arm64, and macOS Apple Silicon (arm64).
+Set `MCP_V8_VERSION` to pin a specific release. The server installer also
+accepts `MCP_V8_INSTALL_DIR` for an existing writable directory on your
+`PATH`. Both installers support Linux x86_64, Linux arm64 and macOS
+Apple Silicon (arm64).
+
+## Start a local server
+
+From a matching repository checkout, review `policies/service.rego`. The
+development profile allows loopback listeners, worker processes and local
+service storage. The separate console rule below allows `console.log`.
+For a Nix build, substitute `./result/bin/server` for `mcp-v8`.
+
+```bash
+mcp-v8 --bind-host 127.0.0.1 --http-port 8080 --heap-store none \
+  --policies-json "{
+    \"service\":{\"policies\":[{\"url\":\"file://$PWD/policies/service.rego\"}]},
+    \"console\":{\"pre\":[{\"url\":\"inline:js:function pre(i){return {allow:i.level===0}}\"}]}
+  }"
+```
+
+Other guest capabilities require [their own grants](../how-to/policies.md).
+For a different bind address or remote storage, review the
+[service operations](../concepts/policies.md#service-operations) first.
 
 ## Download from a running server
 
@@ -58,7 +80,7 @@ not embed binaries; those endpoints then return 404.)
 
 ## Docker / Docker Compose
 
-The repo includes ready-made Compose stacks for common topologies:
+The repository includes Compose stacks for common topologies. When using a current build, configure service grants for the container listener, workers and selected storage before launch.
 
 | File | Topology |
 |------|----------|
@@ -90,9 +112,10 @@ mcp-v8 --print-openapi   # prints the REST OpenAPI spec
 
 ## Embed instead of running a server
 
-The [native JavaScript SDK](../how-to/native-javascript-sdk.md) runs the engine
-in-process on supported Linux x64 hosts. Choose the glibc or Alpine/musl release
-asset explicitly. The separate TypeScript HTTP client connects to a server.
+Choose the [Node.js SDK, Python SDK or static UniFFI library](embedded-libraries.md)
+to run the engine in-process on Linux x64. Check the
+[memory limits and buffer transfer cost](../reference/embedded-runtime.md).
+The separate TypeScript HTTP client connects to a server.
 See [upgrade notes](../reference/release-upgrade.md) before changing persistence
 formats or runtime versions.
 

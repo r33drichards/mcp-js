@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 const MARKER: &str = ".mcp-js-owner-v1";
@@ -72,7 +73,21 @@ impl OwnerStorage {
         roots
     }
 
+    fn check_owner(&self, operation: &'static str, backend: &str) -> Result<()> {
+        self.policy
+            .check(
+                operation,
+                serde_json::json!({
+                    "backend":backend,
+                    "domain":"owner",
+                    "authenticated":self.is_authenticated(),
+                }),
+            )
+            .map_err(anyhow::Error::msg)
+    }
+
     pub fn check_local_root(&self, root: &Path) -> Result<bool> {
+        self.check_owner("ownerRead", "local")?;
         let path = root.join(".mcp-js-deployment/owner-v1");
         let mut data = Vec::new();
         match File::open(&path) {
@@ -94,9 +109,12 @@ impl OwnerStorage {
         let Some(expected) = self.expected_marker() else {
             return Ok(());
         };
+        self.check_owner("ownerClaim", "local")?;
+        self.check_owner("runtime.entropy", "local")?;
         let directory = prepare_marker_dir(root)?;
         let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
         temp.write_all(expected.as_bytes())?;
+        self.check_owner("ownerFlush", "local")?;
         temp.as_file().sync_all()?;
         match temp.persist_noclobber(directory.join("owner-v1")) {
             Ok(_) => (),
@@ -108,11 +126,33 @@ impl OwnerStorage {
             Err(e) => return Err(e.error.into()),
         }
         #[cfg(unix)]
-        File::open(&directory)?.sync_all()?;
+        {
+            self.check_owner("ownerFlush", "local")?;
+            File::open(&directory)?.sync_all()?;
+        }
         Ok(())
     }
 
-    async fn metadata_binding(cli: &Cli) -> Result<Option<(Box<dyn MetadataStore>, &'static str)>> {
+    fn owner_metadata(
+        &self,
+        store: Arc<dyn MetadataStore>,
+        backend: &'static str,
+    ) -> Arc<dyn MetadataStore> {
+        match self.policy.service() {
+            Some(service) => crate::engine::heap_storage::guard_metadata(
+                store,
+                service.clone(),
+                backend,
+                "owner",
+            ),
+            None => store,
+        }
+    }
+
+    async fn metadata_binding(
+        &self,
+        cli: &Cli,
+    ) -> Result<Option<(Arc<dyn MetadataStore>, &'static str)>> {
         if cli.sqlite_path.is_some() && (cli.dynamodb_table.is_some() || cli.cluster_port.is_some())
         {
             bail!("SQLite metadata cannot be combined with DynamoDB metadata or Raft cluster mode");
@@ -121,26 +161,39 @@ impl OwnerStorage {
             bail!("DynamoDB metadata and Raft cluster mode cannot be combined");
         }
         if let Some(path) = cli.sqlite_path.clone() {
+            self.check_owner("storageOpen", "sqlite")?;
             let store = tokio::task::spawn_blocking(move || {
                 mcp_metadata_store::SqliteStore::open(path, MARKER)
             })
             .await?
             .map_err(anyhow::Error::msg)?;
-            return Ok(Some((Box::new(store), "SQLite deployment binding")));
+            return Ok(Some((
+                self.owner_metadata(Arc::new(store), "sqlite"),
+                "SQLite deployment binding",
+            )));
         }
         if let Some(table) = &cli.dynamodb_table {
-            let sdk = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+            self.check_owner("storageOpen", "dynamodb")?;
+            let client = match self.policy.service() {
+                Some(service) => crate::engine::heap_storage::dynamo_client(service, "owner")
+                    .await
+                    .map_err(anyhow::Error::msg)?,
+                None => {
+                    let sdk =
+                        aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+                    aws_sdk_dynamodb::Client::new(&sdk)
+                }
+            };
             let namespace = format!(
                 "deployment-v1-{}",
                 blake3::hash(cli.dynamodb_namespace.as_bytes()).to_hex()
             );
-            let store = mcp_metadata_store::DynamoDbStore::new(
-                aws_sdk_dynamodb::Client::new(&sdk),
-                table,
-                &namespace,
-            )
-            .map_err(anyhow::Error::msg)?;
-            return Ok(Some((Box::new(store), "DynamoDB deployment binding")));
+            let store = mcp_metadata_store::DynamoDbStore::new(client, table, &namespace)
+                .map_err(anyhow::Error::msg)?;
+            return Ok(Some((
+                self.owner_metadata(Arc::new(store), "dynamodb"),
+                "DynamoDB deployment binding",
+            )));
         }
         Ok(None)
     }
@@ -149,9 +202,10 @@ impl OwnerStorage {
         const TREE: &str = "deployment";
         const KEY: &[u8] = b"owner-v1";
         // Preflight all configured backends before writing a binding to a fresh one.
-        let metadata = Self::metadata_binding(cli).await?;
+        let metadata = self.metadata_binding(cli).await?;
         let mut new_metadata = None;
         if let Some((store, label)) = metadata.as_ref() {
+            self.check_owner("ownerRead", label)?;
             match store
                 .get(TREE, KEY)
                 .await
@@ -164,7 +218,13 @@ impl OwnerStorage {
         }
         let mut new_bucket = None;
         if let Some(bucket) = &cli.s3_bucket {
-            let storage = S3HeapStorage::new(bucket).await;
+            let storage = match self.policy.service() {
+                Some(service) => S3HeapStorage::new_guarded(bucket, service, "owner")
+                    .await
+                    .map_err(anyhow::Error::msg)?,
+                None => S3HeapStorage::new(bucket).await,
+            };
+            self.check_owner("ownerRead", "s3")?;
             let mut marker = storage
                 .read_deployment_marker(MARKER, MAX_MARKER)
                 .await
@@ -172,10 +232,12 @@ impl OwnerStorage {
             if matches!(marker, S3DeploymentMarker::Forbidden) {
                 // Without ListBucket, absence and denied reads can look identical.
                 // Probe with a neutral conditional create before binding any other store.
+                self.check_owner("ownerClaim", "s3")?;
                 storage
                     .claim_deployment_marker(MARKER, UNPROTECTED.as_bytes(), None)
                     .await
                     .map_err(anyhow::Error::msg)?;
+                self.check_owner("ownerRead", "s3")?;
                 marker = storage
                     .read_deployment_marker(MARKER, MAX_MARKER)
                     .await
@@ -205,10 +267,12 @@ impl OwnerStorage {
         let expected = self.expected_marker().unwrap_or_else(|| UNPROTECTED.into());
         // Confirm access to the bucket before permanently assigning a fresh metadata store.
         if let Some((storage, unbound_etag)) = new_bucket {
+            self.check_owner("ownerClaim", "s3")?;
             storage
                 .claim_deployment_marker(MARKER, expected.as_bytes(), unbound_etag)
                 .await
                 .map_err(anyhow::Error::msg)?;
+            self.check_owner("ownerRead", "s3")?;
             match storage
                 .read_deployment_marker(MARKER, MAX_MARKER)
                 .await
@@ -220,6 +284,7 @@ impl OwnerStorage {
             }
         }
         if let Some((store, label)) = new_metadata.filter(|_| self.is_authenticated()) {
+            self.check_owner("ownerClaim", label)?;
             let binding = Write::new(TREE, KEY, expected.as_bytes());
             if store
                 .compare_and_swap(binding, None, vec![])
@@ -227,8 +292,10 @@ impl OwnerStorage {
                 .map_err(anyhow::Error::msg)
                 .context(label)?
             {
+                self.check_owner("ownerFlush", label)?;
                 store.flush().map_err(anyhow::Error::msg).context(label)?;
             } else {
+                self.check_owner("ownerRead", label)?;
                 let winner = store
                     .get(TREE, KEY)
                     .await
@@ -246,6 +313,8 @@ impl OwnerStorage {
         let bind = async {
             loop {
                 let claim = async {
+                    self.policy
+                        .check("ownerClaim", serde_json::json!({"backend":"raft"}))?;
                     if node
                         .cas_or_forward(MARKER.into(), None, expected.clone())
                         .await?
@@ -253,18 +322,23 @@ impl OwnerStorage {
                         return Ok(true);
                     }
                     // Allow a legacy unprotected cluster to acquire its first JWT owner.
-                    if self.is_authenticated()
-                        && node
+                    if self.is_authenticated() {
+                        self.policy
+                            .check("ownerClaim", serde_json::json!({"backend":"raft"}))?;
+                        if node
                             .cas_or_forward(
                                 MARKER.into(),
                                 Some(UNPROTECTED.into()),
                                 expected.clone(),
                             )
                             .await?
-                    {
-                        return Ok(true);
+                        {
+                            return Ok(true);
+                        }
                     }
                     // A follower's local read can be stale. Confirm the same binding at quorum.
+                    self.policy
+                        .check("ownerClaim", serde_json::json!({"backend":"raft"}))?;
                     node.cas_or_forward(MARKER.into(), Some(expected.clone()), expected.clone())
                         .await
                 }

@@ -30,6 +30,7 @@ enum LegacyConsoleRows {
 pub struct RuntimeStore {
     metadata: MetadataWorker,
     blobs: Option<Arc<BlobWorker>>,
+    console_check: Option<Arc<dyn Fn(usize) -> Result<()> + Send + Sync>>,
 }
 impl RuntimeStore {
     pub fn new(store: Arc<dyn MetadataStore>) -> Result<Self> {
@@ -46,8 +47,18 @@ impl RuntimeStore {
     {
         let (metadata, backend) = MetadataWorker::new(factory)?;
         let blobs = backend.map(|b| Arc::new(BlobWorker::new(b, metadata.clone())));
-        Ok(Self { metadata, blobs })
+        Ok(Self { metadata, blobs, console_check: None })
     }
+    /// The host scopes this check to an individual execution tree. Run it
+    /// before reserving quota, staging a payload, or changing the index.
+    pub fn with_console_check(
+        mut self,
+        check: impl Fn(usize) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.console_check = Some(Arc::new(check));
+        self
+    }
+
     pub fn with_blobs(mut self, backend: Arc<dyn RuntimeBlobs>) -> Self {
         self.blobs = Some(Arc::new(BlobWorker::new(backend, self.metadata.clone())));
         self
@@ -426,6 +437,12 @@ fn validate_legacy_reference(name: &str) -> Result<()> {
 #[derive(Clone)]
 pub enum RuntimeTree {
     Local(sled::Tree),
+    /// Retain legacy unframed sled values while authorizing each access to
+    /// the handle. Versioned payload indexes use the checked MetadataStore.
+    GuardedLocal {
+        tree: sled::Tree,
+        check: Arc<dyn Fn(&'static str) -> Result<()> + Send + Sync>,
+    },
     LocalConsole {
         tree: sled::Tree,
         quota: RuntimeStore,
@@ -591,9 +608,16 @@ impl RuntimePage {
     }
 }
 impl RuntimeTree {
+    fn check_local(&self, operation: &'static str) -> Result<()> {
+        if let Self::GuardedLocal { check, .. } = self {
+            check(operation)?;
+        }
+        Ok(())
+    }
+
     fn name(&self) -> Vec<u8> {
         match self {
-            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t.name().to_vec(),
+            Self::Local(t) | Self::GuardedLocal { tree: t, .. } | Self::LocalConsole { tree: t, .. } => t.name().to_vec(),
             Self::Remote { name, .. } => name.as_bytes().to_vec(),
             Self::Payload { metadata, .. } => metadata.name(),
         }
@@ -632,15 +656,17 @@ impl RuntimeTree {
         }
     }
     fn flush(&self) -> Result<()> {
+        self.check_local("metadataFlush")?;
         match self {
-            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t.flush().map(|_| ()).map_err(|e| e.to_string()),
+            Self::Local(t) | Self::GuardedLocal { tree: t, .. } | Self::LocalConsole { tree: t, .. } => t.flush().map(|_| ()).map_err(|e| e.to_string()),
             Self::Remote { store, .. } => store.metadata.call(|db| async move { db.flush() }),
             Self::Payload { index, .. } => index.flush(),
         }
     }
     fn value(&self, key: &[u8]) -> Result<Option<Value>> {
+        self.check_local("metadataGet")?;
         match self {
-            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t
+            Self::Local(t) | Self::GuardedLocal { tree: t, .. } | Self::LocalConsole { tree: t, .. } => t
                 .get(key)
                 .map(|v| v.map(|v| Value::Inline(v.to_vec())))
                 .map_err(|e| e.to_string()),
@@ -794,11 +820,20 @@ impl RuntimeTree {
         Ok(record)
     }
     pub fn insert(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<()> {
+        self.check_local("metadataPut")?;
+        let console = match self {
+            Self::Payload { store, kind: ObjectKind::ConsolePage, .. } => Some(store),
+            Self::Remote { store, name } if name.starts_with("ex:") => Some(store),
+            _ => None,
+        };
+        if let Some(check) = console.and_then(|store| store.console_check.as_ref()) {
+            check(value.as_ref().len())?;
+        }
         let _lease = self.read_lease()?;
         let key = key.as_ref().to_vec();
         let bytes = value.as_ref().to_vec();
         match self {
-            Self::Local(t) => t.insert(key, bytes).map(|_| ()).map_err(|e| e.to_string()),
+            Self::Local(t) | Self::GuardedLocal { tree: t, .. } => t.insert(key, bytes).map(|_| ()).map_err(|e| e.to_string()),
             Self::LocalConsole { tree, quota } => {
                 let name = std::str::from_utf8(&tree.name()).map_err(|e| e.to_string())?.to_owned();
                 quota.account_console_write(
@@ -828,7 +863,7 @@ impl RuntimeTree {
             } => {
                 if *kind == ObjectKind::ConsolePage {
                     let legacy = match metadata.as_ref() {
-                        Self::Local(_) | Self::LocalConsole { .. } => LegacyConsoleRows::Raw,
+                        Self::Local(_) | Self::GuardedLocal { .. } | Self::LocalConsole { .. } => LegacyConsoleRows::Raw,
                         _ => LegacyConsoleRows::Enveloped,
                     };
                     // An external object write can return an uncertain acknowledgement.
@@ -849,10 +884,11 @@ impl RuntimeTree {
         }
     }
     pub fn remove(&self, key: impl AsRef<[u8]>) -> Result<()> {
+        self.check_local("metadataDelete")?;
         let _lease = self.read_lease()?;
         let key = key.as_ref().to_vec();
         match self {
-            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t.remove(key).map(|_| ()).map_err(|e| e.to_string()),
+            Self::Local(t) | Self::GuardedLocal { tree: t, .. } | Self::LocalConsole { tree: t, .. } => t.remove(key).map(|_| ()).map_err(|e| e.to_string()),
             Self::Remote { store, name } => {
                 let name = name.clone();
                 store
@@ -874,10 +910,11 @@ impl RuntimeTree {
         old: Option<Vec<u8>>,
         new: Option<Vec<u8>>,
     ) -> Result<std::result::Result<(), ()>> {
+        self.check_local("metadataCompareAndSwap")?;
         let _lease = self.read_lease()?;
         let key = key.as_ref().to_vec();
         let applied = match self {
-            Self::Local(t) | Self::LocalConsole { tree: t, .. } => t
+            Self::Local(t) | Self::GuardedLocal { tree: t, .. } | Self::LocalConsole { tree: t, .. } => t
                 .compare_and_swap(key, old, new)
                 .map(|r| r.is_ok())
                 .map_err(|e| e.to_string())?,
@@ -930,8 +967,9 @@ impl RuntimeTree {
         self.entries_in(b"", false, None)
     }
     fn entries_in(&self, prefix: &[u8], reverse: bool, limit: Option<usize>) -> Result<Vec<(Vec<u8>, Value)>> {
+        self.check_local("metadataScan")?;
         match self {
-            Self::Local(t) | Self::LocalConsole { tree: t, .. } => {
+            Self::Local(t) | Self::GuardedLocal { tree: t, .. } | Self::LocalConsole { tree: t, .. } => {
                 let iter = t.scan_prefix(prefix);
                 let iter: Box<dyn Iterator<Item = _>> = if reverse {
                     Box::new(iter.rev())

@@ -268,8 +268,10 @@ async fn do_h2_connect(
         .map_err(|e| format!("http2: failed to serialize policy input: {e}"))?;
     // Gate-only: http2 does not apply input mutation.
     if hooks.has_stack() {
-        hooks.run_stack_gate(input_value, |_| Ok(())).await?;
-    } else if let PreOutcome::Deny(deny) = hooks.run_pre(input_value).await? {
+        hooks
+            .run_stack_gate(input_value.clone(), |_| Ok(()))
+            .await?;
+    } else if let PreOutcome::Deny(deny) = hooks.run_pre(input_value.clone()).await? {
         return Err(format!(
             "http2 {deny}: connect to {url_str} is not allowed"
         ));
@@ -338,6 +340,13 @@ async fn do_h2_connect(
         (send_request, ping_pong)
     };
 
+    if let Err(error) = hooks
+        .check_post(&input_value, serde_json::json!({"connected":true}))
+        .await
+    {
+        cancel.cancel();
+        return Err(error);
+    }
     Ok(H2Session {
         send_request,
         ping_pong: Arc::new(tokio::sync::Mutex::new(ping_pong)),
@@ -426,10 +435,42 @@ async fn do_h2_request(
         .path_and_query(path.as_str())
         .build()
         .map_err(|e| format!("http2: invalid stream URI: {e}"))?;
+    let policy_input = H2RequestPolicyInput {
+        operation: "request",
+        scheme: scheme.clone(),
+        authority: authority.clone(),
+        method: method.clone(),
+        path: path.clone(),
+        headers: headers
+            .keys()
+            .map(|key| (key.clone(), "[redacted]".to_string()))
+            .collect(),
+    };
+    let input_value = serde_json::to_value(&policy_input)
+        .map_err(|e| format!("http2: failed to serialize policy input: {e}"))?;
+    if hooks.has_stack() {
+        hooks
+            .run_stack_gate(input_value.clone(), |_| Ok(()))
+            .await?;
+    } else if let PreOutcome::Deny(deny) = hooks.run_pre(input_value.clone()).await? {
+        return Err(format!(
+            "http2 {deny}: {method} {scheme}://{authority}{path} is not allowed"
+        ));
+    }
+
     // Only inject when the stream addresses the same origin as the connection.
-    if scheme.eq_ignore_ascii_case(&session.scheme)
-        && authority_matches_origin(&authority, &session.scheme, &session.host, Some(session.port))
+    if !header_rules.is_empty()
+        && scheme.eq_ignore_ascii_case(&session.scheme)
+        && authority_matches_origin(
+            &authority,
+            &session.scheme,
+            &session.host,
+            Some(session.port),
+        )
     {
+        let approval = hooks
+            .transport_gate(&input_value, "attach_credentials")
+            .await?;
         apply_header_rules(
             &header_rules,
             &session.scheme,
@@ -445,24 +486,9 @@ async fn do_h2_request(
                 session.host
             )
         })?;
-    }
-
-    let policy_input = H2RequestPolicyInput {
-        operation: "request",
-        scheme: scheme.clone(),
-        authority: authority.clone(),
-        method: method.clone(),
-        path: path.clone(),
-        headers: headers.clone(),
-    };
-    let input_value = serde_json::to_value(&policy_input)
-        .map_err(|e| format!("http2: failed to serialize policy input: {e}"))?;
-    if hooks.has_stack() {
-        hooks.run_stack_gate(input_value, |_| Ok(())).await?;
-    } else if let PreOutcome::Deny(deny) = hooks.run_pre(input_value).await? {
-        return Err(format!(
-            "http2 {deny}: {method} {scheme}://{authority}{path} is not allowed"
-        ));
+        hooks
+            .check_post(&approval, serde_json::json!({"attached":true}))
+            .await?;
     }
 
     let mut builder = http::Request::builder()
@@ -485,9 +511,13 @@ async fn do_h2_request(
         .ready()
         .await
         .map_err(|e| format!("http2: session not ready: {}", describe_h2_error(&e)))?;
-    send_request
+    let stream = send_request
         .send_request(request, end_stream)
-        .map_err(|e| format!("http2: request failed: {}", describe_h2_error(&e)))
+        .map_err(|e| format!("http2: request failed: {}", describe_h2_error(&e)))?;
+    hooks
+        .check_post(&input_value, serde_json::json!({"opened":true}))
+        .await?;
+    Ok(stream)
 }
 
 // ── Stream data ops ──────────────────────────────────────────────────────
@@ -500,15 +530,25 @@ async fn op_h2_send_data(
     #[string] data_b64: String,
     end_stream: bool,
 ) -> Result<(), JsErrorBox> {
-    let stream = get_stream(&state, stream_rid)?;
-    tokio::spawn(async move {
-        let mut send = stream.send.lock().await;
-        let data = Bytes::from(b64_decode(&data_b64)?);
-        send_all(&mut send, data, end_stream).await
-    })
-    .await
-    .map_err(|e| JsErrorBox::generic(format!("http2 task join error: {e}")))?
-    .map_err(JsErrorBox::generic)
+    let chain = state
+        .borrow()
+        .try_borrow::<Http2Config>()
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "send_data", "stream_rid": stream_rid, "data_b64_length": data_b64.len(), "end_stream": end_stream});
+    let attempt = super::hooks::io::Attempt::begin(chain, "http2", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let stream = get_stream(&state, stream_rid)?;
+        tokio::spawn(async move {
+            let mut send = stream.send.lock().await;
+            let data = Bytes::from(b64_decode(&data_b64)?);
+            send_all(&mut send, data, end_stream).await
+        })
+        .await
+        .map_err(|e| JsErrorBox::generic(format!("http2 task join error: {e}")))?
+        .map_err(JsErrorBox::generic)
+    }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Send `data`, chunked to the flow-control capacity the peer grants.
@@ -546,37 +586,46 @@ async fn op_h2_response(
     state: Rc<RefCell<OpState>>,
     #[smi] stream_rid: u32,
 ) -> Result<String, JsErrorBox> {
-    let stream = get_stream(&state, stream_rid)?;
-    let event = tokio::spawn(async move {
-        let Some(response_future) = stream.response.lock().await.take() else {
-            return serde_json::json!({"kind": "error", "message": "http2: response already consumed"});
-        };
-        let response = tokio::select! {
-            biased;
-            _ = stream.cancel.cancelled() => {
-                return serde_json::json!({"kind": "error", "message": "http2: session closed"});
-            }
-            _ = stream.stream_cancel.cancelled() => {
-                return serde_json::json!({"kind": "error", "message": "http2: stream closed"});
-            }
-            r = response_future => match r {
-                Ok(response) => response,
-                Err(e) => return h2_error_event(&e),
-            },
-        };
+    let chain = state
+        .borrow()
+        .try_borrow::<Http2Config>()
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "response", "stream_rid": stream_rid});
+    let attempt = super::hooks::io::Attempt::begin(chain, "http2", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let stream = get_stream(&state, stream_rid)?;
+        let event = tokio::spawn(async move {
+            let Some(response_future) = stream.response.lock().await.take() else {
+                return serde_json::json!({"kind": "error", "message": "http2: response already consumed"});
+            };
+            let response = tokio::select! {
+                biased;
+                _ = stream.cancel.cancelled() => {
+                    return serde_json::json!({"kind": "error", "message": "http2: session closed"});
+                }
+                _ = stream.stream_cancel.cancelled() => {
+                    return serde_json::json!({"kind": "error", "message": "http2: stream closed"});
+                }
+                r = response_future => match r {
+                    Ok(response) => response,
+                    Err(e) => return h2_error_event(&e),
+                },
+            };
 
-        let status = response.status().as_u16();
-        let headers = header_map_to_json(response.headers());
-        let body = response.into_body();
-        let end_stream = body.is_end_stream();
-        *stream.recv.lock().await = Some(body);
-        serde_json::json!({
-            "kind": "response", "status": status, "headers": headers, "endStream": end_stream,
+            let status = response.status().as_u16();
+            let headers = header_map_to_json(response.headers());
+            let body = response.into_body();
+            let end_stream = body.is_end_stream();
+            *stream.recv.lock().await = Some(body);
+            serde_json::json!({
+                "kind": "response", "status": status, "headers": headers, "endStream": end_stream,
+            })
         })
-    })
-    .await
-    .map_err(|e| JsErrorBox::generic(format!("http2 task join error: {e}")))?;
-    Ok(event.to_string())
+        .await
+        .map_err(|e| JsErrorBox::generic(format!("http2 task join error: {e}")))?;
+        Ok(event.to_string())
+    }.await;
+    attempt.finish(result?).await
 }
 
 /// Async op: read the next body event. Shapes:
@@ -588,74 +637,102 @@ async fn op_h2_read(
     state: Rc<RefCell<OpState>>,
     #[smi] stream_rid: u32,
 ) -> Result<String, JsErrorBox> {
-    let stream = get_stream(&state, stream_rid)?;
-    let event = tokio::spawn(async move {
-        let mut recv_guard = stream.recv.lock().await;
-        let recv = match recv_guard.as_mut() {
-            Some(recv) => recv,
-            None => return serde_json::json!({"kind": "end"}),
-        };
+    let chain = state
+        .borrow()
+        .try_borrow::<Http2Config>()
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "read", "stream_rid": stream_rid});
+    let attempt = super::hooks::io::Attempt::begin(chain, "http2", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let stream = get_stream(&state, stream_rid)?;
+        let event = tokio::spawn(async move {
+            let mut recv_guard = stream.recv.lock().await;
+            let recv = match recv_guard.as_mut() {
+                Some(recv) => recv,
+                None => return serde_json::json!({"kind": "end"}),
+            };
 
-        let next = tokio::select! {
-            biased;
-            _ = stream.cancel.cancelled() => {
-                return serde_json::json!({"kind": "error", "message": "http2: session closed"});
-            }
-            _ = stream.stream_cancel.cancelled() => {
-                return serde_json::json!({"kind": "error", "message": "http2: stream closed"});
-            }
-            d = futures::future::poll_fn(|cx| recv.poll_data(cx)) => d,
-        };
+            let next = tokio::select! {
+                biased;
+                _ = stream.cancel.cancelled() => {
+                    return serde_json::json!({"kind": "error", "message": "http2: session closed"});
+                }
+                _ = stream.stream_cancel.cancelled() => {
+                    return serde_json::json!({"kind": "error", "message": "http2: stream closed"});
+                }
+                d = futures::future::poll_fn(|cx| recv.poll_data(cx)) => d,
+            };
 
-        match next {
-            Some(Ok(bytes)) => {
-                let _ = recv.flow_control().release_capacity(bytes.len());
-                serde_json::json!({"kind": "data", "data": b64_encode(&bytes)})
-            }
-            Some(Err(e)) => h2_error_event(&e),
-            None => {
-                match futures::future::poll_fn(|cx| recv.poll_trailers(cx)).await {
-                    Ok(Some(trailers)) => {
-                        *recv_guard = None;
-                        serde_json::json!({"kind": "trailers", "trailers": header_map_to_json(&trailers)})
+            match next {
+                Some(Ok(bytes)) => {
+                    let _ = recv.flow_control().release_capacity(bytes.len());
+                    serde_json::json!({"kind": "data", "data": b64_encode(&bytes)})
+                }
+                Some(Err(e)) => h2_error_event(&e),
+                None => {
+                    match futures::future::poll_fn(|cx| recv.poll_trailers(cx)).await {
+                        Ok(Some(trailers)) => {
+                            *recv_guard = None;
+                            serde_json::json!({"kind": "trailers", "trailers": header_map_to_json(&trailers)})
+                        }
+                        Ok(None) => {
+                            *recv_guard = None;
+                            serde_json::json!({"kind": "end"})
+                        }
+                        Err(e) => h2_error_event(&e),
                     }
-                    Ok(None) => {
-                        *recv_guard = None;
-                        serde_json::json!({"kind": "end"})
-                    }
-                    Err(e) => h2_error_event(&e),
                 }
             }
-        }
-    })
-    .await
-    .map_err(|e| JsErrorBox::generic(format!("http2 task join error: {e}")))?;
+        })
+        .await
+        .map_err(|e| JsErrorBox::generic(format!("http2 task join error: {e}")))?;
 
-    Ok(event.to_string())
+        Ok(event.to_string())
+    }.await;
+    attempt.finish(result?).await
 }
 
 /// Fast op: reset the stream (RST_STREAM) and drop its handles.
 #[op2(fast)]
-fn op_h2_cancel_stream(state: &mut OpState, #[smi] stream_rid: u32, #[smi] code: u32) {
-    if let Some(h2) = state.try_borrow_mut::<H2State>() {
-        if let Some(stream) = h2.streams.remove(&stream_rid) {
-            if let Ok(mut send) = stream.send.try_lock() {
-                send.send_reset(h2::Reason::from(code));
+fn op_h2_cancel_stream(
+    state: &mut OpState,
+    #[smi] stream_rid: u32,
+    #[smi] code: u32,
+) -> Result<(), JsErrorBox> {
+    let chain = state
+        .try_borrow::<Http2Config>()
+        .map(|config| config.hooks.clone());
+    let input =
+        serde_json::json!({"operation": "cancel_stream", "stream_rid": stream_rid, "code": code});
+    super::hooks::io::run_sync(chain, "http2", input, || {
+        if let Some(h2) = state.try_borrow_mut::<H2State>() {
+            if let Some(stream) = h2.streams.remove(&stream_rid) {
+                if let Ok(mut send) = stream.send.try_lock() {
+                    send.send_reset(h2::Reason::from(code));
+                }
+                // Wake any pending response/read so the event loop can drain.
+                stream.stream_cancel.cancel();
             }
-            // Wake any pending response/read so the event loop can drain.
-            stream.stream_cancel.cancel();
         }
-    }
+        Ok(())
+    })
 }
 
 /// Fast op: drop a stream's handles without a reset (after a clean end).
 #[op2(fast)]
-fn op_h2_drop_stream(state: &mut OpState, #[smi] stream_rid: u32) {
-    if let Some(h2) = state.try_borrow_mut::<H2State>() {
-        if let Some(stream) = h2.streams.remove(&stream_rid) {
-            stream.stream_cancel.cancel();
+fn op_h2_drop_stream(state: &mut OpState, #[smi] stream_rid: u32) -> Result<(), JsErrorBox> {
+    let chain = state
+        .try_borrow::<Http2Config>()
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "drop_stream", "stream_rid": stream_rid});
+    super::hooks::io::run_sync(chain, "http2", input, || {
+        if let Some(h2) = state.try_borrow_mut::<H2State>() {
+            if let Some(stream) = h2.streams.remove(&stream_rid) {
+                stream.stream_cancel.cancel();
+            }
         }
-    }
+        Ok(())
+    })
 }
 
 // ── Session lifecycle ops ────────────────────────────────────────────────
@@ -666,32 +743,49 @@ async fn op_h2_ping(
     state: Rc<RefCell<OpState>>,
     #[smi] session_rid: u32,
 ) -> Result<(), JsErrorBox> {
-    let session = get_session(&state, session_rid)?;
-    tokio::spawn(async move {
-        let mut ping_pong = session.ping_pong.lock().await;
-        match ping_pong.as_mut() {
-            Some(pp) => pp
-                .ping(h2::Ping::opaque())
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("http2: ping failed: {}", describe_h2_error(&e))),
-            None => Err("http2: ping unavailable on this session".to_string()),
-        }
-    })
-    .await
-    .map_err(|e| JsErrorBox::generic(format!("http2 task join error: {e}")))?
-    .map_err(JsErrorBox::generic)
+    let chain = state
+        .borrow()
+        .try_borrow::<Http2Config>()
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "ping", "session_rid": session_rid});
+    let attempt = super::hooks::io::Attempt::begin(chain, "http2", input).await?;
+    let result: Result<_, JsErrorBox> = async {
+        let session = get_session(&state, session_rid)?;
+        tokio::spawn(async move {
+            let mut ping_pong = session.ping_pong.lock().await;
+            match ping_pong.as_mut() {
+                Some(pp) => pp
+                    .ping(h2::Ping::opaque())
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("http2: ping failed: {}", describe_h2_error(&e))),
+                None => Err("http2: ping unavailable on this session".to_string()),
+            }
+        })
+        .await
+        .map_err(|e| JsErrorBox::generic(format!("http2 task join error: {e}")))?
+        .map_err(JsErrorBox::generic)
+    }
+    .await;
+    attempt.finish(result?).await
 }
 
 /// Fast op: tear down a session — cancels the connection driver (dropping
 /// the TCP/TLS connection) and wakes every pending stream op.
 #[op2(fast)]
-fn op_h2_close_session(state: &mut OpState, #[smi] session_rid: u32) {
-    if let Some(h2) = state.try_borrow_mut::<H2State>() {
-        if let Some(entry) = h2.sessions.remove(&session_rid) {
-            entry.session.cancel.cancel();
+fn op_h2_close_session(state: &mut OpState, #[smi] session_rid: u32) -> Result<(), JsErrorBox> {
+    let chain = state
+        .try_borrow::<Http2Config>()
+        .map(|config| config.hooks.clone());
+    let input = serde_json::json!({"operation": "close_session", "session_rid": session_rid});
+    super::hooks::io::run_sync(chain, "http2", input, || {
+        if let Some(h2) = state.try_borrow_mut::<H2State>() {
+            if let Some(entry) = h2.sessions.remove(&session_rid) {
+                entry.session.cancel.cancel();
+            }
         }
-    }
+        Ok(())
+    })
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -732,7 +826,7 @@ fn describe_h2_error(error: &h2::Error) -> String {
 
 // ── Extension registration / JS injection ───────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     http2_ext,
     ops = [
         op_h2_connect,
