@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub use super::inventory::IoHooks;
+pub(crate) use super::inventory::mcp_proxy_feature;
 use super::inventory::{FIXED_ACTIONS, IoOperation};
 
 /// Capture the chain before borrowing mutable op state or awaiting the backend.

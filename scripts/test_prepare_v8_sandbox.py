@@ -32,6 +32,11 @@ class PrepareSandboxTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "revision differs"):
             prepare.expected_lock(self.pins)
 
+    def test_prepared_workspace_includes_proxy_inputs(self):
+        prepare.link_workspace_sources(self.root, (prepare.ROOT / "Cargo.toml").read_text())
+        for path in ("server/Cargo.toml", "vendor/rmcp/Cargo.toml", "policies/mcp_proxy.rego"):
+            self.assertTrue((self.root / path).samefile(prepare.ROOT / path))
+
     def test_corrupt_cached_download_is_rejected(self):
         pin = self.pins["rusty_v8"]
         (self.root / f"rusty_v8-{pin['sha256']}").write_bytes(b"corrupt")

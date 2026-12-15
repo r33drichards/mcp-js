@@ -139,6 +139,7 @@ Cedar reads the same effective operation document that Rego sees, under `context
 | `fetch` | `operation`, `url`, `method`, `headers`, `url_parsed` (`scheme`, `host`, `port`, `path`, `query`) | `status`, `statusText`, `url`, `headers`, base64 `body`, `bodyEncoding`, `redirected` |
 | `subprocess` | `operation`, `command`, `args`, `stdin`, optional `cwd` and `env` | `code`, `stdout`, `stderr` |
 | `mcp_tools` | `operation`, `server`, `tool`, `arguments` | MCP tool result |
+| [`mcp_proxy`](policies.md#mcp_proxy) | `surface`, `operation`, `method`, `server`, `caller` except for background watches, optional `uri`, `name`, `arguments` and webhook `destination` | — |
 | `filesystem` | `operation`, `path`, optional `destination`, `recursive`, `encoding`, `mcp_headers` | — |
 | `run_js_file` | `operation`, `path`, optional `mcp_headers` | — |
 | `websocket` | `operation`, `url`, `protocols`, `headers`, `url_parsed` | — |
@@ -273,11 +274,11 @@ How much of the layer contract an operation supports follows from whether its ex
 
 | Operations | Mode | `next()` resolves to | Short-circuit / retry | Rewrite |
 |---|---|---|---|---|
-| `fetch`, `subprocess`, `mcp_tools` | **full** | the real output document | ✅ | ✅ |
-| `filesystem`, `run_js_file` | **gate** | `null` | ❌ (fails closed) | ✅ |
+| `fetch`, `subprocess`, guest `mcp_tools` | **full** | the real output document | ✅ | ✅ |
+| `filesystem`, `run_js_file`, direct `mcp_tools` | **gate** | `null` | ❌ (fails closed) | ✅ |
 | `websocket`, `http2` | fixed | connection metadata or `{result}` |
 | `modules` | fixed | HTTP status per hop or embedded shim name |
-| `fs_snapshot` | **gate** | `null` | ❌ (fails closed) | ❌ (fails closed) |
+| `fs_snapshot`, `mcp_proxy` | **gate** | `null` | ❌ (fails closed) | ❌ (fails closed) |
 
 In **gate mode** the operation has no layered output: layers gate, rewrite (where the executor applies mutations), and observe with full `next` mechanics, but the terminal position captures the effective input and resolves `next` to `null` — the operation then executes with the captured input. A layer returning a synthetic non-null output, reaching the terminal twice, or never calling `next` fails the operation closed, as does a rewrite on an operation without input-mutation support. A gate-mode pass-through layer is simply `return next(input)`.
 

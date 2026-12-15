@@ -7,6 +7,8 @@ on:
       - "patches/**"
       - "Cargo.*"
       - "server/Cargo.toml"
+      - "vendor/rmcp/**"
+      - "policies/mcp_proxy.rego"
       - "server/src/engine/**"
       - "server/examples/v8_sandbox_bench.rs"
       - "mcp-v8-uniffi*/**"
@@ -24,6 +26,7 @@ on:
       - "patches/**"
       - "Cargo.lock"
       - "server/Cargo.toml"
+      - "vendor/rmcp/Cargo.toml"
       - "flake.*"
       - "scripts/*v8*sandbox*.py"
       - "nix/*v8*sandbox*.nix"
@@ -112,7 +115,7 @@ jobs:
           timeout 120s npm test --prefix node
           nix develop --command npm run build --prefix node
           timeout 120s nix develop .#v8-sandbox --command \
-            bash scripts/check-no-subprocess.sh node node/tests/consumer.mjs
+            bash scripts/check-no-subprocess.sh node node/tests/consumer.mjs --require-v8-sandbox
       # These integration tests also build the server executable. Run them
       # after both embedding checks have passed with only the library present.
       - name: Run WebAssembly integration tests

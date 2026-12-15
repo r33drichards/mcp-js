@@ -61,7 +61,7 @@ bash node/scripts/generate.sh "$library"
 npm run typecheck --prefix node
 npm test --prefix node
 npm run build --prefix node
-bash scripts/check-no-subprocess.sh node node/tests/consumer.mjs
+bash scripts/check-no-subprocess.sh node node/tests/consumer.mjs --require-v8-sandbox
 (cd .v8-sandbox && cargo test --locked --release --features v8-sandbox \
   -p server --test wasm --test wasm_stub_e2e -- --test-threads=1)
 ```
@@ -70,6 +70,9 @@ The Rust and Python tests query the linked V8 reservation and reject a
 partially reserved sandbox. The CI job checks that the static archive
 does not define host allocation functions. Tracing allows threads and fails on
 child processes. The Node consumer also exercises asynchronous host callbacks.
+Pass `--require-v8-sandbox` when testing the patched library to check that
+a full oversized array fill returns `RangeError` immediately. Both builds
+test the buffer limit and verify that a partial fill still works.
 The WebAssembly integration suite builds the server separately for its stdio
 tests. The [CI workflow](../../.github/workflows/embedded-v8-sandbox.yml)
 retains the checked opt-in library and benchmark report on manual dispatch.

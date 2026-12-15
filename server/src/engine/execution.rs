@@ -8,6 +8,7 @@
 
 use dashmap::DashMap;
 use deno_core::v8;
+use tokio_util::sync::CancellationToken;
 use mcp_metadata_store::{MetadataStore, RuntimeStore, RuntimeTree};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -50,6 +51,8 @@ pub struct ExecutionRecord {
     pub id: ExecutionId,
     pub status: ExecutionStatus,
     pub isolate_handle: Option<v8::IsolateHandle>,
+    // Wakes an idle isolate awaiting guest I/O. Never persisted.
+    cancellation: CancellationToken,
     /// True only after the background task has joined its V8 execution.
     pub stopped: bool,
     pub result: Option<String>,
@@ -464,6 +467,7 @@ impl ExecutionRegistry {
             id: id.to_string(),
             status: ExecutionStatus::Running,
             isolate_handle: None,
+            cancellation: CancellationToken::new(),
             stopped: false,
             result: None,
             heap: None,
@@ -542,6 +546,10 @@ impl ExecutionRegistry {
         self.executions.get(id).is_some_and(|record| record.stopped)
     }
 
+    pub(super) fn cancellation(&self, id: &str) -> CancellationToken {
+        self.executions.get(id).expect("registered execution").cancellation.clone()
+    }
+
     /// Clear the isolate handle (e.g., after execution completes).
     pub fn clear_isolate_handle(&self, id: &str) {
         if let Some(mut record) = self.executions.get_mut(id) {
@@ -605,6 +613,7 @@ impl ExecutionRegistry {
 
         match record.status {
             ExecutionStatus::Running => {
+                record.cancellation.cancel();
                 if let Some(ref handle) = record.isolate_handle {
                     handle.terminate_execution();
                 }
