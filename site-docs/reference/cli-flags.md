@@ -384,7 +384,7 @@ Connect to an external MCP server as a module; JS can call its tools via the `mc
 
 ### `--allow-external-modules`
 
-Allow external module imports (npm:, jsr:, and URL imports). When disabled (the default), code using import declarations for external packages will be rejected. Enable with --allow-external-modules
+Allow external module imports (npm:, jsr:, and URL imports). Enabling imports requires a modules policy or pre-hook at startup.
 
 - Environment: `MCP_V8_ALLOW_EXTERNAL_MODULES`
 - Default: `false`

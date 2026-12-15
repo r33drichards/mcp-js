@@ -13,6 +13,10 @@ policy map as the guest rules. Validate the [local server example](../how-to/pol
 before rollout. Update clients that rely on implicit console output, timers,
 entropy, or credential refresh.
 
+Remove empty I/O categories before upgrading. [Startup validation](../concepts/policies.md#startup-validation)
+also rejects post-only and executor-only chains. If you use
+`--allow-external-modules`, configure a `modules` chain or remove the flag.
+
 Observer-only configurations now deny I/O. Follow the [migration](../how-to/policies.md#observer-migration)
 to add a final policy and authorize audit writes separately. The legacy
 `--allow-run-js-file` flag requires a policy. External modules still require
