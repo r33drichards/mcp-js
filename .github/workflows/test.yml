@@ -29,6 +29,9 @@ on:
       - 'flake.nix'
       - 'flake.lock'
       - 'shell.nix'
+      # flake.nix reads the rusty_v8 version from here to select the
+      # archive the dev shell exports as RUSTY_V8_ARCHIVE.
+      - 'patches/v8-sandbox.json'
       - '.github/actions/setup-nix-shell/**'
       - '.github/actions/use-nix-cache/**'
       - '.github/actions/rust-cache/**'
