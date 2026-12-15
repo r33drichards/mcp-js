@@ -25,18 +25,20 @@ in GitHub Actions.
 
 ## Test Skills with Pi and Codex
 
-In GitHub Actions, choose **Skills agent E2E → Run workflow** and select
-`both`, `pi` or `codex`. Only a manual run starts these tests. Pushes, PRs
-and the `integration-tests` label leave them off. GitHub makes the workflow
-available once it reaches the default branch.
+**Skills agent E2E** runs both deterministic harnesses when a PR changes
+the Skills implementation, MCP or storage code, server configuration,
+Skills tests or examples, or the build and workflow files listed in the
+[path filters](https://github.com/r33drichards/mcp-js/blob/main/.github/workflows/skills-agent-e2e.yml).
+Opening, reopening or updating a matching PR starts the checks automatically.
+No label or model account is needed. Pi uses its mock provider and Codex
+uses a local mock Responses endpoint. Both drive the real clients, MCP
+server and temporary storage.
 
-The default run tests reading and editing without a model account. Pi
-uses its mock provider and Codex uses a local mock Responses endpoint.
-Both drive the real clients, MCP server and temporary storage.
-
-To add live **read** tests, configure the `OPENAI_API_KEY` Actions secret
-and check **live** on a trusted revision. Only the live step receives
-the key. Live runs incur API charges. Writes always use scripted turns.
+For a manual run, choose **Actions → Skills agent E2E → Run workflow** and
+select `both`, `pi` or `codex`. To add live **read** tests, configure the
+`OPENAI_API_KEY` Actions secret and check **live** on a trusted revision.
+Only that manual step receives the key. Live runs incur API charges.
+Writes always use scripted turns.
 
 To reproduce the checks locally, start in the repository root with Rust,
 Node.js 24 and npm installed. On Linux, run
