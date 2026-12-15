@@ -33,7 +33,9 @@ hyper-util
 jsonwebtoken
 libc
 mcp-metadata-store
+mime_guess
 nono
+percent-encoding
 rand
 regorus
 reqwest
@@ -42,6 +44,7 @@ rmcp
 rmcp as rmcp_legacy
 serde
 serde_json
+serde_yaml
 sha1
 sha2
 shlex
@@ -57,14 +60,14 @@ tokio-util
 toml
 tracing
 tracing-subscriber
+unicode-normalization
 uniffi
 uniffi-builder-derive
 url
 urlpattern
 utoipa
 uuid
+v8
 wasmparser
 webpki-roots
 zstd
-# Optional embedded V8 sandbox on main, approved in #459
-v8

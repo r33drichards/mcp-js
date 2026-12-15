@@ -1,6 +1,7 @@
 # Resolved items by file. Digest covers the source of each diagnostic.
-server/src/bootstrap.rs f988e87a4ed1bab9
+server/src/bootstrap.rs 5adbeaad525fb1e2
   std::fs::read x1
+  std::fs::read_to_string x1
 server/src/cli.rs 68946022968a50ac
   std::env::var x1
 server/src/cluster.rs a1f983c27e990fae
@@ -88,7 +89,7 @@ server/src/engine/hooks.rs 84c4651730274692
   tokio::time::sleep x1
 server/src/engine/hooks/cedar.rs cad0eeb811b638b2
   std::fs::read_to_string x1
-server/src/engine/host_fs.rs baf61f2aaf8327ae
+server/src/engine/host_fs.rs 00bc021121d3dcff
   libc::mkdirat x2
   libc::open x1
   libc::openat x1
@@ -97,7 +98,7 @@ server/src/engine/host_fs.rs baf61f2aaf8327ae
   libc::symlinkat x1
   libc::unlinkat x4
   std::env::current_dir x1
-  std::fs::File x18
+  std::fs::File x23
   std::fs::canonicalize x3
   std::fs::read_link x2
   std::fs::symlink_metadata x1
@@ -237,3 +238,7 @@ server/src/session.rs 372a4d2a5b43a068
   reqwest::RequestBuilder::send x1
   std::time::SystemTime::now x1
   tokio::time::Instant::now x2
+server/src/skills/index.rs 1706beac4d7377d1
+  std::fs::File x1
+server/src/skills/mod.rs d7cbc32ff0d0b1ab
+  rand::random x1
