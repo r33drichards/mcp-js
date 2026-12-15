@@ -112,7 +112,7 @@ jobs:
           timeout 120s npm test --prefix node
           nix develop --command npm run build --prefix node
           timeout 120s nix develop .#v8-sandbox --command \
-            bash scripts/check-no-subprocess.sh node node/tests/consumer.mjs
+            bash scripts/check-no-subprocess.sh node node/tests/consumer.mjs --require-v8-sandbox
       # These integration tests also build the server executable. Run them
       # after both embedding checks have passed with only the library present.
       - name: Run WebAssembly integration tests
