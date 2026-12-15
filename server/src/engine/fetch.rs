@@ -667,7 +667,7 @@ fn validate_resolved_addresses(
     Ok(unique)
 }
 
-fn is_public_unicast(address: IpAddr) -> bool {
+pub(crate) fn is_public_unicast(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => is_public_ipv4(address),
         IpAddr::V6(address) => is_public_ipv6(address),
@@ -797,7 +797,7 @@ async fn op_fetch(
 
 // ── Extension registration ──────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     fetch_ext,
     ops = [op_fetch],
 );

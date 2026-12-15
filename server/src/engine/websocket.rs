@@ -469,7 +469,7 @@ fn op_ws_drop(state: &mut OpState, #[smi] rid: u32) -> Result<(), JsErrorBox> {
 
 // ── Extension registration ──────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     websocket_ext,
     ops = [
         op_ws_connect,

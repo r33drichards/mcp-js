@@ -26,6 +26,11 @@ use tokio::sync::{Mutex, Semaphore};
 const MANAGED_ROOT: &str = "/work/skills";
 const REVISION: &str = "io.github.r33drichards.mcp-js/revision";
 
+/// URI authorities owned by the local Skills catalog.
+pub(crate) fn reserved_alias(alias: &str) -> bool {
+    matches!(alias, "host" | "fs" | "agent")
+}
+
 impl SkillsConfig {
     pub(crate) fn validate(&self, http: bool, authenticated: bool) -> Result<()> {
         ensure!(

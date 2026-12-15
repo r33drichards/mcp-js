@@ -1,0 +1,26 @@
+<script>
+(() => {
+  const send = body => parent.postMessage({jsonrpc: "2.0", ...body}, "*")
+  let source
+  globalThis.onmessage = ({data}) => {
+    if (data.method === "ui/resource-teardown") {
+      globalThis.onmessage = null
+      send({id: data.id, result: {}})
+    } else if (data.id === 1) {
+      send({method: "ui/notifications/initialized"})
+      send({id: 2, method: "tools/call", params: {name: "search", arguments: {query: "app"}}})
+    } else if (data.id === 2) {
+      source = data.result.structuredContent.source
+      const uri = data.result.content[2].uri
+      send({id: 3, method: "resources/read", params: {uri}})
+    } else if (data.id === 3) {
+      if (data.result.contents[0].text !== source) throw Error("Wrong linked resource")
+      send({method: "ui/notifications/size-changed", params: {height: 80}})
+    }
+  }
+  send({
+    id: 1, method: "ui/initialize",
+    params: {appInfo: {name: "test", version: "1"}, appCapabilities: {}, protocolVersion: "2026-01-26"}
+  })
+})()
+</script>

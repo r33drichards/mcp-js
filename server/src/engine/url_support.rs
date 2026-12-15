@@ -119,7 +119,7 @@ fn url_reparse_impl(href: String, setter: u8, value: String) -> Result<String, J
     Ok(components(&url))
 }
 
-deno_core::extension!(url_ext, ops = [op_url_parse, op_url_reparse]);
+crate::engine::hooks::inventory::registered_extension!(url_ext, ops = [op_url_parse, op_url_reparse]);
 
 pub fn create_extension() -> deno_core::Extension {
     url_ext::init()

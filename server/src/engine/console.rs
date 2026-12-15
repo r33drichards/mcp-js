@@ -12,8 +12,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use deno_error::JsErrorBox;
+use super::hooks::{
+    inventory as ops,
+    io::{Authorized, Request},
+};
 use deno_core::{JsRuntime, OpState, op2, v8};
+use deno_error::JsErrorBox;
 use tokio::sync::mpsc;
 
 use super::execution::ExecutionRegistry;
@@ -381,12 +385,28 @@ fn op_console_write(
     #[string] msg: &str,
     #[smi] level: i32,
 ) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "console");
-    let input = serde_json::json!({"operation": "write", "msg_length": msg.len(), "level": level});
-    super::hooks::io::run_sync(chain, "console", input, || {
-        state.borrow::<ConsoleLogState>().write_message(msg, level);
-        Ok(())
-    })
+    let input = serde_json::json!({"msg_length": msg.len(), "level": level});
+    Request::new(state, ops::ConsoleWrite, input).run_sync(|grant| write(state, grant, msg))
+}
+
+fn write(
+    state: &OpState,
+    grant: Authorized<ops::ConsoleWrite>,
+    msg: &str,
+) -> Result<(), JsErrorBox> {
+    #[derive(serde::Deserialize)]
+    struct Write {
+        msg_length: usize,
+        level: i32,
+    }
+    let input: Write = grant.into_input()?;
+    if msg.len() != input.msg_length {
+        return Err(JsErrorBox::generic("console: unexpected message length"));
+    }
+    state
+        .borrow::<ConsoleLogState>()
+        .write_message(msg, input.level);
+    Ok(())
 }
 
 #[op2]
@@ -412,7 +432,7 @@ fn op_process_exit(scope: &mut v8::PinScope<'_, '_>, state: &mut OpState, #[smi]
 
 // ── Extension registration ───────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     console_ext,
     ops = [
         op_console_write,

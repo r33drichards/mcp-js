@@ -1,0 +1,301 @@
+# Resolved items by file. Digest covers the source of each diagnostic.
+server/src/bootstrap.rs 5adbeaad525fb1e2
+  std::fs::read x1
+  std::fs::read_to_string x1
+server/src/bootstrap/mcp.rs 5fc764ff53d02ac0
+  tokio::fs::create_dir_all x1
+server/src/cli.rs 68946022968a50ac
+  std::env::var x1
+server/src/cluster.rs a1f983c27e990fae
+  rand::thread_rng x1
+  reqwest::Client x5
+  reqwest::Client::builder x1
+  reqwest::RequestBuilder::send x2
+  tokio::net::TcpListener x1
+  tokio::net::TcpListener::accept x1
+  tokio::net::TcpListener::bind x1
+  tokio::time::Instant::now x3
+  tokio::time::interval x1
+  tokio::time::sleep x2
+server/src/config.rs b8341747da3cf2cc
+  std::env::var x1
+  std::fs::read_to_string x1
+server/src/engine/artifacts.rs 5a7be4281f5719d0
+  chrono::Utc::now x3
+  rand::RngCore::fill_bytes x1
+server/src/engine/console.rs dfef6125b743f37e
+  std::time::Instant::now x3
+server/src/engine/crypto.rs 346a432f4ab04ae4
+  rand::RngCore::try_fill_bytes x2
+server/src/engine/execution.rs 9e344939a4128d4f
+  chrono::Utc::now x5
+  sled::open x1
+server/src/engine/execution_worker.rs fd61b246d11d0175
+  std::env::remove_var x7
+  std::env::var x4
+  std::env::var_os x3
+  std::fs::create_dir_all x1
+  std::time::Instant::now x2
+  tokio::time::sleep x2
+server/src/engine/fetch.rs 5e1691499768d860
+  reqwest::Client x6
+  reqwest::Client::builder x1
+  reqwest::RequestBuilder::send x1
+  tokio::net::lookup_host x1
+server/src/engine/fetch_auth.rs 2ac92ad8f31941f9
+  reqwest::Client x3
+  reqwest::RequestBuilder::send x1
+  std::time::SystemTime::now x2
+server/src/engine/ffi.rs 58ebe3dde55996df
+  chrono::Utc::now x1
+  tempfile::tempdir x1
+  tokio::time::sleep x1
+server/src/engine/fs.rs 7994e7216520f124
+  tokio::fs::File x10
+server/src/engine/fs_labels.rs 922ad9330d39f27d
+  chrono::Utc::now x1
+  sled::Config::open x1
+  sled::open x1
+  uuid::Uuid::new_v4 x1
+server/src/engine/heap_storage.rs 87b7b6b1c901e874
+  std::env::var x2
+  std::fs::File x5
+  std::fs::File::open x4
+  std::fs::OpenOptions x2
+  std::fs::OpenOptions::open x2
+  std::fs::create_dir x3
+  std::fs::create_dir_all x1
+  std::fs::hard_link x1
+  std::fs::metadata x1
+  std::fs::read x1
+  std::fs::read_dir x3
+  std::fs::remove_file x5
+  std::fs::rename x1
+  std::path::Path::canonicalize x1
+  std::path::Path::exists x8
+  std::path::Path::is_dir x3
+  std::path::Path::metadata x1
+  std::path::Path::symlink_metadata x2
+  uuid::Uuid::new_v4 x1
+server/src/engine/heap_tags.rs 2ca30c5fb735e32b
+  sled::Config::open x1
+  sled::open x1
+server/src/engine/hooks.rs 84c4651730274692
+  reqwest::Client x2
+  reqwest::Client::builder x1
+  reqwest::RequestBuilder::send x1
+  std::fs::read_dir x1
+  std::fs::read_to_string x3
+  std::path::Path::is_dir x2
+  std::time::Instant::now x1
+  tokio::time::sleep x1
+server/src/engine/hooks/cedar.rs cad0eeb811b638b2
+  std::fs::read_to_string x1
+server/src/engine/host_fs.rs 00bc021121d3dcff
+  libc::mkdirat x2
+  libc::open x1
+  libc::openat x1
+  libc::readlinkat x1
+  libc::renameat x1
+  libc::symlinkat x1
+  libc::unlinkat x4
+  std::env::current_dir x1
+  std::fs::File x23
+  std::fs::canonicalize x3
+  std::fs::read_link x2
+  std::fs::symlink_metadata x1
+server/src/engine/http2.rs cc02698b1177c953
+  tokio::net::TcpStream x2
+  tokio::net::TcpStream::connect x1
+server/src/engine/mcp_client/lifecycle.rs c654eb7cb748b519
+  tokio::process::Command x2
+  tokio::process::Command::new x1
+  tokio::time::sleep x1
+server/src/engine/mcp_client/lifecycle/http.rs d0e4e1f5a784e2df
+  reqwest::Client x3
+  reqwest::Client::builder x1
+server/src/engine/mcp_client/lifecycle/watch.rs e9038286616f1e2b
+  tokio::time::sleep x2
+server/src/engine/mcp_oauth.rs 9a0a35c2e84190a0
+  reqwest::Client x9
+  reqwest::Client::builder x1
+  reqwest::RequestBuilder::send x3
+  std::env::var_os x2
+  std::fs::OpenOptions x1
+  std::fs::OpenOptions::open x1
+  std::fs::create_dir_all x1
+  std::fs::read x2
+  std::fs::remove_file x2
+  std::fs::rename x1
+  std::fs::set_permissions x1
+  std::fs::symlink_metadata x1
+  std::println x1
+  std::process::Command x1
+  std::process::Command::new x1
+  std::process::Command::status x1
+  std::time::SystemTime::now x1
+  tokio::net::TcpListener x2
+  tokio::net::TcpListener::accept x1
+  tokio::net::TcpListener::bind x1
+  tokio::net::TcpStream x2
+  uuid::Uuid::new_v4 x1
+server/src/engine/mod.rs 11d2eaa0a482b90c
+  chrono::Utc::now x3
+  std::eprintln x1
+  tokio::time::sleep x4
+  uuid::Uuid::new_v4 x1
+server/src/engine/module_loader.rs c93f8161bb154f7d
+  reqwest::Client x4
+  reqwest::Client::builder x1
+  reqwest::RequestBuilder::send x1
+  std::fs::canonicalize x1
+  tokio::time::Instant::now x2
+server/src/engine/native_io.rs ab3fb5cc2fc7871e
+  std::fs::File x5
+  std::fs::File::create_new x1
+  std::fs::OpenOptions x2
+  std::fs::OpenOptions::open x1
+  tokio::time::sleep x1
+server/src/engine/net_tcp/backend.rs 7909b78721bd733a
+  std::net::TcpListener x1
+  std::net::TcpListener::bind x1
+  std::net::UdpSocket x1
+  std::net::UdpSocket::bind x1
+  tokio::net::TcpListener x4
+  tokio::net::TcpListener::accept x1
+  tokio::net::TcpSocket x2
+  tokio::net::TcpSocket::bind x1
+  tokio::net::TcpSocket::connect x1
+  tokio::net::TcpStream x3
+  tokio::net::TcpStream::connect x1
+  tokio::net::UdpSocket x3
+  tokio::net::UdpSocket::recv_from x1
+  tokio::net::UdpSocket::send_to x1
+  tokio::time::sleep x1
+server/src/engine/opa.rs 181a481d6a1c17bd
+  reqwest::Client x2
+  reqwest::Client::builder x1
+  reqwest::RequestBuilder::send x1
+  std::fs::read_dir x1
+  std::fs::read_to_string x2
+  std::path::Path::is_dir x1
+server/src/engine/run_js_file.rs 900b2da5b5774550
+  std::fs::canonicalize x1
+server/src/engine/session_log.rs 68eb323a7c7be3ea
+  chrono::Utc::now x1
+  sled::Config::open x1
+  sled::open x1
+server/src/engine/subprocess.rs 2541e82a09d0106b
+  tokio::process::Command x2
+  tokio::process::Command::new x1
+  tokio::process::Command::spawn x1
+server/src/engine/timers.rs b784451fee1a1ec6
+  tokio::time::sleep x1
+server/src/engine/websocket.rs 94d2a02f3ae71d3c
+  tokio::net::TcpStream x4
+  tokio_tungstenite::connect_async x1
+server/src/http_functions.rs 14e78649dfc526a2
+  sled::open x1
+  std::env::var_os x1
+  tokio::time::Instant::now x2
+  tokio::time::sleep x2
+  uuid::Uuid::new_v4 x2
+server/src/mcp_dispatch.rs 4d0fb3848643c818
+  tokio::time::sleep x2
+server/src/mcp_proxy/catalog.rs 8d8db12158cef360
+  chrono::Utc::now x2
+  tokio::time::Instant::now x2
+  uuid::Uuid::new_v4 x2
+server/src/mcp_proxy/elicitation.rs 549309e184ca6ead
+  tokio::time::Instant::now x4
+  tokio::time::sleep_until x1
+  uuid::Uuid::new_v4 x1
+server/src/mcp_proxy/elicitation/guest.rs 3cb502eeca309920
+  tokio::time::Instant::now x1
+server/src/mcp_proxy/events/stream.rs 5a92ce971690cd76
+  tokio::time::Instant::now x2
+  tokio::time::sleep_until x1
+server/src/mcp_proxy/events/webhooks.rs 4763f7bd57f7a729
+  chrono::Utc::now x1
+  std::env::var x1
+server/src/mcp_proxy/events/webhooks/storage.rs 29371d06b670bb1e
+  rand::random x1
+server/src/mcp_proxy/events/webhooks/transport.rs a8ac4a23293f9c51
+  reqwest::Client x3
+  reqwest::Client::builder x1
+  reqwest::RequestBuilder::send x1
+  tokio::net::lookup_host x1
+server/src/mcp_proxy/events/webhooks/wire.rs a0bf6a7e811e7a73
+  rand::random x2
+  uuid::Uuid::new_v4 x1
+server/src/mcp_proxy/events/webhooks/worker.rs 43e867260adc0ae1
+  tokio::time::sleep x1
+server/src/mcp_proxy/legacy.rs 101f4b76e72f2706
+  tokio::time::sleep_until x1
+  uuid::Uuid::new_v4 x1
+server/src/mcp_proxy/mod.rs 9dd5077a2fd77c8f
+  tokio::time::Instant::now x2
+server/src/mcp_proxy/positions.rs 574c62bc870529c9
+  ring::rand::SystemRandom::new x1
+server/src/mcp_proxy/progress.rs 5c859c759f8e71ac
+  tokio::time::Instant::now x2
+server/src/mcp_proxy/subscriptions.rs 34a79ecc82629ee0
+  tokio::time::interval x1
+  tokio::time::sleep x1
+server/src/mcp_proxy/subscriptions/changes.rs f67823972da06a27
+  tokio::time::sleep x1
+server/src/mcp_proxy/subscriptions/legacy.rs 11e324d5ed378092
+  tokio::time::interval x2
+server/src/mcp_proxy/tasks.rs 95792cae68db5532
+  chrono::Utc::now x3
+  rand::random x1
+  uuid::Uuid::new_v4 x1
+server/src/mcp_sse/proxy.rs 203fd608672b979f
+  uuid::Uuid::new_v4 x1
+server/src/owner_binding.rs 4d22be5f5d33a286
+  std::env::var_os x1
+  std::fs::File x4
+  std::fs::File::open x3
+  std::fs::create_dir_all x1
+  std::path::Path::is_dir x1
+  tempfile::NamedTempFile::new_in x1
+  tokio::time::Instant::now x1
+  tokio::time::sleep x1
+server/src/sandbox.rs 0d61c474e49ac198
+  std::env::current_exe x1
+  std::env::var_os x2
+  std::fs::create_dir_all x1
+  std::fs::read_to_string x2
+  std::path::Path::exists x3
+  std::path::Path::is_dir x2
+  std::path::Path::is_file x4
+server/src/scheduled_worker.rs ca7ff131e9152829
+  chrono::Utc::now x1
+  rand::random x1
+  reqwest::Client x2
+  reqwest::Client::builder x1
+  reqwest::RequestBuilder::send x1
+  sled::open x1
+  std::env::var x1
+  std::env::var_os x2
+  std::fs::read x1
+  std::fs::read_dir x1
+  std::path::Path::exists x1
+  std::path::Path::is_file x1
+server/src/service_io/transport.rs eaecff435943f671
+  std::io::stderr x1
+  tokio::net::TcpListener x3
+  tokio::net::TcpListener::accept x1
+  tokio::net::TcpListener::bind x1
+  tokio::net::TcpStream x2
+  tokio::time::sleep x1
+server/src/session.rs 372a4d2a5b43a068
+  reqwest::Client x3
+  reqwest::Client::builder x1
+  reqwest::RequestBuilder::send x1
+  std::time::SystemTime::now x1
+  tokio::time::Instant::now x2
+server/src/skills/index.rs 1706beac4d7377d1
+  std::fs::File x1
+server/src/skills/mod.rs d7cbc32ff0d0b1ab
+  rand::random x1

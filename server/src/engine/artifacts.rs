@@ -18,6 +18,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::hooks::{
+    inventory as ops,
+    io::{Authorized, Request},
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use deno_core::{JsRuntime, OpState, op2};
@@ -849,6 +853,67 @@ impl ArtifactState {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ArtifactKey {
+    key: String,
+}
+
+#[derive(serde::Deserialize)]
+struct WriteInput {
+    key: String,
+    mime: String,
+    data_length: usize,
+}
+
+impl WriteInput {
+    fn approved(grant: Authorized<ops::ArtifactWrite>, data: &[u8]) -> Result<Self, JsErrorBox> {
+        let input: Self = grant.into_input()?;
+        if input.data_length != data.len() {
+            return Err(JsErrorBox::generic("artifact: unexpected payload length"));
+        }
+        Ok(input)
+    }
+}
+
+// Embedded callers share the grant types and metadata checks with JS.
+// Open the store only after authorization.
+pub(super) fn host_read(
+    engine: &super::Engine,
+    grant: Authorized<ops::ArtifactRead>,
+) -> Result<Artifact, JsErrorBox> {
+    let ArtifactKey { key } = grant.into_input()?;
+    engine
+        .artifact_store()
+        .map_err(JsErrorBox::generic)?
+        .get(&key)
+        .map_err(JsErrorBox::generic)?
+        .ok_or_else(|| JsErrorBox::generic(format!("artifact '{key}' not found")))
+}
+
+pub(super) fn host_write(
+    engine: &super::Engine,
+    grant: Authorized<ops::ArtifactWrite>,
+    data: &[u8],
+) -> Result<ArtifactMeta, JsErrorBox> {
+    let input = WriteInput::approved(grant, data)?;
+    engine
+        .artifact_store()
+        .map_err(JsErrorBox::generic)?
+        .put(&input.key, &input.mime, data, None)
+        .map_err(JsErrorBox::generic)
+}
+
+pub(super) fn host_list(
+    engine: &super::Engine,
+    _grant: Authorized<ops::ArtifactList>,
+) -> Result<Vec<ArtifactMeta>, JsErrorBox> {
+    engine
+        .artifact_store()
+        .map_err(JsErrorBox::generic)?
+        .list()
+        .map_err(JsErrorBox::generic)
+}
+
 // ── Op definition ────────────────────────────────────────────────────────
 
 /// Sync op: validate and store one artifact. Called from JS via the
@@ -860,41 +925,48 @@ fn op_artifact_write(
     #[string] mime: &str,
     #[buffer(copy)] data: Vec<u8>,
 ) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "artifacts");
-    let input = serde_json::json!({"operation": "write", "key": key, "mime": mime, "data_length": data.len()});
-    super::hooks::io::run_sync(chain, "artifacts", input, || {
-        let artifact_state = state.borrow::<ArtifactState>();
-        let console = state.try_borrow::<super::console::ConsoleLogState>();
-        let mut warnings = Vec::new();
-        let result = artifact_state.store.put_with_evictions(
-            key,
-            mime,
-            &data,
-            artifact_state.execution_id.as_deref(),
-            |eviction| {
-                if console.is_some() {
-                    warnings.push(eviction.execution_warning());
-                } else {
-                    eviction.log();
-                }
-            },
-        );
-        // These events came from this write, not a drain of the engine-wide queue.
-        // Emit after the store lock is released, even if a later removal failed.
-        if let Some(console) = console {
-            for warning in warnings {
-                console.write_message(&warning, 2);
+    let input = serde_json::json!({"key": key, "mime": mime, "data_length": data.len()});
+    Request::new(state, ops::ArtifactWrite, input)
+        .run_sync(|grant| artifact_write(state, grant, &data))
+}
+
+fn artifact_write(
+    state: &mut OpState,
+    grant: Authorized<ops::ArtifactWrite>,
+    data: &[u8],
+) -> Result<(), JsErrorBox> {
+    let input = WriteInput::approved(grant, data)?;
+    let artifact_state = state.borrow::<ArtifactState>();
+    let console = state.try_borrow::<super::console::ConsoleLogState>();
+    let mut warnings = Vec::new();
+    let result = artifact_state.store.put_with_evictions(
+        &input.key,
+        &input.mime,
+        data,
+        artifact_state.execution_id.as_deref(),
+        |eviction| {
+            if console.is_some() {
+                warnings.push(eviction.execution_warning());
+            } else {
+                eviction.log();
             }
+        },
+    );
+    // These events came from this write, not a drain of the engine-wide queue.
+    // Emit after the store lock is released, even if a later removal failed.
+    if let Some(console) = console {
+        for warning in warnings {
+            console.write_message(&warning, 2);
         }
-        let meta = result.map_err(JsErrorBox::generic)?;
-        let mut emitted = artifact_state.emitted.lock().unwrap();
-        emitted.retain(|m| m.key != meta.key);
-        if emitted.len() == DEFAULT_ARTIFACT_MAX_ENTRIES {
-            emitted.remove(0);
-        }
-        emitted.push(meta);
-        Ok(())
-    })
+    }
+    let meta = result.map_err(JsErrorBox::generic)?;
+    let mut emitted = artifact_state.emitted.lock().unwrap();
+    emitted.retain(|m| m.key != meta.key);
+    if emitted.len() == DEFAULT_ARTIFACT_MAX_ENTRIES {
+        emitted.remove(0);
+    }
+    emitted.push(meta);
+    Ok(())
 }
 
 /// Sync op: metadata for one artifact as a JSON string (`"null"` when the key
@@ -902,36 +974,49 @@ fn op_artifact_write(
 #[op2]
 #[string]
 fn op_artifact_meta(state: &mut OpState, #[string] key: &str) -> Result<String, JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "artifacts");
-    let input = serde_json::json!({"operation": "meta", "key": key});
-    super::hooks::io::run_sync(chain, "artifacts", input, || {
-        let artifact_state = state.borrow_mut::<ArtifactState>();
-        artifact_state.pending_read = artifact_state.store.get(key).map_err(JsErrorBox::generic)?;
-        let meta = artifact_state
-            .pending_read
-            .as_ref()
-            .map(|artifact| &artifact.meta);
-        serde_json::to_string(&meta).map_err(|e| JsErrorBox::generic(e.to_string()))
-    })
+    let input = serde_json::json!({"key": key});
+    Request::new(state, ops::ArtifactMeta, input).run_sync(|grant| artifact_meta(state, grant))
+}
+
+fn artifact_meta(
+    state: &mut OpState,
+    grant: Authorized<ops::ArtifactMeta>,
+) -> Result<String, JsErrorBox> {
+    let ArtifactKey { key } = grant.into_input()?;
+    let artifact_state = state.borrow_mut::<ArtifactState>();
+    artifact_state.pending_read = artifact_state
+        .store
+        .get(&key)
+        .map_err(JsErrorBox::generic)?;
+    let meta = artifact_state
+        .pending_read
+        .as_ref()
+        .map(|artifact| &artifact.meta);
+    serde_json::to_string(&meta).map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
 /// Sync op: payload bytes for one artifact. Backs `artifact.get(key)`.
 #[op2]
 #[buffer]
 fn op_artifact_read(state: &mut OpState, #[string] key: &str) -> Result<Vec<u8>, JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "artifacts");
-    let input = serde_json::json!({"operation": "read", "key": key});
-    super::hooks::io::run_sync(chain, "artifacts", input, || {
-        let artifact_state = state.borrow_mut::<ArtifactState>();
-        // The metadata and payload ops belong to one JS read; another execution
-        // may evict or replace the key in between. Preserve the same snapshot.
-        artifact_state
-            .pending_read
-            .take()
-            .filter(|artifact| artifact.meta.key == key)
-            .map(|artifact| artifact.bytes)
-            .ok_or_else(|| JsErrorBox::generic(format!("artifact '{key}' not found")))
-    })
+    let input = serde_json::json!({"key": key});
+    Request::new(state, ops::ArtifactRead, input).run_sync(|grant| artifact_read(state, grant))
+}
+
+fn artifact_read(
+    state: &mut OpState,
+    grant: Authorized<ops::ArtifactRead>,
+) -> Result<Vec<u8>, JsErrorBox> {
+    let ArtifactKey { key } = grant.into_input()?;
+    let artifact_state = state.borrow_mut::<ArtifactState>();
+    // The metadata and payload ops belong to one JS read; another execution
+    // may evict or replace the key in between. Preserve the same snapshot.
+    artifact_state
+        .pending_read
+        .take()
+        .filter(|artifact| artifact.meta.key == key)
+        .map(|artifact| artifact.bytes)
+        .ok_or_else(|| JsErrorBox::generic(format!("artifact '{key}' not found")))
 }
 
 /// Sync op: metadata for all stored artifacts as a JSON array string. Backs
@@ -939,18 +1024,22 @@ fn op_artifact_read(state: &mut OpState, #[string] key: &str) -> Result<Vec<u8>,
 #[op2]
 #[string]
 fn op_artifact_list(state: &mut OpState) -> Result<String, JsErrorBox> {
-    let chain = super::hooks::io::configured(state, "artifacts");
-    let input = serde_json::json!({"operation": "list"});
-    super::hooks::io::run_sync(chain, "artifacts", input, || {
-        let artifact_state = state.borrow::<ArtifactState>();
-        let metas = artifact_state.store.list().map_err(JsErrorBox::generic)?;
-        serde_json::to_string(&metas).map_err(|e| JsErrorBox::generic(e.to_string()))
-    })
+    let input = serde_json::json!({});
+    Request::new(state, ops::ArtifactList, input).run_sync(|grant| artifact_list(state, grant))
+}
+
+fn artifact_list(
+    state: &mut OpState,
+    _grant: Authorized<ops::ArtifactList>,
+) -> Result<String, JsErrorBox> {
+    let artifact_state = state.borrow::<ArtifactState>();
+    let metas = artifact_state.store.list().map_err(JsErrorBox::generic)?;
+    serde_json::to_string(&metas).map_err(|e| JsErrorBox::generic(e.to_string()))
 }
 
 // ── Extension registration ───────────────────────────────────────────────
 
-deno_core::extension!(
+crate::engine::hooks::inventory::registered_extension!(
     artifacts_ext,
     ops = [
         op_artifact_write,

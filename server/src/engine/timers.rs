@@ -4,6 +4,10 @@
 //! number of milliseconds using `tokio::time::sleep`. The JS wrapper builds
 //! `setTimeout` / `clearTimeout` on top of this op.
 
+use super::hooks::{
+    inventory as ops,
+    io::{Authorized, Request},
+};
 use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
 use std::{cell::RefCell, rc::Rc};
@@ -18,16 +22,24 @@ async fn op_timer_sleep(
     state: Rc<RefCell<OpState>>,
     #[number] delay_ms: u64,
 ) -> Result<(), JsErrorBox> {
-    let chain = super::hooks::io::configured(&state.borrow(), "timers");
-    let input = serde_json::json!({"operation":"sleep", "delay_ms":delay_ms});
-    let attempt = super::hooks::io::Attempt::begin(chain, "timers", input).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-    attempt.finish(()).await
+    let input = serde_json::json!({"delay_ms":delay_ms});
+    let request = Request::new(&state.borrow(), ops::TimerSleep, input);
+    request.run(sleep).await
+}
+
+async fn sleep(grant: Authorized<ops::TimerSleep>) -> Result<(), JsErrorBox> {
+    #[derive(serde::Deserialize)]
+    struct Delay {
+        delay_ms: u64,
+    }
+    let delay: Delay = grant.into_input()?;
+    tokio::time::sleep(std::time::Duration::from_millis(delay.delay_ms)).await;
+    Ok(())
 }
 
 // ── Extension registration ──────────────────────────────────────────────
 
-deno_core::extension!(timers_ext, ops = [op_timer_sleep],);
+crate::engine::hooks::inventory::registered_extension!(timers_ext, ops = [op_timer_sleep],);
 
 /// Create the timers extension for use in `RuntimeOptions::extensions`.
 pub fn create_extension() -> deno_core::Extension {
