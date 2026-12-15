@@ -28,6 +28,12 @@ impl Producer {
         if method.starts_with("tasks/") {
             assert_eq!(params["taskId"], "same-id");
             assert_eq!(headers["mcp-name"], "same-id");
+            assert!(
+                params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]
+                    [TASKS_EXTENSION_ID]
+                    .is_object(),
+                "{method} must advertise the tasks extension"
+            );
         }
         let mut task = json!({
             "taskId":"same-id", "status":"working", "createdAt":created,

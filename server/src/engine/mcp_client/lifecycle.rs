@@ -11,8 +11,8 @@ use crate::service_io::ServiceIo;
 pub(crate) use http::EventHeaders;
 pub(crate) use legacy::{Isolated, LegacyFeed, LegacyHub, WatchState};
 use rmcp::model::{
-    ClientJsonRpcMessage, ClientRequest, GetMeta, PaginatedRequestParams, ProtocolVersion,
-    RequestMetaObject, ServerPeerInfo, Tool,
+    ClientCapabilities, ClientJsonRpcMessage, ClientRequest, GetMeta, PaginatedRequestParams,
+    ProtocolVersion, RequestMetaObject, ServerPeerInfo, Tool,
 };
 use rmcp::service::{ClientInitializeError, RunningService, RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::{
@@ -477,20 +477,31 @@ impl<T> CheckedTransport<T> {
     /// precedence over typed parameters. Only the router constructs these
     /// parameters. Never copy the incoming request's metadata wholesale.
     fn apply_request_metadata(&self, request: &mut rmcp::model::JsonRpcRequest<ClientRequest>) {
-        if let ClientRequest::SubscriptionsListenRequest(listen) = &request.request {
-            let filter = &listen.params.notifications;
-            let mut caps = rmcp::model::ClientCapabilities::default();
-            if filter.task_ids.as_ref().is_some_and(|ids| !ids.is_empty()) {
-                caps = rmcp::model::ClientCapabilities::builder()
-                    .enable_tasks()
-                    .build();
+        // Modern peers negotiate extensions per request. A task grant on the
+        // originating tools/call does not carry over to its follow-up requests.
+        let task_caps = || ClientCapabilities::builder().enable_tasks().build();
+        let extensions = match &request.request {
+            ClientRequest::GetTaskRequest(_)
+            | ClientRequest::UpdateTaskRequest(_)
+            | ClientRequest::CancelTaskRequest(_) => Some(task_caps()),
+            ClientRequest::SubscriptionsListenRequest(listen) => {
+                let filter = &listen.params.notifications;
+                let mut caps = if filter.task_ids.as_ref().is_some_and(|ids| !ids.is_empty()) {
+                    task_caps()
+                } else {
+                    ClientCapabilities::default()
+                };
+                if filter.events_list_changed == Some(true) {
+                    caps.extensions.get_or_insert_default().insert(
+                        crate::mcp_proxy::events::EXTENSION.to_owned(),
+                        Default::default(),
+                    );
+                }
+                Some(caps)
             }
-            if filter.events_list_changed == Some(true) {
-                caps.extensions.get_or_insert_default().insert(
-                    crate::mcp_proxy::events::EXTENSION.to_owned(),
-                    Default::default(),
-                );
-            }
+            _ => None,
+        };
+        if let Some(caps) = extensions {
             request.request.get_meta_mut().set_client_capabilities(caps);
             return;
         }
