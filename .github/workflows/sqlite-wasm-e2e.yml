@@ -100,7 +100,7 @@ jobs:
             STATUS=$(jq -er '.status | ascii_downcase' <<< "$STATUS_RESP")
             case "$STATUS" in
               completed) break ;;
-              failed|timedout|cancelled) echo "ERROR: $STATUS_RESP"; exit 1 ;;
+              failed|timed_out|timedout|cancelled) echo "ERROR: $STATUS_RESP"; exit 1 ;;
             esac
             sleep 1
           done
