@@ -190,6 +190,7 @@ register_io! {
         ],
         modules: FIXED [] => ["readFile"],
         fs_snapshot: GATE_ONLY [] => [],
+        skills: GATE_ONLY [] => [],
         mcp_tools: FULL [op_mcp_call_tool, op_mcp_list_servers, op_mcp_list_tools] => ["list_servers", "list_tools"],
         subprocess: FULL [op_subprocess_exec, op_subprocess_output, op_subprocess_output_sync] => [],
         run_js_file: FULL [] => [],

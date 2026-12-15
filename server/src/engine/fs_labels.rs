@@ -13,6 +13,11 @@ use crate::cluster::ClusterNode;
 use crate::owner_storage::ClusterStorage;
 use mcp_metadata_store::{MetadataStore, SledStore, Write};
 
+pub(crate) const SKILL_PREFIX: &str = "__mcp_skills__/";
+pub(crate) fn reserved(label: &str) -> bool {
+    label.starts_with(SKILL_PREFIX)
+}
+
 pub type CaId = [u8; 32];
 
 /// Upper bound on a reflog message, in bytes. The reflog is append-only and
@@ -224,6 +229,15 @@ impl LabelStore {
         }
         if !self.move_head(label, None, head, RefOp::Create, message).await? {
             return Err(format!("label already exists: {label}"));
+        }
+        Ok(())
+    }
+
+    /// Persist the standalone head and reflog before acknowledging a publication.
+    /// Cluster moves commit through Raft and never write the local label store.
+    pub(crate) fn flush_local(&self) -> Result<(), String> {
+        if self.cluster_node.is_none() {
+            self.db.flush()?;
         }
         Ok(())
     }

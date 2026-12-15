@@ -1,0 +1,95 @@
+name: Skills agent E2E
+
+on:
+  pull_request:
+    paths:
+      - 'tests/skills-agents/**'
+      - 'examples/skills-over-mcp/**'
+      - 'examples/skills/**'
+      - 'server/tests/skills_e2e.rs'
+      - 'server/tests/fixtures/skills/**'
+      - 'server/src/skills/**'
+      - 'server/src/mcp*.rs'
+      - 'server/src/bootstrap.rs'
+      - 'server/src/cli.rs'
+      - 'server/src/config.rs'
+      - 'server/src/lib.rs'
+      - 'server/src/main.rs'
+      - 'server/src/service_io.rs'
+      - 'server/src/service_io/**'
+      - 'server/src/engine/mod.rs'
+      - 'server/src/engine/fs*.rs'
+      - 'server/src/engine/host_fs.rs'
+      - 'server/src/engine/heap_storage.rs'
+      - 'server/src/engine/heap_storage/**'
+      - 'server/src/owner_storage.rs'
+      - 'server/metadata-store/src/**'
+      - 'server/metadata-store/Cargo.toml'
+      - 'server/build.rs'
+      - 'server/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/actions/setup-rust/**'
+      - '.github/actions/rust-cache/**'
+      - '.github/workflows/skills-agent-e2e.yml'
+  workflow_dispatch:
+    inputs:
+      harness:
+        description: Agent harness to run
+        type: choice
+        options: [both, pi, codex]
+        default: both
+      live:
+        description: Also test live reads (requires OPENAI_API_KEY and incurs API charges)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skills-agents-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  skills-agents:
+    name: Skills over MCP (${{ inputs.harness || 'both' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      HARNESS: ${{ inputs.harness || 'both' }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: native-server
+      - name: Build the server under test
+        run: cargo build --locked -p server --bin server
+      - name: Install Codex CLI
+        if: env.HARNESS != 'pi' || inputs.live
+        run: |
+          npm install --prefix "$RUNNER_TEMP/codex-cli" --ignore-scripts --no-audit --no-fund @openai/codex@0.177.4
+          echo "$RUNNER_TEMP/codex-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Prepare Pi with native Skills support
+        if: env.HARNESS != 'codex'
+        run: bash tests/skills-agents/setup-pi.sh
+      - name: Test discovery, editing and restart with scripted model responses
+        run: timeout 120s node tests/skills-agents/run.mjs --harness "$HARNESS"
+      - name: Test discovery and reads with a live model
+        if: github.event_name == 'workflow_dispatch' && inputs.live
+        env:
+          CODEX_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [[ -z "$CODEX_API_KEY" ]]; then
+            echo "::error::Live Skills runs require the OPENAI_API_KEY Actions secret."
+            exit 1
+          fi
+          timeout 720s node tests/skills-agents/run.mjs --harness "$HARNESS" --live

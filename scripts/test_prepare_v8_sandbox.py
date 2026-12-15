@@ -1,0 +1,97 @@
+"""Offline tests for the opt-in V8 workspace preparation."""
+
+import hashlib
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location(
+    "prepare", Path(__file__).with_name("prepare-v8-sandbox.py")
+)
+prepare = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(prepare)
+
+
+class PrepareSandboxTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.pins = json.loads(prepare.MANIFEST.read_bytes())
+
+    def test_rejects_drift_from_cargo_lock(self):
+        prepare.expected_lock(self.pins)
+        self.pins["deno_core"]["rev"] = "0" * 40
+        with self.assertRaisesRegex(ValueError, "revision differs"):
+            prepare.expected_lock(self.pins)
+
+    def test_corrupt_cached_download_is_rejected(self):
+        pin = self.pins["rusty_v8"]
+        (self.root / f"rusty_v8-{pin['sha256']}").write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "expected SHA-256"):
+            prepare.download("rusty_v8", pin, self.root)
+
+    def test_only_matching_pins_reuse_build_outputs(self):
+        stage = self.root / "stage"
+        output = self.root / "prepared"
+        target = output / "target"
+        output.mkdir()
+        with patch.object(prepare, "OUTPUT", output):
+            (stage / "sandbox-deps").mkdir(parents=True)
+            prepare.install_workspace(stage)
+            target.mkdir()
+            (stage / "sandbox-deps").mkdir()
+            prepare.install_workspace(stage)
+            self.assertTrue(target.exists())
+            (output / "sandbox-deps/manifest").write_text("old pins")
+            (stage / "sandbox-deps").mkdir()
+            prepare.install_workspace(stage)
+            self.assertFalse(target.exists())
+
+    def test_modified_patch_stops_before_cargo_or_downloads(self):
+        self.pins["deno_core"]["patches"][0]["sha256"] = "0" * 64
+        with patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "expected SHA-256"):
+                prepare.prepare_sources(self.root, self.pins)
+            run.assert_not_called()
+
+    def archive(self, name, stamp, data):
+        archive = self.root / name
+        with tarfile.open(archive, "w:gz") as f:
+            entry = tarfile.TarInfo("example/file")
+            entry.size = len(data)
+            entry.mtime = stamp
+            f.addfile(entry, io.BytesIO(data))
+        return archive
+
+    def test_patch_requires_matching_context(self):
+        source = self.archive("test.tar.gz", 0, b"changed\nold\nfooter\n")
+        diff = self.root / "drift.patch"
+        diff.write_text("--- a/file\n+++ b/file\n@@ -1,3 +1,3 @@\n heading\n-old\n+new\n footer\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            prepare.patch_sources(self.root, {"test": source}, {"test": [diff]})
+
+    def test_vendor_hash_ignores_gitiles_request_time_only(self):
+        def digest(stamp, data):
+            src = self.archive("source.tar.gz", stamp, data)
+            out = self.root / "vendor.tar"
+            subprocess.run(
+                [sys.executable, prepare.ROOT / "scripts/normalize-v8-sandbox-vendor.py", src, out],
+                check=True,
+            )
+            return hashlib.sha256(out.read_bytes()).digest()
+
+        original = digest(1.001, b"first")
+        self.assertEqual(original, digest(2.002, b"first"))
+        self.assertNotEqual(original, digest(1.001, b"second"))
+
+
+if __name__ == "__main__":
+    unittest.main()

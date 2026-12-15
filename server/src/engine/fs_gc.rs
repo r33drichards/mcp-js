@@ -43,7 +43,10 @@ pub async fn collect(
 ) -> Result<GcStats, String> {
     store.policy.check("snapshot.collect", serde_json::json!({}))?;
     // ── Roots ────────────────────────────────────────────────────────────
-    let mut roots: HashSet<CaId> = HashSet::new();
+    // Hold the write guard through sweep. A skill scan or publication
+    // pins the same store from head resolution until it finishes.
+    let pinned = store.gc_roots.write().await;
+    let mut roots = pinned.clone();
     for (name, head) in labels.list().await? {
         roots.insert(head);
         let log = labels.log(&name).await?;
@@ -94,8 +97,8 @@ pub async fn collect(
 /// Walk the snapshot tree rooted at `id`, marking every tree-node blob and the
 /// chunk blobs of every file entry. Shared subtrees are visited once (the
 /// `marked` set short-circuits a repeated node hash), so the walk is O(reachable
-/// nodes), not O(snapshots × tree). A missing node (a root that was never
-/// materialized, or a partial subtree) is skipped, not fatal.
+/// nodes), not O(snapshots × tree). Abort before sweeping if a reachable
+/// subtree cannot be read. An incomplete mark set could lose live chunks.
 async fn mark_tree(
     store: &FsStore,
     id: &CaId,
@@ -106,10 +109,7 @@ async fn mark_tree(
         if !marked.insert(tree_key(&node_id)) {
             continue; // already visited this (possibly shared) subtree
         }
-        let node = match store.get_node(&node_id).await {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
+        let node = store.get_node(&node_id).await.map_err(|e| format!("gc mark: {e}"))?;
         for child in node.children.values() {
             if let Some(entry) = &child.file {
                 if let Content::Chunks(hashes) = &entry.content {
@@ -128,4 +128,30 @@ async fn mark_tree(
 
 fn is_fs_blob(key: &str) -> bool {
     key.starts_with("fschunk:") || key.starts_with("fstree:") || key.starts_with("fsmanifest:")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::fs_mount::SessionMount;
+
+    #[tokio::test]
+    async fn detached_pin_and_publication_share_the_collector_barrier() {
+        let store = FsStore::in_memory();
+        let labels = LabelStore::in_memory();
+        let mut mount = SessionMount::empty(store.clone());
+        mount.write("skill".as_ref(), &[1; 70_000]).await.unwrap();
+        let root = mount.push().await.unwrap();
+        let id = *root.as_bytes();
+        store.gc_roots.write().await.insert(id);
+        let reader = store.gc_roots.read().await;
+        let mut collect = std::pin::pin!(collect(&store, &labels, ReflogRetention::KeepLast(0)));
+        assert!(futures::poll!(&mut collect).is_pending());
+        drop(reader);
+        let stats = collect.await.unwrap();
+        assert_eq!(stats.roots, 1);
+        assert_eq!(stats.deleted, 0);
+        let read = SessionMount::pull(store.clone(), root).await.unwrap();
+        assert_eq!(read.read("skill".as_ref()).await.unwrap(), vec![1; 70_000]);
+    }
 }

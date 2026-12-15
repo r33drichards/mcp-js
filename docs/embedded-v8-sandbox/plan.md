@@ -1,6 +1,6 @@
 # Plan for sandboxed V8 buffers in the embedded library
 
-**Status** — Proposed. This plan changes no runtime defaults.
+**Status** — [Opt-in implementation and validation guide](README.md). Runtime defaults remain unchanged.
 
 ## Problem statement
 
@@ -30,9 +30,9 @@ worker policy stays unchanged.
 
 ## Proposed solution
 
-Start with a linked Linux x86-64 build and an in-process smoke test. The
-prototype verified Cargo resolution, Rust types and C++ syntax separately.
-A native sandbox build and snapshot round trip remain unverified.
+The linked Linux x86-64 build now passes the in-process smoke tests
+and the typed-array snapshot round trip. The CI workflow compares the
+lockfiles from direct preparation and the Nix development shell.
 
 ### 1. Keep the patches in mcp-js
 
@@ -80,18 +80,18 @@ clear error for incompatible restores. Never overwrite the original on failure.
 
 - [ ] Clean Nix and non-Nix builds resolve the same patched crate versions.
       CI detects a changed source checksum or a patch that no longer applies.
-- [ ] Native tests confirm the sandbox is active in the opt-in build. The
+- [x] Native tests confirm the sandbox is active in the opt-in build. The
       default build still passes its existing tests without generated sources.
-- [ ] Python and Node embedding tests run JavaScript without a worker binary
+- [x] Python and Node embedding tests run JavaScript without a worker binary
       or child process. Node host callbacks and existing WASM tests pass.
-- [ ] Tests cover allocations below, at and above the remaining buffer budget,
+- [x] Tests cover allocations below, at and above the remaining buffer budget,
       including concurrent isolates. Refused requests leave accounting unchanged.
       The host completes a subsequent execution and freed buffers release their charge.
-- [ ] Rust-to-JavaScript conversions preserve binary data and return a handled
+- [x] Rust-to-JavaScript conversions preserve binary data and return a handled
       error on budget refusal. Test empty buffers and multi-byte typed arrays.
-- [ ] Save, restore and resave a heap containing a known typed array. Verify
+- [x] Save, restore and resave a heap containing a known typed array. Verify
       its bytes and restored charge, then check that all charges clear after
       teardown. Reject incompatible or over-budget heaps before deserialization.
-- [ ] Compare peak resident memory and latency against the default build for
+- [x] Compare peak resident memory and latency against the default build for
       binary transfers and repeated snapshot cycles. Record the copy overhead
       and any growth across cycles before considering a default change.

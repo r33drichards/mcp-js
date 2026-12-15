@@ -1,0 +1,120 @@
+name: Rust coverage
+
+on:
+  pull_request:
+    branches: [main]
+  # Deploy Docs calls this on main so Pages receives both outputs from one run.
+  workflow_call:
+    outputs:
+      html:
+        description: Uploaded HTML artifact ID
+        value: ${{ jobs.measure.outputs.html }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-coverage-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      html: ${{ steps.html.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts/ci -p 'test_coverage_report.py'
+      - uses: ./.github/actions/setup-nix-shell
+        with:
+          dev-shell: .#coverage
+          shared-key: nix-coverage
+          workspaces: |
+            . -> target/llvm-cov-target
+            scheduler-core -> target/llvm-cov-target
+            scheduler-runner -> target/llvm-cov-target
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-llvm-cov@0.9.4
+      - name: Run instrumented Rust tests
+        run: |
+          # Expand tool paths inside the selected shell.
+          # shellcheck disable=SC2016
+          nix develop "$MCP_CI_NIX_PROFILE" --command bash -euc '
+            "$LLVM_COV" --version
+            "$LLVM_PROFDATA" --version
+            scripts/coverage.sh
+          '
+          cat target/coverage/summary/README.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: html
+        with:
+          name: rust-coverage-html
+          path: target/coverage/html
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-coverage-data
+          path: |
+            target/coverage/lcov
+            target/coverage/summary
+          if-no-files-found: error
+          retention-days: 14
+
+  codecov:
+    needs: measure
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: rust-coverage-data
+          path: target/coverage
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          disable_search: true
+          files: target/coverage/lcov/workspace.lcov,target/coverage/lcov/scheduler-core.lcov,target/coverage/lcov/scheduler-runner.lcov
+          fail_ci_if_error: false
+
+  publish:
+    if: github.repository == 'r33drichards/mcp-js' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: measure
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: rust-coverage-data
+          path: ${{ runner.temp }}/report
+      - name: Commit the summary to the coverage branch
+        run: |
+          if [[ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$GITHUB_SHA" ]]; then
+            echo "Skipping an outdated main revision."
+            exit 0
+          fi
+          if [[ -n "$(git ls-remote origin refs/heads/coverage)" ]]; then
+            git fetch --depth=1 origin refs/heads/coverage
+            git switch -c coverage FETCH_HEAD
+          else
+            git switch --orphan coverage
+          fi
+          cp "$RUNNER_TEMP"/report/summary/{README.md,coverage.svg,coverage.json} .
+          git add README.md coverage.svg coverage.json
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "Rust coverage for $GITHUB_SHA"
+            git push origin HEAD:refs/heads/coverage
+          fi
