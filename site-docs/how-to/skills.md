@@ -7,19 +7,20 @@ Choose a [host directory](#serve-a-host-directory), a
 For a first run with a working client, follow
 [Read and verify your first MCP skill](../tutorials/first-skill.md).
 
-Use a server and client that support MCP `2026-07-28`. The commands below
-assume a repository checkout with `target/debug/server` already built.
-Configure your stdio client to start the command from the repository root.
-The server waits for JSON-RPC messages on stdin.
+Use an [installed mcp-v8 server](../tutorials/first-skill.md#1-install-mcp-v8)
+with Skills support and a client that speaks MCP `2026-07-28`. Configure
+your stdio client to launch the server with the commands below. The server
+waits for JSON-RPC messages on stdin.
 
 ## Serve a host directory
 
-Start with the [read-only configuration](https://github.com/r33drichards/mcp-js/blob/6ddc47f5f5314ab92110200ce85e10063382af56/examples/skills-over-mcp/read-only.toml).
-It serves `skill://host/javascript-workflow/SKILL.md` without enabling
-guest filesystem access or requiring a snapshot store.
+[Download the example](../tutorials/first-skill.md#2-download-the-example)
+and set the client's working directory to `mcp-skill-demo`. The read-only
+configuration serves `skill://host/javascript-workflow/SKILL.md` without
+enabling guest filesystem access or requiring a snapshot store.
 
 ```sh
-target/debug/server --config examples/skills-over-mcp/read-only.toml
+mcp-v8 --config examples/skills-over-mcp/read-only.toml
 ```
 
 To publish your own `daily` skill from `/srv/skills`, copy the example
@@ -115,12 +116,12 @@ the pinned version unchanged.
 Use a dedicated stdio process for one trusted owner. The
 [authoring configuration](https://github.com/r33drichards/mcp-js/blob/6ddc47f5f5314ab92110200ce85e10063382af56/examples/skills-over-mcp/author.toml)
 assigns the ID `notebook`, sets `allow_edits = true` and grants the
-necessary operations on its managed label. Use a private data directory
-and reuse it on restart.
+necessary operations on its managed label. Save the file as `author.toml`
+in the client's working directory. Use a private data directory and reuse it
+on restart.
 
 ```sh
-target/debug/server --config examples/skills-over-mcp/author.toml \
-  --session-db-path ./notebook-data
+mcp-v8 --config author.toml --session-db-path ./notebook-data
 ```
 
 Check `tools/list` for `register_skill` and `edit_skill`. Changing the
