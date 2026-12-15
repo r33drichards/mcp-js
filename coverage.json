@@ -1,13 +1,13 @@
 {
-  "commit": "c040f43934cd38dfc84180d127c0e676224eeb20",
+  "commit": "f99bdbf73ae6d537312d4dc37c228f0bce29fa79",
   "total": {
-    "covered": 49842,
+    "covered": 49844,
     "lines": 60763,
     "percent": 82.03
   },
   "suites": {
     "workspace": {
-      "covered": 48244,
+      "covered": 48246,
       "lines": 58620,
       "percent": 82.3
     },
