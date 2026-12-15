@@ -56,6 +56,8 @@ def respond(method, params):
     if method == "resources/list":
         # Views may be preloaded even when the source does not list them.
         return {"resources": [], "ttlMs": 0, "cacheScope": "private"}
+    if method == "resources/templates/list":
+        return {"resourceTemplates": [], "ttlMs": 0, "cacheScope": "private"}
     if method == "resources/read":
         uri = params["uri"]
         page = {"uri": uri}

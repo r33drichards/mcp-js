@@ -40,6 +40,11 @@ decide each request by source, method, surface and caller when present. The
 modes over stdio and Streamable HTTP. Run it from the workspace root with
 `cargo test --locked -p server --test mcp_proxy_e2e -- --test-threads=1`.
 
+The [client interoperability suite](../server/tests/README.md#mcp_clients_e2epy)
+runs FastMCP, MCP Inspector and MCPorter against the server binary in CI.
+It checks how released clients parse the catalog, follow links, verify skill
+files, call tools, and follow remote tasks and events.
+
 | Area | Implemented scope |
 | --- | --- |
 | Steps 1–5 | Capability discovery, qualified resources and templates, skills, prompts, completion and [eight JS methods](../site-docs/how-to/js-execution.md#read-mcp-content-in-run_js). Authenticated HTTP replicas can share encrypted page cursors. |

@@ -10,6 +10,7 @@ on:
       - 'server/**'
       - 'vendor/rmcp/**'
       - 'policies/mcp_proxy.rego'
+      - 'policies/service.rego'
       - 'nix/**'
       - 'flake.nix'
       - 'flake.lock'
@@ -256,6 +257,18 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.1"
+          cache: npm
+          cache-dependency-path: server/tests/mcp_clients/package-lock.json
+
+      - name: Exercise the proxy with FastMCP, MCP Inspector and MCPorter
+        timeout-minutes: 5
+        run: |
+          npm ci --prefix server/tests/mcp_clients --ignore-scripts --no-audit --no-fund
+          uv run --no-project --python 3.12 --script server/tests/mcp_clients_e2e.py
 
       - name: Run FastAPI and FastMCP E2E test
         run: |
