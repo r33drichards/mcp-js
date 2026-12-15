@@ -149,7 +149,17 @@ impl NativeIoBudget {
         &self,
         operation: &str,
     ) -> Result<NativeIoPermit, String> {
-        let permits = u32::try_from(OPERATION_RESERVATION_BYTES)
+        self.reserve(operation, OPERATION_RESERVATION_BYTES).await
+    }
+
+    /// A proxy response is bounded more tightly than a fetch body. Leave
+    /// room for concurrent calls while charging parsed and serialized copies.
+    pub(crate) async fn reserve_mcp_response(&self) -> Result<NativeIoPermit, String> {
+        self.reserve("mcp", 4 * crate::mcp_proxy::MAX_RESPONSE_BYTES).await
+    }
+
+    async fn reserve(&self, operation: &str, bytes: usize) -> Result<NativeIoPermit, String> {
+        let permits = u32::try_from(bytes)
             .expect("native I/O reservation must fit in u32");
         let execution = self
             .execution

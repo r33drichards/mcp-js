@@ -1631,9 +1631,11 @@ impl Engine {
         let async_surface = self.session_capable() || self.is_execution_worker();
         if request.name == "run_js" && (host_tools.is_some() || async_surface && wait) {
             let _host_tool_guard = if let Some(channel) = host_tools.as_deref() {
-                if self.heap_enabled() || self.mcp_client_manager().is_some() {
+                // A host run replaces the entire guest MCP provider for this
+                // invocation, including when a connected tool has the same name.
+                if self.heap_enabled() {
                     return Err(RuntimeError::InvalidConfig {
-                        message: "Host tools require an engine without heap snapshots or upstream MCP".into(),
+                        message: "Host tools require an engine without heap snapshots".into(),
                     });
                 }
                 channel.start()?;
@@ -1907,6 +1909,11 @@ impl Engine {
 
     pub fn mcp_tools(&self) -> Vec<rmcp::model::Tool> {
         let mut tools = self.core_mcp_tools();
+        if self.run_js_description_override.is_none()
+            && let Some(manager) = &self.mcp_client_manager
+        {
+            manager.append_guest_help(&mut tools);
+        }
         tools.extend(self.upstream_mcp_stub_tools());
         tools.extend(self.wasm_stub_tools());
         tools

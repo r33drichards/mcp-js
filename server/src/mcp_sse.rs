@@ -10,6 +10,13 @@
 //!
 //! Tasks are NOT offered here (0.1.5 predates the tasks utility); task-enabled
 //! clients should use the Streamable HTTP transport (`--http-port`).
+//!
+//! The authenticated `--sse-proxy` adapter owns its session table and
+//! converts legacy messages at the transport boundary. The default service
+//! below remains independent of the proxy.
+
+mod proxy;
+pub use proxy::proxy_router;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
