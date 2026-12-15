@@ -39,6 +39,11 @@ MCP servers) are all **off by default** and unlocked only by explicit
 
 ## Documentation
 
+Embedding in Python, Node.js or a native host on Linux x86-64? The
+[embedded build and upgrade guide](docs/embedded-v8-sandbox/README.md)
+covers the glibc and musl sandbox packages and recovery of existing heaps.
+Keep a process boundary when a fatal V8 error must not end the host.
+
 Maintainers: see [Publishing to the MCP Registry](./docs/mcp-registry.md) for
 the Docker-backed registry manifest and automated release process.
 

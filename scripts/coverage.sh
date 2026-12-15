@@ -16,7 +16,11 @@ export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 for workspace in workspace scheduler-core scheduler-runner; do
     (
         ignore='(^|/)(vendor|fixtures|generated|target)/'
+        packages=(--workspace)
         if [[ $workspace == workspace ]]; then
+            # The standalone graph uses upstream V8. Test the two embedding
+            # crates with their patched dependencies in the linked jobs.
+            packages+=(--exclude mcp-v8-uniffi --exclude mcp-v8-uniffi-python)
             # Test-only module loaded by #[path] outside the tests directory.
             ignore+='|/server/src/cluster_regressions[.]rs$'
             # cli_e2e otherwise looks for a separate, uninstrumented release build.
@@ -30,7 +34,7 @@ for workspace in workspace scheduler-core scheduler-runner; do
             fi
         fi
         export CARGO_LLVM_COV_TARGET_DIR="$PWD/target/llvm-cov-target"
-        cargo llvm-cov --locked --workspace --ignore-filename-regex "$ignore" \
+        cargo llvm-cov --locked "${packages[@]}" --ignore-filename-regex "$ignore" \
             --lcov --output-path "$stage/lcov/$workspace.lcov" -- --test-threads=1
         cargo llvm-cov report --ignore-filename-regex "$ignore" \
             --html --output-dir "$stage/render"

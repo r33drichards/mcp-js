@@ -1,6 +1,28 @@
 use std::{env, fs, path::Path, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=MCP_JS_V8_TARGET");
+    if env::var_os("CARGO_FEATURE_V8_SANDBOX").is_some() {
+        assert!(
+            env::var_os("CARGO_FEATURE_LEGACY_V8").is_none(),
+            "legacy-v8 and v8-sandbox must be built separately"
+        );
+        let target = env::var("TARGET").unwrap();
+        assert!(
+            matches!(
+                target.as_str(),
+                "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl"
+            ),
+            "The embedded V8 Sandbox is unsupported on {target}. Use --legacy-v8 only for compatibility."
+        );
+        assert!(
+            env::var("MCP_JS_V8_TARGET").as_deref() == Ok(target.as_str()),
+            "Build embedded libraries with scripts/build-embedded.sh for {target} so Cargo uses the patched V8 and Deno crates"
+        );
+    } else if env::var_os("MCP_JS_V8_TARGET").is_some() {
+        panic!("The patched workspace requires the v8-sandbox feature on server");
+    }
+
     // Override CARGO_PKG_VERSION with the git tag if RELEASE_VERSION is set
     // (injected by the release workflow as the tag name, e.g. "0.10.21").
     // Falls back to git describe, then to the Cargo.toml version.

@@ -25,8 +25,9 @@ cd mcp-js
 nix develop          # then: cargo run -p server -- --help
 ```
 
-The default dev shell provides the pinned `RUSTY_V8_ARCHIVE`. Building the
-project does not require rebuilding V8 from source; keep that archive configured.
+The default dev shell provides the standalone server's pinned
+`RUSTY_V8_ARCHIVE`. Embedded libraries use a separate
+[sandbox build](../how-to/generate-uniffi-bindings.md).
 
 ## Prebuilt binary (install scripts)
 

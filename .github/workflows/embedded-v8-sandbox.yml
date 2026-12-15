@@ -7,11 +7,24 @@ on:
       - "patches/**"
       - "Cargo.*"
       - "server/Cargo.toml"
+      - "server/build.rs"
+      - ".github/actions/build-embedded-library/**"
+      - ".github/workflows/npm-publish.yml"
+      - ".github/workflows/node-musl-package.yml"
+      - "scripts/build-embedded.sh"
+      - "scripts/check-uniffi-bindings.sh"
+      - "scripts/ci/*embedded*"
+      - "scripts/ci/static-v8-probe.c"
+      - "scripts/ci/check-heap-upgrade.py"
+      - "nix/musl-sdk-shell.nix"
+      - "node/scripts/package-musl.sh"
       - "server/src/engine/**"
       - "server/examples/v8_sandbox_bench.rs"
       - "mcp-v8-uniffi*/**"
       - "node/tests/consumer.mjs"
       - "scripts/*python*uniffi*.py"
+      - "scripts/prepare-python-package.py"
+      - "python/**"
       - "scripts/*v8*sandbox*.py"
       - "scripts/check-no-subprocess.sh"
       - "flake.*"
@@ -24,6 +37,17 @@ on:
       - "patches/**"
       - "Cargo.lock"
       - "server/Cargo.toml"
+      - "server/build.rs"
+      - ".github/actions/build-embedded-library/**"
+      - ".github/workflows/npm-publish.yml"
+      - ".github/workflows/node-musl-package.yml"
+      - "scripts/build-embedded.sh"
+      - "scripts/check-uniffi-bindings.sh"
+      - "scripts/ci/*embedded*"
+      - "scripts/ci/static-v8-probe.c"
+      - "scripts/ci/check-heap-upgrade.py"
+      - "nix/musl-sdk-shell.nix"
+      - "node/scripts/package-musl.sh"
       - "flake.*"
       - "scripts/*v8*sandbox*.py"
       - "nix/*v8*sandbox*.nix"
@@ -45,7 +69,7 @@ jobs:
       - name: Check source integrity and resolve the patched dependencies
         run: |
           python3 -m unittest discover -s scripts -p test_python_uniffi_runner.py
-          python3 -m unittest discover -s scripts -p test_prepare_v8_sandbox.py
+          python3 -m unittest discover -s scripts -p 'test_*v8_sandbox.py'
           python3 scripts/prepare-v8-sandbox.py
           cp .v8-sandbox/Cargo.lock "$RUNNER_TEMP/direct.lock"
       - uses: DeterminateSystems/nix-installer-action@main
@@ -57,82 +81,53 @@ jobs:
 
   linked:
     needs: sources
-    # Run the expensive build on relevant PRs and manual dispatch. On main,
-    # keep checking dependency and toolchain drift without rebuilding V8.
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      LIBRARY: .v8-sandbox/target/release/libmcp_v8_uniffi.so
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: node/package-lock.json
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: ./.github/actions/use-nix-cache
-      - name: Prepare verified sources before restoring build outputs
-        run: nix develop .#v8-sandbox --command python3 scripts/prepare-v8-sandbox.py
-      - name: Cache the native build including the archive and generated bindings
-        uses: actions/cache@v4
+      - id: embedded
+        uses: ./.github/actions/build-embedded-library
         with:
-          path: |
-            .v8-sandbox/target/release/gn_out
-            .v8-sandbox/target/release/clang
-          # Include preparation, which sets the native build flags.
-          key: v8-sandbox-x86_64-unknown-linux-gnu-release-${{ hashFiles('patches/**', 'Cargo.*', 'server/Cargo.toml', 'mcp-v8-uniffi-python/Cargo.toml', 'flake.*', 'shell.nix', 'nix/*v8*sandbox*.nix', 'scripts/*v8*sandbox*.py', '.github/workflows/embedded-v8-sandbox.yml') }}
-      - name: Build the shared library and test sandbox status, budgets and snapshots
+          target: ${{ matrix.target }}
+          verify: "true"
+      - run: npm ci --include=dev --prefix node
+      - name: Run the packaged Node consumer and native callbacks on Alpine
+        if: endsWith(matrix.target, '-musl')
+        env:
+          EMBEDDED_LIBRARY: ${{ steps.embedded.outputs.library }}
+        run: bash node/scripts/package-musl.sh release-artifacts
+      - name: Check the glibc Node SDK in-process and as an installed package
+        if: endsWith(matrix.target, '-gnu')
+        env:
+          LIBRARY: ${{ steps.embedded.outputs.library }}
         run: |
-          nix develop .#v8-sandbox --command bash -euc '
-            cd .v8-sandbox
-            test "$V8_FROM_SOURCE" = 1
-            cargo build --locked --release -p mcp-v8-uniffi-python --features v8-sandbox
-            nm -g --defined-only target/release/gn_out/obj/librusty_v8.a > "$RUNNER_TEMP/v8-symbols"
-            if grep -E " [TW] (malloc|free|calloc|realloc)$" "$RUNNER_TEMP/v8-symbols"; then
-              echo "Embedded V8 must not replace the host allocator" >&2
-              exit 1
-            fi
-            cargo test --locked --release -p server --features v8-sandbox \
-              --lib -- --test-threads=1
-          '
-      - name: Check the linked sandbox in the Python process
-        run: |
-          nix develop --command cargo install uniffi --version 0.32.0 --locked --features cli
-          nix develop .#v8-sandbox --command python3 scripts/test-python-uniffi.py \
-            --library "$LIBRARY" --require-v8-sandbox
-      - name: Exercise the same library in Node with host callbacks and no child processes
-        run: |
-          npm ci --include=dev --prefix node
           nix develop --command bash node/scripts/build-bindgen.sh
           nix develop --command bash node/scripts/generate.sh "$LIBRARY"
           npm run typecheck --prefix node
           timeout 120s npm test --prefix node
           nix develop --command npm run build --prefix node
-          timeout 120s nix develop .#v8-sandbox --command \
-            bash scripts/check-no-subprocess.sh node node/tests/consumer.mjs
-      # These integration tests also build the server executable. Run them
-      # after both embedding checks have passed with only the library present.
-      - name: Run WebAssembly integration tests
+          timeout 120s bash scripts/check-no-subprocess.sh node node/tests/consumer.mjs
+          timeout 240s node node/scripts/test-package.mjs
+      - name: Run the full Rust library and WebAssembly integration suites
+        if: endsWith(matrix.target, '-gnu')
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/python-uniffi
         run: |
-          nix develop .#v8-sandbox --command bash -euc '
-            cd .v8-sandbox
+          nix develop --command bash -euc '
+            cd .v8-bundle
+            cargo test --locked --release -p server --features v8-sandbox --lib -- --test-threads=1
             cargo test --locked --release -p server --features v8-sandbox \
               --test wasm --test wasm_stub_e2e -- --test-threads=1
           '
-      - name: Compare transfer and snapshot costs with the default build
-        if: github.event_name == 'workflow_dispatch'
-        run: nix develop .#v8-sandbox --command python3 scripts/benchmark-v8-sandbox.py > benchmark.json
-      - name: Retain the verified opt-in build separately from ordinary releases
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: embedded-v8-sandbox-x86_64-unknown-linux-gnu
-          path: |
-            ${{ env.LIBRARY }}
-            benchmark.json
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 7

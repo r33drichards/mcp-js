@@ -1,6 +1,8 @@
 # Plan for sandboxed V8 buffers in the embedded library
 
-**Status** — [Opt-in implementation and validation guide](README.md). Runtime defaults remain unchanged.
+This document records the original opt-in implementation in #459. See the
+[current build and upgrade guide](README.md) for the Linux defaults and
+legacy heap recovery.
 
 ## Problem statement
 

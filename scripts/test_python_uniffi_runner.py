@@ -60,6 +60,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(runner.main(), 0)
             self.assertEqual(len(calls), 2)
             self.assertEqual(calls[1][0], sys.executable)
+            self.assertEqual(calls[1][-1], "--require-v8-sandbox")
             self.assertFalse(self.output_directory.exists())
 
     def test_subprocess_failure_is_reported(self):
@@ -94,18 +95,16 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(execute[2], sys.executable)
             self.assertEqual(execute[-1], "--require-v8-sandbox")
 
-    def test_build_uses_locked_shared_v8_archive(self):
+    def test_default_build_uses_embedded_driver(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             calls = []
 
             def run(command, **kwargs):
                 calls.append(command)
-                if command[0] == "cargo":
+                if command[0] == "bash":
                     env = kwargs["env"]
-                    self.assertEqual(env["RUSTY_V8_ARCHIVE"], "pinned.a")
-                    self.assertIn("--locked", command)
-                    self.assertNotIn("--config", command)
+                    self.assertEqual(env["PROFILE"], "release")
                     artifact = (
                         Path(env["CARGO_TARGET_DIR"])
                         / "release"
@@ -117,10 +116,11 @@ class RunnerTests(unittest.TestCase):
             with (
                 patch.object(runner, "ROOT", root),
                 patch.object(sys, "platform", "linux"),
+                patch.object(runner.platform, "libc_ver", return_value=("glibc", "2.39")),
                 patch.object(sys, "argv", ["runner"]),
                 patch.dict(
                     os.environ,
-                    {"RUSTY_V8_ARCHIVE": "pinned.a", "CARGO_BUILD_TARGET": ""},
+                    {"CARGO_BUILD_TARGET": "", "TARGET": ""},
                 ),
                 patch.object(runner, "require_tool", side_effect=lambda name: name),
                 patch.object(
@@ -129,10 +129,19 @@ class RunnerTests(unittest.TestCase):
                 patch.object(subprocess, "run", side_effect=run),
             ):
                 self.assertEqual(runner.main(), 0)
-            self.assertEqual(
-                calls[0][:4], ["cargo", "build", "-p", "mcp-v8-uniffi-python"]
-            )
+            self.assertEqual(calls[0], ["bash", str(root / "scripts/build-embedded.sh")])
+            self.assertEqual(calls[2][-1], "--require-v8-sandbox")
             self.assertEqual(len(calls), 3)
+
+    def test_unsupported_default_fails_before_build(self):
+        with (
+            patch.object(sys, "argv", ["runner"]),
+            patch.object(runner.platform, "machine", return_value="aarch64"),
+            patch.object(subprocess, "run") as run,
+            self.assertRaises(SystemExit),
+        ):
+            runner.main()
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

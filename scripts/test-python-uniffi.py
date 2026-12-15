@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -31,13 +32,15 @@ def main() -> int:
     parser.add_argument(
         "--library", type=Path, help="Existing shared library; skip the Rust/V8 build"
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--require-v8-sandbox", action="store_true",
-        help="Verify the linked sandbox and reject subprocesses (Linux, requires strace)",
+        help="Additionally trace the embedded host for subprocesses (requires strace)",
     )
+    mode.add_argument("--legacy-v8", action="store_true", help="test an explicit recovery build")
     args = parser.parse_args()
-    if args.require_v8_sandbox and (sys.platform != "linux" or args.library is None):
-        parser.error("--require-v8-sandbox requires Linux and a prepared --library")
+    if not args.legacy_v8 and (sys.platform != "linux" or platform.machine() != "x86_64"):
+        parser.error("unsupported sandbox platform; --legacy-v8 is for compatibility only")
     native_names = {"linux": "libmcp_v8_uniffi.so", "darwin": "libmcp_v8_uniffi.dylib"}
     if sys.platform not in native_names:
         parser.error("The Python shared-library test supports Linux and macOS")
@@ -53,28 +56,21 @@ def main() -> int:
             if not library.is_file():
                 raise RuntimeError(f"Shared library not found: {library}")
         else:
-            cargo = require_tool("cargo")
+            require_tool("cargo")
             env = os.environ.copy()
-            # Use the same locked V8 release and archive as the ordinary Node SDK.
-            target = ROOT / "target" / "python-uniffi"
+            target = ROOT / "target" / ("legacy-v8" if args.legacy_v8 else "python-uniffi")
             env["CARGO_TARGET_DIR"] = str(target)
-            if env.get("CARGO_BUILD_TARGET"):
+            env["PROFILE"] = "release"
+            if env.get("CARGO_BUILD_TARGET") or env.get("TARGET"):
                 raise RuntimeError(
-                    "Unset CARGO_BUILD_TARGET: this test must build for the local Python host"
+                    "Unset TARGET and CARGO_BUILD_TARGET to build for the local Python host"
                 )
-            subprocess.run(
-                [
-                    cargo,
-                    "build",
-                    "-p",
-                    "mcp-v8-uniffi-python",
-                    "--release",
-                    "--locked",
-                ],
-                cwd=ROOT,
-                env=env,
-                check=True,
-            )
+            build = ["bash", str(ROOT / "scripts" / "build-embedded.sh")]
+            if args.legacy_v8:
+                build.append("--legacy-v8")
+            subprocess.run(build, cwd=ROOT, env=env, check=True)
+            if sys.platform == "linux" and platform.libc_ver()[0] != "glibc":
+                target /= "x86_64-unknown-linux-musl"
             library = target / "release" / native_name
             if not library.is_file():
                 raise RuntimeError(f"Build did not produce {library}")
@@ -98,12 +94,12 @@ def main() -> int:
             env = os.environ.copy()
             env["PYTHONPATH"] = directory
             smoke = [sys.executable, str(ROOT / "scripts" / "python-uniffi-library-smoke.py")]
+            smoke.append("--legacy-v8" if args.legacy_v8 else "--require-v8-sandbox")
             if args.require_v8_sandbox:
                 smoke = [
                     "bash",
                     str(ROOT / "scripts" / "check-no-subprocess.sh"),
                     *smoke,
-                    "--require-v8-sandbox",
                 ]
             subprocess.run(
                 smoke,

@@ -105,11 +105,10 @@ engine and generated code is then compiled, stripped of RPATH, and packed by
 source-V8 build is not currently an independently substitutable Nix output.
 Never describe the GitHub Actions source-V8 cache as a Nix binary cache.
 
-The ordinary Linux build now uses the pinned rusty_v8 152.2.0 archive
-from the default Nix shell. This version supports shared libraries. The
-shared build action caches Cargo outputs under `target/python-uniffi`.
-The [opt-in sandbox build](docs/embedded-v8-sandbox/README.md) compiles
-a separately patched V8 and has its own cache.
+The [embedded sandbox build](docs/embedded-v8-sandbox/README.md) targets
+Linux x86-64 with glibc and musl. The shared action caches each patched V8
+archive, generated bindings and Rust sources together. The default shell's
+upstream archive is used for the standalone server and legacy comparison.
 
 Native portability must remain fail-closed. Do not mutate arbitrary binary bytes
 to hide build paths. Remove RPATH through normal ELF tooling, inspect dynamic
@@ -151,12 +150,8 @@ npm run build --prefix clients/typescript
 timeout 180s node clients/typescript/scripts-test-package.mjs result/*.tgz
 cp --dereference result/*.tgz "$OUT/client/"
 
-# Build the native engine with the pinned shared-library-compatible archive.
-nix develop --command bash -euc '
-  test -s "$RUSTY_V8_ARCHIVE"
-  export CARGO_TARGET_DIR="$PWD/target/python-uniffi"
-  cargo build --locked -p mcp-v8-uniffi-python --release
-'
+# Build the default sandboxed native engine.
+CARGO_TARGET_DIR="$PWD/target/python-uniffi" nix develop --command bash scripts/build-embedded.sh
 
 nix develop --command bash node/scripts/build-bindgen.sh
 npm ci --include=dev --prefix node

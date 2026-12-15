@@ -107,8 +107,10 @@ MCP authorization/hooks as the server, use
 ## Build and validate a package
 
 Use the current [SDK build recipe](https://github.com/r33drichards/mcp-js/blob/main/node/README.md#build-and-validate).
-The glibc build uses the default Nix shell's pinned `RUSTY_V8_ARCHIVE`; the
-published V8 crate lacks ICU inputs needed by the old source-rebuild recipe.
+Both Linux x64 variants use the patched V8 Sandbox. A cold build compiles V8.
+Set `MCP_JS_V8_BUNDLE` to the extracted glibc or musl release kit to reuse it.
+Before opening existing heaps, follow the
+[upgrade guide](https://github.com/r33drichards/mcp-js/blob/main/docs/embedded-v8-sandbox/README.md#upgrade-existing-heaps).
 The musl recipe is `node/scripts/package-musl.sh`. Packaging validates ELF
 architecture/dependencies, rejects Nix-store RPATHs, installs outside the source
 checkout, and runs real guest code and host tools. Do not bypass those checks.

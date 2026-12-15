@@ -1,5 +1,8 @@
 //! Python-loadable shared-library packaging for the canonical UniFFI API defined by `server`.
 
+#[cfg(not(any(feature = "v8-sandbox", feature = "legacy-v8")))]
+compile_error!("Use scripts/build-embedded.sh or explicitly select --legacy-v8 for recovery");
+
 pub use server::engine::execution::{ConsoleOutputPage, ExecutionInfo, ExecutionSummary};
 pub use server::engine::ffi_config::{
     ArtifactStoreBackend, BlobStore, BlobStoreBuilder, EngineConfig, EngineConfigBuilder,
@@ -23,9 +26,4 @@ pub use server::engine::host_tools::{
     HostToolCall, HostToolRun, host_tool_stub_instructions, host_tool_stubs,
 };
 
-/// Let packaging tests query the V8 that is actually linked into this library.
-#[cfg(feature = "v8-sandbox")]
-#[unsafe(no_mangle)]
-pub extern "C" fn mcp_js_v8_sandbox_enabled() -> bool {
-    server::engine::v8_sandbox_enabled()
-}
+pub use server::engine::mcp_js_v8_sandbox_enabled;

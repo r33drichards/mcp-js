@@ -23,3 +23,4 @@ node/pi-harness/node_modules/
 /.auto/references/
 
 /.v8-sandbox/
+/.v8-bundle/

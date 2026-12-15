@@ -38,7 +38,9 @@ fn measure(iterations: usize, mut cycle: impl FnMut() -> Duration) {
         "{}",
         json!({
             "v8_version": v8::V8::get_version(),
-            "sandbox": cfg!(feature = "v8-sandbox"),
+            "sandbox": engine::v8_sandbox_enabled(),
+            "debug_assertions": cfg!(debug_assertions),
+            "libc": if cfg!(target_env = "musl") { "musl" } else { "gnu" },
             "peak_rss_kib": memory_kib("VmHWM:"),
             "rss_kib": rss,
             "latency_ns": latency,
@@ -54,7 +56,7 @@ fn transfer(bytes: usize, iterations: usize) {
     measure(iterations, || {
         deno_core::scope!(scope, runtime);
         // Exclude Rust input generation and validation. This times the
-        // transfer of ownership (default) or allocation and copy (sandbox).
+        // transfer of ownership (legacy) or allocation and copy (sandbox).
         let owned = Uint8Array::from(vec![0x5a; bytes]);
         let start = Instant::now();
         let value = owned.to_v8(scope).expect("binary transfer");

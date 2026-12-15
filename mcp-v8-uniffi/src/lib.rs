@@ -1,5 +1,10 @@
 //! Static-library packaging for the canonical UniFFI API defined by `server`.
 
+#[cfg(not(any(feature = "v8-sandbox", feature = "legacy-v8")))]
+compile_error!("Use scripts/build-embedded.sh or explicitly select --legacy-v8 for recovery");
+
+pub use server::engine::mcp_js_v8_sandbox_enabled;
+
 pub use server::engine::execution::{ConsoleOutputPage, ExecutionInfo, ExecutionSummary};
 pub use server::engine::fs_merge::Prefer;
 pub use server::engine::heap_tags::HeapTagEntry;

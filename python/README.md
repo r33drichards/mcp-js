@@ -4,6 +4,7 @@
 from mcp_js import Engine
 
 with Engine(memory_mb=64, timeout_secs=2) as engine:
+    assert engine.v8_sandbox_enabled()
     result = engine.run_js("if (6 * 7 !== 42) throw Error('unexpected product')")
     print(result.ok)  # True
     if not result.ok:
@@ -38,6 +39,12 @@ and deadlines populate `result.error`; native API failures raise `EngineError`.
 
 ## Install locally
 
+On Linux x86-64 choose the glibc or musl kit from GitHub Releases and
+install its bundled `python/` directory. It includes the matching library
+and generated bindings. The default library requires a full V8 sandbox
+reservation. The [upgrade guide](https://github.com/r33drichards/mcp-js/blob/main/docs/embedded-v8-sandbox/README.md)
+explains legacy heap recovery and the limits of in-process execution.
+
 After preparing the package as described below:
 
 ```sh
@@ -46,16 +53,17 @@ uv pip install ./python
 
 Or install a built wheel. There is no published PyPI release yet. Native wheels
 are platform-specific; the currently tested target is Linux x86_64. The wheel
-is tagged `linux_x86_64`, not `manylinux`: broad distribution compatibility is
-not claimed. macOS native builds are supported by the tooling but unverified.
+is tagged `linux_x86_64`. A local wheel must stay on a compatible host with the
+same libc. Other platforms require an explicit unsandboxed compatibility build.
 
 ## Build-time preparation (maintainers only)
 
-Build the shared library using the existing native build instructions, then:
+For a glibc build from the repository root, run the following.
 
 ```sh
+scripts/build-embedded.sh
 python scripts/prepare-python-package.py \
-  --library target/python-uniffi/release/libmcp_v8_uniffi.so
+  --library target/embedded/release/libmcp_v8_uniffi.so
 uv build --wheel python
 ```
 

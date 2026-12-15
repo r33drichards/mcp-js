@@ -47,15 +47,12 @@ snapshots remain JSON strings because their shapes are not fixed across tools.
 
 | Target | Status | Constraint |
 |---|---|---|
-| Linux host, static archive | Verified | Builds and generates Swift, Kotlin, Python, and Ruby bindings in CI |
-| Linux x64, `cdylib` | Used by the native JavaScript SDK CI | Build with the current pinned glibc V8 archive; validate ELF dependencies and host libc |
-| iOS static library | Design supported, target validation pending | Requires an iOS-compatible V8 archive and Xcode packaging |
-| Android shared library/AAR | Validation pending | Requires Android V8 builds, ABI matrix builds, and AAR packaging |
+| Linux x64, static archive | Sandbox default | Separate glibc and musl builds with a linked reservation check |
+| Linux x64, `cdylib` | Sandbox default | Use the matching glibc or musl artifact and host libc |
+| Other architectures and operating systems | No sandbox release | Explicit legacy builds require a matching V8 archive and lack the mitigation |
 | Desktop Kotlin/Python/Ruby | Binding generation and Python smoke path available; distribution packaging is separate | Requires a compatible loadable library for the consumer host |
 
-For the current Linux glibc build, use the Nix shell's pinned
-`RUSTY_V8_ARCHIVE`. The old `V8_FROM_SOURCE=1` recipe is not a working shortcut
-with the published V8 crate, which omits ICU build inputs. Follow the
+Use `scripts/build-embedded.sh` from the repository root. Follow the
 [native JavaScript SDK build guide](../how-to/native-javascript-sdk.md#build-and-validate-a-package)
 and package checks. A successful static archive build alone does not establish
 shared-library portability on another host.

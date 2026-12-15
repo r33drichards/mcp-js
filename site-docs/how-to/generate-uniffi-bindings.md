@@ -53,16 +53,12 @@ Set `PROFILE=release`:
 PROFILE=release ./scripts/generate-uniffi-bindings.sh swift
 ```
 
-For a cross-compilation target, install the Rust target and set `TARGET`:
-
-```bash
-rustup target add aarch64-apple-ios
-TARGET=aarch64-apple-ios PROFILE=release \
-  ./scripts/generate-uniffi-bindings.sh swift generated/uniffi/ios-arm64
-```
-
-The target must also have a compatible V8 archive available through the build
-environment.
+To cross-compile for Linux x64 musl on a Linux x64 glibc host, run
+`TARGET=x86_64-unknown-linux-musl nix develop .#musl-sdk --command bash scripts/generate-uniffi-bindings.sh swift`.
+Set `MCP_JS_V8_BUNDLE` to the matching extracted release kit to skip the V8
+source build. Other targets fail by default. The explicit
+`scripts/build-embedded.sh --legacy-v8` compatibility path has no V8 Sandbox
+or sparse-fill guard.
 
 ## Verify the exported surface
 
@@ -82,8 +78,9 @@ This executes in-process, without shell commands or a running server. After
 building the native library, prepare and install the package once:
 
 ```bash
+scripts/build-embedded.sh
 python scripts/prepare-python-package.py \
-  --library target/python-uniffi/release/libmcp_v8_uniffi.so
+  --library target/embedded/release/libmcp_v8_uniffi.so
 uv pip install ./python
 ```
 
@@ -93,40 +90,22 @@ See `python/README.md` in the repository for wheel packaging and result semantic
 
 ### Run the Python smoke test locally
 
-On Linux x64, build with the current pinned archive and pass that library to
-the smoke script explicitly:
+The Linux x64 shared and static libraries use the embedded V8 Sandbox by
+default. Engine creation requires the full reservation. Install the pinned
+UniFFI generator above and run the following on glibc.
 
 ```bash
-nix develop --command bash -euc '
-  test -s "$RUSTY_V8_ARCHIVE"
-  CARGO_TARGET_DIR="$PWD/target/python-uniffi" \
-    cargo build --locked --release -p mcp-v8-uniffi-python
-'
-# Install the pinned uniffi-bindgen as described above, then:
-uv run scripts/test-python-uniffi.py \
-  --library target/python-uniffi/release/libmcp_v8_uniffi.so
+nix develop --command python3 scripts/test-python-uniffi.py
 ```
 
-The script generates Python bindings and imports the library in process.
-Without `--library`, it builds the locked default library first. The
-[SDK recipe](native-javascript-sdk.md#build-and-validate-a-package) describes
-the Linux glibc build and distribution checks.
-
-To test the opt-in V8 Sandbox, enter `nix develop .#v8-sandbox` on Linux x64
-and run the following commands from the repository root. This build compiles
-a patched V8 and matching bindings. Its heaps require a compatible sandbox
-build. Keep the original build available for legacy heaps.
-
-```bash
-python3 scripts/prepare-v8-sandbox.py
-(cd .v8-sandbox && cargo build --locked --release -p mcp-v8-uniffi-python --features v8-sandbox)
-python3 scripts/test-python-uniffi.py --require-v8-sandbox \
-  --library .v8-sandbox/target/release/libmcp_v8_uniffi.so
-```
-
-On macOS use `libmcp_v8_uniffi.dylib`. The test creates a native stateless
-engine and checks JavaScript output, Promise awaiting, thrown errors, timeout
-recovery, and idempotent shutdown.
+The runner builds the default library, generates Python bindings and checks
+the linked sandbox. Use `--library PATH` to test an existing library.
+Add `--require-v8-sandbox` for a subprocess trace with `strace`.
+The [embedded build and upgrade guide](https://github.com/r33drichards/mcp-js/blob/main/docs/embedded-v8-sandbox/README.md)
+covers both release kits, support limits and migration. Back up old heaps
+and keep the matching legacy build to export their state. New libraries
+reject incompatible heaps without changing the stored bytes. A process
+boundary is still necessary for isolation from fatal V8 errors.
 
 With generated bindings on `PYTHONPATH`, synchronous embedding looks like:
 

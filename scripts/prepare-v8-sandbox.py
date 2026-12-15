@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Prepare the opt-in Linux x86-64 workspace. Requires Python 3.11+ and Cargo."""
+"""Prepare the embedded Linux x86-64 workspace or export a matched V8 kit."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -15,6 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "patches/v8-sandbox.json"
 OUTPUT = ROOT / ".v8-sandbox"
+GNU = "x86_64-unknown-linux-gnu"
+MUSL = "x86_64-unknown-linux-musl"
 CRATES = {
     "v8": "rusty_v8",
     "deno_core": "deno_core/core",
@@ -23,9 +26,13 @@ CRATES = {
 }
 
 
-def verify(path, expected):
+def digest(path):
     with path.open("rb") as f:
-        actual = hashlib.file_digest(f, "sha256").hexdigest()
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def verify(path, expected):
+    actual = digest(path)
     if actual != expected:
         raise ValueError(f"{path}: expected SHA-256 {expected}, got {actual}")
 
@@ -147,8 +154,67 @@ def expected_lock(pins):
     return lock
 
 
-def prepare_workspace(stage, pins, expected):
-    manifest = (ROOT / "Cargo.toml").read_text()
+def export_native(destination, target):
+    """Capture both outputs of the same GN build and the patched Rust crates."""
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", OUTPUT / "target"))
+    # An explicit --target adds the triple even for a native glibc build.
+    # Refuse ambiguous outputs rather than combining two generations of V8.
+    roots = [target_dir / target]
+    if target == GNU:
+        roots.append(target_dir)
+    candidates = [root / "release" / suffix for root in roots
+                  for suffix in ("gn_out", "build/gn_out")
+                  if (root / "release" / suffix / "obj/librusty_v8.a").is_file()]
+    if len(candidates) != 1:
+        raise ValueError(f"expected exactly one {target} release GN build under {target_dir}")
+    gn = candidates[0]
+    flags = {}
+    for line in (gn / "args.gn").read_text().splitlines():
+        key, _, value = line.partition("=")
+        flags[key.strip()] = value.strip()
+    expected = {
+        "is_debug": "false",
+        "v8_enable_sandbox": "true",
+        "v8_enable_pointer_compression": "true",
+        "use_allocator_shim": "false",
+        "use_partition_alloc_as_malloc": "false",
+    }
+    if (flags.get("use_musl") == "true") != (target == MUSL) or not expected.items() <= flags.items():
+        raise ValueError(f"GN configuration does not match the {target} sandbox")
+    destination.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(gn / "obj/librusty_v8.a", destination / "librusty_v8.a")
+    shutil.copyfile(gn / "src_binding.rs", destination / "src_binding.rs")
+    # Include only what Cargo needs to use the prebuilt pair. No Chromium
+    # compiler, vendor tree, or V8 C++ checkout is needed by the consumer.
+    subprocess.run([
+        "tar", "-czf", destination / "rust-sources.tar.gz", "-C", OUTPUT / "sandbox-deps",
+        "deno_core", "rusty_v8/Cargo.toml", "rusty_v8/build.rs", "rusty_v8/src",
+        "rusty_v8/BUILD.gn", "rusty_v8/.gn",
+    ], check=True)
+    metadata = {
+        "target": target,
+        "pins": digest(MANIFEST),
+        "sha256": {name: digest(destination / name) for name in KIT_FILES},
+    }
+    (destination / "v8.json").write_text(json.dumps(metadata, indent=2) + "\n")
+
+
+KIT_FILES = ("librusty_v8.a", "src_binding.rs", "rust-sources.tar.gz")
+
+
+def check_bundle(bundle, target):
+    metadata = json.loads((bundle / "v8.json").read_bytes())
+    if metadata["target"] != target or metadata["pins"] != digest(MANIFEST):
+        raise ValueError(f"embedded V8 kit does not match {target} and patches/v8-sandbox.json")
+    for name in KIT_FILES:
+        verify(bundle / name, metadata["sha256"][name])
+    return metadata
+
+
+def prepare_workspace(stage, pins, expected, target=GNU, bundle=None):
+    # Include both default-enabled embedded crates in a bare workspace build.
+    manifest = "".join(line for line in (ROOT / "Cargo.toml").read_text().splitlines(True)
+                       if not line.startswith("default-members ="))
     members = tomllib.loads(manifest)["workspace"]["members"]
     for name in {Path(member).parts[0] for member in members}:
         (stage / name).symlink_to(ROOT / name, target_is_directory=True)
@@ -169,8 +235,7 @@ deno_core = {{ path = "sandbox-deps/deno_core/core" }}
                 "cargo",
                 "metadata",
                 "--format-version=1",
-                "--filter-platform=x86_64-unknown-linux-gnu",
-                "--features=v8-sandbox",
+                f"--filter-platform={target}",
             ],
             cwd=stage,
         )
@@ -191,14 +256,33 @@ deno_core = {{ path = "sandbox-deps/deno_core/core" }}
     # Metadata needs the patches but no compiler flags. Write these after
     # resolution to avoid merging two generations of nested Cargo configs.
     (stage / ".cargo").mkdir()
-    (stage / ".cargo/config.toml").write_text("""[env]
+    config = f'[env]\nMCP_JS_V8_TARGET = {{ value = "{target}", force = true }}\n'
+    if bundle:
+        config += 'V8_FROM_SOURCE = { value = "0", force = true }\n'
+        for key, value in {
+            "RUSTY_V8_ARCHIVE": str(bundle / "librusty_v8.a"),
+            "RUSTY_V8_ARCHIVE_SHA256": digest(bundle / "librusty_v8.a"),
+            "RUSTY_V8_SRC_BINDING_PATH": str(bundle / "src_binding.rs"),
+        }.items():
+            config += f"{key} = {{ value = {json.dumps(value)}, force = true }}\n"
+    else:
+        config += """
 V8_FROM_SOURCE = { value = "1", force = true }
 # V8 owns sandboxed buffers. The host C library must still own malloc/free,
 # including memory returned by libc functions such as realpath in a cdylib.
 GN_ARGS = { value = "use_glib=false symbol_level=0 use_allocator_shim=false use_partition_alloc_as_malloc=false", force = true }
 GN = { value = "sandbox-deps/gn", relative = true, force = true }
 NINJA = { value = "sandbox-deps/ninja", relative = true, force = true }
-""")
+"""
+    if target == MUSL:
+        config += f"""
+[build]
+target = "{target}"
+
+[target.{target}]
+rustflags = ["-C", "target-feature=-crt-static"]
+"""
+    (stage / ".cargo/config.toml").write_text(config)
 
 
 def install_workspace(stage):
@@ -219,22 +303,53 @@ def install_workspace(stage):
 
 
 def main():
+    global OUTPUT
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=[GNU, MUSL], default=GNU)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--bundle", type=Path, help="use an extracted release kit")
+    modes.add_argument("--export-native", type=Path, help="export the completed source build")
+    parser.add_argument("--reuse", action="store_true", help="reuse unchanged workspace inputs")
+    args = parser.parse_args()
+    if args.export_native:
+        export_native(args.export_native, args.target)
+        return
+    bundle = args.bundle.resolve() if args.bundle else None
+    if bundle:
+        OUTPUT = ROOT / ".v8-bundle"
+        check_bundle(bundle, args.target)
     pins = json.loads(MANIFEST.read_bytes())
     for name, pin in pins.items():
         if "rev" in pin and pin["rev"] not in pin["url"]:
             raise ValueError(f"{name} URL does not select its pinned revision")
     expected = expected_lock(pins)
     OUTPUT.mkdir(exist_ok=True)
+    inputs = [MANIFEST, Path(__file__), ROOT / "Cargo.lock", ROOT / "Cargo.toml"]
+    inputs += [ROOT / path / "Cargo.toml" for path in
+               tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]]
+    inputs += sorted((ROOT / "patches").glob("*/*.patch"))
+    if bundle:
+        inputs.append(bundle / "v8.json")
+    fingerprint = json.dumps([args.target, str(bundle), *map(digest, inputs)])
+    stamp = OUTPUT / "inputs.json"
+    if args.reuse and stamp.is_file() and stamp.read_text() == fingerprint:
+        return
     with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
         stage = Path(tmp)
-        prepare_sources(stage / "sandbox-deps", pins)
-        prepare_workspace(stage, pins, expected)
+        deps = stage / "sandbox-deps"
+        if bundle:
+            deps.mkdir()
+            subprocess.run(["tar", "-xf", bundle / "rust-sources.tar.gz", "-C", deps], check=True)
+        else:
+            prepare_sources(deps, pins)
+        prepare_workspace(stage, pins, expected, args.target, bundle)
         install_workspace(stage)
-    print(f"Prepared {OUTPUT}. Run Cargo there with --locked --features v8-sandbox.")
+    stamp.write_text(fingerprint)
+    print(f"Prepared {OUTPUT} for {args.target}. Run Cargo there with --locked.")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.CalledProcessError) as e:
+    except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as e:
         sys.exit(f"Sandbox preparation failed: {e}")
