@@ -250,6 +250,11 @@
     default = null;
     description = "Unique node identifier within the cluster. Config-file key for the `--node-id` flag. Environment variable: `MCP_V8_NODE_ID`. Server default: `node1`.";
   };
+  oauth_max_response_bytes = lib.mkOption {
+    type = lib.types.nullOr lib.types.ints.unsigned;
+    default = null;
+    description = "Maximum bytes per upstream browser OAuth response during discovery, dynamic registration, authorization code exchange and token refresh. Accepts 1 to 16777216 bytes (16 MiB). The default is 1 MiB. Config-file key for the `--oauth-max-response-bytes` flag. Environment variable: `MCP_V8_OAUTH_MAX_RESPONSE_BYTES`. Server default: `1048576`.";
+  };
   peers = lib.mkOption {
     type = lib.types.nullOr (lib.types.listOf lib.types.str);
     default = null;

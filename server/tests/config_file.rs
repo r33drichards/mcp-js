@@ -70,6 +70,44 @@ fn base_config(dir: &tempfile::TempDir, port: u16) -> String {
 }
 
 #[tokio::test]
+async fn oauth_response_limit_validates_the_effective_value() {
+    // Parse the real CLI without opening any transports or modifying the test process.
+    let dir = temp_dir("oauth-limit");
+    let path = write_config(&dir, "server.json", r#"{"oauth_max_response_bytes":0}"#);
+    let run = |env: Option<&str>, flag: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
+        command.args(["--config", &path, "--print-openapi"]);
+        command.env_remove("MCP_V8_OAUTH_MAX_RESPONSE_BYTES");
+        if let Some(value) = env {
+            command.env("MCP_V8_OAUTH_MAX_RESPONSE_BYTES", value);
+        }
+        if let Some(value) = flag {
+            command.args(["--oauth-max-response-bytes", value]);
+        }
+        command
+    };
+    let invalid = run(None, None).output().await.unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--oauth-max-response-bytes"));
+    assert!(
+        run(Some("2048"), None)
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        run(Some("0"), Some("1024"))
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[tokio::test]
 async fn toml_config_file_configures_the_server() {
     let dir = temp_dir("toml");
     let port = free_port().await;

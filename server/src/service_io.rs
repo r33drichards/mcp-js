@@ -166,7 +166,10 @@ impl ServiceRegistry {
     }
 
     pub fn service_io(&self) -> ServiceIo {
-        ServiceIo(Some(self.0.clone()))
+        ServiceIo {
+            evaluator: Some(self.0.clone()),
+            ..ServiceIo::default()
+        }
     }
 
     pub fn reload(&self, config: OperationPolicies) -> Result<(), RuntimeError> {
@@ -184,10 +187,36 @@ impl ServiceRegistry {
 
 /// Engine-scoped authority. The last sender dropping stops the evaluator
 /// and releases all of its hooks. No global fallback or grant cache.
-#[derive(Clone, Debug, Default)]
-pub struct ServiceIo(Option<Arc<RwLock<Evaluator>>>);
+#[derive(Clone, Debug)]
+pub struct ServiceIo {
+    evaluator: Option<Arc<RwLock<Evaluator>>>,
+    oauth_max_response_bytes: usize,
+}
+
+impl Default for ServiceIo {
+    fn default() -> Self {
+        Self {
+            evaluator: None,
+            oauth_max_response_bytes: crate::engine::mcp_oauth::DEFAULT_OAUTH_MAX_RESPONSE_BYTES,
+        }
+    }
+}
 
 impl ServiceIo {
+    /// Limit each upstream browser OAuth response to 1 byte through 16 MiB.
+    /// Set this before connecting. Clones and reconnects retain the limit
+    /// even when the service registry replaces the active policy.
+    pub fn with_oauth_max_response_bytes(mut self, bytes: usize) -> Result<Self, RuntimeError> {
+        self.oauth_max_response_bytes = crate::engine::mcp_oauth::validate_response_limit(bytes)
+            .map_err(|message| RuntimeError::InvalidConfig { message })?;
+        Ok(self)
+    }
+
+    /// Current per-response limit in bytes. Defaults to 1 MiB.
+    pub fn oauth_max_response_bytes(&self) -> usize {
+        self.oauth_max_response_bytes
+    }
+
     pub fn new(config: Option<OperationPolicies>) -> Result<Self, RuntimeError> {
         match config {
             Some(config) => Self::from_chain(Self::compile(config)?),
@@ -282,7 +311,7 @@ impl ServiceIo {
     }
 
     pub fn is_configured(&self) -> bool {
-        self.0.is_some()
+        self.evaluator.is_some()
     }
 
     pub fn check(&self, operation: &'static str, metadata: Value) -> Result<(), String> {
@@ -294,7 +323,7 @@ impl ServiceIo {
         if !OPERATIONS.contains(&operation) {
             return Err(format!("unclassified service operation {operation}"));
         }
-        let tx = self.0.as_ref().ok_or_else(|| {
+        let tx = self.evaluator.as_ref().ok_or_else(|| {
             format!("service.{operation} denied because no pre-hook approved the operation")
         })?;
         // Capture once, then release the lock before queueing or executing.

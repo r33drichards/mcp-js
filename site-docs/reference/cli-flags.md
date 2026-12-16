@@ -365,6 +365,14 @@ JSON config for MCP server modules (a path to a JSON file, or inline JSON — al
 - Environment: `MCP_V8_MCP_CONFIG`
 - Value: `PATH_OR_JSON`
 
+### `--oauth-max-response-bytes`
+
+Maximum bytes per upstream browser OAuth response during discovery, dynamic registration, authorization code exchange and token refresh. Accepts 1 to 16777216 bytes (16 MiB). The default is 1 MiB
+
+- Environment: `MCP_V8_OAUTH_MAX_RESPONSE_BYTES`
+- Default: `1048576`
+- Value: `BYTES`
+
 ### `--mcp-stubs`
 
 Expose upstream MCP server tools on the MCPJS server itself as `<prefix><server>__<tool>` stubs. When `true` (the default whenever at least one --mcp-server is configured), an external client of MCPJS can discover those tools via tools/list and tool search; calling a stub returns instructional text telling the caller to invoke the tool from JavaScript via run_js + mcp.callTool(...). Pass `--mcp-stubs false` to disable

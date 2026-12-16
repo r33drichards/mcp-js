@@ -84,6 +84,41 @@ may still remove its own unpublished temporary file. The separate
 [`oauth` chain for fetch](fetch.md#inject-oauth-client-credentials-tokens)
 controls client-credentials header injection.
 
+### OAuth response limits
+
+Each upstream browser OAuth response has a **1 MiB (1,048,576 byte)** limit
+by default. The limit applies separately to discovery documents, dynamic
+client registration, authorization code exchange and token refresh. The
+server counts bytes as they arrive, including when the provider omits
+`Content-Length`. A response exactly at the limit is allowed. Discovery can
+try another metadata endpoint after rejecting an oversized document.
+
+Set a byte count from 1 through 16,777,216 (16 MiB), the existing network
+body ceiling. Zero is invalid. To set a 512 KiB cap for all upstream
+connections, use `--oauth-max-response-bytes 524288` or set
+`MCP_V8_OAUTH_MAX_RESPONSE_BYTES=524288`. The top-level TOML setting is
+
+```toml
+oauth_max_response_bytes = 524288
+```
+
+JSON accepts the same numeric key. The CLI flag takes precedence over the
+environment variable, then the configuration file, then the default.
+
+Rust hosts can configure a service handle before passing it to
+`McpClientManager::connect_with_service` or `build_storage_engine_with_service`.
+For example, given a service handle with the required permissions,
+
+```rust
+let io = service_io.with_oauth_max_response_bytes(524_288)?;
+let manager = McpClientManager::connect_with_service(servers, io).await?;
+```
+
+Clones of the configured handle keep this limit across reconnects. Other
+hosts in the same process keep their own settings. The setting leaves
+service permissions, the shared native I/O budget and the separate fetch
+client-credentials flow unchanged.
+
 ## Pass a token via Authorization: Bearer
 
 Send the JWT as the value of the standard `Authorization` header on the `initialize` request. The `Bearer ` prefix (including the trailing space) is required; the server strips it before verification.
