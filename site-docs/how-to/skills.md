@@ -176,6 +176,15 @@ Call `skills/get` with the returned URI. Both files should appear in
 `result.skill.resources`. Read the reference with `resources/read` and
 check its digest. Files omitted from an edit keep their previous contents.
 
+### Edit alongside other agents
+
+Keep the revision from `skills/get` or the previous publication. Prepare
+changes locally and send only the files you want to add or replace.
+The server creates the private branch and merges it in the same
+`edit_skill` call. You can update `references/format.md` while another
+agent updates `SKILL.md`. Neither agent needs a lock or a branch name.
+If the error names a conflicting file, read that file before resubmitting.
+
 ### Recover from a conflict or a lost reply
 
 1. Fetch the current manifest with `skills/get`. After an uncertain
@@ -186,8 +195,7 @@ check its digest. Files omitted from an edit keep their previous contents.
    restore access and check again before writing.
 3. If an edit is still needed, reconcile any intervening changes. Use
    `result.skill._meta["io.github.r33drichards.mcp-js/revision"]` as the
-   new `expectedRevision`. Even [an edit to a different skill](../concepts/skills.md#why-editing-one-skill-can-invalidate-another-edit)
-   can invalidate an old revision.
+   new `expectedRevision`. [Independent edits merge automatically](../concepts/skills.md#how-private-edits-merge-into-the-catalog).
 
 ### Keep existing skills read-only
 

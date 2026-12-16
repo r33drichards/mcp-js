@@ -979,6 +979,149 @@ async fn concurrent_edits_upload_failures_and_denials() {
 }
 
 #[tokio::test]
+async fn stale_revision_merges_independent_lines_after_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = json!({"agent":{"id":"notebook","allow_edits":true}});
+    let server = Server::start(tmp.path(), false, config.clone(), false, None).await;
+    let daily = server
+        .tool("register_skill", registration(b"initial"))
+        .await;
+    let changed = DAILY.replace("Summarize the day.", "Summarize decisions.");
+    let replace = |text: &str| {
+        json!({"uri":AGENT,"expectedRevision":daily["revision"],
+        "files":[{"path":"SKILL.md","text":text}]})
+    };
+    server.tool("edit_skill", replace(&changed)).await;
+    server.stop().await;
+
+    let server = Server::start(tmp.path(), false, config, false, None).await;
+    server
+        .tool("edit_skill", replace(&format!("{DAILY}Add owners.\n")))
+        .await;
+    assert_eq!(
+        server.read(AGENT).await,
+        format!("{changed}Add owners.\n").as_bytes()
+    );
+    let result = server
+        .rpc(
+            "tools/call",
+            tool_params(
+                "edit_skill",
+                replace(&DAILY.replace("Summarize the day.", "List costs.")),
+            ),
+        )
+        .await;
+    assert_eq!(result["isError"], true);
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(AGENT)
+    );
+    assert_eq!(
+        server.read(AGENT).await,
+        format!("{changed}Add owners.\n").as_bytes()
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn independent_overlays_merge_and_conflicting_batches_are_atomic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s3 = s3::S3::start().await;
+    let server = Server::start(
+        tmp.path(),
+        true,
+        json!({"agent":{"id":"notebook","allow_edits":true}}),
+        false,
+        Some(&s3),
+    )
+    .await;
+    let daily = server
+        .tool("register_skill", registration(b"initial"))
+        .await;
+    let weekly_text = DAILY.replace("name: daily", "name: weekly");
+    let weekly = server
+        .tool(
+            "register_skill",
+            json!({"name":"weekly","files":[
+        {"path":"SKILL.md","text":weekly_text}]}),
+        )
+        .await;
+    // Block both detached pushes before either can move the label. One CAS
+    // must lose and rebuild its overlay on top of the winning snapshot.
+    let objects = &s3.objects;
+    let before = objects.put_started.load(Ordering::SeqCst);
+    objects.hold_put.store(true, Ordering::SeqCst);
+    let release = async {
+        timeout(Duration::from_secs(10), async {
+            while objects.put_started.load(Ordering::SeqCst) < before + 2 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        objects.hold_put.store(false, Ordering::SeqCst);
+    };
+    let (updated, _, _) = tokio::join!(
+        server.tool("edit_skill", edit(&daily["revision"], "daily change")),
+        server.tool(
+            "edit_skill",
+            json!({"uri":weekly["uri"],"expectedRevision":weekly["revision"],
+            "files":[{"path":"SKILL.md","text":format!("{weekly_text}weekly change")}]})
+        ),
+        release
+    );
+    assert_eq!(
+        server.read(weekly["uri"].as_str().unwrap()).await,
+        format!("{weekly_text}weekly change").as_bytes()
+    );
+    assert_eq!(
+        server.rpc("skills/get", json!({"uri":AGENT})).await["skill"]["_meta"][REV],
+        updated["revision"]
+    );
+
+    // The agent branched before either publication. Only its asset changed.
+    let overlay = json!({"uri":AGENT,"expectedRevision":daily["revision"],
+        "files":[{"path":"asset.bin","text":"merged asset"}]});
+    let mut invalid = overlay.clone();
+    invalid["expectedRevision"] = json!("0".repeat(64));
+    let denied = server
+        .rpc("tools/call", tool_params("edit_skill", invalid))
+        .await;
+    assert_eq!(denied["isError"], true);
+    let merged = server.tool("edit_skill", overlay.clone()).await;
+    assert_eq!(server.tool("edit_skill", overlay.clone()).await, merged);
+    assert_eq!(
+        server.read(AGENT).await,
+        format!("{DAILY}daily change").as_bytes()
+    );
+    assert_eq!(
+        server.read("skill://agent/notebook/daily/asset.bin").await,
+        b"merged asset"
+    );
+
+    let mut conflict = overlay;
+    conflict["files"] = json!([{"path":"aaa","text":"must stay private"},
+        {"path":"asset.bin","text":"divergent"}]);
+    let rejected = server
+        .rpc("tools/call", tool_params("edit_skill", conflict))
+        .await;
+    assert_eq!(rejected["isError"], true);
+    assert!(
+        rejected["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("daily/asset.bin")
+    );
+    assert_eq!(
+        server.rpc("skills/get", json!({"uri":AGENT})).await["skill"]["_meta"][REV],
+        merged["revision"]
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn invalid_batches_and_policy_redirects_cannot_change_a_publication() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -1016,14 +1159,19 @@ async fn invalid_batches_and_policy_redirects_cannot_change_a_publication() {
         )
         .await;
     assert!(next["uri"].is_string());
-    let result = server
-        .rpc(
-            "tools/call",
-            tool_params("edit_skill", edit(&published["revision"], "stale")),
-        )
+    assert_eq!(
+        server.rpc("skills/get", json!({"uri":AGENT})).await,
+        original
+    );
+    let edited = server
+        .tool("edit_skill", edit(&published["revision"], "merged"))
         .await;
-    assert_eq!(result["isError"], true);
     let latest = server.rpc("skills/get", json!({"uri":AGENT})).await;
+    assert_eq!(latest["skill"]["_meta"][REV], edited["revision"]);
+    assert_eq!(
+        server.rpc("skills/get", json!({"uri":next["uri"]})).await["skill"]["_meta"][REV],
+        next["revision"]
+    );
     server.stop().await;
     // A pre hook attempts to redirect a member to an unrelated path. The
     // snapshot reader withholds the complete bundle, including SKILL.md.

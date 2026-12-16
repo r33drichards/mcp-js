@@ -210,9 +210,22 @@ and exactly one of `text` or standard base64 `blob`. Deletion, renaming,
 creating nested skills and selecting a different snapshot are unsupported.
 
 On success, `result.content[0].text` contains a JSON string encoding an
-object with `uri` and `revision`. Any change to the managed head changes
-the revisions of all its skills. See the
-[publication example](../how-to/skills.md#publish-changes).
+object with `uri` and `revision`. Revisions cover one skill and all its files.
+An unrelated skill can change without invalidating the revision.
+
+For [concurrent edits](../how-to/skills.md#edit-alongside-other-agents),
+the server uses `expectedRevision` to recover the original skill. If the
+skill changed, the server searches the last 256 managed label updates for
+the displaced revision. This requires `snapshot.log`, access to the retained
+snapshot and, for local label storage, `metadataScan`. An unavailable base
+requires a refresh. Older head-based revisions also require a refresh.
+
+The server merges separate files and identical writes automatically.
+For divergent writes to an existing file, it attempts a three-way line
+merge when all three versions are UTF-8 without NUL bytes and each is at
+most 64 KiB. Unresolved conflicts reject the entire batch and identify
+the file URI. A competing publication triggers a fresh merge, up to eight
+attempts. An uncertain publication never triggers an automatic retry.
 
 ## Errors
 

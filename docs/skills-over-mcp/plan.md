@@ -225,16 +225,18 @@ REST and native callers. Leave ordinary workspace labels unchanged.
 1. Resolve and authorize the managed head. Allow an empty overlay only on
    confirmed absence for first registration. Distinguish absence from policy
    denial and storage failure internally. Reject duplicate registration,
-   foreign URIs and stale revisions. Derive the revision from the managed
-   head and URI. This deliberately invalidates revisions after any change
-   to the agent label, including edits to another skill.
+   foreign URIs and conflicting changes. Derive the revision from the skill
+   URI and sorted file manifest. Recover the base from the authorized
+   reflog when needed. Merge each touched path against the live skill and
+   attempt a three-way merge of concurrent edits to small text files.
 2. Apply the batch to one isolated mount. Validate the complete candidate
    catalog and all limits before publication. Flush immutable chunks and
    tree nodes with `SessionMount::push`. This produces a detached root.
 3. Check the push policy against the original and proposed roots. Advance
    the label and reflog together with [LabelStore::cas][labels], expecting
    the original head or absence. Only then return the URI and new revision.
-   A losing writer gets a tool error and must refresh before retrying.
+   After a definite CAS loss, reapply the branch to the latest authorized
+   head, repeating conflict checks and validation within a bounded retry loop.
    Never force a push or automatically replay an ambiguous result.
 4. A failed validation or blob write leaves the prior head intact. If the
    commit acknowledgement is lost, read back the head and compare the
