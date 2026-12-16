@@ -21,6 +21,18 @@ const OAUTH_BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DISCOVERY_REDIRECTS: usize = 5;
 
+/// Per-document limit for upstream MCP browser OAuth, including reconnects.
+pub const DEFAULT_OAUTH_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn validate_response_limit(bytes: usize) -> Result<usize, String> {
+    // Stay within the network body size supported by the native I/O reservation.
+    let max = super::native_io::MAX_NETWORK_BODY_BYTES;
+    if !(1..=max).contains(&bytes) {
+        return Err(format!("oauth_max_response_bytes must be between 1 and {max} bytes"));
+    }
+    Ok(bytes)
+}
+
 /// Only an origin is exposed, never a URL query, OAuth state, code or secret.
 fn check_endpoint(io: &ServiceIo, operation: &'static str, url: &url::Url) -> Result<(), String> {
     io.check(
@@ -101,9 +113,10 @@ where
     let binding = CacheBinding::new(server_url, scope, client_id, client_secret, &discovered);
     let store = FileCredentialStore::new(io, cache_path, binding);
 
-    let mut manager = AuthorizationManager::new(server_url)
-        .await
-        .map_err(|_| oauth_failure(server_name, "manager initialization"))?;
+    let mut manager =
+        AuthorizationManager::new_with_max_response_bytes(server_url, io.oauth_max_response_bytes())
+            .await
+            .map_err(|_| oauth_failure(server_name, "manager initialization"))?;
     manager.set_metadata(discovered.metadata.clone());
     manager.set_credential_store(store.clone());
 
@@ -210,6 +223,9 @@ where
     let token_endpoint = url::Url::parse(&discovered.metadata.token_endpoint)
         .map_err(|_| oauth_failure(server_name, "token endpoint"))?;
     check_endpoint(io, "identity.exchange", &token_endpoint)?;
+    let _permit = super::native_io::NativeIoBudget::fallback()
+        .reserve_operation("OAuth JSON")
+        .await?;
     let token = manager
         .exchange_code_for_token(&code, &expected_state)
         .await
@@ -254,7 +270,7 @@ async fn discover_authorization(
             .filter_map(|value| value.to_str().ok())
             .find_map(|header| extract_resource_metadata_url(header, &base));
     } else if response.status().is_success() {
-        if let Ok(metadata) = response.json::<ResourceServerMetadata>().await {
+        if let Ok(metadata) = bounded_json::<ResourceServerMetadata>(io, response).await {
             if let Some(found) = discover_from_resource_metadata(io, metadata, client).await? {
                 return Ok(found);
             }
@@ -427,8 +443,7 @@ async fn refresh_cached_token(
     if response.status().is_redirection() || !response.status().is_success() {
         return Ok(None);
     }
-    let mut token_response = response
-        .json::<serde_json::Value>()
+    let mut token_response = bounded_json::<serde_json::Value>(&store.io, response)
         .await
         .map_err(|_| AuthError::InternalError("invalid token response".to_string()))?;
     if token_response
@@ -539,8 +554,7 @@ async fn register_dynamic_client(
         if !response.status().is_success() {
             return Err("OAuth dynamic registration was rejected".to_string());
         }
-        let response = response
-            .json::<DynamicClientRegistrationResponse>()
+        let response = bounded_json::<DynamicClientRegistrationResponse>(io, response)
             .await
             .map_err(|_| "OAuth dynamic registration response is invalid".to_string())?;
         let client_secret = response.client_secret.filter(|secret| !secret.is_empty());
@@ -559,6 +573,20 @@ async fn register_dynamic_client(
     Err("OAuth registration exceeded redirect limit".to_string())
 }
 
+// Bound decoded bytes even for chunked responses without Content-Length.
+async fn bounded_json<T: DeserializeOwned>(
+    io: &ServiceIo,
+    response: reqwest::Response,
+) -> Result<T, String> {
+    let _permit = super::native_io::NativeIoBudget::fallback()
+        .reserve_operation("OAuth JSON")
+        .await?;
+    let bytes =
+        super::native_io::read_response_limited(response, io.oauth_max_response_bytes(), "OAuth")
+            .await?;
+    serde_json::from_slice(&bytes).map_err(|_| "invalid OAuth JSON".into())
+}
+
 async fn fetch_json<T: DeserializeOwned>(
     io: &ServiceIo,
     client: &reqwest::Client,
@@ -569,7 +597,7 @@ async fn fetch_json<T: DeserializeOwned>(
     if response.status() != reqwest::StatusCode::OK {
         return Ok(None);
     }
-    Ok(response.json::<T>().await.ok())
+    Ok(bounded_json::<T>(io, response).await.ok())
 }
 
 async fn safe_get(
@@ -1372,6 +1400,53 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
+
+    #[tokio::test]
+    async fn security_regression_oauth_json_limit() {
+        let io = ServiceIo::default();
+        assert_eq!(io.oauth_max_response_bytes(), 1_048_576);
+        let larger = io.clone().with_oauth_max_response_bytes(2_097_152).unwrap();
+        let body = format!("\"{}\"", "a".repeat(1_048_576));
+        let response = || hyper::Response::new(reqwest::Body::from(body.clone())).into();
+        assert_eq!(
+            bounded_json::<String>(&io, response()).await.unwrap_err(),
+            "OAuth exceeds 1048576-byte limit"
+        );
+        assert_eq!(
+            bounded_json::<String>(&larger, response()).await.unwrap().len(),
+            1_048_576
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_limit_counts_bytes_across_chunks_without_a_declared_size() {
+        let io = ServiceIo::default().with_oauth_max_response_bytes(4).unwrap();
+        for (tail, allowed) in [("ll", true), ("ll ", false)] {
+            // Both bodies are valid JSON. Only the trailing space exceeds the cap.
+            let chunks = futures::stream::iter([Ok::<_, std::io::Error>("nu"), Ok(tail)]);
+            let response: reqwest::Response =
+                hyper::Response::new(reqwest::Body::wrap_stream(chunks)).into();
+            assert_eq!(response.content_length(), None);
+            let result = bounded_json::<serde_json::Value>(&io, response).await;
+            if allowed {
+                assert_eq!(result.unwrap(), serde_json::Value::Null);
+            } else {
+                assert_eq!(result.unwrap_err(), "OAuth exceeds 4-byte limit");
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_oauth_limit_is_bounded_and_grants_no_authority() {
+        for invalid in [0, 16_777_217, usize::MAX] {
+            assert!(ServiceIo::default().with_oauth_max_response_bytes(invalid).is_err());
+        }
+        for valid in [1, 16_777_216] {
+            let io = ServiceIo::default().with_oauth_max_response_bytes(valid).unwrap();
+            assert_eq!(io.clone().oauth_max_response_bytes(), valid);
+            assert!(!io.is_configured());
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum TokenMode {

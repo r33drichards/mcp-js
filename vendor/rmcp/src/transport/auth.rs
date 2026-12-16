@@ -127,6 +127,7 @@ struct ReqwestOAuthHttpClient {
     follow_redirects: ReqwestClient,
     stop_redirects: ReqwestClient,
     address_policy: Option<OAuthAddressPolicy>,
+    max_response_bytes: usize,
 }
 
 impl ReqwestOAuthHttpClient {
@@ -140,6 +141,7 @@ impl ReqwestOAuthHttpClient {
             follow_redirects,
             stop_redirects,
             address_policy: None,
+            max_response_bytes: MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES,
         })
     }
 
@@ -172,6 +174,7 @@ impl ReqwestOAuthHttpClient {
             follow_redirects: build(follow)?,
             stop_redirects: build(reqwest::redirect::Policy::none())?,
             address_policy: Some(policy),
+            max_response_bytes: MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES,
         })
     }
 }
@@ -212,9 +215,9 @@ impl OAuthHttpClient for ReqwestOAuthHttpClient {
             let mut body_stream = response.bytes_stream();
             while let Some(chunk) = body_stream.next().await {
                 let chunk = chunk.map_err(|error| Box::new(error) as OAuthHttpClientError)?;
-                if chunk.len() > MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES - body.len() {
+                if chunk.len() > self.max_response_bytes - body.len() {
                     return Err(Box::new(OAuthHttpError::ResponseBodyTooLarge(
-                        MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES,
+                        self.max_response_bytes,
                     )) as OAuthHttpClientError);
                 }
                 body.extend_from_slice(&chunk);
@@ -1254,6 +1257,8 @@ struct InitialScopeState {
 /// oauth2 auth manager
 pub struct AuthorizationManager {
     http_client: Arc<dyn OAuthHttpClient>,
+    // Retain the limit when with_client replaces the reqwest client.
+    max_response_bytes: usize,
     // Preserve legacy reqwest refresh behavior without weakening custom clients.
     refresh_redirect_policy: OAuthHttpRedirectPolicy,
     metadata: Option<AuthorizationMetadata>,
@@ -1555,9 +1560,23 @@ impl AuthorizationManager {
     /// [`AuthorizationManager::new_allowing_private_addresses`] for deployments
     /// whose authorization server is reached at a private address.
     pub async fn new<U: IntoUrl>(base_url: U) -> Result<Self, AuthError> {
+        Self::new_with_max_response_bytes(base_url, MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES).await
+    }
+
+    /// Like [`AuthorizationManager::new`], with a positive byte limit for each
+    /// OAuth HTTP response body, enforced while streaming the response.
+    pub async fn new_with_max_response_bytes<U: IntoUrl>(
+        base_url: U,
+        max_response_bytes: usize,
+    ) -> Result<Self, AuthError> {
+        if max_response_bytes == 0 {
+            return Err(AuthError::InternalError(
+                "OAuth max_response_bytes must be positive".into(),
+            ));
+        }
         let base_url = base_url.into_url()?;
         let resolver = metadata_resolver::MetadataAddressResolver::new(&base_url);
-        Self::new_filtered(base_url, resolver).await
+        Self::new_filtered(base_url, resolver, max_response_bytes).await
     }
 
     /// Like [`AuthorizationManager::new`], but hosts named by discovered
@@ -1571,7 +1590,8 @@ impl AuthorizationManager {
         let base_url = base_url.into_url()?;
         let resolver =
             metadata_resolver::MetadataAddressResolver::new(&base_url).allowing_private_addresses();
-        let mut manager = Self::new_filtered(base_url, resolver).await?;
+        let mut manager =
+            Self::new_filtered(base_url, resolver, MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES).await?;
         manager.allow_private_metadata_addresses = true;
         Ok(manager)
     }
@@ -1579,13 +1599,14 @@ impl AuthorizationManager {
     async fn new_filtered(
         base_url: Url,
         resolver: metadata_resolver::MetadataAddressResolver,
+        max_response_bytes: usize,
     ) -> Result<Self, AuthError> {
-        Self::new_inner(
-            base_url,
-            Arc::new(ReqwestOAuthHttpClient::with_resolver(Arc::new(resolver))?),
-            OAuthHttpRedirectPolicy::Stop,
-        )
-        .await
+        let mut client = ReqwestOAuthHttpClient::with_resolver(Arc::new(resolver))?;
+        client.max_response_bytes = max_response_bytes;
+        let mut manager =
+            Self::new_inner(base_url, Arc::new(client), OAuthHttpRedirectPolicy::Stop).await?;
+        manager.max_response_bytes = max_response_bytes;
+        Ok(manager)
     }
 
     /// Create an auth manager with a client used for every OAuth HTTP operation.
@@ -1609,6 +1630,7 @@ impl AuthorizationManager {
 
         let manager = Self {
             http_client,
+            max_response_bytes: MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES,
             refresh_redirect_policy,
             metadata: None,
             oauth_client: None,
@@ -1773,6 +1795,7 @@ impl AuthorizationManager {
             follow_redirects: http_client.clone(),
             stop_redirects: http_client,
             address_policy: None,
+            max_response_bytes: self.max_response_bytes,
         });
         self.refresh_redirect_policy = OAuthHttpRedirectPolicy::Follow;
         Ok(())

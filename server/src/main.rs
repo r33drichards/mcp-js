@@ -98,7 +98,8 @@ fn main() -> Result<()> {
         PolicyBootstrapConfig::default()
     };
 
-    let service_io = ServiceIo::new(policy_config.service.take())?;
+    let service_io = ServiceIo::new(policy_config.service.take())?
+        .with_oauth_max_response_bytes(cli.oauth_max_response_bytes)?;
     if !service_io.is_configured() {
         anyhow::bail!("server transport requires an explicit service policy in --policies-json");
     }

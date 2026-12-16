@@ -522,6 +522,12 @@ noted otherwise:
   `${XDG_CACHE_HOME:-$HOME/.cache}/mcp-js/oauth-<server-name>.json`, with the
   system temporary directory as a final fallback.
 
+Set `--oauth-max-response-bytes` or `MCP_V8_OAUTH_MAX_RESPONSE_BYTES` to
+limit each discovery, registration, code exchange and refresh response.
+The default is 1 MiB. The server accepts 1 through 16,777,216 bytes.
+Rust hosts can set [the same limit on ServiceIo](../site-docs/how-to/authentication.md#oauth-response-limits)
+before connecting.
+
 Protected-resource, authorization, token, and dynamic-registration endpoints
 require HTTPS unless they are loopback endpoints. This permits local OAuth test
 servers while refusing plaintext remote authorization infrastructure.

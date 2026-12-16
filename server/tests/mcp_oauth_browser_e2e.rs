@@ -28,9 +28,12 @@ use serde_json::{Value, json};
 use server::engine::mcp_client::{
     McpClientManager, McpServerAuth, McpServerConfig, McpServerTransport,
 };
+use server::service_io::ServiceIo;
 use tokio_util::sync::CancellationToken;
 
 static ENVIRONMENT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const SMALL_REGISTRATION_LIMIT: usize = 512;
+const SMALL_TOKEN_LIMIT: usize = 1024;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct EmptyInput {}
@@ -66,6 +69,7 @@ impl ServerHandler for ProtectedMcp {
 #[derive(Clone)]
 struct MockState {
     base_url: String,
+    discovery_requests: Arc<AtomicUsize>,
     authorization_requests: Arc<AtomicUsize>,
     registration_requests: Arc<AtomicUsize>,
     token_grants: Arc<Mutex<Vec<HashMap<String, String>>>>,
@@ -87,6 +91,7 @@ impl MockOAuthMcpServer {
         let base_url = format!("http://{}", listener.local_addr()?);
         let state = MockState {
             base_url: base_url.clone(),
+            discovery_requests: Arc::new(AtomicUsize::new(0)),
             authorization_requests: Arc::new(AtomicUsize::new(0)),
             registration_requests: Arc::new(AtomicUsize::new(0)),
             token_grants: Arc::new(Mutex::new(Vec::new())),
@@ -148,6 +153,7 @@ impl Drop for MockOAuthMcpServer {
 }
 
 async fn protected_resource_metadata(State(state): State<MockState>) -> Json<Value> {
+    state.discovery_requests.fetch_add(1, Ordering::SeqCst);
     Json(json!({"authorization_servers": [state.base_url]}))
 }
 
@@ -171,6 +177,7 @@ async fn register_client(
     assert_eq!(request["token_endpoint_auth_method"], "client_secret_post");
     Json(json!({
         "client_id": "headless-test-client",
+        "padding": "x".repeat(SMALL_REGISTRATION_LIMIT),
         "client_secret": "dcr-secret",
         "token_endpoint_auth_method": "client_secret_post",
         "client_name": request["client_name"],
@@ -222,8 +229,11 @@ async fn token(
         .lock()
         .unwrap()
         .insert(access_token.to_string());
+    // The same valid response fits the default budget but exceeds the
+    // smaller exchange limit, while discovery and registration fit both.
     Json(json!({
         "access_token": access_token,
+        "padding": "x".repeat(SMALL_TOKEN_LIMIT),
         "token_type": "Bearer",
         "refresh_token": if grant_type == "authorization_code" { "browser-refresh" } else { "rotated-refresh" },
         "expires_in": 3600
@@ -320,13 +330,17 @@ fn opener_invocations(path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-async fn wait_for_authorization_url(path: &Path) -> Result<url::Url, Box<dyn std::error::Error>> {
+async fn wait_for_authorization_url(
+    path: &Path,
+    index: usize,
+) -> Result<url::Url, Box<dyn std::error::Error>> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(url) = std::fs::read_to_string(path) {
-                if let Ok(url) = url.trim().parse() {
-                    return url;
-                }
+            if let Ok(captured) = std::fs::read_to_string(path)
+                && let Some(line) = captured.lines().nth(index)
+                && let Ok(url) = line.parse()
+            {
+                return url;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -376,6 +390,92 @@ fn browser_oauth_config(server: &MockOAuthMcpServer, cache_path: &Path) -> McpSe
 }
 
 #[cfg(unix)]
+async fn expect_limit_failure(
+    io: &ServiceIo,
+    config: &McpServerConfig,
+    limit: usize,
+    stage: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let io = io.clone().with_oauth_max_response_bytes(limit)?;
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        McpClientManager::connect_with_service(vec![config.clone()], io),
+    )
+    .await?
+    .err()
+    .expect("the response must respect the configured limit");
+    assert!(error.contains(&format!("OAuth {stage} failed")), "{error}");
+    Ok(())
+}
+
+// Reuse the installed headless browser but start with an empty credential cache.
+#[cfg(unix)]
+async fn check_response_limits(
+    server: &MockOAuthMcpServer,
+    io: &ServiceIo,
+    capture_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cache_path = capture_path.with_file_name("limited-cache.json");
+    let config = browser_oauth_config(server, &cache_path);
+    let opened = opener_invocations(capture_path);
+    let discovery = server.state.discovery_requests.load(Ordering::SeqCst);
+    let registrations = server.state.registration_requests.load(Ordering::SeqCst);
+    expect_limit_failure(io, &config, 1, "metadata discovery").await?;
+    assert!(server.state.discovery_requests.load(Ordering::SeqCst) > discovery);
+    assert_eq!(
+        server.state.registration_requests.load(Ordering::SeqCst),
+        registrations
+    );
+    assert_eq!(opener_invocations(capture_path), opened);
+
+    expect_limit_failure(
+        io,
+        &config,
+        SMALL_REGISTRATION_LIMIT,
+        "dynamic client registration",
+    )
+    .await?;
+    assert_eq!(
+        server.state.registration_requests.load(Ordering::SeqCst),
+        registrations + 1
+    );
+    assert_eq!(opener_invocations(capture_path), opened);
+
+    let grants = server.state.token_grants.lock().unwrap().len();
+    let authenticated = server.state.mcp_tokens.lock().unwrap().len();
+    let connection = tokio::spawn(McpClientManager::connect_with_service(
+        vec![config],
+        io.clone()
+            .with_oauth_max_response_bytes(SMALL_TOKEN_LIMIT)?,
+    ));
+    let url = wait_for_authorization_url(capture_path, opened).await?;
+    let query: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    reqwest::get(url).await?.error_for_status()?;
+    let callback = url::Url::parse_with_params(
+        &query["redirect_uri"],
+        [("code", "limited-code"), ("state", query["state"].as_str())],
+    )?;
+    reqwest::get(callback).await?.error_for_status()?;
+    let error = tokio::time::timeout(Duration::from_secs(5), connection)
+        .await??
+        .err()
+        .expect("the initial token response must respect the configured limit");
+    assert!(
+        error.contains("OAuth authorization code exchange failed"),
+        "{error}"
+    );
+    {
+        let requests = server.state.token_grants.lock().unwrap();
+        assert_eq!(requests.len(), grants + 1);
+        assert_eq!(requests[grants]["grant_type"], "authorization_code");
+        assert_eq!(requests[grants]["code"], "limited-code");
+    }
+    assert_eq!(server.state.mcp_tokens.lock().unwrap().len(), authenticated);
+    assert!(!cache_path.try_exists()?);
+    Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn browser_oauth_authorizes_reuses_cache_and_refreshes_headlessly()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -389,7 +489,7 @@ async fn browser_oauth_authorizes_reuses_cache_and_refreshes_headlessly()
     let cache_path = directory.path().join("oauth-cache.json");
     let config = browser_oauth_config(&server, &cache_path);
 
-    let io = server::service_io::ServiceIo::new(Some(serde_json::from_value(json!({
+    let io = ServiceIo::new(Some(serde_json::from_value(json!({
         "pre": [{"url":"inline:js:function pre(i){return {allow:i.operation.startsWith('identity.') || i.operation.startsWith('mcp.')}}"}]
     }))?))?;
     let mut first_connection = tokio::spawn(McpClientManager::connect_with_service(vec![config.clone()], io.clone()));
@@ -399,7 +499,7 @@ async fn browser_oauth_authorizes_reuses_cache_and_refreshes_headlessly()
             Ok(Ok(_)) => return Err("OAuth connection succeeded without opening a browser".into()),
             Err(error) => return Err(error.into()),
         },
-        url = wait_for_authorization_url(&capture_path) => url?,
+        url = wait_for_authorization_url(&capture_path, 0) => url?,
     };
     let query: HashMap<_, _> = authorization_url.query_pairs().into_owned().collect();
     assert_eq!(authorization_url.path(), "/authorize");
@@ -519,6 +619,22 @@ async fn browser_oauth_authorizes_reuses_cache_and_refreshes_headlessly()
     );
 
     drop(refreshed);
+    check_response_limits(&server, &io, &capture_path).await?;
+
+    // Force another refresh under the smaller limit. Reuse the original
+    // handle afterwards to check that a clone cannot change its settings.
+    server
+        .state
+        .accepted_tokens
+        .lock()
+        .unwrap()
+        .remove("refreshed-access");
+    expect_limit_failure(&io, &config, SMALL_TOKEN_LIMIT, "cached token retrieval").await?;
+    assert_eq!(
+        server.state.token_grants.lock().unwrap().last().unwrap()["grant_type"],
+        "refresh_token"
+    );
+    assert_eq!(io.oauth_max_response_bytes(), 1_048_576);
     let cache_before_network_failure = std::fs::read(&cache_path)?;
     drop(server);
     assert!(McpClientManager::connect_with_service(vec![config], io).await.is_err());
