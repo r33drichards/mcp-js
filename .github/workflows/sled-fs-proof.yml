@@ -8,6 +8,8 @@ on:
       - 'server/src/engine/**'
       - 'server/cluster-tests/**'
       - 'server/engine-cluster-tests/**'
+      - 'server/metadata-store/**'
+      - 'server/tests/support/cluster.rs'
       - '.github/workflows/sled-fs-proof.yml'
 
 jobs:

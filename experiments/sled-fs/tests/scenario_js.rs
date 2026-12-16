@@ -79,6 +79,8 @@ fn execution_registry_reuses_host_owned_persistent_sled() {
         let registry = ExecutionRegistry::from_db(db.clone()).expect("host registry");
         let console = registry.register("first").unwrap();
         console.insert(b"line", b"persisted").unwrap();
+        // Retrying a page after an uncertain acknowledgement must not charge twice.
+        console.insert(b"line", b"persisted").unwrap();
         db.flush().unwrap();
         drop(console);
         drop(registry);
@@ -93,6 +95,17 @@ fn execution_registry_reuses_host_owned_persistent_sled() {
                 .as_deref(),
             Some(b"persisted".as_slice()),
         );
+        let quota = reopened.open_tree("__runtime_console_quota:v1").unwrap();
+        assert_eq!(
+            quota.get(b"retained_bytes").unwrap().as_deref(),
+            Some((b"persisted".len() as u64).to_be_bytes().as_slice()),
+        );
+        let registry = ExecutionRegistry::from_db(reopened).unwrap();
+        let console = registry.register("second").unwrap();
+        console.insert(b"line", b"next").unwrap();
+        console.evict_console_pages().unwrap();
+        assert!(console.pages().unwrap().is_empty());
+        assert_eq!(quota.get(b"recount_needed").unwrap().as_deref(), Some(&[1][..]));
         Ok(())
     });
     sim.run().unwrap();
@@ -248,7 +261,8 @@ fn host_owned_engine_runs_js_on_patched_sled() {
             pump.abort();
             let _ = pump.await;
             done.store(true, Ordering::SeqCst);
-            Ok(())
+            // Keep the host alive so sim.crash can cancel Raft tasks in context.
+            std::future::pending().await
         }
     });
     sim.client("observer", async move {
@@ -261,6 +275,8 @@ fn host_owned_engine_runs_js_on_patched_sled() {
         Err("host JS did not finish".into())
     });
     sim.run().unwrap();
+    // Drop background tasks while Turmoil still owns the host filesystem.
+    sim.crash("n0");
 }
 
 #[test]
@@ -305,7 +321,8 @@ fn observer_runs_js_and_publishes_label_on_host() {
             .collect();
         assert!(String::from_utf8_lossy(&output).contains("scoped console"),
             "host console output was lost: {output:?}");
-        Ok(())
+        // Keep the host alive so sim.crash can cancel Raft tasks in context.
+        std::future::pending().await
     });
     sim.client("observer", async {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -338,6 +355,7 @@ fn observer_runs_js_and_publishes_label_on_host() {
         Ok(())
     });
     sim.run().unwrap();
+    sim.crash("n0");
 }
 
 #[test]
@@ -460,6 +478,7 @@ fn owner_two_crashes_keep_distinct_acknowledged_js_snapshots() {
         }
     }
     assert_eq!(generation.load(Ordering::SeqCst), 3, "host did not reopen twice");
+    sim.crash("n0");
 }
 
 #[test]
@@ -783,7 +802,7 @@ fn stalled_console_owner_fails_execution_and_releases_worker() {
 
 #[test]
 fn stale_console_writer_is_fenced_after_fresh_reopen() {
-    use engine_cluster_tests::scenario::{ScenarioHost, ScenarioHostClient};
+    use engine_cluster_tests::scenario::{JsResult, ScenarioHost, ScenarioHostClient};
     use server::cluster::{ClusterConfig, ClusterNode, Role};
     use server::engine::console::HostConsoleBridge;
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}, OnceLock};
@@ -864,7 +883,8 @@ fn stale_console_writer_is_fenced_after_fresh_reopen() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let code = "console.log('worker-entered' + 'x'.repeat(5000)); console.log('done-marker' + 'y'.repeat(5000));";
-        let result = client.run_js(code).await;
+        let result = client.run_js(code).await.unwrap();
+        assert!(matches!(result, JsResult::Head(_)), "pre-crash JS failed: {result:?}");
         client_stage.store(2, Ordering::SeqCst);
         Ok(())
     });
@@ -893,6 +913,7 @@ fn stale_console_writer_is_fenced_after_fresh_reopen() {
     let fenced = writer.write_page(0, b"fenced-stale-probe".to_vec());
     assert!(fenced.is_err(),
         "a console writer captured before the crash must be fenced after the reopen: {fenced:?}");
+    sim.crash("n0");
 }
 
 #[path = "../../../server/tests/support/cluster.rs"]

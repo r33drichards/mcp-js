@@ -182,11 +182,9 @@ impl ExecutionRegistry {
     pub fn from_db(db: sled::Db) -> Result<Self, String> {
         // Host-owned mode: no registry-level payload store. Blobs live in the
         // host-owned SledHeapStorage/FsStore; console pages stay inline in the
-        // existing ex:<id> trees, while a RuntimeStore on the same database
-        // persists deployment-wide quota accounting without changing their
-        // legacy raw-page encoding.
-        let console_quota =
-            RuntimeStore::new(Arc::new(mcp_metadata_store::SledStore(db.clone())))?;
+        // existing ex:<id> trees. The page and its deployment-wide quota
+        // update must run together on the host, including during recovery.
+        let console_quota = RuntimeStore::host_console_quota(db.clone());
         Ok(Self {
             policy: Default::default(),
             executions: Arc::new(DashMap::new()),
