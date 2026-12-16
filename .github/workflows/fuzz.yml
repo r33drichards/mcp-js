@@ -144,3 +144,53 @@ jobs:
           name: fuzz-corpus-${{ matrix.target }}
           path: ${{ matrix.crate }}/corpus/${{ matrix.target }}/
           if-no-files-found: ignore
+
+  timing:
+    name: Fuzz timing summary
+    if: ${{ always() && !cancelled() }}
+    needs: [fuzz, cluster-fuzz]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+    steps:
+      - name: Report runner time and elapsed time
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" > "$RUNNER_TEMP/fuzz-jobs.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$RUN_ATTEMPT" --jq .run_started_at > "$RUNNER_TEMP/fuzz-start.txt"
+          python3 - "$RUNNER_TEMP/fuzz-jobs.json" "$RUNNER_TEMP/fuzz-start.txt" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import sys
+          from datetime import datetime
+          from pathlib import Path
+
+          def stamp(value):
+              return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+          pages = json.loads(Path(sys.argv[1]).read_text())
+          prefixes = ("Fuzz V8 Unsafe Code (", "Fuzz Cluster Network (", "Build V8 fuzz targets")
+          jobs = [job for page in pages for job in page["jobs"]
+                  if job["name"].startswith(prefixes) and job["started_at"]
+                  and job["completed_at"] and job["conclusion"] != "skipped"]
+          if not jobs:
+              sys.exit("No timed fuzz jobs found")
+          run_started = stamp(Path(sys.argv[2]).read_text().strip())
+          first = min(stamp(job["started_at"]) for job in jobs)
+          last = max(stamp(job["completed_at"]) for job in jobs)
+          durations = [(stamp(job["completed_at"]) - stamp(job["started_at"])).total_seconds() / 60
+                       for job in jobs]
+          print("## Fuzz timing")
+          print(f"- Total workload runner time: **{sum(durations):.1f} min**")
+          print(f"- V8 build + fuzz runner time: **{sum(duration for job, duration in zip(jobs, durations) if not job['name'].startswith('Fuzz Cluster Network (')):.1f} min**")
+          print(f"- Workflow attempt start to last workload job: **{(last - run_started).total_seconds() / 60:.1f} min**")
+          print(f"- First workload start to last workload finish: **{(last - first).total_seconds() / 60:.1f} min**")
+          print()
+          print("| Job | Result | Runner | Minutes |")
+          print("| --- | --- | --- | ---: |")
+          for job, duration in sorted(zip(jobs, durations), key=lambda pair: pair[0]["name"]):
+              print(f"| {job['name']} | {job['conclusion']} | {', '.join(job['labels'])} | {duration:.1f} |")
+          PY
