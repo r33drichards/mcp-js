@@ -12,12 +12,12 @@ default allow = false
 allow if {
     input.operation in {"runtime.executable", "runtime.entropy", "transport.read",
         "transport.write", "transport.flush", "transport.close", "diagnostics.log", "ownerRead",
-        "snapshot.resolve", "snapshot.pull", "snapshot.commit", "snapshot.push"}
+        "snapshot.resolve", "snapshot.log", "snapshot.pull", "snapshot.commit", "snapshot.push"}
 }
 allow if {
     input.metadata.backend in {"file", "sled"}
     input.operation in {"storageOpen", "blobRead", "blobWrite", "blobScope",
-        "metadataGet", "metadataPut", "metadataCompareAndSwap", "metadataGenerateId", "metadataFlush"}
+        "metadataGet", "metadataScan", "metadataPut", "metadataCompareAndSwap", "metadataGenerateId", "metadataFlush"}
 }
 '''
 

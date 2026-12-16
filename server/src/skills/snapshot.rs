@@ -70,7 +70,6 @@ impl Catalog {
     // Caller holds the store's collection barrier until the index is captured
     // or the new head has been published.
     pub(super) async fn load(&self, source: &Source, caller: &Caller) -> Result<Option<Snapshot>> {
-        let store = self.engine.fs_store().unwrap();
         let label = source.label.as_deref();
         let head = match label {
             Some(label) => self
@@ -82,6 +81,18 @@ impl Catalog {
                 .map_err(anyhow::Error::msg)?,
             None => source.pinned,
         };
+        self.load_at(source, caller, head).await
+    }
+
+    // Only use roots resolved by the server from this source or its reflog.
+    pub(super) async fn load_at(
+        &self,
+        source: &Source,
+        caller: &Caller,
+        head: Option<CaId>,
+    ) -> Result<Option<Snapshot>> {
+        let store = self.engine.fs_store().unwrap();
+        let label = source.label.as_deref();
         if !self
             .engine
             .skill_snapshot_allowed(

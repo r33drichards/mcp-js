@@ -269,10 +269,11 @@ impl Catalog {
     }
 }
 
-fn revision(head: &CaId, uri: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(head).update(uri.as_bytes());
-    h.finalize().to_hex().to_string()
+// A revision commits to the sorted manifest, including each file URI and
+// digest. The label head is still the CAS token for publishing the whole FS.
+fn revision(uri: &str, resources: &rmcp::model::SkillResources) -> String {
+    let manifest = serde_json::to_vec(&(uri, resources)).expect("serializable skill manifest");
+    blake3::hash(&manifest).to_hex().to_string()
 }
 
 fn invalid() -> ErrorData {
