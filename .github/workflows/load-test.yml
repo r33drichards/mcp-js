@@ -9,8 +9,11 @@ on:
         description: "Duration per test run (k6 duration string)"
         default: "60s"
       rates:
-        description: "Comma-separated target rates (req/s)"
-        default: "100,200,500,1000"
+        description: "Rates for all jobs (req/s). Blank uses 100,200 plus 500,1000 for stateless."
+        default: ""
+
+permissions:
+  contents: read
 
 concurrency:
   group: load-test-${{ github.ref }}
@@ -19,27 +22,25 @@ concurrency:
 jobs:
   load-test:
     name: Benchmark (${{ matrix.topology }}-${{ matrix.mode }})
-    runs-on: [self-hosted, railway]
+    # Use the same isolated runner image for every measured configuration.
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
-
     strategy:
       fail-fast: false
       matrix:
-        topology:
-          - single
-          - cluster
-        mode:
-          - stateless
-          - stateful
+        topology: [single, cluster]
+        mode: [stateless, stateful]
 
     env:
-      DURATION: ${{ github.event.inputs.duration || '60s' }}
       LABEL: ${{ matrix.topology }}-${{ matrix.mode }}
+      LOADTEST_RESULTS_DIR: ${{ github.workspace }}/results
+      # Per-sample JSON grows with every status poll. Reports consume the
+      # per-rate summaries, which also include dropped iterations.
+      LOADTEST_RAW: '0'
+      LOADTEST_MAX_VUS: '200'
 
     steps:
-      # ── Setup ────────────────────────────────────────────────────────
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Install Nix
         uses: cachix/install-nix-action@v30
@@ -50,312 +51,71 @@ jobs:
 
       - name: Install k6
         run: |
-          if ! command -v k6 &> /dev/null; then
-            curl -fsSL https://github.com/grafana/k6/releases/download/v0.55.0/k6-v0.55.0-linux-amd64.tar.gz \
-              | tar xzf - --strip-components=1 -C /usr/local/bin k6-v0.55.0-linux-amd64/k6
-          fi
-          k6 version
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://github.com/grafana/k6/releases/download/v0.55.0/k6-v0.55.0-linux-amd64.tar.gz -o k6.tgz
+          echo "47a43a8dbb4c1f5d5bd7b8ed6a1b8c83b35546acf989b78400b4e6ce3adaf628  k6.tgz" | sha256sum --check -
+          tar xzf k6.tgz --strip-components=1 k6-v0.55.0-linux-amd64/k6
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
-      # ── Build ───────────────────────────────────────────────────────
-      - name: Build MCP-V8 binary
-        run: nix develop --command bash -c "cargo build --release -p server"
-
-      - name: Verify binary
+      - name: Build server
         run: |
-          ls -lh target/release/server
+          nix build .#default --print-build-logs
+          test -x result/bin/server
+          echo "LOADTEST_SERVER_BIN=$PWD/result/bin/server" >> "$GITHUB_ENV"
+          echo "Benchmark host: ubuntu-24.04, $(nproc) CPUs, up to $LOADTEST_MAX_VUS VUs"
 
-      # ── Prepare data directories ────────────────────────────────────
-      - name: Create data directories
-        run: |
-          rm -rf /tmp/loadtest /tmp/mcp-v8-sessions /tmp/mcp-v8-executions*
-          mkdir -p /tmp/loadtest/node1/heaps /tmp/loadtest/node1/sessions
-          mkdir -p /tmp/loadtest/node2/heaps /tmp/loadtest/node2/sessions
-          mkdir -p /tmp/loadtest/node3/heaps /tmp/loadtest/node3/sessions
+      - name: Require k6 thresholds under light load
+        env:
+          LOADTEST_RESULTS_DIR: ${{ github.workspace }}/results/baseline
+          LOADTEST_STRICT: '1'
+        run: loadtest/run-local.sh "${{ matrix.topology }}" "${{ matrix.mode }}" 2 10s
 
-      - name: Create a credential for this test cluster
-        if: matrix.topology == 'cluster'
-        run: |
-          token="$(openssl rand -hex 32)"
-          echo "::add-mask::$token"
-          echo "MCP_V8_CLUSTER_TOKEN=$token" >> "$GITHUB_ENV"
-
-      # ── Start server(s) ─────────────────────────────────────────────
-      - name: Start ${{ env.LABEL }} server(s)
-        run: |
-          BINARY="$(pwd)/target/release/server"
-          export MCP_V8_BIND_HOST=127.0.0.1
-          export MCP_V8_CLUSTER_BIND_HOST=127.0.0.1
-          MCP_V8_POLICIES_JSON=$(python3 server/tests/fixtures/e2e_policies.py "${{ matrix.topology }}" "${{ matrix.mode }}")
-          export MCP_V8_POLICIES_JSON
-
-          if [ "${{ matrix.topology }}" = "single" ]; then
-            # ── Single node ─────────────────────────────────
-            if [ "${{ matrix.mode }}" = "stateful" ]; then
-              ARGS="--http-port=3001 --heap-store=dir --heap-dir=/tmp/loadtest/node1/heaps --session-db-path=/tmp/loadtest/node1/sessions"
-            else
-              ARGS="--http-port=3001 --session-db-path=/tmp/loadtest/node1/sessions"
-            fi
-
-            echo "Starting single node on port 3001..."
-            nix develop --command bash -c "$BINARY $ARGS" \
-              > /tmp/loadtest/node1.log 2>&1 &
-            echo $! > /tmp/loadtest/node1.pid
-
-            echo "TARGET_URLS=http://127.0.0.1:3001" >> "$GITHUB_ENV"
-
-          else
-            # ── 3-node cluster ──────────────────────────────
-            for i in 1 2 3; do
-              HTTP_PORT=$((3000 + i))
-              CLUSTER_PORT=$((4000 + i))
-              NODE_ID="node${i}"
-
-              # Build peer list (all nodes except self)
-              PEERS=""
-              for j in 1 2 3; do
-                if [ "$j" -ne "$i" ]; then
-                  [ -n "$PEERS" ] && PEERS="${PEERS},"
-                  PEERS="${PEERS}node${j}@127.0.0.1:$((4000 + j))"
-                fi
-              done
-
-              if [ "${{ matrix.mode }}" = "stateful" ]; then
-                MODE_ARGS="--heap-store=dir --heap-dir=/tmp/loadtest/${NODE_ID}/heaps --session-db-path=/tmp/loadtest/${NODE_ID}/sessions"
-              else
-                MODE_ARGS="--session-db-path=/tmp/loadtest/${NODE_ID}/sessions"
-              fi
-
-              echo "Starting ${NODE_ID} on HTTP ${HTTP_PORT}, cluster ${CLUSTER_PORT}..."
-              nix develop --command bash -c \
-                "$BINARY --http-port=${HTTP_PORT} ${MODE_ARGS} \
-                  --cluster-port=${CLUSTER_PORT} \
-                  --node-id=${NODE_ID} \
-                  --peers=${PEERS} \
-                  --advertise-addr=127.0.0.1:${CLUSTER_PORT} \
-                  --heartbeat-interval=200 \
-                  --election-timeout-min=1000 \
-                  --election-timeout-max=2000" \
-                > /tmp/loadtest/${NODE_ID}.log 2>&1 &
-              echo $! > /tmp/loadtest/${NODE_ID}.pid
-            done
-
-            echo "TARGET_URLS=http://127.0.0.1:3001,http://127.0.0.1:3002,http://127.0.0.1:3003" >> "$GITHUB_ENV"
-          fi
-
-      # ── Health check ────────────────────────────────────────────────
-      - name: Wait for services to be healthy
-        run: |
-          echo "Waiting for server(s) to accept connections..."
-
-          IFS=',' read -ra URLS <<< "$TARGET_URLS"
-
-          for URL in "${URLS[@]}"; do
-            echo "Checking ${URL}..."
-            for i in $(seq 1 60); do
-              # The exec endpoint now returns 202 Accepted (async).
-              # Use -w to check the HTTP status code.
-              HTTP_CODE=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
-                -X POST "${URL}/api/exec" \
-                -H 'Content-Type: application/json' \
-                -d '{"code":"1"}' 2>/dev/null || echo "000")
-              if [ "$HTTP_CODE" = "202" ] || [ "$HTTP_CODE" = "200" ]; then
-                echo "${URL} is ready (attempt ${i}, HTTP ${HTTP_CODE})"
-                break
-              fi
-              if [ "$i" -eq 60 ]; then
-                echo "ERROR: ${URL} did not become ready in 120s"
-                echo "--- Server logs ---"
-                cat /tmp/loadtest/*.log || true
-                exit 1
-              fi
-              sleep 2
-            done
-          done
-
-          # For cluster topology, wait for Raft leader election
-          if [ "${{ matrix.topology }}" = "cluster" ]; then
-            echo "Waiting for Raft leader election..."
-            for i in $(seq 1 30); do
-              ROLE=$(curl -sf -H "Authorization: Bearer ${MCP_V8_CLUSTER_TOKEN}" http://127.0.0.1:4001/raft/status 2>/dev/null \
-                | python3 -c "import sys,json; print(json.load(sys.stdin).get('role',''))" 2>/dev/null || true)
-              if [ "$ROLE" = "Leader" ] || [ "$ROLE" = "Follower" ]; then
-                echo "Raft cluster is operational (node1 role: ${ROLE})"
-                break
-              fi
-              echo "Attempt ${i}/30 — waiting for Raft..."
-              sleep 2
-            done
-          fi
-
-      # ── Smoke test ──────────────────────────────────────────────────
-      - name: Smoke test — POST /api/exec
-        run: |
-          IFS=',' read -ra URLS <<< "$TARGET_URLS"
-          URL="${URLS[0]}"
-
-          echo "=== Smoke test: POST /api/exec on ${URL} ==="
-          RESP=$(curl -s --max-time 10 -X POST "${URL}/api/exec" \
-            -H 'Content-Type: application/json' \
-            -d '{"code":"console.log(1 + 1);"}')
-          echo "Response: $RESP"
-
-          if [ -z "$RESP" ]; then
-            echo "ERROR: No response from /api/exec"
-            cat /tmp/loadtest/*.log || true
-            exit 1
-          fi
-
-          # The exec endpoint now returns 202 with an execution_id.
-          # Poll the execution status until it completes.
-          EXEC_ID=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('execution_id',''))" 2>/dev/null || true)
-          if [ -z "$EXEC_ID" ]; then
-            echo "ERROR: No execution_id in response"
-            cat /tmp/loadtest/*.log || true
-            exit 1
-          fi
-          echo "Execution ID: $EXEC_ID"
-
-          # Poll for completion (up to 30 seconds)
-          for i in $(seq 1 30); do
-            STATUS_RESP=$(curl -s --max-time 10 "${URL}/api/executions/${EXEC_ID}" 2>/dev/null)
-            STATUS=$(echo "$STATUS_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('status',''))" 2>/dev/null || true)
-            if [ "$STATUS" = "Completed" ] || [ "$STATUS" = "completed" ]; then
-              echo "Execution completed"
-              # Validate console output contains "2"
-              OUTPUT_RESP=$(curl -s --max-time 10 "${URL}/api/executions/${EXEC_ID}/output" 2>/dev/null)
-              OUTPUT=$(echo "$OUTPUT_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('data','').strip())" 2>/dev/null || true)
-              echo "Console output: $OUTPUT"
-              if [ "$OUTPUT" != "2" ]; then
-                echo "ERROR: Expected console output '2', got '${OUTPUT}'"
-                cat /tmp/loadtest/*.log || true
-                exit 1
-              fi
-              echo "Smoke test passed"
-              exit 0
-            elif [ "$STATUS" = "Failed" ] || [ "$STATUS" = "failed" ]; then
-              echo "ERROR: Execution failed"
-              echo "$STATUS_RESP"
-              cat /tmp/loadtest/*.log || true
-              exit 1
-            fi
-            sleep 1
-          done
-          echo "ERROR: Execution did not complete within 30s"
-          cat /tmp/loadtest/*.log || true
-          exit 1
-
-      # ── Load tests at each rate ─────────────────────────────────────
       - name: Run load tests
+        env:
+          DURATION: ${{ inputs.duration || '60s' }}
+          RATES: ${{ inputs.rates || (matrix.mode == 'stateful' && '100,200' || '100,200,500,1000') }}
         run: |
-          mkdir -p results
-
-          if [ "${{ matrix.mode }}" = "stateful" ]; then
-            RATES="100,200"
-          else
-            RATES="${{ github.event.inputs.rates || '100,200,500,1000' }}"
+          if [[ ! "$RATES" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]]; then
+            echo "Expected comma-separated positive integer rates"
+            exit 1
           fi
-
-          IFS=',' read -ra RATE_ARRAY <<< "$RATES"
-          for RATE in "${RATE_ARRAY[@]}"; do
-            echo ""
-            echo "============================================================"
-            echo "  Running: ${LABEL} @ ${RATE} req/s for ${DURATION}"
-            echo "============================================================"
-            echo ""
-
-            k6 run \
-              --out json=results/raw-${LABEL}-${RATE}.json \
-              -e TARGET_URLS="${TARGET_URLS}" \
-              -e TARGET_RATE="${RATE}" \
-              -e DURATION="${DURATION}" \
-              -e TOPOLOGY="${LABEL}" \
-              loadtest/k6-load-test.js \
-              || true  # Don't fail the job if thresholds aren't met
-
-            # k6 handleSummary writes the result file in CWD
-            if [ -f "results-${LABEL}-${RATE}rps.json" ]; then
-              mv "results-${LABEL}-${RATE}rps.json" results/
-            fi
-
-            echo ""
-            echo "Cooling down between test runs..."
-            sleep 10
+          IFS=',' read -ra rates <<< "$RATES"
+          # Each rate gets fresh processes and storage. Timed-out executions
+          # from a saturated run must not consume the next run's capacity.
+          for rate in "${rates[@]}"; do
+            loadtest/run-local.sh "${{ matrix.topology }}" "${{ matrix.mode }}" "$rate" "$DURATION"
           done
+          cat results/benchmark-report.md >> "$GITHUB_STEP_SUMMARY"
 
-      # ── Collect server logs ─────────────────────────────────────────
-      - name: Collect server logs
-        if: always()
-        run: |
-          mkdir -p results
-          cp /tmp/loadtest/*.log results/ 2>/dev/null || true
-
-      # ── Tear down ───────────────────────────────────────────────────
-      - name: Stop server(s)
-        if: always()
-        run: |
-          for pidfile in /tmp/loadtest/*.pid; do
-            if [ -f "$pidfile" ]; then
-              PID=$(cat "$pidfile")
-              echo "Stopping PID ${PID}..."
-              kill "$PID" 2>/dev/null || true
-            fi
-          done
-          sleep 2
-          for pidfile in /tmp/loadtest/*.pid; do
-            if [ -f "$pidfile" ]; then
-              PID=$(cat "$pidfile")
-              kill -9 "$PID" 2>/dev/null || true
-            fi
-          done
-          rm -rf /tmp/loadtest
-
-      # ── Generate report ─────────────────────────────────────────────
-      - name: Generate benchmark report
-        if: always()
-        run: |
-          chmod +x loadtest/generate-report.sh
-          loadtest/generate-report.sh results || true
-
-      # ── Upload artifacts ────────────────────────────────────────────
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: load-test-results-${{ env.LABEL }}
           path: results/
-          if-no-files-found: ignore
+          if-no-files-found: error
 
-  # ── Comparison report (runs after all benchmarks complete) ──────────
   report:
     name: Generate Comparison Report
-    runs-on: [self-hosted, railway]
+    runs-on: ubuntu-24.04
     needs: load-test
-    if: always()
-    permissions:
-      contents: read
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Download all results
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
           pattern: load-test-results-*
           path: results/
-          merge-multiple: true
-        continue-on-error: true
-
       - name: Generate combined report
         run: |
-          chmod +x loadtest/generate-report.sh
-          loadtest/generate-report.sh results || echo "Report generation failed (some results may be missing)"
-
-      - name: Upload combined report
-        if: always()
-        uses: actions/upload-artifact@v4
+          for label in single-stateless single-stateful cluster-stateless cluster-stateful; do
+            cp "results/load-test-results-$label"/results-*.json results/
+          done
+          loadtest/generate-report.sh results
+          cat results/benchmark-report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
         with:
           name: load-test-benchmark-report
           path: |
             results/benchmark-report.md
             results/benchmark-summary.json
-          if-no-files-found: ignore
+          if-no-files-found: error

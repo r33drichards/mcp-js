@@ -130,8 +130,8 @@ cat >> "$OUTPUT_MD" << 'FOOTER'
 
 - **Target Rate**: The configured constant-arrival-rate (requests/second k6 attempts)
 - **Actual Iter/s**: Achieved iterations per second (each iteration = 1 POST /api/exec)
-- **HTTP Req/s**: Total HTTP requests per second (1 per iteration)
-- **Dropped**: Iterations k6 couldn't schedule because VUs were exhausted (indicates server saturation)
+- **HTTP Req/s** counts submissions and status polls.
+- **Dropped** counts arrivals k6 could not schedule with the available virtual users. CI caps each run at 200 virtual users. See `max_vus` in the JSON summary for each run's limit.
 - **Topology**: `single` = 1 MCP-V8 node; `cluster` = 3 MCP-V8 nodes with Raft
 FOOTER
 
