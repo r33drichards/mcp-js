@@ -3114,7 +3114,7 @@ impl Engine {
             None
         };
 
-        let id = if self.service_io.is_configured() {
+        let id = if self.service_io.has_host_io() {
             self.service_io.check("runtime.entropy", serde_json::json!({"purpose":"executionId"}))?;
             uuid::Uuid::new_v4().to_string()
         } else {

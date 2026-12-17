@@ -1,6 +1,6 @@
 # Transports: stdio, HTTP, SSE
 
-Install the [local service policy](policies.md#start-a-local-server) under
+These examples opt into extra transport restrictions. Install the [local service policy](policies.md#start-a-local-server) under
 `/etc/mcp/service.rego`. Save this configuration as `/etc/mcp/policies.json`.
 
 ```json

@@ -88,6 +88,14 @@ proxy_methods! {
     "elicitation" => ["elicitation/create"],
 }
 
+// Only omission selects the server's default. An explicit null, like an
+// empty or invalid policy, must not silently disable operator restrictions.
+fn service_policy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OperationPolicies>, D::Error> {
+    <OperationPolicies as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 // Fixed operations share OpState storage and dispatch. Specialized handlers
 // keep their own execution semantics (streaming, normalization, virtual I/O).
 macro_rules! register_io {
@@ -100,6 +108,7 @@ macro_rules! register_io {
         #[serde(deny_unknown_fields)]
         pub struct PolicyBootstrapConfig {
             // These have dedicated lifecycle or local-only validation.
+            #[serde(default, deserialize_with = "service_policy")]
             pub service: Option<OperationPolicies>,
             pub wasm: Option<OperationPolicies>,
             pub filesystem: Option<OperationPolicies>,

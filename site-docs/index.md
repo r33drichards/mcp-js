@@ -14,9 +14,9 @@ servers — each requiring explicit approval from **hooks or OPA/Rego policies**
 HTTP, or SSE, can authenticate requests with JWT/JWKS, and can form a **Raft
 cluster** that replicates session metadata.
 
-Start with the [local service policy](how-to/policies.md#start-a-local-server).
-The CLI needs authority for its own transport and storage. Grant guest
-operations separately, including console output. To run JavaScript inside
+[Start a local server](how-to/policies.md#start-a-local-server) and grant
+the guest operations your script needs, including console output. You can
+also restrict the server's own transport and storage with a `service` policy. To run JavaScript inside
 your own application, start with the [embedded libraries](install/embedded-libraries.md)
 for Node.js, Python and static UniFFI. Embedded applications can run pure
 computation without a policy.

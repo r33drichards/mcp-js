@@ -5,15 +5,14 @@ use crate::cluster::ClusterNode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Direct storage constructors are also used by the trusted host outside of
-/// an engine. Runtime bootstrap attaches its immutable service policy to every
-/// persistent store, including the empty (deny-all) policy.
+/// Trusted stores need no policy callbacks. Preserve both explicitly
+/// configured restrictions and uninitialized (deny-all) embedded handles.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StorePolicy(Option<crate::service_io::ServiceIo>);
 
 impl StorePolicy {
     pub(crate) fn runtime(service: crate::service_io::ServiceIo) -> Self {
-        Self(Some(service))
+        Self((!service.is_trusted_server()).then_some(service))
     }
 
     pub(crate) fn check(

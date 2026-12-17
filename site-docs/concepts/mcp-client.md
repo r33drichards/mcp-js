@@ -33,8 +33,8 @@ then upstream skills. A denied or missing local file stays local.
 
 A [proxy hook](../how-to/mcp-client.md#control-proxy-access-with-hooks)
 can approve or veto access by source, caller, surface, method and original
-identifier. A negotiated capability alone grants no access. The host
-separately approves [service operations](#service-operations), including
+identifier. A negotiated capability alone grants no access. A
+configured host policy separately approves [service operations](#service-operations), including
 connections and discovery at startup. Omitting `policies.mcp_proxy`
 preserves the original guest tool and stub behavior.
 
@@ -182,8 +182,8 @@ Keep the schema and callback client scoped to the same source.
 The isolated service exposes app-visible tools and their views. It accepts
 original resource reads for linked content, with a separate check on each
 URI. Model-only tools, JS execution, remote tasks and interactive input
-rounds are unavailable on this endpoint. Calls still need `mcp_tools` and
-service approval. Hosts must keep app-only tools and private result metadata
+rounds are unavailable on this endpoint. Calls still need `mcp_tools` and approval
+from any configured service policy. Hosts must keep app-only tools and private result metadata
 out of model context.
 
 ## Apps on the aggregate endpoint
@@ -245,7 +245,7 @@ Stubs can be disabled entirely with `--mcp-stubs false`. The prefix can be chang
 
 ## Service operations
 
-The upstream client evaluates the host's local `service` chain with
+When configured, the upstream client evaluates the local `service` chain with
 `caller` set to `service`, an `operation` and the following fixed `metadata`.
 Each attempt needs its own explicit approval. These checks also apply
 to the disposable execution worker when it uses MCP over stdio.

@@ -54,10 +54,10 @@ Or download a pre-built binary directly from the [GitHub Releases](https://githu
 
 *Advanced users: If you prefer to build from source, see the [Build from Source](#build-from-source) section at the end of this document.*
 
-## Required startup policy
+## Server and guest policies
 
 Before running the local examples, follow the [policy setup](../README.md#connect-an-mcp-client).
-The [development policy](../policies/service.rego) grants the CLI permission
+The optional [development policy](../policies/service.rego) grants the CLI permission
 to use stdio or an IPv4 loopback listener, local persistence and a worker.
 Use the following environment for these examples.
 
@@ -66,8 +66,8 @@ export MCP_V8_BIND_HOST=127.0.0.1
 export MCP_V8_POLICIES_JSON=/etc/mcp-v8/policies.json
 ```
 
-`--policies-json` replaces the entire environment-provided map. Include
-`service` in every map. Its pre-hooks or policies must be local and run
+`--policies-json` replaces the entire environment-provided map. If you use
+`service`, keep it in the replacement map. Its hooks must be local and run
 without I/O capabilities. Keep config and policy files read-only and outside
 guest-writable paths. For containers, mount the files inside the container
 and adapt the listener, authentication and storage grants to the deployment.

@@ -29,6 +29,7 @@ const PROTOCOL_VERSION: &str = "2026-07-28";
 struct TestStorage {
     directory: Arc<tempfile::TempDir>,
     port: u16,
+    policies: Value,
     sqlite: Option<std::path::PathBuf>,
     object_store: Option<Arc<s3::S3>>,
     sandbox: bool,
@@ -36,9 +37,11 @@ struct TestStorage {
 
 impl TestStorage {
     fn new() -> std::io::Result<Self> {
+        let grant = json!({"pre":[{"url":"inline:js:function pre(){return {allow:true}}"}]});
         Ok(Self {
             directory: Arc::new(tempfile::tempdir()?),
             port: find_available_port(),
+            policies: json!({"service":grant, "console":grant, "runtime":grant, "artifacts":grant}),
             sqlite: None,
             object_store: None,
             sandbox: false,
@@ -104,10 +107,9 @@ impl HttpServer {
             ]);
         }
         let log = tempfile::tempfile()?;
-        let grant = json!({"pre":[{"url":"inline:js:function pre(){return {allow:true}}"}]});
         command
             .arg("--policies-json")
-            .arg(json!({"service":grant, "console":grant, "runtime":grant, "artifacts":grant}).to_string())
+            .arg(storage.policies.to_string())
             .env("MCP_V8_HTTP_FUNCTIONS_DIR", data.path().join("functions"))
             .args(["--heap-store", "none", "--session-db-path"])
             .arg(data.path().join("sessions"))
@@ -255,6 +257,89 @@ fn management_request(
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn ordinary_polling_keeps_http_auth_and_guest_io_separate() {
+    let (jwks_url, jwks_task) = start_jwks_server().await;
+    let mut storage = TestStorage::new().unwrap();
+    storage.policies = json!({});
+    let mut server = HttpServer::start_at(
+        &jwks_url,
+        false,
+        EXPECTED_ISSUER,
+        EXPECTED_SUBJECT,
+        &storage,
+    )
+    .await
+    .unwrap();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let token = valid_token();
+    for (code, status) in [("1 + 1", "completed"), ("console.log(42)", "failed")] {
+        let submitted: Value = client
+            .post(format!("{}/api/exec", server.base_url))
+            .bearer_auth(&token)
+            .json(&json!({"code":code}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = submitted["execution_id"].as_str().unwrap();
+        assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+        let url = format!("{}/api/executions/{id}", server.base_url);
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(&token)
+                .header("Origin", "https://unlisted.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let info = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let info: Value = client
+                    .get(&url)
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if info["status"] != "running" {
+                    break info;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(info["status"], status, "{info}");
+        if status == "failed" {
+            assert!(
+                info["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("console.write denied"),
+                "{info}"
+            );
+        }
+    }
+    server.stop().await;
+    jwks_task.abort();
+}
 
 /// With JWKS enforcement on, a session-less POST fails closed: no token and
 /// an unverifiable token are both rejected with 401 before any execution,

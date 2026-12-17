@@ -5,8 +5,8 @@ snapshots and runtime payload storage are separate choices.
 
 ## Authorize storage
 
-Include both a `runtime` policy for the intended heap operations and a
-`service` policy for server work in `/etc/mcp-v8/policies.json`. The
+In `/etc/mcp-v8/policies.json`, include a `runtime` policy for the intended
+heap operations. Optionally add `service` to restrict the backend. The
 [storage operations table](../concepts/storage-backends.md#storage-permissions)
 lists each backend decision. For example, add this rule to the local service
 Rego file to permit reads and writes of heap objects on the file backend.

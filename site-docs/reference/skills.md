@@ -183,13 +183,13 @@ and the entire bundle. Tool listing checks the corresponding authoring
 operation on the agent source. Calls also check visibility and permissions
 for the affected bundle.
 
-The [service policy](../concepts/policies.md#service-operations) covers
+An optional [service policy](../concepts/policies.md#service-operations) covers
 `runtime.entropy` for cursors and `skills.readdir` and `skills.read` for
 host paths. The `fs` and `agent` sources require a filesystem store,
-label metadata, storage grants, a `filesystem` policy and an `fs_snapshot`
+label metadata, a `filesystem` policy and an `fs_snapshot`
 policy. Snapshot reads use `pull`, `lstat`, `readdir` and `readFile`.
 Managed writes additionally require `writeFile` and a conditional `push`.
-For standalone publication, grant the service `metadataFlush` for the
+For standalone publication with a service policy, grant `metadataFlush` for the
 `labels` domain. The server flushes the label head and its history before
 reporting success. If the flush fails, the write may already be visible.
 [Check the current skill](../how-to/skills.md#recover-from-a-conflict-or-a-lost-reply)

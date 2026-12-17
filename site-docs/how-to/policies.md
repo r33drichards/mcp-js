@@ -6,24 +6,29 @@ Policies are written in [Rego](https://www.openpolicyagent.org/docs/latest/polic
 
 ## Start a local server
 
-Review the repository’s `policies/service.rego` before installing it as
-`/etc/mcp/service.rego`. This development profile permits local runtime
-storage, worker processes, stdio and IPv4 loopback listeners. A production
-policy should limit operations to the transport and stores in use. Keep
-credentials, approved directories and policy files under operator control.
+On `main`, start the standalone server with no guest grants.
+
+```bash
+mcp-v8 --heap-store none --http-port 3000 --bind-host 127.0.0.1
+```
+
+Pure computation works. A guest call to `console.log(42)` fails until you
+[grant console output](../install/overview.md#start-a-local-server).
+
+The following recipes include an optional restriction on the server itself.
+The v0.24.0 release requires this restriction. Review `policies/service.rego`
+and save it as `/etc/mcp/service.rego`. It permits local storage, disposable
+workers, stdio and IPv4 loopback listeners.
 
 ```bash
 mcp-v8 --heap-store none --http-port 3000 --bind-host 127.0.0.1 \
   --policies-json '{"service":{"policies":[{"url":"file:///etc/mcp/service.rego"}]}}'
 ```
 
-This configuration permits pure guest computation. `console.log(42)`
-will fail. Add `"console":{"pre":[{"url":"inline:js:function pre(i) { return {allow:i.level===0} }"}]}`
-beside `service` for log output. The remaining examples show guest categories.
-Retain the service entry in each server configuration and review the
-[service inventory](../concepts/policies.md#service-operations) for additional
-grants such as upstream MCP or OAuth. An embedded engine with no persistence
-or external integrations can omit the service entry.
+When using this profile, keep `service` in each replacement policy map.
+Review the [service inventory](../concepts/policies.md#service-operations)
+before enabling other backends or upstream MCP. Keep credentials, data
+directories and policy files under operator control.
 
 ## Gate network access by host and method
 

@@ -8,8 +8,9 @@ For task-focused recipes ("how do I do X?") see the
 [Concepts](../concepts/overview.md). If you haven't installed the server yet,
 start with [Install](../install/overview.md).
 
-Current server builds need a [service policy](../install/overview.md#start-a-local-server)
-for startup, and independent grants for guest actions such as console output.
+[Start a local server](../install/overview.md#start-a-local-server) and
+grant guest actions such as console output. On current `main`, a separate
+`service` policy is optional for the standalone server.
 Tutorials pinned to older releases describe the behavior of those versions.
 
 ## Embedded libraries

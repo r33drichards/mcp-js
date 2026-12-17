@@ -93,16 +93,20 @@ public-listener authentication, and one-click template setup.
 
 ### Connect an MCP client
 
-A server needs explicit permission to read requests and send replies. For local
-development, review [the example service policy](./policies/service.rego) and
-save it as `/etc/mcp-v8/service.rego`. Put this in `/etc/mcp-v8/policies.json`.
+The standalone server can run pure JavaScript without a policy file.
+Guest I/O requires explicit permission. To allow `console.log`, save this
+map as `/etc/mcp-v8/policies.json`.
 
 ```json
 {
-  "service": {"policies":[{"url":"file:///etc/mcp-v8/service.rego"}]},
   "console": {"pre":[{"url":"inline:js:function pre(i) { return {allow: i.level === 0} }"}]}
 }
 ```
+
+The optional [service policy](./site-docs/concepts/policies.md#service-operations)
+restricts the server's own transport, storage and workers. Keep any existing
+`service` entry to retain those restrictions. Released v0.24.0 servers
+require it. See the [loopback example](./policies/service.rego).
 
 For Claude Code over stdio, run
 
@@ -144,9 +148,6 @@ WASM / MCP-server / fetch-header / policy JSON files:
 http_port = 8080
 bind_host = "127.0.0.1"
 heap_store = "none"
-
-[policies.service]
-policies = [{ url = "file:///etc/mcp-v8/service.rego" }]
 
 [policies.fetch]
 policies = [{ url = "file:///etc/mcp-v8/fetch.rego" }]
@@ -251,8 +252,8 @@ Return `{allow: false}` to veto access. Bare `true` abstains. Omit
 `policies.mcp_proxy` to retain the original tool and stub behavior.
 For shared deployments, [limit access by caller, source and method](site-docs/how-to/mcp-client.md#control-proxy-access-with-hooks).
 
-The host service must approve each operation. Executable tools also
-require `policies.mcp_tools`. Apps need a trusted source, webhooks need
+A configured `service` policy must approve each operation. Executable
+tools require `policies.mcp_tools`. Apps need a trusted source, webhooks need
 approved destinations and deprecated features have separate compatibility
 controls. See the [two-source example](site-docs/how-to/mcp-client.md#read-from-two-sources-through-one-endpoint)
 and [Rego caller policy](policies/mcp_proxy.rego).

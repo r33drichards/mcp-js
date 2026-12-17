@@ -4,7 +4,8 @@ This guide covers the common tasks for running mcp-v8 in a multi-node Raft clust
 
 ## Authorize cluster and scheduled-worker operations
 
-Set `MCP_V8_POLICIES_JSON` or pass `--policies-json` on every server.
+To restrict cluster infrastructure, set `MCP_V8_POLICIES_JSON` or pass
+`--policies-json` on each server. This policy is optional for the CLI.
 The local `service` chain evaluates each internal operation separately.
 The cluster token authenticates peers. The chain decides which peers a
 node may contact and which local effects it may perform. For a metadata
@@ -133,7 +134,7 @@ At startup the node sends a `POST /raft/join` to the seed address. The leader re
 ## Run a metadata-only node
 
 Pass `--metadata-only` to participate only in Raft metadata replication.
-The service policy still applies. Guest execution, MCP and the REST sidecar
+Any configured service policy still applies. Guest execution, MCP and the REST sidecar
 are disabled. The node serves Raft HTTP routes on `--cluster-port`.
 
 ```bash
