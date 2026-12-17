@@ -33,6 +33,8 @@ use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
 use rmcp::service::RunningService;
 
+mod catalog;
+pub(crate) use catalog::{has_object_input, model_visible, unique_tools};
 mod lifecycle;
 #[cfg(test)]
 use lifecycle::CheckedTransport;
@@ -619,38 +621,6 @@ impl McpClientManager {
 
 const STUB_SEPARATOR: &str = "__";
 
-/// MCP clients validate these fields on the entire tools/list response.
-/// Stubs only mirror the schema, so avoid compiling a validator on each read.
-pub(crate) fn has_object_input(tool: &Tool) -> bool {
-    let schema = &tool.input_schema;
-    schema.get("type").is_some_and(|ty| ty == "object")
-        && schema.get("properties").is_none_or(|props| {
-            props
-                .as_object()
-                .is_some_and(|map| map.values().all(serde_json::Value::is_object))
-        })
-        && schema.get("required").is_none_or(|required| {
-            required
-                .as_array()
-                .is_some_and(|names| names.iter().all(serde_json::Value::is_string))
-        })
-}
-
-/// Count all names in this source before filtering. An app-only or malformed
-/// descriptor sharing the name still makes the target ambiguous.
-pub(crate) fn unique_tools(tools: &[Tool]) -> impl Iterator<Item = &Tool> {
-    let mut unique = HashMap::with_capacity(tools.len());
-    for tool in tools {
-        unique
-            .entry(tool.name.as_ref())
-            .and_modify(|only| *only = false)
-            .or_insert(true);
-    }
-    tools
-        .iter()
-        .filter(move |tool| !tool.name.is_empty() && unique[tool.name.as_ref()])
-}
-
 pub(crate) fn stub_candidates(tools: &[Tool]) -> impl Iterator<Item = &Tool> {
     unique_tools(tools).filter(|tool| model_visible(tool) && has_object_input(tool))
 }
@@ -903,23 +873,6 @@ impl McpToolProvider {
 mod dispatch;
 pub(crate) use dispatch::AuthorizedCall;
 
-/// Only model-visible tools belong in the shared model and guest catalog.
-/// A tool without visibility metadata defaults to both model and app.
-pub(crate) fn model_visible(tool: &Tool) -> bool {
-    let Some(meta) = &tool.meta else { return true };
-    let Some(ui) = meta.get("ui") else {
-        return true;
-    };
-    let Some(ui) = ui.as_object() else {
-        return false;
-    };
-    ui.get("visibility").is_none_or(|visibility| {
-        visibility
-            .as_array()
-            .is_some_and(|items| items.iter().any(|v| v == "model"))
-    })
-}
-
 /// Async op: call an MCP tool. Spawned on a separate tokio task to avoid
 /// RefCell re-entrancy issues (same pattern as op_fetch).
 #[op2]
@@ -1062,77 +1015,21 @@ pub fn inject_mcp(runtime: &mut JsRuntime) -> Result<(), String> {
 }
 
 /// JavaScript wrapper that provides the `globalThis.mcp` API.
-const MCP_JS_WRAPPER: &str = r#"
+const MCP_JS_WRAPPER: &str = concat!(
+    r#"
 (function(features) {
     const api = { [Symbol.for('mcp-js.wrapper')]: true };
     globalThis.mcp = api;
-    /**
-     * Error thrown when an MCP tool returns an error result.
-     * The original result (with content and isError) is available on the `result` property.
-     */
-    class McpToolError extends Error {
-        constructor(serverName, toolName, result) {
-            var text = (result.content && result.content.length > 0 && result.content[0].text)
-                ? result.content[0].text
-                : 'Tool returned an error';
-            super('mcp.callTool ' + serverName + '.' + toolName + ' failed: ' + text);
-            this.name = 'McpToolError';
-            this.result = result;
-            this.serverName = serverName;
-            this.toolName = toolName;
-        }
-    }
-    if (features.tools) globalThis.McpToolError = McpToolError;
-
-    const tools = {
-        /**
-         * Call a tool on a connected MCP server.
-         * Throws McpToolError if the tool returns an error result (isError: true).
-         * @param {string} serverName - Name of the MCP server
-         * @param {string} toolName - Name of the tool to call
-         * @param {object} [args] - Arguments to pass to the tool
-         * @returns {Promise<{content: Array, isError: boolean}>}
-         * @throws {McpToolError} When the tool returns isError: true
-         */
-        callTool: async function(serverName, toolName, args, options) {
-            if (typeof serverName !== 'string') throw new TypeError('mcp.callTool: serverName must be a string');
-            if (typeof toolName !== 'string') throw new TypeError('mcp.callTool: toolName must be a string');
-            let result;
-            if (options !== undefined) {
-                result = await request("tools/call", serverName,
-                    {name: toolName, arguments: args ?? {}}, options);
-            } else {
-                const argsJson = args ? JSON.stringify(args) : '';
-                result = JSON.parse(await Deno.core.ops.op_mcp_call_tool(serverName, toolName, argsJson));
-            }
-            if (result.isError) {
-                throw new McpToolError(serverName, toolName, result);
-            }
-            return result;
-        },
-
-        /**
-         * List available tools, optionally filtered by server name.
-         * Each tool has: server, name, description, inputSchema.
-         * @param {string} [serverName] - If provided, list only tools for this server
-         * @returns {Array<{server: string, name: string, description: string|null, inputSchema: object}>}
-         */
-        listTools: function(serverName) {
-            var raw = Deno.core.ops.op_mcp_list_tools(serverName || '');
-            return JSON.parse(raw);
-        },
-
-        /**
-         * Get the list of connected MCP server names.
-         * @returns {string[]}
-         */
-        get servers() {
-            var raw = Deno.core.ops.op_mcp_list_servers();
-            return JSON.parse(raw);
-        },
-    };
     if (features.tools) {
-        Object.defineProperties(api, Object.getOwnPropertyDescriptors(tools));
+        const installTools =
+"#,
+    include_str!("mcp_tools.js"),
+    r#";
+        installTools(api,
+            () => Deno.core.ops.op_mcp_list_servers(),
+            server => Deno.core.ops.op_mcp_list_tools(server),
+            (server, tool, args) => Deno.core.ops.op_mcp_call_tool(server, tool, args),
+            request);
     }
 
     class McpProxyError extends Error {
@@ -1249,7 +1146,8 @@ const MCP_JS_WRAPPER: &str = r#"
             request('completion/complete', server, {ref, argument, context}, options);
     }
 })
-"#;
+"#
+);
 
 // ── Tests ───────────────────────────────────────────────────────────────
 
