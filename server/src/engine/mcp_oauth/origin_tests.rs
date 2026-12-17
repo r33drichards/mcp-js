@@ -6,6 +6,15 @@ use axum::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 
+pub(super) fn trusted_origin(server: &str, endpoint: &str, origin: &str) -> OAuthTrustedOrigin {
+    serde_json::from_value(json!({
+        "authorization_server_origin": server,
+        "endpoint": endpoint,
+        "origin": origin
+    }))
+    .unwrap()
+}
+
 fn complete_login(authorization_url: &str) -> std::io::Result<()> {
     let url = url::Url::parse(authorization_url).unwrap();
     let args: std::collections::HashMap<_, _> = url.query_pairs().collect();
@@ -51,22 +60,21 @@ async fn split_token_origin_requires_both_explicit_trust_and_exchange_permission
     let issuer_task = tokio::spawn(async move { axum::serve(issuer, discovery).await.unwrap() });
     let token_task = tokio::spawn(async move { axum::serve(tokens, exchange).await.unwrap() });
 
-    // Zero grants, one grant revoked after discovery, an exchange veto,
-    // and a fully approved exchange. Only the last may contact /token.
-    for (grants, permit_exchange) in [(0, true), (1, true), (2, false), (2, true)] {
-        let grant = json!({
-            "authorization_server_origin": server, "endpoint": "token", "origin": origin
-        });
-        let checks = AtomicUsize::new(0);
+    let exact = [trusted_origin(&server, "token", &origin)];
+    let wrong_server = [trusted_origin("https://other.example", "token", &origin)];
+    let wrong_endpoint = [trusted_origin(&server, "authorization", &origin)];
+    // Even a blanket I/O approval cannot supply a missing origin exception.
+    // Only the final case may contact the token server.
+    for (trusted_origins, permit_exchange, expected_error) in [
+        (&[][..], true, Some("metadata")),
+        (&wrong_server[..], true, Some("metadata")),
+        (&wrong_endpoint[..], true, Some("metadata")),
+        (&exact[..], false, Some("identity.exchange")),
+        (&exact[..], true, None),
+    ] {
         let io = ServiceIo::native(move |input| {
-            let decision = match input["operation"].as_str() {
-                Some("identity.trustOrigin") if checks.fetch_add(1, Ordering::SeqCst) < grants => {
-                    json!({"allow": true, "trust_origin": grant})
-                }
-                Some("identity.exchange") => json!({"allow": permit_exchange}),
-                _ => json!({"allow": true}),
-            };
-            Ok(Some(decision))
+            let allow = permit_exchange || input["operation"] != "identity.exchange";
+            Ok(Some(json!({"allow": allow})))
         })
         .unwrap();
         let directory = tempfile::tempdir().unwrap();
@@ -81,6 +89,7 @@ async fn split_token_origin_requires_both_explicit_trust_and_exchange_permission
                 Some("public-client"),
                 None,
                 None,
+                trusted_origins,
                 None,
                 cache.to_str(),
                 complete_login,
@@ -88,26 +97,21 @@ async fn split_token_origin_requires_both_explicit_trust_and_exchange_permission
         )
         .await
         .unwrap();
-        if grants == 0 {
-            assert!(result.unwrap_err().contains("metadata discovery"));
-        } else if grants == 1 {
-            assert!(result.unwrap_err().contains("identity.trustOrigin"));
-        } else if !permit_exchange {
-            assert!(result.unwrap_err().contains("identity.exchange"));
+        if let Some(stage) = expected_error {
+            let error = result.unwrap_err();
+            assert!(error.contains(stage), "{error}");
+            assert_eq!(posts.load(Ordering::SeqCst), 0);
         } else {
             assert_eq!(result.unwrap(), "test-access");
+            assert_eq!(posts.load(Ordering::SeqCst), 1);
         }
-        assert_eq!(
-            posts.load(Ordering::SeqCst),
-            usize::from(grants == 2 && permit_exchange)
-        );
     }
     issuer_task.abort();
     token_task.abort();
 }
 
 #[tokio::test]
-async fn registration_grant_cannot_authorize_a_redirect_to_another_origin() {
+async fn trusted_registration_origin_cannot_authorize_a_redirect_to_another_origin() {
     use axum::response::Redirect;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -123,14 +127,12 @@ async fn registration_grant_cannot_authorize_a_redirect_to_another_origin() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let io = ServiceIo::native(|input| {
-        Ok(Some(if input["operation"] == TRUST_ORIGIN {
-            json!({"allow": true, "trust_origin": input["metadata"]})
-        } else {
-            json!({"allow": true})
-        }))
-    })
-    .unwrap();
+    let io = ServiceIo::for_tests();
+    let trusted_origins = [trusted_origin(
+        "https://auth.example",
+        "registration",
+        &origin,
+    )];
     for path in ["same", "other"] {
         let discovered = DiscoveredAuthorization {
             authorization_server: url::Url::parse("https://auth.example").unwrap(),
@@ -141,10 +143,10 @@ async fn registration_grant_cannot_authorize_a_redirect_to_another_origin() {
             }))
             .unwrap(),
         };
-        discovered.validate_metadata(&io).unwrap();
+        discovered.validate_metadata(&trusted_origins).unwrap();
         let result = register_dynamic_client(
             &io,
-            &discovered,
+            &discovered.metadata,
             &client,
             "test",
             "http://localhost/callback",

@@ -24,7 +24,6 @@
 //! - an object:
 //!   - `allow` (bool, explicit approval required somewhere in pre) — deny the operation when `false`
 //!   - `reason` (string, optional) — human-readable denial reason
-//!   - `trust_origin` (service `identity.trustOrigin` only) — exact origin grant
 //!   - `input` (object, pre hooks only) — replacement operation input
 //!   - `output` (object, post hooks only) — replacement operation output
 //!
@@ -1040,7 +1039,6 @@ impl Hook {
         current: Value,
         op: &str,
         allow_mutation: bool,
-        required_grant: Option<(&str, &Value)>,
     ) -> Result<Result<(Value, bool), String>, String> {
         let raw = match self {
             Hook::Native(callback) => (callback.0)(payload)?,
@@ -1052,7 +1050,7 @@ impl Hook {
                 // mutates. Its deny keeps the historical message fragment.
                 debug_assert_eq!(*phase, Phase::Pre);
                 return if chain.evaluate(payload).await? {
-                    Ok(Ok((current, required_grant.is_none())))
+                    Ok(Ok((current, true)))
                 } else {
                     Ok(Err("denied by policy".to_string()))
                 };
@@ -1091,7 +1089,7 @@ impl Hook {
                 }
                 return Ok(match result? {
                     Some(reason) => Err(format!("denied by {} ({reason})", phase.name())),
-                    None => Ok((current, required_grant.is_none())),
+                    None => Ok((current, true)),
                 });
             }
             Hook::LocalJs(eval) => {
@@ -1109,22 +1107,11 @@ impl Hook {
             Hook::Remote(eval) => eval.evaluate(payload).await?,
         };
 
-        let Some(mut raw) = raw else {
+        let Some(raw) = raw else {
             // Undefined rule / absent result: the hook abstains.
             return Ok(Ok((current, false)));
         };
 
-        // Only the requesting gate can opt in to an extra decision field.
-        // A general approval still participates in the chain, but cannot
-        // satisfy a grant bound to specific, immutable service metadata.
-        let matches_grant = match required_grant {
-            None => true,
-            Some((field, expected)) => match raw.as_object_mut().and_then(|m| m.remove(field)) {
-                None => false,
-                Some(value) if value.is_object() && &value == expected => true,
-                Some(_) => return Err(format!("invalid or mismatched '{field}' grant")),
-            },
-        };
         let result = parse_hook_result(raw, phase)?;
         if result.allow == Some(false) {
             let deny = match result.reason {
@@ -1133,9 +1120,8 @@ impl Hook {
             };
             return Ok(Err(deny));
         }
-        let granted = matches_grant && result.allow == Some(true);
         match result.replacement {
-            None => Ok(Ok((current, granted))),
+            None => Ok(Ok((current, result.allow == Some(true)))),
             Some(replacement) => {
                 if !allow_mutation {
                     return Err(format!(
@@ -1146,7 +1132,7 @@ impl Hook {
                         phase.replacement_key(),
                     ));
                 }
-                Ok(Ok((replacement, granted)))
+                Ok(Ok((replacement, result.allow == Some(true))))
             }
         }
     }
@@ -1459,14 +1445,7 @@ impl HookChain {
                 Layer::Gate(hook) => {
                     let before = input.clone();
                     match hook
-                        .run(
-                            &Phase::Pre,
-                            &before,
-                            input,
-                            &self.op,
-                            self.input_mutation,
-                            None,
-                        )
+                        .run(&Phase::Pre, &before, input, &self.op, self.input_mutation)
                         .await?
                     {
                         Err(deny) => Err(format!("{}: {}", self.op, deny)),
@@ -1581,14 +1560,7 @@ impl HookChain {
                 before_injection = Some(before_mutation.clone());
             }
             match hook
-                .run(
-                    &Phase::Pre,
-                    &before_mutation,
-                    current,
-                    &self.op,
-                    self.input_mutation,
-                    None,
-                )
+                .run(&Phase::Pre, &before_mutation, current, &self.op, self.input_mutation)
                 .await?
             {
                 Ok((next, granted)) => {
@@ -1646,43 +1618,26 @@ impl HookChain {
     ) -> Result<Value, String> {
         let mut input = request.clone();
         input["operation"] = serde_json::json!(operation);
-        self.run_immutable_pre(&input, None)
-            .await
-            .map_err(|reason| format!("{}.{operation} {reason}", self.op))?;
-        Ok(input)
-    }
-
-    /// Transport and service gates never accept replacements. A scoped
-    /// decision also requires a matching grant from an approving pre hook.
-    pub(crate) async fn run_immutable_pre(
-        &self,
-        input: &Value,
-        required_grant: Option<(&str, &Value)>,
-    ) -> Result<(), String> {
         let mut approved = false;
         for gate in self.gates() {
             if matches!(gate, Hook::FetchHeaderInject(_)) {
                 continue;
             }
             match gate
-                .run(
-                    &Phase::Pre,
-                    input,
-                    input.clone(),
-                    &self.op,
-                    false,
-                    required_grant,
-                )
+                .run(&Phase::Pre, &input, input.clone(), &self.op, false)
                 .await?
             {
                 Ok((_, grant)) => approved |= grant,
-                Err(reason) => return Err(reason),
+                Err(reason) => return Err(format!("{}.{operation} {reason}", self.op)),
             }
         }
         if !approved {
-            return Err("denied because no pre-hook approved the operation".into());
+            return Err(format!(
+                "{}.{operation} denied because no pre-hook approved the operation",
+                self.op
+            ));
         }
-        Ok(())
+        Ok(input)
     }
 
     /// Live host handles cannot be synthesized or redirected by a post hook.
@@ -1706,7 +1661,7 @@ impl HookChain {
         for hook in &self.post {
             let payload = serde_json::json!({ "input": input, "output": current });
             match hook
-                .run(&Phase::Post, &payload, current, &self.op, true, None)
+                .run(&Phase::Post, &payload, current, &self.op, true)
                 .await?
             {
                 Ok((next, _)) => current = next,

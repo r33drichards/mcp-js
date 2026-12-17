@@ -824,6 +824,10 @@ pub struct Cli {
     /// syntax does not support it.
     /// A static client_secret requires authorization_server; discovery must
     /// return that issuer and a same-origin token endpoint.
+    /// For split-origin providers, each entry in `auth.trusted_origins` must
+    /// specify `authorization_server_origin`, `endpoint` (authorization, token
+    /// or registration) and `origin`. Entries apply only to that upstream.
+    /// Issuer and token pinning still apply.
     /// Protected-resource and discovered OAuth endpoints require HTTPS unless
     /// loopback. It prints an authorization URL only when no cached credential
     /// can provide a token; cached refresh tokens renew access on connection or

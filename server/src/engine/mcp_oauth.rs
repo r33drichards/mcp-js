@@ -1,6 +1,6 @@
 //! Secure browser OAuth runtime for downstream HTTP MCP servers.
 
-use crate::service_io::{ServiceIo, TRUST_ORIGIN};
+use crate::service_io::ServiceIo;
 use serde_json::json;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,73 @@ use rmcp::transport::auth::{
 const OAUTH_BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DISCOVERY_REDIRECTS: usize = 5;
+
+/// An origin without a path, credentials, query, fragment or wildcard.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct OAuthOrigin(url::Origin);
+
+impl TryFrom<String> for OAuthOrigin {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        // Reject paths before URL normalization can collapse them to "/".
+        let invalid = "OAuth trusted_origins requires an exact origin";
+        let (scheme, authority) = value.split_once("://").ok_or(invalid)?;
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        if authority.is_empty()
+            || authority.contains(['/', '\\', '@', '?', '#', '*'])
+            || authority.ends_with(':')
+            || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(invalid.into());
+        }
+        let url = url::Url::parse(&value).map_err(|_| invalid)?;
+        validate_oauth_url(&url, "trusted origin")?;
+        if !url.scheme().eq_ignore_ascii_case(scheme)
+            || url.host_str().is_none_or(|host| host.contains('*'))
+        {
+            return Err(invalid.into());
+        }
+        Ok(Self(url.origin()))
+    }
+}
+
+impl From<OAuthOrigin> for String {
+    fn from(origin: OAuthOrigin) -> Self {
+        origin.0.ascii_serialization()
+    }
+}
+
+/// Only these advertised endpoint types support a separate origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OAuthEndpoint {
+    Authorization,
+    Token,
+    Registration,
+}
+
+/// One explicitly configured relationship for an upstream OAuth provider.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthTrustedOrigin {
+    pub authorization_server_origin: OAuthOrigin,
+    pub endpoint: OAuthEndpoint,
+    pub origin: OAuthOrigin,
+}
+
+impl OAuthTrustedOrigin {
+    pub(super) fn validate_pin(&self, pin: &url::Url) -> Result<(), String> {
+        if self.authorization_server_origin.0 != pin.origin() {
+            return Err("OAuth trusted_origins must match the pinned authorization_server".into());
+        }
+        if self.endpoint == OAuthEndpoint::Token && self.origin.0 != pin.origin() {
+            return Err("OAuth trusted_origins cannot override a pinned token origin".into());
+        }
+        Ok(())
+    }
+}
 
 /// Per-document limit for upstream MCP browser OAuth, including reconnects.
 pub const DEFAULT_OAUTH_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -49,6 +116,7 @@ pub(crate) async fn resolve_browser_oauth(
     client_id: Option<&str>,
     client_secret: Option<&str>,
     authorization_server: Option<&str>,
+    trusted_origins: &[OAuthTrustedOrigin],
     redirect_port: Option<u16>,
     token_cache: Option<&str>,
 ) -> Result<String, String> {
@@ -60,6 +128,7 @@ pub(crate) async fn resolve_browser_oauth(
         client_id,
         client_secret,
         authorization_server,
+        trusted_origins,
         redirect_port,
         token_cache,
         open_browser,
@@ -75,6 +144,7 @@ async fn resolve_browser_oauth_with_opener<F>(
     client_id: Option<&str>,
     client_secret: Option<&str>,
     authorization_server: Option<&str>,
+    trusted_origins: &[OAuthTrustedOrigin],
     redirect_port: Option<u16>,
     token_cache: Option<&str>,
     open: F,
@@ -100,6 +170,11 @@ where
             .await
             .map_err(|_| oauth_failure(server_name, "metadata discovery"))?,
     };
+    // All discovery paths converge here, before reading the cache or using
+    // any endpoint. Reconnects resolve against the same upstream config.
+    discovered
+        .validate_metadata(trusted_origins)
+        .map_err(|_| oauth_failure(server_name, "metadata validation"))?;
     if let Some(expected) = pinned_authorization_server.as_ref() {
         validate_pinned_authorization_metadata(expected, &discovered)
             .map_err(|_| oauth_failure(server_name, "metadata validation"))?;
@@ -136,9 +211,10 @@ where
     } else {
         None
     };
-    if let Some(token) = resolve_cached_token(&store, cached_client, &discovered, &http_client)
-        .await
-        .map_err(|_| oauth_failure(server_name, "cached token retrieval"))?
+    if let Some(token) =
+        resolve_cached_token(&store, cached_client, &discovered.metadata, &http_client)
+            .await
+            .map_err(|_| oauth_failure(server_name, "cached token retrieval"))?
     {
         return Ok(token);
     }
@@ -175,7 +251,7 @@ where
         None => {
             let registration = register_dynamic_client(
                 io,
-                &discovered,
+                &discovered.metadata,
                 &http_client,
                 "mcp-js",
                 &redirect_uri,
@@ -205,10 +281,8 @@ where
 
     let endpoint = url::Url::parse(&authorization_url)
         .map_err(|_| oauth_failure(server_name, "authorization URL"))?;
-    discovered.check_origin(io, "authorization", &endpoint)?;
     check_endpoint(io, "identity.prompt", &endpoint)?;
     println!("[mcp-js] Authorize '{server_name}' by opening:\n  {authorization_url}");
-    discovered.check_origin(io, "authorization", &endpoint)?;
     check_endpoint(io, "identity.launch", &endpoint)?;
     if open(&authorization_url).is_err() {
         tracing::warn!(server = %server_name, "Could not open browser; use the printed authorization URL");
@@ -223,7 +297,6 @@ where
 
     let token_endpoint = url::Url::parse(&discovered.metadata.token_endpoint)
         .map_err(|_| oauth_failure(server_name, "token endpoint"))?;
-    discovered.check_origin(io, "token", &token_endpoint)?;
     check_endpoint(io, "identity.exchange", &token_endpoint)?;
     let _permit = super::native_io::NativeIoBudget::fallback()
         .reserve_operation("OAuth JSON")
@@ -355,12 +428,10 @@ async fn discover_authorization_server(
         )
         .await?
         {
-            let discovered = DiscoveredAuthorization {
+            return Ok(Some(DiscoveredAuthorization {
                 authorization_server: authorization_server.clone(),
                 metadata,
-            };
-            discovered.validate_metadata(io)?;
-            return Ok(Some(discovered));
+            }));
         }
     }
     Ok(None)
@@ -369,7 +440,7 @@ async fn discover_authorization_server(
 async fn resolve_cached_token(
     store: &FileCredentialStore,
     static_client: Option<CachedClientRegistration>,
-    discovered: &DiscoveredAuthorization,
+    metadata: &AuthorizationMetadata,
     client: &reqwest::Client,
 ) -> Result<Option<String>, AuthError> {
     let Some(credentials) = store.load().await? else {
@@ -409,7 +480,7 @@ async fn resolve_cached_token(
         store,
         &credentials,
         &client_config,
-        discovered,
+        metadata,
         client,
         refresh_token,
     )
@@ -420,15 +491,13 @@ async fn refresh_cached_token(
     store: &FileCredentialStore,
     credentials: &StoredCredentials,
     client_config: &CachedClientRegistration,
-    discovered: &DiscoveredAuthorization,
+    metadata: &AuthorizationMetadata,
     client: &reqwest::Client,
     refresh_token: &str,
 ) -> Result<Option<String>, AuthError> {
-    let url = url::Url::parse(&discovered.metadata.token_endpoint)
+    let url = url::Url::parse(&metadata.token_endpoint)
         .map_err(|_| AuthError::InternalError("invalid token endpoint".to_string()))?;
-    discovered
-        .check_origin(&store.io, "token", &url)
-        .map_err(AuthError::InternalError)?;
+    validate_oauth_url(&url, "token endpoint").map_err(AuthError::InternalError)?;
     let mut form = vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh_token.to_string()),
@@ -512,13 +581,12 @@ struct DynamicClientRegistrationResponse {
 
 async fn register_dynamic_client(
     io: &ServiceIo,
-    discovered: &DiscoveredAuthorization,
+    metadata: &AuthorizationMetadata,
     client: &reqwest::Client,
     client_name: &str,
     redirect_uri: &str,
     scopes: &[&str],
 ) -> Result<CachedClientRegistration, String> {
-    let metadata = &discovered.metadata;
     let endpoint = metadata.registration_endpoint.as_deref().ok_or_else(|| {
         "OAuth authorization server does not support dynamic registration".to_string()
     })?;
@@ -538,7 +606,7 @@ async fn register_dynamic_client(
         if url.origin() != registration_origin {
             return Err("cross-origin OAuth registration redirect".into());
         }
-        discovered.check_origin(io, "registration", &url)?;
+        validate_oauth_url(&url, "registration endpoint")?;
         check_endpoint(io, "identity.register", &url)?;
         let response = client
             .post(url.clone())
@@ -1022,15 +1090,8 @@ fn parse_authorization_server_pin(
     let url = url::Url::parse(configured)
         .map_err(|_| "OAuth authorization_server is not a valid URL".to_string())?;
     validate_oauth_url(&url, "authorization_server")?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(
-            "OAuth authorization_server cannot contain credentials, a query, or a fragment"
-                .to_string(),
-        );
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("OAuth authorization_server cannot contain a query or a fragment".into());
     }
     Ok(Some(url))
 }
@@ -1070,14 +1131,18 @@ fn validate_pinned_authorization_metadata(
 }
 
 fn validate_oauth_url(url: &url::Url, label: &str) -> Result<(), String> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("OAuth {label} cannot contain credentials"));
+    }
     if url.scheme() == "https" {
         return Ok(());
     }
-    let loopback = matches!(url.host_str(), Some("localhost"))
-        || url
-            .host_str()
-            .and_then(|host| host.parse::<std::net::IpAddr>().ok())
-            .is_some_and(|address| address.is_loopback());
+    let loopback = match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    };
     if url.scheme() == "http" && loopback {
         return Ok(());
     }
@@ -1087,46 +1152,45 @@ fn validate_oauth_url(url: &url::Url, label: &str) -> Result<(), String> {
 }
 
 impl DiscoveredAuthorization {
-    fn validate_metadata(&self, io: &ServiceIo) -> Result<(), String> {
+    fn validate_metadata(&self, trusted_origins: &[OAuthTrustedOrigin]) -> Result<(), String> {
+        let server = self.authorization_server.origin();
         let metadata = &self.metadata;
+        // An issuer identifies the server and is never an endpoint exception.
+        if let Some(issuer) = &metadata.issuer {
+            let url = url::Url::parse(issuer).map_err(|_| "invalid OAuth issuer")?;
+            validate_oauth_url(&url, "issuer URL")?;
+            if url.origin() != server {
+                return Err("OAuth issuer does not match the authorization server origin".into());
+            }
+        }
         for (endpoint, value) in [
-            ("issuer", metadata.issuer.as_deref()),
             (
-                "authorization",
-                Some(metadata.authorization_endpoint.as_str()),
+                OAuthEndpoint::Authorization,
+                Some(&metadata.authorization_endpoint),
             ),
-            ("token", Some(metadata.token_endpoint.as_str())),
-            ("registration", metadata.registration_endpoint.as_deref()),
+            (OAuthEndpoint::Token, Some(&metadata.token_endpoint)),
+            (
+                OAuthEndpoint::Registration,
+                metadata.registration_endpoint.as_ref(),
+            ),
         ] {
             let Some(value) = value else { continue };
             let url = url::Url::parse(value).map_err(|_| "invalid OAuth endpoint")?;
-            self.check_origin(io, endpoint, &url)?;
+            validate_oauth_url(&url, "authorization metadata")?;
+            let origin = url.origin();
+            if origin != server
+                && !trusted_origins.iter().any(|rule| {
+                    rule.authorization_server_origin.0 == server
+                        && rule.endpoint == endpoint
+                        && rule.origin.0 == origin
+                })
+            {
+                return Err(
+                    "OAuth endpoint origin is not trusted for this authorization server".into(),
+                );
+            }
         }
         Ok(())
-    }
-
-    // Check at discovery and again before each use. A policy can be reloaded
-    // while the user is in the browser. Never cache a cross-origin grant.
-    fn check_origin(&self, io: &ServiceIo, endpoint: &str, url: &url::Url) -> Result<(), String> {
-        validate_oauth_url(url, "authorization metadata")?;
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err("OAuth endpoint cannot contain credentials".into());
-        }
-        let server = self.authorization_server.origin();
-        if url.origin() == server {
-            return Ok(());
-        }
-        if endpoint == "issuer" {
-            return Err("OAuth issuer does not match the authorization server origin".into());
-        }
-        io.check(
-            TRUST_ORIGIN,
-            json!({
-                "authorization_server_origin": server.ascii_serialization(),
-                "endpoint": endpoint,
-                "origin": url.origin().ascii_serialization(),
-            }),
-        )
     }
 }
 
@@ -1590,33 +1654,23 @@ mod tests {
     }
 
     #[test]
-    fn security_regression_discovery_requires_consistent_origins() {
+    fn discovery_requires_consistent_origins_by_default() {
         let mut discovered = test_discovered("https://auth.example");
-        discovered.validate_metadata(&ServiceIo::default()).unwrap();
+        discovered.validate_metadata(&[]).unwrap();
         discovered.metadata.token_endpoint = "https://other.example/token".into();
-        assert!(
-            discovered
-                .validate_metadata(&ServiceIo::for_tests())
-                .is_err()
-        );
+        assert!(discovered.validate_metadata(&[]).is_err());
     }
 
     #[test]
-    fn origin_grant_is_exact_and_exposes_only_origins_and_endpoint_type() {
-        let io = ServiceIo::native(|input| {
-            assert_eq!(input["operation"], TRUST_ORIGIN);
-            let grant = json!({
-                "authorization_server_origin": "https://login.example",
-                "endpoint": "token",
-                "origin": "https://tokens.example"
-            });
-            Ok(Some(json!({"allow": true, "trust_origin": grant})))
-        })
-        .unwrap();
+    fn trusted_origins_match_effective_ports_and_preserve_url_and_pin_checks() {
+        let rules = [origin_tests::trusted_origin(
+            "https://login.example",
+            "token",
+            "https://tokens.example",
+        )];
         let mut split = test_discovered("https://login.example/tenant");
         split.metadata.token_endpoint = "https://tokens.example:443/token?q=private".into();
-        split.validate_metadata(&io).unwrap();
-        // Explicit endpoint trust cannot move a pinned token endpoint.
+        split.validate_metadata(&rules).unwrap();
         assert!(
             validate_pinned_authorization_metadata(&split.authorization_server, &split).is_err()
         );
@@ -1628,30 +1682,30 @@ mod tests {
             "https://user:password@login.example/token",
         ] {
             split.metadata.token_endpoint = url.into();
-            assert!(split.validate_metadata(&io).is_err(), "{url}");
+            assert!(split.validate_metadata(&rules).is_err(), "{url}");
         }
-        let mut other = test_discovered("https://other.example");
-        other.metadata.token_endpoint = "https://tokens.example/token".into();
-        assert!(other.validate_metadata(&io).is_err());
-        let mut other = test_discovered("https://login.example");
-        other.metadata.registration_endpoint = Some("https://tokens.example/register".into());
-        assert!(other.validate_metadata(&io).is_err());
     }
 
     #[test]
-    fn endpoint_grants_never_reassign_the_issuer() {
-        let io = ServiceIo::native(|input| {
-            Ok(Some(
-                json!({"allow": true, "trust_origin": input["metadata"]}),
-            ))
-        })
-        .unwrap();
+    fn trusted_endpoints_never_reassign_the_issuer() {
+        let rules = [
+            origin_tests::trusted_origin(
+                "https://auth.example",
+                "authorization",
+                "https://login.example",
+            ),
+            origin_tests::trusted_origin(
+                "https://auth.example",
+                "registration",
+                "https://clients.example",
+            ),
+        ];
         let mut split = test_discovered("https://auth.example");
         split.metadata.authorization_endpoint = "https://login.example/authorize".into();
         split.metadata.registration_endpoint = Some("https://clients.example/register".into());
-        split.validate_metadata(&io).unwrap();
+        split.validate_metadata(&rules).unwrap();
         split.metadata.issuer = Some("https://login.example".into());
-        assert!(split.validate_metadata(&io).is_err());
+        assert!(split.validate_metadata(&rules).is_err());
     }
 
     fn test_authorization_metadata(issuer: &str) -> serde_json::Value {
@@ -1863,6 +1917,7 @@ mod tests {
             Some("client-id"),
             None,
             None,
+            &[],
             None,
             cache.to_str(),
             unexpected_cache_test_browser,
@@ -1900,6 +1955,7 @@ mod tests {
             Some("client-id"),
             None,
             None,
+            &[],
             None,
             cache.to_str(),
             unexpected_cache_test_browser,
@@ -1938,6 +1994,7 @@ mod tests {
             Some("client-id"),
             Some("client-secret"),
             Some(&server.url),
+            &[],
             None,
             cache.to_str(),
             unexpected_cache_test_browser,
@@ -2024,7 +2081,7 @@ mod tests {
             &store,
             &credentials,
             &client_config,
-            &discovered,
+            &discovered.metadata,
             &client,
             "refresh-secret",
         )
@@ -2048,7 +2105,7 @@ mod tests {
             credentials("expired-access", Some("refresh-secret"), 1, 0),
         )
         .await;
-        let token = resolve_browser_oauth_with_opener(&ServiceIo::for_tests(), "calendar", &format!("{}/mcp", server.url), None, Some("client-id"), None, None, None, cache.to_str(), |authorization_url| {
+        let token = resolve_browser_oauth_with_opener(&ServiceIo::for_tests(), "calendar", &format!("{}/mcp", server.url), None, Some("client-id"), None, None, &[], None, cache.to_str(), |authorization_url| {
             let url = url::Url::parse(authorization_url).unwrap();
             let redirect_uri = url.query_pairs().find(|(key, _)| key == "redirect_uri").unwrap().1.into_owned();
             let state = url.query_pairs().find(|(key, _)| key == "state").unwrap().1.into_owned();

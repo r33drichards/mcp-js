@@ -68,7 +68,6 @@ minimum set for the configured issuer and token cache.
 | Operation | Fixed metadata and timing |
 | --- | --- |
 | `identity.discover`, `identity.register` | `origin` on each discovery or client registration request, including redirects |
-| `identity.trustOrigin` | `authorization_server_origin`, `endpoint` and `origin` at discovery and before each use of an endpoint on a different origin |
 | `identity.exchange`, `identity.refresh` | `origin` of the token endpoint on each exchange or refresh |
 | `identity.cachePath` | `name` of a default cache location source, such as `HOME`. An explicit `token_cache` path skips this lookup |
 | `identity.readCredential` | `path` and `action` of `metadata` or `read`, including during invalidation |
@@ -92,34 +91,62 @@ must share the selected OAuth authorization server's scheme, host and
 effective port. The MCP resource itself can be on a different host.
 Discovery checks every advertised endpoint, including optional registration.
 
-For example, an unpinned public client might use `https://login.example.com`
-for authorization and `https://tokens.example.com` for token exchange.
-Add this local JavaScript hook to the existing `service.pre` chain to
-trust the token endpoint for this provider.
+Set `auth.trusted_origins` on an individual upstream to allow an exception.
+Omitting the list or setting it to `[]` keeps the same-origin default.
+This `--mcp-config` example lets a public client use a separate token
+origin when the discovered authorization server is `https://login.example.com`.
 
-```js
-function pre({ operation, metadata }) {
-  if (operation !== "identity.trustOrigin") return
-  if (metadata.authorization_server_origin === "https://login.example.com" &&
-      metadata.endpoint === "token" &&
-      metadata.origin === "https://tokens.example.com") {
-    return { allow: true, trust_origin: metadata }
+```json
+[
+  {
+    "name": "calendar",
+    "transport": "http",
+    "url": "https://calendar.example.com/mcp",
+    "auth": {
+      "type": "oauth_browser",
+      "client_id": "calendar-cli",
+      "trusted_origins": [
+        {
+          "authorization_server_origin": "https://login.example.com",
+          "endpoint": "token",
+          "origin": "https://tokens.example.com"
+        }
+      ]
+    }
   }
-}
+]
 ```
 
-Use `authorization`, `token` or `registration` for `endpoint`. Match all
-three values against trusted constants before returning the grant. Origins
-omit paths, trailing slashes and default ports. A local Rego pre hook or
-an embedded `ServiceIo::native` callback can return the same object.
-An ordinary `{allow: true}` or a boolean policy alone cannot authorize an
-exception. Any veto still blocks it. Keep separate grants for the actual
-requests, including `identity.exchange` and `identity.refresh`. The service
-checks trust again before each use, including after a policy reload.
+For the same configuration in a TOML file passed to `--config`, use
+
+```toml
+[[mcp_servers]]
+name = "calendar"
+transport = "http"
+url = "https://calendar.example.com/mcp"
+
+[mcp_servers.auth]
+type = "oauth_browser"
+client_id = "calendar-cli"
+
+[[mcp_servers.auth.trusted_origins]]
+authorization_server_origin = "https://login.example.com"
+endpoint = "token"
+origin = "https://tokens.example.com"
+```
+
+Each entry matches one authorization server origin, one endpoint type
+(`authorization`, `token` or `registration`) and one destination origin.
+Use exact origins without wildcards, credentials, paths, queries or fragments.
+The default port and a trailing slash are optional. The example grants no
+exception for registration or for other upstreams. The service policy still
+has to approve each request, including `identity.exchange` and
+`identity.refresh`. A service hook cannot add trusted origins.
 
 The issuer must stay on the authorization server's origin. A configured
 `authorization_server` still requires that exact issuer and a same-origin
-token endpoint, including when a static client secret is used. Registration
+token endpoint, including when a static client secret is used. The client
+rejects conflicting entries before connecting. Registration
 redirects must stay on the original registration origin. OAuth endpoints
 must use HTTPS except on loopback and cannot contain URL credentials.
 

@@ -3,13 +3,11 @@
 pub mod transport;
 use crate::engine::{
     RuntimeError,
-    hooks::{HookCaps, HookChain},
+    hooks::{HookCaps, HookChain, PreOutcome},
     opa::OperationPolicies,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, RwLock, mpsc};
-
-pub(crate) const TRUST_ORIGIN: &str = "identity.trustOrigin";
 
 // This list is also the source for the service reference and inventory test.
 pub const OPERATIONS: &[&str] = &[
@@ -36,7 +34,6 @@ pub const OPERATIONS: &[&str] = &[
     "functions.flush",
     "identity.jwks",
     "identity.discover",
-    TRUST_ORIGIN,
     "identity.register",
     "identity.exchange",
     "identity.refresh",
@@ -296,11 +293,14 @@ impl ServiceIo {
                 let _quiet =
                     tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
                 while let Ok((input, reply)) = rx.recv() {
-                    // A blanket service allow must never opt a provider into
-                    // cross-origin OAuth. Only the host supplies this metadata.
-                    let grant = (input["operation"] == TRUST_ORIGIN)
-                        .then_some(("trust_origin", &input["metadata"]));
-                    let decision = runtime.block_on(chain.run_immutable_pre(&input, grant));
+                    let decision =
+                        runtime
+                            .block_on(chain.run_pre(input.clone()))
+                            .and_then(|outcome| match outcome {
+                                PreOutcome::Allow(effective) if effective == input => Ok(()),
+                                PreOutcome::Allow(_) => Err("service inputs are immutable".into()),
+                                PreOutcome::Deny(reason) => Err(reason),
+                            });
                     let _ = reply.send(decision);
                 }
             })
@@ -383,56 +383,9 @@ mod tests {
             assert!(seen.insert(op));
             assert!(ServiceIo::default().check(op, Value::Null).is_err());
             assert!(observer.check(op, Value::Null).is_err());
-            let result = allow.check(op, Value::Null);
-            if *op == TRUST_ORIGIN {
-                assert!(result.is_err());
-            } else {
-                result.unwrap();
-            }
+            allow.check(op, Value::Null).unwrap();
         }
         assert!(allow.check("new_io", Value::Null).is_err());
-    }
-
-    #[test]
-    fn origin_trust_requires_a_scoped_pre_hook_and_respects_reload_and_vetoes() {
-        let grant = json!({
-            "authorization_server_origin": "https://login.example.com",
-            "endpoint": "token",
-            "origin": "https://tokens.example.com"
-        });
-        let policy = |pre: Vec<&str>, allow: bool| {
-            serde_json::from_value(json!({
-                "pre": pre.into_iter().map(|url| json!({"url":url})).collect::<Vec<_>>(),
-                "policies": [{"url":format!("inline:rego:package mcp.service\nallow := {allow}")}]
-            }))
-            .unwrap()
-        };
-        let js = r#"inline:js:function pre({operation, metadata}) {
-            if (operation === "identity.trustOrigin" &&
-                metadata.authorization_server_origin === "https://login.example.com" &&
-                metadata.endpoint === "token" && metadata.origin === "https://tokens.example.com")
-                return {allow: true, trust_origin: metadata}
-        }"#;
-        let registry = ServiceRegistry::new(policy(vec![js], true)).unwrap();
-        let io = registry.service_io();
-        io.check(TRUST_ORIGIN, grant.clone()).unwrap();
-        let mut other = grant.clone();
-        other["endpoint"] = json!("registration");
-        assert!(io.check(TRUST_ORIGIN, other).is_err());
-
-        registry.reload(policy(vec![], true)).unwrap();
-        assert!(io.check(TRUST_ORIGIN, grant.clone()).is_err());
-        io.check("identity.exchange", json!({"origin": grant["origin"]}))
-            .unwrap();
-
-        let rego = format!(
-            "inline:rego:package mcp.service\npre := {{\"allow\":true, \"trust_origin\":{grant}}}"
-        );
-        registry.reload(policy(vec![&rego], true)).unwrap();
-        io.check(TRUST_ORIGIN, grant.clone()).unwrap();
-        assert!(io.check("identity.exchange", grant.clone()).is_err());
-        registry.reload(policy(vec![&rego], false)).unwrap();
-        assert!(io.check(TRUST_ORIGIN, grant).is_err());
     }
 
     #[test]
