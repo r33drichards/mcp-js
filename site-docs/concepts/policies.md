@@ -1,6 +1,6 @@
 # Security policies (OPA/Rego)
 
-mcp-v8 gates every host capability — network access, filesystem operations, subprocess execution, ES module imports, and upstream MCP tool calls — through an embedded policy engine. This page explains the design of that system, the trade-offs between local and remote evaluation, and the exact information each category of policy receives.
+mcp-v8 gates each capability exposed to guest JavaScript — network access, filesystem operations, subprocess execution, ES module imports, and upstream MCP tool calls — through an embedded policy engine. This page explains the design of that system, the trade-offs between local and remote evaluation, and the exact information each category of policy receives.
 
 > **Direction:** policies are implemented in terms of [hooks](hooks.md) — a configured policy chain runs as the final *pre hook* of its operation. The `policies` key remains fully supported, but hooks are the primary vocabulary going forward; new gating, rewriting, and observing behavior should be written as hooks.
 
@@ -15,7 +15,7 @@ JavaScript code running inside a V8 isolate has no host access by default. Each 
 | `Deno.Command` / `child_process.exec` | subprocess policy present | `subprocess` |
 | ES `import` | `--allow-external-modules` + policy | `modules` |
 | `mcp.callTool()` | `--mcp-server` + MCP tools policy | `mcp_tools` |
-| MCP content in JavaScript | `mcp_proxy` approval on the `js` surface and service approval | `mcp_proxy` |
+| MCP content in JavaScript | `mcp_proxy` approval on the `js` surface | `mcp_proxy` |
 | `run_js` `file` parameter | run_js_file policy | `run_js_file` |
 
 Some APIs are omitted when unconfigured. Others remain visible and deny calls without an explicit pre-hook grant. The [operation inventory](#operation-inventory) lists the gates and their limits.
@@ -24,7 +24,7 @@ The `run_js_file` category is slightly different from the others: rather than ga
 
 ## Startup validation
 
-Omit an optional I/O category to leave it disabled. If you configure a category,
+Omit a guest I/O category to leave it disabled. If you configure a category,
 supply a policy, a pre-hook or a stack gate capable of approving requests.
 An empty object, a post-hook alone or a stack containing only an executor
 fails startup. For example, remove `"subprocess": {}` to disable subprocesses
@@ -32,7 +32,8 @@ or supply a subprocess policy. A rejected reload keeps the previous registry.
 
 Validation checks the structure of the chain. A pre-hook can still abstain
 at runtime. Each attempt requires an explicit grant, and a veto stops it.
-Service and nested hook I/O retain their additional local policy requirements.
+Nested hook I/O requires its own local permissions. The standalone server
+supports an optional [service policy](#service-operations).
 
 ## Default-deny within a category
 
@@ -255,7 +256,7 @@ The caller policy never receives webhook secrets or event payloads.
 The default local rule is `data.mcp.proxy.allow`. The example in
 `policies/mcp_proxy.rego` allows a local MCP client to open the README and
 the review skill on `east`. It grants no access to JavaScript or HTTP.
-The host must separately approve [service operations](mcp-client.md#service-operations)
+A configured host policy must separately approve [service operations](mcp-client.md#service-operations)
 for the source, including `mcp.proxy` for each attempt.
 
 ## Security implications
@@ -412,11 +413,24 @@ service. Use OS sandboxing and deployment-level egress controls as well.
 
 ## Service operations
 
-The CLI requires a `service` policy even when guest JavaScript only computes
-a value. The service must open its own transport. An embedded, stateless
-engine can keep execution records in memory without opening a persistent
-database. A guest hook, capability flag, or storage selection grants no
-service permissions.
+The standalone server trusts its own infrastructure by default. It can
+accept HTTP and MCP requests, start disposable workers, read execution
+status, persist metadata and replicate Raft state without running a policy
+evaluator. For example, polling `GET /api/executions/{id}` requires no
+`execution.read` grant. Configured authentication, Host and Origin checks,
+storage ownership and cluster tokens still apply.
+
+JavaScript in V8 needs explicit permission for each I/O attempt, including
+work the host performs on its behalf. For example, `fetch` needs a guest
+grant even though the server can accept HTTP requests. Console output
+requires `console` even when the server can read its execution records.
+
+To restrict infrastructure too, supply a local `service` entry. This enables
+the checks below in the server and its disposable workers. Each status poll
+then needs transport and `execution.read` approval. Removing the entry removes
+these extra restrictions. An empty, null or invalid entry fails startup.
+Embedded hosts retain the [explicit service grant requirement](../reference/uniffi-bindings.md)
+for host I/O.
 
 Service inputs have a fixed shape. For example, a local HTTP listener checks
 

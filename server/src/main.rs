@@ -98,11 +98,8 @@ fn main() -> Result<()> {
         PolicyBootstrapConfig::default()
     };
 
-    let service_io = ServiceIo::new(policy_config.service.take())?
+    let service_io = ServiceIo::for_server(policy_config.service.take())?
         .with_oauth_max_response_bytes(cli.oauth_max_response_bytes)?;
-    if !service_io.is_configured() {
-        anyhow::bail!("server transport requires an explicit service policy in --policies-json");
-    }
     let log_policy = service_io.clone();
     tracing_subscriber::fmt()
         .with_writer(move || LogWriter(log_policy.clone()))
@@ -1339,7 +1336,7 @@ where
     // listener-wide Host/Origin boundary or consume a rejected request body.
     let app = apply_request_security(app, allowed_hosts, allowed_origins);
 
-    let app = app.layer(axum::middleware::from_fn_with_state(service.clone(),transport::authorize));
+    let app = transport::with_service_policy(app, service);
     let listener = Listener::bind(service,"http",bind).await?;
     tracing::info!("Streamable HTTP server listening on {}", bind);
 
@@ -1427,7 +1424,7 @@ async fn start_sse_server(
     // /message and the REST/function routers merged beside it.
     let app = apply_request_security(app, allowed_hosts, allowed_origins);
 
-    let app = app.layer(axum::middleware::from_fn_with_state(service.clone(),transport::authorize));
+    let app = transport::with_service_policy(app, service);
     let listener = Listener::bind(service,"sse",addr).await?;
     tracing::info!("SSE server listening on {}", addr);
 

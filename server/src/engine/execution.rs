@@ -655,7 +655,9 @@ impl ExecutionRegistry {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<ExecutionInfo>, String> {
-        self.policy.check("execution.read", serde_json::json!({"id":id}))?;
+        if let Some(service) = self.policy.service() {
+            service.check("execution.read", serde_json::json!({"id":id}))?;
+        }
         if let Some(error) = self.persistence_errors.get(id) {
             return Err(format!(
                 "execution metadata persistence failed: {}",

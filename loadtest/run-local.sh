@@ -5,6 +5,7 @@
 #   ./loadtest/run-local.sh                           # cluster-stateful, 1000 req/s, 60s
 #   ./loadtest/run-local.sh single stateless           # single-stateless
 #   ./loadtest/run-local.sh cluster stateful 5000 30s  # cluster-stateful, 5000 req/s, 30s
+#   LOADTEST_SERVICE_POLICY=1 ./loadtest/run-local.sh single stateless 100 60s
 set -euo pipefail
 
 TOPOLOGY="${1:-cluster}"
@@ -12,6 +13,14 @@ MODE="${2:-stateful}"
 RATE="${3:-1000}"
 DURATION="${4:-60s}"
 LABEL="${TOPOLOGY}-${MODE}"
+export LOADTEST_SERVICE_POLICY="${LOADTEST_SERVICE_POLICY:-0}"
+if [[ ! "$LOADTEST_SERVICE_POLICY" =~ ^[01]$ ]]; then
+  echo "LOADTEST_SERVICE_POLICY must be 0 (server default) or 1 (explicit service policy)" >&2
+  exit 1
+fi
+if [ "$LOADTEST_SERVICE_POLICY" = 1 ]; then
+  LABEL="${LABEL}-service-policy"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -63,6 +72,7 @@ mkdir -p "${DATA_DIR}/node"{1,2,3}/{heaps,sessions}
 
 echo "============================================================"
 echo "  Benchmark: ${LABEL} @ ${RATE} req/s for ${DURATION}"
+echo "  LOADTEST_SERVICE_POLICY=$LOADTEST_SERVICE_POLICY"
 echo "============================================================"
 echo ""
 

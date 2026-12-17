@@ -49,22 +49,18 @@ Apple Silicon (arm64).
 
 ## Start a local server
 
-From a matching repository checkout, review `policies/service.rego`. The
-development profile allows loopback listeners, worker processes and local
-service storage. The separate console rule below allows `console.log`.
-For a Nix build, substitute `./result/bin/server` for `mcp-v8`.
+The standalone server on `main` needs only the guest permissions your code
+uses. This example permits `console.log` on a loopback server. For a Nix
+build, substitute `./result/bin/server` for `mcp-v8`.
 
 ```bash
 mcp-v8 --bind-host 127.0.0.1 --http-port 8080 --heap-store none \
-  --policies-json "{
-    \"service\":{\"policies\":[{\"url\":\"file://$PWD/policies/service.rego\"}]},
-    \"console\":{\"pre\":[{\"url\":\"inline:js:function pre(i){return {allow:i.level===0}}\"}]}
-  }"
+  --policies-json '{"console":{"pre":[{"url":"inline:js:function pre(i){return {allow:i.level===0}}"}]}}'
 ```
 
 Other guest capabilities require [their own grants](../how-to/policies.md).
-For a different bind address or remote storage, review the
-[service operations](../concepts/policies.md#service-operations) first.
+To restrict server infrastructure, add the [local service policy](../how-to/policies.md#start-a-local-server).
+The v0.24.0 release requires this additional entry.
 
 ## Download from a running server
 
@@ -80,7 +76,7 @@ not embed binaries; those endpoints then return 404.)
 
 ## Docker / Docker Compose
 
-The repository includes Compose stacks for common topologies. When using a current build, configure service grants for the container listener, workers and selected storage before launch.
+The repository includes Compose stacks for common topologies. The packaged image supplies a service policy. Review its listener, worker and storage grants before launch.
 
 | File | Topology |
 |------|----------|

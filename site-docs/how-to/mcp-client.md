@@ -143,10 +143,9 @@ A missing, empty or malformed value fails the connection before the
 first request. Restart the service to load a new process environment.
 The compact `--mcp-server` syntax has no auth fields.
 
-In addition to the [service operations](../concepts/mcp-client.md#service-operations)
-above, grant the host permission to read this variable for this upstream
-and attach the credential. For example, include these decisions in your
-existing service pre hook.
+If you use a [service policy](../concepts/mcp-client.md#service-operations),
+allow the host to read this variable for this upstream and attach the
+credential. You can add these decisions to your existing service pre hook.
 
 ```js
 if (operation === "runtime.environment" && metadata.name === "WEECHAT_MCP_TOKEN") {

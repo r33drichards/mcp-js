@@ -114,6 +114,40 @@ failures. Local TCP integration, bounded model exploration, and real-storage
 restart tests cover different boundaries; none alone proves arbitrary
 network/storage fault behavior or exactly-once external effects.
 
+## Request a load test on a pull request
+
+Add the **`load-test`** label to a PR from this repository targeting
+`main`. The **PR integration tests** workflow benchmarks the current
+merge commit on one node and a three-node cluster, with and without
+heap saves. GitHub Actions posts the results and a link to the workflow
+run in the PR conversation.
+
+To test a later commit, remove and reapply `load-test`. Each addition
+requests one run and refreshes the same comment. Pushing to the PR or
+adding `integration-tests` leaves this benchmark alone. Pushes to `main`
+still run it automatically. To choose different rates or durations,
+use **Actions → Load Test → Run workflow**.
+
+## Measure the cost of an optional service policy
+
+Run the same release binary twice with k6 and jq installed. Each invocation
+starts a fresh server and data directory. The second adds the loopback
+service policy, keeping the same guest grants and 50 ms status polling.
+
+```bash
+export LOADTEST_RESULTS_DIR="$(mktemp -d)"
+export LOADTEST_RAW=0
+LOADTEST_SERVICE_POLICY=0 loadtest/run-local.sh single stateless 100 60s
+LOADTEST_SERVICE_POLICY=1 loadtest/run-local.sh single stateless 100 60s
+cat "$LOADTEST_RESULTS_DIR/benchmark-report.md"
+```
+
+The report marks the second row with `-service-policy`. Compare completed
+iterations per second, success rate, p95 duration and dropped iterations.
+Dropped arrivals never started and are excluded from the success rate.
+Use `cluster` for three nodes or `stateful` to include heap saves.
+Set `LOADTEST_SERVER_BIN` to select a previously built server.
+
 ## Reproduce the filesystem workload
 
 The [filesystem grep benchmark](https://github.com/r33drichards/mcp-js/blob/main/loadtest/fs-grep.md)

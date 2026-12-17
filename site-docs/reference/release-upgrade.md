@@ -6,12 +6,17 @@ a particular platform artifact has finished publishing.
 
 ## Explicit approval required
 
-Add a [service policy](../concepts/policies.md#service-operations) before
-upgrading any server, including a metadata-only replica. Each transport,
-persistent store and worker needs its own grants. Supply these in the same
-policy map as the guest rules. Validate the [local server example](../how-to/policies.md#start-a-local-server)
-before rollout. Update clients that rely on implicit console output, timers,
-entropy, or credential refresh.
+On current `main`, the standalone server can start without a
+[service policy](../concepts/policies.md#service-operations). The v0.24.0
+release required this entry. Existing configurations continue to enforce
+all their service checks. Keep the entry if you rely on restrictions such
+as a loopback-only listener, approved storage backends or upstream origins.
+Omitting it lets the server use the configured infrastructure directly.
+Review the bind address and authentication settings before deploying.
+Embedded SDK service permissions are unchanged.
+
+Guest operations still require approval, including console output, timers,
+entropy and credential refresh.
 
 Remove empty I/O categories before upgrading. [Startup validation](../concepts/policies.md#startup-validation)
 also rejects post-only and executor-only chains. If you use

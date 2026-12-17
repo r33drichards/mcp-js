@@ -559,9 +559,9 @@ pub struct Cli {
 
     /// Run as a metadata-only cluster node: serve Raft replication of session
     /// metadata (session log, heap tags, fs labels) without guest execution.
-    /// The service policy must authorize the node’s Raft HTTP server
-    /// on --cluster-port, where it acts purely as a leader or replica for the
-    /// replicated metadata store. Requires --cluster-port and conflicts with
+    /// If configured, the service policy must authorize the Raft HTTP
+    /// server on --cluster-port. The node acts as a leader or replica for
+    /// the metadata store. Requires --cluster-port and conflicts with
     /// the MCP transports and all JS-execution configuration.
     #[arg(
         long = "metadata-only",
@@ -782,7 +782,10 @@ pub struct Cli {
     /// via local Rego files and/or remote OPA servers, plus composable
     /// pre/post hooks that can deny or mutate operation inputs and outputs.
     /// Policies run as the final pre hook, so they always evaluate the
-    /// effective (post-mutation) input.
+    /// effective (post-mutation) input. Guest I/O requires explicit approval.
+    /// The optional local `service` policy restricts server infrastructure
+    /// such as transports, execution records and workers. Omit it to use
+    /// the configured infrastructure without per-operation service checks.
     ///
     /// Example: --policies-json '{"fetch":{"policies":[{"url":"file:///path/to/fetch.rego"}]}}'
     ///
@@ -833,15 +836,15 @@ pub struct Cli {
     /// For an HTTP source with a static token, set
     /// `"auth": {"type": "bearer", "bearer_env": "WEECHAT_MCP_TOKEN"}`.
     /// Set the named variable to the raw token in the server environment.
-    /// This requires HTTPS or loopback HTTP and service permission to read
-    /// and attach the credential.
+    /// Use HTTPS or loopback HTTP. If a service policy is configured,
+    /// it must allow reading and attaching the credential.
     /// Compact and structured sources use the same `policies.mcp_proxy`
     /// hooks. Every operation needs explicit approval. A pre hook returning
     /// `{allow: true}` approves all eligible proxy requests. Return
     /// `{allow: false}` to veto, or check `input.server`, `input.surface`
     /// and `input.method` to narrow access. With no proxy hook or policy,
     /// only the existing upstream tool and stub configuration applies.
-    /// Use a lowercase alias. The host service must approve each attempt.
+    /// Use a lowercase alias. A configured service policy must approve each attempt.
     /// Direct tools require `policies.mcp_tools`, Apps require `trusted = true`
     /// and webhooks need explicit callback configuration. The separate
     /// `compatibility` array accepts `roots`, `sampling` and `logging`.

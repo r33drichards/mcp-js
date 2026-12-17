@@ -29,8 +29,8 @@ in either runtime mode, authorize the source and method on
 `surface == "js"` in [`policies.mcp_proxy`](mcp-client.md#control-proxy-access-with-hooks).
 For example, a pre hook can check `i.server === "east"` and
 `i.method === "resources/read"` alongside the surface and caller.
-The host needs service grants for that connection and each `mcp.proxy`
-operation.
+A configured `service` policy must approve the connection and each
+`mcp.proxy` operation.
 The worker receives the caller's original transport and verified identity
 independently of the headers supplied by the client.
 

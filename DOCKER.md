@@ -123,8 +123,8 @@ docker run -p 8080:8080 -e MCP_V8_ALLOWED_HOSTS=mcp.example.com mcp-v8:latest
 See [Control `Host` and `Origin` validation](site-docs/how-to/transports.md) for
 the full rules.
 
-The server also refuses to start without an explicit service policy. The
-image bakes a packaged default at `/etc/mcp-v8/policies.json` — the
+The Docker image opts into the optional server policy. It includes a
+packaged default at `/etc/mcp-v8/policies.json` — the
 loopback/stdio development profile ([`policies/service.rego`](policies/service.rego))
 plus a wildcard-listener grant for the container port
 ([`policies/docker-listener.rego`](policies/docker-listener.rego)), heap and

@@ -9,12 +9,21 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def policies(suite, mode=None):
-    service = (ROOT / "policies/service.rego").read_text()
     config = {}
     if suite in ("cli", "chartjs", "tools", "python", "single", "cluster", "sqlite-wasm"):
         config["console"] = {
             "pre": [{"url": "inline:js:function pre(i) { return {allow: i.level === 0} }"}]
         }
+    if suite in ("single", "cluster"):
+        # Use normal server defaults unless benchmarking the additional
+        # operator policy. Both runs exercise identical guest grants.
+        if mode == "stateful":
+            config["runtime"] = {"pre": [{"url": (
+                "inline:js:function pre(i) { return {allow: i.operation === 'saveHeap'} }"
+            )}]}
+        if os.environ.get("LOADTEST_SERVICE_POLICY", "0") == "0":
+            return json.dumps(config)
+    service = (ROOT / "policies/service.rego").read_text()
     if suite == "sqlite-wasm":
         path = json.dumps(os.environ["SQLITE_WASM_PATH"])
         config["wasm"] = {"pre": [{"url": (
@@ -46,11 +55,6 @@ allow if {
         )}]}
         config["fetch"] = {"policies": [{"url": (directory / "fetch.rego").as_uri()}]}
         config["filesystem"] = {"policies": [{"url": (directory / "fs.rego").as_uri()}]}
-    # The load test submits fresh snippets without heap or session inputs.
-    if suite in ("single", "cluster") and mode == "stateful":
-        config["runtime"] = {"pre": [{"url": (
-            "inline:js:function pre(i) { return {allow: i.operation === 'saveHeap'} }"
-        )}]}
     if suite == "cluster":
         service += """
 allow if {

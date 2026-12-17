@@ -1028,7 +1028,7 @@ async fn attach_execution_registry(
         return Ok(engine.with_execution_registry(Arc::new(ExecutionRegistry::from_runtime(remote).with_service_io(service_io.clone()))));
     }
     let optional = !config.heap_enabled() && !config.fs_enabled() && config.s3_bucket.is_none();
-    if optional && (!service_io.is_configured()
+    if optional && (!service_io.has_host_io()
         || (config.execution_db_path.is_none() && config.session_db_path.is_empty()))
     {
         let registry = ExecutionRegistry::in_memory()

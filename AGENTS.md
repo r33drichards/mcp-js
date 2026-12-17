@@ -26,6 +26,7 @@ Add the relevant labels to your PR as soon as they can help reviewers.
 
 - Docker Compose, NixOS, SQLite and DynamoDB run automatically on PRs targeting `main` when the [suite's paths](site-docs/how-to/development-validation.md#run-integration-tests-on-a-pull-request) change. To run all four regardless of paths on a same-repository PR, add `integration-tests`. For one suite, use `integration-docker`, `integration-nixos`, `integration-sqlite` or `integration-dynamodb`. Remove and reapply a label to request another run.
 - `doc preview` or `doc-preview` requests a public Wasmer preview for a same-repository PR. Apply either label when reviewers need to see changes to the rendered docs or try a docs feature. New commits refresh the preview while either label is present, and the workflow posts the link on the PR.
+- `load-test` requests the [k6 benchmarks](site-docs/how-to/development-validation.md#request-a-load-test-on-a-pull-request) and a results comment on a same-repository PR targeting `main`. Remove and reapply it to test a new commit.
 - `mrev` requests review. Apply it when the PR is ready for review and the description explains what changed and how it was checked.
 - `fmea` requests a failure mode and effects analysis. Apply it when a change warrants analysis of how it could fail, while there is still time to act on the findings. Changes to shared state, concurrency, or recovery are good candidates.
 

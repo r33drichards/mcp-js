@@ -33,8 +33,8 @@ flowchart TD
 
 ## Storage permissions
 
-The host selects the storage locations. A guest operation such as an artifact
-write and its backing store operations require separate approvals. The
+The host selects the storage locations. Guest artifact writes require approval.
+A configured service policy also checks backing store operations. The
 [`service` policy](policies.md) receives `caller: "service"`, the operation
 name and a `metadata` object. The worker retains the policy supplied when
 its runtime was built. No decision is cached across backend calls.

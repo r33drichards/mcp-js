@@ -1,4 +1,4 @@
-//! Check before reaching the OS, including operations initiated by the
+//! Optional service checks before reaching the OS, including operations initiated by the
 //! HTTP codec itself (response streaming, keep-alives, graceful shutdown).
 use super::ServiceIo;
 use axum::{
@@ -33,6 +33,9 @@ impl<T> Stream<T> {
         }
     }
     fn check(&self, op: &'static str, bytes: usize) -> io::Result<()> {
+        if self.service.is_trusted_server() {
+            return Ok(());
+        }
         self.service
             .check(op, json!({"protocol":self.protocol,"bytes":bytes}))
             .map_err(io::Error::other)
@@ -113,6 +116,19 @@ impl axum::serve::Listener for Listener {
             // denial or a failed syscall, and evaluate every retry afresh.
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
+    }
+}
+
+/// Only wrap the finished router when there is a service restriction.
+/// Authentication and Host/Origin enforcement are installed independently.
+pub fn with_service_policy(app: axum::Router, service: &ServiceIo) -> axum::Router {
+    if service.is_trusted_server() {
+        app
+    } else {
+        app.layer(axum::middleware::from_fn_with_state(
+            service.clone(),
+            authorize,
+        ))
     }
 }
 

@@ -1,5 +1,6 @@
-//! Service-side decisions never inherit authority from the guest that caused
-//! the work. Each send to the evaluator represents one backend attempt.
+//! The standalone server owns its infrastructure. Operators may install
+//! additional restrictions on it. Neither mode grants any guest operation.
+//! Each send to a configured evaluator represents one backend attempt.
 pub mod transport;
 use crate::engine::{
     RuntimeError,
@@ -167,7 +168,7 @@ impl ServiceRegistry {
 
     pub fn service_io(&self) -> ServiceIo {
         ServiceIo {
-            evaluator: Some(self.0.clone()),
+            authority: Authority::Policy(self.0.clone()),
             ..ServiceIo::default()
         }
     }
@@ -185,18 +186,27 @@ impl ServiceRegistry {
     }
 }
 
+#[derive(Clone, Debug)]
+enum Authority {
+    /// Uninitialized handles and embedders without grants stay fail-closed.
+    Unavailable,
+    /// Selected only at server startup when the operator omitted `service`.
+    Server,
+    Policy(Arc<RwLock<Evaluator>>),
+}
+
 /// Engine-scoped authority. The last sender dropping stops the evaluator
 /// and releases all of its hooks. No global fallback or grant cache.
 #[derive(Clone, Debug)]
 pub struct ServiceIo {
-    evaluator: Option<Arc<RwLock<Evaluator>>>,
+    authority: Authority,
     oauth_max_response_bytes: usize,
 }
 
 impl Default for ServiceIo {
     fn default() -> Self {
         Self {
-            evaluator: None,
+            authority: Authority::Unavailable,
             oauth_max_response_bytes: crate::engine::mcp_oauth::DEFAULT_OAUTH_MAX_RESPONSE_BYTES,
         }
     }
@@ -217,6 +227,19 @@ impl ServiceIo {
         self.oauth_max_response_bytes
     }
 
+    /// Configure the standalone server and its disposable workers. An
+    /// explicit policy must validate and approve each service operation.
+    pub fn for_server(config: Option<OperationPolicies>) -> Result<Self, RuntimeError> {
+        match config {
+            Some(config) => Self::new(Some(config)),
+            None => Ok(Self {
+                authority: Authority::Server,
+                ..Self::default()
+            }),
+        }
+    }
+
+    /// Embedded hosts must grant service access explicitly.
     pub fn new(config: Option<OperationPolicies>) -> Result<Self, RuntimeError> {
         match config {
             Some(config) => Self::from_chain(Self::compile(config)?),
@@ -311,7 +334,17 @@ impl ServiceIo {
     }
 
     pub fn is_configured(&self) -> bool {
-        self.evaluator.is_some()
+        matches!(self.authority, Authority::Policy(_))
+    }
+
+    pub(crate) fn is_trusted_server(&self) -> bool {
+        matches!(self.authority, Authority::Server)
+    }
+
+    /// A server without a policy still has a persistent namespace and
+    /// externally visible IDs, unlike a bare, in-memory embedded engine.
+    pub(crate) fn has_host_io(&self) -> bool {
+        !matches!(self.authority, Authority::Unavailable)
     }
 
     pub fn check(&self, operation: &'static str, metadata: Value) -> Result<(), String> {
@@ -323,9 +356,15 @@ impl ServiceIo {
         if !OPERATIONS.contains(&operation) {
             return Err(format!("unclassified service operation {operation}"));
         }
-        let tx = self.evaluator.as_ref().ok_or_else(|| {
-            format!("service.{operation} denied because no pre-hook approved the operation")
-        })?;
+        let tx = match &self.authority {
+            Authority::Server => return Ok(()),
+            Authority::Unavailable => {
+                return Err(format!(
+                    "service.{operation} denied because no pre-hook approved the operation"
+                ));
+            }
+            Authority::Policy(tx) => tx,
+        };
         // Capture once, then release the lock before queueing or executing.
         // A replacement cannot interrupt an attempt or block behind a callback.
         let tx = tx

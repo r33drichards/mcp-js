@@ -33,3 +33,67 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       (github.event.label.name == 'integration-tests' || github.event.label.name == 'integration-dynamodb')
     uses: ./.github/workflows/dynamodb-metadata.yml
+
+  load-test:
+    if: >-
+      github.event.label.name == 'load-test' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/load-test.yml
+
+  load-test-comment:
+    needs: load-test
+    if: ${{ !cancelled() && (needs.load-test.result == 'success' || needs.load-test.result == 'failure') }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      # Keep PR checkout and execution in the read-only benchmark jobs.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.load-test.result == 'success'
+        with:
+          name: load-test-benchmark-report
+          path: report
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          RESULT: ${{ needs.load-test.result }}
+        with:
+          script: |
+            const marker = '<!-- load-test-report -->';
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const run = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const lines = [
+              marker, `### Load test for \`${pr.head.sha.slice(0, 12)}\``,
+              '', `[Workflow run and artifacts](${run}) · Tested merge \`${context.sha.slice(0, 12)}\``, ''
+            ];
+            if (process.env.RESULT === 'success') {
+              const { readFileSync } = require('node:fs');
+              const assert = require('node:assert/strict');
+              const rows = JSON.parse(readFileSync('report/benchmark-summary.json', 'utf8'));
+              assert(Array.isArray(rows) && rows.length > 0);
+              lines.push(
+                '| Topology | Target/s | Successful/s | p95 (ms) | Success | Dropped arrivals |',
+                '| --- | ---: | ---: | ---: | ---: | ---: |'
+              );
+              rows.sort((a, b) => a.topology.localeCompare(b.topology) || a.target_rate - b.target_rate);
+              for (const { topology, target_rate, metrics: m } of rows) {
+                assert.match(topology, /^(single|cluster)-state(ful|less)$/);
+                assert(Number.isSafeInteger(target_rate) && Number.isSafeInteger(m.dropped_iterations));
+                assert([m.iterations_per_sec, m.js_exec_success_rate, m.js_exec_duration_p95].every(Number.isFinite));
+                const rate = m.iterations_per_sec * m.js_exec_success_rate;
+                lines.push(`| ${topology} | ${target_rate} | ${rate.toFixed(2)} | ${m.js_exec_duration_p95.toFixed(1)} | ${(m.js_exec_success_rate * 100).toFixed(2)}% | ${m.dropped_iterations} |`);
+              }
+              lines.push('', 'Success counts only started executions. Dropped arrivals never started.');
+            } else {
+              lines.push('The load test failed. See the workflow run for details.');
+            }
+            const body = lines.join('\n');
+            const issue = { owner, repo, issue_number: pr.number };
+            const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
+            const prior = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker));
+            if (prior) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: prior.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...issue, body });
+            }

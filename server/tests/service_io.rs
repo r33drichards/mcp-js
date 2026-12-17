@@ -17,9 +17,11 @@ fn published_service_operations_match_runtime() {
 }
 
 #[test]
-fn cli_rejects_missing_or_invalid_service_before_creating_stores() {
+fn cli_rejects_invalid_or_denying_service_before_creating_stores() {
     for policy in [
-        json!({}),
+        json!({"service":null}),
+        json!({"service":{}}),
+        json!({"servcie":{}}),
         json!({"service":{"pre":[{"url":"inline:js:function pre(){return true}"}]}}),
         json!({"service":{"pre":[{"url":"inline:js:function pre(){return {allow:true}}"},{"url":"inline:js:function pre(){return false}"}]}}),
         json!({"service":{"policies":[{"url":"https://example.org"}]}}),
@@ -44,6 +46,34 @@ fn cli_rejects_missing_or_invalid_service_before_creating_stores() {
         assert!(!output.status.success(), "unexpected approval: {policy}");
         assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
+}
+
+#[test]
+fn only_the_server_opts_into_trusted_infrastructure() {
+    let server = ServiceIo::for_server(None).unwrap();
+    let embedded = ServiceIo::new(None).unwrap();
+    assert!(!server.is_configured());
+    for op in OPERATIONS {
+        server.check(op, json!({})).unwrap();
+        assert!(embedded.check(op, json!({})).is_err());
+    }
+    assert!(server.check("unknown", json!({})).is_err());
+    let policy = serde_json::from_value(json!({
+        "pre":[{"url":"inline:js:function pre(i){return {allow:i.operation !== 'execution.read'}}"}]
+    }))
+    .unwrap();
+    let restricted = ServiceIo::for_server(Some(policy)).unwrap();
+    assert!(restricted.is_configured());
+    restricted.check("transport.request", json!({})).unwrap();
+    let registry = server::engine::execution::ExecutionRegistry::in_memory()
+        .unwrap()
+        .with_service_io(restricted);
+    assert!(
+        registry
+            .get("123")
+            .unwrap_err()
+            .contains("service.execution.read")
+    );
 }
 
 #[test]
