@@ -40,6 +40,17 @@ fn main() -> Result<()> {
     let worker_mode = worker_environment.is_some();
 
     let mut cli = cli::parse();
+    if cli.gateway_only {
+        if cli.metadata_only || worker_mode || server::scheduled_worker::configured() {
+            anyhow::bail!("--gateway-only cannot run as a metadata or execution worker");
+        }
+        if cli.sse_port.is_some() && !cli.sse_proxy {
+            anyhow::bail!("--gateway-only with --sse-port requires --sse-proxy and --jwks-url");
+        }
+        if cli.skills_config.is_some() {
+            anyhow::bail!("--gateway-only cannot serve a local --skills-config");
+        }
+    }
     let owner = server::owner_storage::OwnerStorage::from_cli(&cli).map_err(anyhow::Error::msg)?;
     if cli.allow_insecure_loopback_jwks && cli.jwks_url.is_none() {
         anyhow::bail!("--allow-insecure-loopback-jwks requires --jwks-url");
@@ -68,7 +79,7 @@ fn main() -> Result<()> {
 
     // ── --print-openapi: dump spec and exit ─────────────────────────────
     if !worker_mode && cli.print_openapi {
-        let spec = api::ApiDoc::openapi();
+        let spec = openapi_spec(cli.gateway_only);
         println!(
             "{}",
             serde_json::to_string_pretty(&spec).expect("serialize OpenAPI spec")
@@ -676,7 +687,7 @@ async fn async_main(
         ).with_service_io(service_io.clone()))
     };
 
-    let runtime = runtime_builder.build();
+    let runtime = runtime_builder.with_gateway_only(cli.gateway_only).build();
     let skills = match skills_config {
         Some(config) => Some(
             server::skills::Catalog::open(
@@ -696,7 +707,7 @@ async fn async_main(
             .map_err(anyhow::Error::msg)?;
     }
     // Initialize once; HTTP and every MCP session share revisions and capacity.
-    if !execution_worker && !server::scheduled_worker::configured() {
+    if !cli.gateway_only && !execution_worker && !server::scheduled_worker::configured() {
         let _ = server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?;
     }
 
@@ -1232,6 +1243,33 @@ mod request_security_tests {
 }
 
 
+fn openapi_spec(gateway_only: bool) -> utoipa::openapi::OpenApi {
+    if gateway_only {
+        use utoipa::openapi::{Info, OpenApi, Paths};
+        OpenApi::new(Info::new("MCP gateway", env!("CARGO_PKG_VERSION")), Paths::default())
+    } else {
+        api::ApiDoc::openapi()
+    }
+}
+
+/// Both listeners keep the public OpenAPI health check used by Railway.
+fn local_http_routes(runtime: &Arc<Engine>) -> Result<(axum::Router, axum::Router)> {
+    let public = axum::Router::new().route(
+        "/api-doc/openapi.json",
+        axum::routing::get({
+            let spec = axum::body::Bytes::from(serde_json::to_vec(&openapi_spec(runtime.gateway_only()))?);
+            move || async move { ([(axum::http::header::CONTENT_TYPE, "application/json")], spec) }
+        }),
+    );
+    if runtime.gateway_only() {
+        return Ok((axum::Router::new(), public));
+    }
+    let protected = api::api_router(runtime.clone()).merge(
+        server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?,
+    );
+    Ok((protected, public.merge(api::artifact_upload_router(runtime.clone()))))
+}
+
 // ── Streamable HTTP transport (--http-port) ─────────────────────────────
 
 // Room for a 16 MiB bundle encoded as base64 plus JSON framing.
@@ -1280,22 +1318,6 @@ where
             .with_allowed_origins(allowed_origins.clone()),
     );
 
-    // Serve OpenAPI JSON spec at /api-doc/openapi.json
-    let openapi_spec = api::ApiDoc::openapi();
-    let openapi_json = serde_json::to_string(&openapi_spec).unwrap_or_default();
-    let openapi_route = axum::Router::new().route(
-        "/api-doc/openapi.json",
-        axum::routing::get(move || {
-            let json = openapi_json.clone();
-            async move {
-                axum::response::Response::builder()
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(json))
-                    .unwrap()
-            }
-        }),
-    );
-
     // Mount the MCP service at /mcp alongside the plain HTTP API. Both run
     // arbitrary JS, so when JWKS enforcement is active they sit behind the
     // bearer-auth layer; the openapi spec route stays public.
@@ -1307,6 +1329,7 @@ where
             &auth_allowed_origins,
         )
     } else {
+        let (api_routes, public) = local_http_routes(&runtime)?;
         // Unknown Apps paths must never fall through to aggregate tools.
         let apps = if verifier.is_some() {
             server::app_router(runtime.clone(), &allowed_hosts, &allowed_origins)
@@ -1321,8 +1344,7 @@ where
                 subscription_adapter,
             ))
             .merge(apps)
-            .merge(api::api_router(runtime.clone()))
-            .merge(server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?);
+            .merge(api_routes);
         // Source callbacks authenticate exact HTTP bytes with their own
         // Standard Webhooks signatures. Bearer tokens stay on the MCP route.
         let callbacks = if verifier.is_some() {
@@ -1332,8 +1354,7 @@ where
         };
         apply_auth_enforcement_with_origins(protected, &verifier, &auth_allowed_origins)
             .merge(callbacks)
-            .merge(openapi_route)
-            .merge(api::artifact_upload_router(runtime.clone()))
+            .merge(public)
     };
     // Install this after every merge so no sibling route can bypass the
     // listener-wide Host/Origin boundary or consume a rejected request body.
@@ -1403,26 +1424,8 @@ async fn start_sse_server(
         (Some(server), router)
     };
 
-    // Serve OpenAPI JSON spec at /api-doc/openapi.json
-    let openapi_json = serde_json::to_string(&api::ApiDoc::openapi()).unwrap_or_default();
-    let openapi_route = axum::Router::new().route(
-        "/api-doc/openapi.json",
-        axum::routing::get(move || {
-            let json = openapi_json.clone();
-            async move {
-                axum::response::Response::builder()
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(json))
-                    .unwrap()
-            }
-        }),
-    );
-
-    let protected = sse_router.merge(api::api_router(runtime.clone()))
-            .merge(server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?);
-    let app = apply_auth_enforcement(protected, &verifier)
-        .merge(openapi_route)
-        .merge(api::artifact_upload_router(runtime.clone()));
+    let (api_routes, public) = local_http_routes(&runtime)?;
+    let app = apply_auth_enforcement(sse_router.merge(api_routes), &verifier).merge(public);
     // Legacy SSE shares the same outer boundary as Streamable HTTP, including
     // /message and the REST/function routers merged beside it.
     let app = apply_request_security(app, allowed_hosts, allowed_origins);

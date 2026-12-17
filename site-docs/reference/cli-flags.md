@@ -199,6 +199,13 @@ SSE port using the legacy HTTP+SSE transport (served by a vendored rmcp 0.1.5; n
 - Environment: `MCP_V8_SSE_PORT`
 - Value: `SSE_PORT`
 
+### `--gateway-only`
+
+Expose only policy-approved MCP proxy operations, without local tools or REST execution
+
+- Environment: `MCP_V8_GATEWAY_ONLY`
+- Default: `false`
+
 ### `--sse-proxy`
 
 Enable configured MCP proxy features for legacy HTTP+SSE clients. Requires `--sse-port` and JWT authentication with `--jwks-url`

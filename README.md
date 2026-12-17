@@ -238,6 +238,11 @@ mcp-v8 --print-openapi   # print the REST OpenAPI spec
 
 ### Proxy upstream MCP servers
 
+If you run Code Mode upstream, [deploy mcp-v8 as a gateway](site-docs/how-to/mcp-client.md#deploy-as-a-gateway-for-upstream-code-mode)
+with `--gateway-only` or `MCP_V8_GATEWAY_ONLY=true`. Clients can call approved
+tools such as `east__search` directly. Local execution tools, discovery stubs
+and REST execution routes are disabled.
+
 Use the same pre hooks as other operations. For example, this TOML
 fragment approves every proxy request at the `mcp_proxy` gate, including
 requests from guest JavaScript and background catalog watches.

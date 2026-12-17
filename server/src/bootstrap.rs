@@ -545,6 +545,12 @@ impl RuntimeBootstrap {
         Ok(self)
     }
 
+    /// Limit the server's MCP surface to upstream operations.
+    pub fn with_gateway_only(mut self, enabled: bool) -> Self {
+        self.engine.gateway_only = enabled;
+        self
+    }
+
     pub fn build(self) -> Arc<Engine> {
         Engine::from_engine_with_cluster(self.engine, self.cluster_node)
     }

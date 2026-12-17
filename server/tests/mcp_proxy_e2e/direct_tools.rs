@@ -13,9 +13,7 @@ fn calls(dir: &Path, alias: &str) -> Vec<Value> {
         .collect()
 }
 
-async fn exercise(http: bool, stateful: bool) {
-    let directory = tempfile::tempdir().unwrap();
-    let dir = directory.path();
+fn direct_server(dir: &Path, stateful: bool) -> Command {
     let sources: Vec<_> = ["east", "west"].iter().map(|alias| json!({
         "name": alias, "transport":"stdio", "command": PYTHON,
         "args": [concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/direct_tools.py"),alias,dir.join(alias)],
@@ -40,6 +38,79 @@ async fn exercise(http: bool, stateful: bool) {
             return { allow: !(i.operation === "mcp.call" && i.metadata.tool === "blocked") }
         }"#}]});
     });
+    command
+}
+
+#[tokio::test]
+async fn gateway_only_forwards_authorized_calls_and_rejects_local_tools() {
+    for (http, stateful) in [(false, false), (true, true)] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = direct_server(directory.path(), stateful);
+        command.arg("--gateway-only");
+        let (client, _proxy) = start_client(command, http).await;
+        let tools = client.list_all_tools().await.unwrap();
+        assert!(tools.iter().any(|tool| tool.name == "east__search"));
+        assert!(
+            tools
+                .iter()
+                .all(|tool| tool.name.starts_with("east__") || tool.name.starts_with("west__"))
+        );
+        let resources = client.list_all_resources().await.unwrap();
+        assert!(resources.iter().all(|r| !r.uri.starts_with("docs://")));
+        assert!(read(&client, "docs://tools").await.is_err());
+        let remote = read(&client, "east+docs://readme").await.unwrap();
+        assert_eq!(remote["contents"][0]["text"], "east");
+        let run = CallToolRequestParams::new("run_js")
+            .with_arguments([("code".into(), json!("1 + 1"))].into_iter().collect());
+        assert!(client.call_tool(run).await.is_err());
+        for name in [
+            "http_function_list",
+            "runjs__east__search",
+            "list_executions",
+            "east__blocked",
+        ] {
+            assert!(client.call_tool(params(name, "q")).await.is_err(), "{name}");
+        }
+        assert!(calls(directory.path(), "east").is_empty());
+        let result = client
+            .call_tool(params("east__search", "mutate"))
+            .await
+            .unwrap();
+        assert_eq!(json!(result)["content"][0]["text"], "rewritten-post");
+        client.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn gateway_only_omits_http_execution_routes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut command = direct_server(directory.path(), false);
+    command.env("MCP_V8_GATEWAY_ONLY", "true");
+    let (_child, url, token) = launch_http(command).await;
+    let base = url.strip_suffix("/mcp").unwrap();
+    let client = reqwest::Client::new();
+    let spec = client
+        .get(format!("{base}/api-doc/openapi.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spec.status().as_u16(), 200);
+    assert_eq!(spec.json::<Value>().await.unwrap()["paths"], json!({}));
+    for path in ["/api/exec", "/functions/v1/demo"] {
+        let response = client
+            .post(format!("{base}{path}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 404, "{path}");
+    }
+}
+
+async fn exercise(http: bool, stateful: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let command = direct_server(dir, stateful);
     let (client, _proxy) = start_client(command, http).await;
     let tools = client.list_all_tools().await.unwrap();
     let has = |name: &str| tools.iter().any(|tool| tool.name == name);

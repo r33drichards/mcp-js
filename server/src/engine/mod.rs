@@ -2173,6 +2173,7 @@ pub struct Engine {
     /// prompt" returned during `initialize`). When `None`, the built-in default
     /// is used.
     instructions_override: Option<Arc<str>>,
+    pub(crate) gateway_only: bool,
     /// Optional override for the `run_js` tool description advertised in
     /// `tools/list`. When `None`, the compiled-in description is used.
     run_js_description_override: Option<Arc<str>>,
@@ -2417,6 +2418,7 @@ impl Engine {
             http_functions: Arc::new(std::sync::OnceLock::new()),
             subprocess_config: None,
             instructions_override: None,
+            gateway_only: false,
             run_js_description_override: None,
             public_url: None,
             run_js_file_policy: None,
@@ -2480,6 +2482,7 @@ impl Engine {
             http_functions: Arc::new(std::sync::OnceLock::new()),
             subprocess_config: None,
             instructions_override: None,
+            gateway_only: false,
             run_js_description_override: None,
             public_url: None,
             run_js_file_policy: None,
@@ -2690,9 +2693,17 @@ impl Engine {
         self
     }
 
-    /// Get the MCP server `instructions` override, if one was configured.
+    /// Explicit instructions take precedence over the gateway default.
     pub fn instructions_override(&self) -> Option<Arc<str>> {
-        self.instructions_override.clone()
+        self.instructions_override.clone().or_else(|| {
+            self.gateway_only.then(|| {
+                Arc::from("MCP gateway. Use tools/list to discover authorized upstream tools.")
+            })
+        })
+    }
+
+    pub fn gateway_only(&self) -> bool {
+        self.gateway_only
     }
 
     /// Set the externally reachable base URL of this server.

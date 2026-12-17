@@ -120,6 +120,11 @@
     default = null;
     description = "Content-addressed `/work` filesystem backend. `none` (default) = no fs persistence. `dir` = node-local blob store (`--fs-dir`). `s3` = shared `--s3-bucket`. When enabled, the `fs` parameter of run_js can mount a snapshot (by label or CA id) and the `fs_*` tools / `/api/fs/...` endpoints become functional. Requires a non-empty `filesystem` policy; executions without a snapshot handle get a fresh empty isolated overlay, so snapshot storage never falls through to host files. Works with any isolate (compatible with `--wasm-module`). In cluster mode labels replicate cluster-wide, but blobs/manifests are only shared when stored on shared storage — so `--fs-store s3` is required when running fs persistence in a cluster. Config-file key for the `--fs-store` flag. Environment variable: `MCP_V8_FS_STORE`. Server default: `none`.";
   };
+  gateway_only = lib.mkOption {
+    type = lib.types.nullOr lib.types.bool;
+    default = null;
+    description = "Expose only policy-approved MCP proxy operations, without local tools or REST execution. Config-file key for the `--gateway-only` flag. Environment variable: `MCP_V8_GATEWAY_ONLY`. Server default: `false`.";
+  };
   harden_freeze_ops = lib.mkOption {
     type = lib.types.nullOr lib.types.bool;
     default = null;
