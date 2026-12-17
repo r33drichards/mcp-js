@@ -2,6 +2,8 @@
 //! stdio and an empty source cursor. West uses Streamable HTTP. Neither has tools.
 #[path = "support/approval.rs"]
 mod approval;
+#[path = "mcp_proxy_e2e/bearer.rs"]
+mod bearer;
 #[path = "mcp_proxy_e2e/compatibility.rs"]
 mod compatibility;
 #[path = "mcp_proxy_e2e/defaults.rs"]

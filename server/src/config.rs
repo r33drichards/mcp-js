@@ -476,6 +476,27 @@ mod tests {
     }
 
     #[test]
+    fn toml_mcp_server_bearer_env_reaches_the_upstream_config() {
+        let cli = parse_with_config(
+            r#"
+            [[mcp_servers]]
+            name = "weechat"
+            transport = "http"
+            url = "https://chat.example.org/mcp"
+            auth = { type = "bearer", bearer_env = "WEECHAT_MCP_TOKEN" }
+            "#,
+            &[],
+        );
+        let sources: Vec<crate::bootstrap::McpSourceConfig> =
+            serde_json::from_str(cli.mcp_config.as_deref().unwrap()).unwrap();
+        assert!(matches!(
+            &sources[0].server.auth,
+            Some(crate::engine::mcp_client::McpServerAuth::Bearer { bearer_env })
+                if bearer_env == "WEECHAT_MCP_TOKEN"
+        ));
+    }
+
+    #[test]
     fn toml_mcp_server_oauth_browser_config_parses() {
         let cli = parse_with_config(
             r#"

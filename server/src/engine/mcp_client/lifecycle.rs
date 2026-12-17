@@ -98,8 +98,7 @@ impl ClientMode {
     ) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(args).envs(env);
-        // A key configured on any source belongs to the delivery worker.
-        // Never let an MCP child inherit or override one of those names.
+        // Never let stdio sources inherit or override HTTP tokens or webhook keys.
         for name in self.excluded_env.iter() {
             cmd.env_remove(name);
         }
@@ -124,12 +123,13 @@ impl ServerConn {
         io: &ServiceIo,
         proxy: &ProxyConfig,
         shutdown: &CancellationToken,
+        excluded_env: Arc<[String]>,
     ) -> Result<Arc<Self>, String> {
         tracing::info!("Connecting to MCP server '{}'...", config.name);
         let mode = ClientMode {
             opted_in: proxy.opted_in(&config.name),
             optional_tools: proxy.content_only(&config.name),
-            excluded_env: proxy.webhook_key_names().map(str::to_owned).collect(),
+            excluded_env,
             apps: proxy.enabled(&config.name, "apps"),
             http_extensions: proxy.enabled(&config.name, "logging")
                 || proxy.enabled(&config.name, "events"),
@@ -604,6 +604,23 @@ pub(super) async fn connect_one(
     .await
 }
 
+fn bearer_token(
+    io: &ServiceIo,
+    server: &str,
+    origin: &str,
+    reference: &str,
+) -> Result<String, String> {
+    io.check(
+        "identity.readCredential",
+        json!({"server":server, "origin":origin, "action":"read", "reference":reference}),
+    )?;
+    io.check("runtime.environment", json!({"name":reference}))?;
+    std::env::var(reference)
+        .ok()
+        .filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(|| format!("MCP server '{server}': missing or invalid token for bearer_env"))
+}
+
 async fn start<H: rmcp::ClientHandler + Clone>(
     config: &McpServerConfig,
     io: &ServiceIo,
@@ -656,7 +673,9 @@ async fn start<H: rmcp::ClientHandler + Clone>(
                 // without a new approval. Recovery belongs to ServerConn.
                 let mut http = StreamableHttpClientTransportConfig::with_uri(url.clone())
                     .reinit_on_expired_session(false);
-                if let Some(McpServerAuth::OauthBrowser {
+                if let Some(McpServerAuth::Bearer { bearer_env }) = &config.auth {
+                    http = http.auth_header(bearer_token(io, &config.name, &origin, bearer_env)?);
+                } else if let Some(McpServerAuth::OauthBrowser {
                     scope,
                     client_id,
                     client_secret,
@@ -729,7 +748,7 @@ async fn start<H: rmcp::ClientHandler + Clone>(
     })
 }
 
-/// Hash only the configured source descriptor. No request, resolved OAuth
+/// Hash only the configured source descriptor. No request, resolved access
 /// token or caller identity can participate. Sort nested environment maps so
 /// identities survive process restarts regardless of the hash map seed.
 fn source_identity(config: &McpServerConfig) -> Result<String, String> {

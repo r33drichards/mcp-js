@@ -3,6 +3,49 @@
 use server::engine::mcp_client::{McpServerAuth, McpServerConfig, McpServerTransport};
 
 #[test]
+fn bearer_config_accepts_only_environment_references_and_secure_http_targets() {
+    let mut source = serde_json::json!({
+        "name":"chat", "transport":"http", "url":"https://chat.example/mcp",
+        "auth":{"type":"bearer", "bearer_env":"CHAT_TOKEN_1"}
+    });
+    let parse =
+        |source: &serde_json::Value| serde_json::from_value::<McpServerConfig>(source.clone());
+    for url in [
+        "https://chat.example/mcp",
+        "http://localhost/mcp",
+        "http://127.0.0.1:80/mcp",
+        "http://[::1]/mcp",
+    ] {
+        source["url"] = url.into();
+        let config = parse(&source).unwrap();
+        config.validate_for_connection().unwrap();
+        assert_eq!(serde_json::to_value(&config).unwrap(), source);
+    }
+    for url in [
+        "http://chat.example/mcp",
+        "ftp://localhost/mcp",
+        "https://user:pass@chat.example/mcp",
+        "https://chat.example/mcp#secret",
+    ] {
+        source["url"] = url.into();
+        assert!(parse(&source).unwrap().validate_for_connection().is_err());
+    }
+    source["url"] = "https://chat.example/mcp".into();
+    for name in ["", "1TOKEN", "TOKEN=value", "TOKEN\n", "Bearer literal"] {
+        source["auth"]["bearer_env"] = name.into();
+        assert!(parse(&source).unwrap().validate_for_connection().is_err());
+    }
+    source["auth"] = serde_json::json!({"type":"bearer", "token":"inline"});
+    assert!(parse(&source).is_err());
+    source["auth"] = serde_json::json!({"type":"bearer", "bearer_env":"CHAT_TOKEN"});
+    source["command"] = "example".into();
+    for transport in ["stdio", "sse"] {
+        source["transport"] = transport.into();
+        assert!(parse(&source).unwrap().validate_for_connection().is_err());
+    }
+}
+
+#[test]
 fn deserializes_minimal_http_oauth_browser_config() {
     let config: McpServerConfig = serde_json::from_str(
         r#"{
