@@ -1032,7 +1032,7 @@ macro_rules! proxy_methods {
             request: Option<PaginatedRequestParams>,
             context: RequestContext<RoleServer>,
         ) -> Result<ListResourcesResult, McpError> {
-            let mut docs = if self.runtime.gateway_only() {
+            let mut docs = if self.runtime.is_gateway_view() {
                 Vec::new()
             } else {
                 doc_resources(self.runtime.heap_enabled(), self.runtime.fs_enabled())
@@ -1099,7 +1099,7 @@ macro_rules! proxy_methods {
                 )
             };
             let is_doc = request.uri.starts_with("docs://");
-            if is_doc && self.runtime.gateway_only() {
+            if is_doc && self.runtime.is_gateway_view() {
                 return Err(McpError::resource_not_found("Unknown resource URI", None));
             }
             if let Some(catalog) = &self.skills
@@ -1266,7 +1266,7 @@ macro_rules! proxy_methods {
         // rmcp's synchronous schema lookup has no verified request context.
         // Authoring tools are resolved only by the guarded handlers above.
         fn get_tool(&self, name: &str) -> Option<Tool> {
-            if self.runtime.gateway_only() {
+            if self.runtime.is_gateway_view() {
                 return mcp_proxy::tools::get(&self.runtime, name);
             }
             self.tool_router
@@ -1368,7 +1368,7 @@ impl ServerHandler for McpService {
             )
             .await;
         }
-        if self.runtime.gateway_only() {
+        if self.runtime.is_gateway_view() {
             return Box::pin(mcp_proxy::tools::call(&self.runtime, &request, &context))
                 .await
                 .unwrap_or_else(|| Err(McpError::invalid_params("Unknown tool", None)));
@@ -1662,7 +1662,7 @@ impl ServerHandler for StatelessMcpService {
         if self.mcp_headers.get().is_none() {
             capture_mcp_headers(&context, None, &self.mcp_headers, self.verifier.as_ref()).await;
         }
-        if self.runtime.gateway_only() {
+        if self.runtime.is_gateway_view() {
             return Box::pin(mcp_proxy::tools::call(&self.runtime, &request, &context))
                 .await
                 .unwrap_or_else(|| Err(McpError::invalid_params("Unknown tool", None)));

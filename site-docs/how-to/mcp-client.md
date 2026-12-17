@@ -19,15 +19,19 @@ still apply. Missing approvals can leave the catalog empty. Configure caller
 authentication for network deployments.
 
 By default the same listener also serves `/mcp` and REST execution. To
-[disable those interfaces](transports.md#choose-http-interfaces), add
-`--gateway-only` (also `MCP_V8_GATEWAY_ONLY=true` or top-level
-`gateway_only = true` in TOML). This shorthand keeps `/gateway` and the
-public OpenAPI health check. It cannot be combined with a local skill
-catalog or a dedicated worker mode. The binary still includes V8 for
-operator-configured policy hooks.
+[disable those interfaces](transports.md#choose-http-interfaces), set
+`http_exec = false` and `http_mcp = false` at the top of `gateway.toml`,
+or pass both switches when starting the server.
 
-For a gateway on stdio, use `--gateway-only` without HTTP flags.
-Legacy SSE also requires `--sse-proxy` and `--jwks-url`.
+```bash
+mcp-v8 --config gateway.toml --http-port 8080 --bind-host 127.0.0.1 \
+  --http-exec false --http-mcp false
+```
+
+This leaves `/gateway` and the public OpenAPI health check available.
+Omit any local skill catalog, which requires `/mcp`. The separate gateway
+catalog is available over Streamable HTTP. The HTTP switches leave stdio
+and legacy SSE unchanged.
 
 ## Authorize the service and the guest
 

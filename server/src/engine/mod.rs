@@ -2173,7 +2173,7 @@ pub struct Engine {
     /// prompt" returned during `initialize`). When `None`, the built-in default
     /// is used.
     instructions_override: Option<Arc<str>>,
-    pub(crate) gateway_only: bool,
+    is_gateway_view: bool,
     /// Optional override for the `run_js` tool description advertised in
     /// `tools/list`. When `None`, the compiled-in description is used.
     run_js_description_override: Option<Arc<str>>,
@@ -2418,7 +2418,7 @@ impl Engine {
             http_functions: Arc::new(std::sync::OnceLock::new()),
             subprocess_config: None,
             instructions_override: None,
-            gateway_only: false,
+            is_gateway_view: false,
             run_js_description_override: None,
             public_url: None,
             run_js_file_policy: None,
@@ -2482,7 +2482,7 @@ impl Engine {
             http_functions: Arc::new(std::sync::OnceLock::new()),
             subprocess_config: None,
             instructions_override: None,
-            gateway_only: false,
+            is_gateway_view: false,
             run_js_description_override: None,
             public_url: None,
             run_js_file_policy: None,
@@ -2696,7 +2696,7 @@ impl Engine {
     /// Explicit instructions take precedence over the gateway default.
     pub fn instructions_override(&self) -> Option<Arc<str>> {
         self.instructions_override.clone().or_else(|| {
-            self.gateway_only.then(|| {
+            self.is_gateway_view.then(|| {
                 Arc::from("MCP gateway. Use tools/list to discover authorized upstream tools.")
             })
         })
@@ -2706,13 +2706,13 @@ impl Engine {
     /// into the dedicated HTTP gateway.
     pub fn gateway_view(&self) -> Arc<Self> {
         let mut view = self.clone();
-        view.gateway_only = true;
+        view.is_gateway_view = true;
         view.instructions_override = None;
         Arc::new(view)
     }
 
-    pub fn gateway_only(&self) -> bool {
-        self.gateway_only
+    pub(crate) fn is_gateway_view(&self) -> bool {
+        self.is_gateway_view
     }
 
     /// Set the externally reachable base URL of this server.

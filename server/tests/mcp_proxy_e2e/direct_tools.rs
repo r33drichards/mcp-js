@@ -42,20 +42,13 @@ fn direct_server(dir: &Path, stateful: bool) -> Command {
 }
 
 #[tokio::test]
-async fn gateway_only_forwards_authorized_calls_and_rejects_local_tools() {
-    for (http, stateful) in [(false, false), (true, true)] {
+async fn gateway_forwards_authorized_calls_and_rejects_local_tools() {
+    for stateful in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let mut command = direct_server(directory.path(), stateful);
-        command.arg("--gateway-only");
-        let (client, _proxy) = if http {
-            let (child, url, token) = launch_http(command).await;
-            (
-                catalog_client(url.replace("/mcp", "/gateway"), &token).await,
-                Some(child),
-            )
-        } else {
-            start_client(command, false).await
-        };
+        command.args(["--http-exec", "false", "--http-mcp", "false"]);
+        let (_child, url, token) = launch_http(command).await;
+        let client = catalog_client(url.replace("/mcp", "/gateway"), &token).await;
         let tools = client.list_all_tools().await.unwrap();
         assert!(tools.iter().any(|tool| tool.name == "east__search"));
         assert!(
@@ -90,10 +83,12 @@ async fn gateway_only_forwards_authorized_calls_and_rejects_local_tools() {
 }
 
 #[tokio::test]
-async fn gateway_only_omits_http_execution_routes() {
+async fn disabling_exec_and_mcp_omits_local_routes() {
     let directory = tempfile::tempdir().unwrap();
     let mut command = direct_server(directory.path(), false);
-    command.env("MCP_V8_GATEWAY_ONLY", "true");
+    command
+        .env("MCP_V8_HTTP_EXEC", "false")
+        .env("MCP_V8_HTTP_MCP", "false");
     let (_child, url, token) = launch_http(command).await;
     let base = url.strip_suffix("/mcp").unwrap();
     let client = reqwest::Client::new();

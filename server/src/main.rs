@@ -44,8 +44,8 @@ struct HttpInterfaces {
 impl HttpInterfaces {
     fn from_cli(cli: &Cli) -> Self {
         Self {
-            exec: cli.http_exec && !cli.gateway_only,
-            mcp: cli.http_mcp && !cli.gateway_only,
+            exec: cli.http_exec,
+            mcp: cli.http_mcp,
             gateway: cli.http_gateway,
         }
     }
@@ -57,20 +57,7 @@ fn main() -> Result<()> {
     let worker_mode = worker_environment.is_some();
 
     let mut cli = cli::parse();
-    if cli.gateway_only {
-        if cli.metadata_only || worker_mode || server::scheduled_worker::configured() {
-            anyhow::bail!("--gateway-only cannot run as a metadata or execution worker");
-        }
-        if cli.sse_port.is_some() && !cli.sse_proxy {
-            anyhow::bail!("--gateway-only with --sse-port requires --sse-proxy and --jwks-url");
-        }
-        if cli.http_port.is_some() && !cli.http_gateway {
-            anyhow::bail!("--gateway-only requires --http-gateway true on HTTP");
-        }
-    }
-    if !worker_mode && cli.skills_config.is_some()
-        && (cli.gateway_only || (cli.http_port.is_some() && !cli.http_mcp))
-    {
+    if !worker_mode && cli.skills_config.is_some() && cli.http_port.is_some() && !cli.http_mcp {
         anyhow::bail!("local --skills-config requires the standard MCP service");
     }
     let owner = server::owner_storage::OwnerStorage::from_cli(&cli).map_err(anyhow::Error::msg)?;
@@ -101,7 +88,7 @@ fn main() -> Result<()> {
 
     // ── --print-openapi: dump spec and exit ─────────────────────────────
     if !worker_mode && cli.print_openapi {
-        let spec = openapi_spec(HttpInterfaces::from_cli(&cli).exec);
+        let spec = openapi_spec(cli.http_exec);
         println!(
             "{}",
             serde_json::to_string_pretty(&spec).expect("serialize OpenAPI spec")
@@ -710,7 +697,7 @@ async fn async_main(
         ).with_service_io(service_io.clone()))
     };
 
-    let runtime = runtime_builder.with_gateway_only(cli.gateway_only).build();
+    let runtime = runtime_builder.build();
     let skills = match skills_config {
         Some(config) => Some(
             server::skills::Catalog::open(
@@ -731,7 +718,7 @@ async fn async_main(
     }
     // Initialize once; HTTP and every MCP session share revisions and capacity.
     if !execution_worker && !server::scheduled_worker::configured()
-        && !cli.gateway_only && (cli.http_port.is_none() || interfaces.exec || interfaces.mcp)
+        && (cli.http_port.is_none() || interfaces.exec || interfaces.mcp)
     {
         let _ = server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?;
     }
@@ -1492,7 +1479,7 @@ async fn start_sse_server(
         (Some(server), router)
     };
 
-    let (api_routes, public) = local_http_routes(&runtime, !runtime.gateway_only())?;
+    let (api_routes, public) = local_http_routes(&runtime, true)?;
     let app = apply_auth_enforcement(sse_router.merge(api_routes), &verifier).merge(public);
     // Legacy SSE shares the same outer boundary as Streamable HTTP, including
     // /message and the REST/function routers merged beside it.

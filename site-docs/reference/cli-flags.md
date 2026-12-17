@@ -223,13 +223,6 @@ Serve a separate upstream-only MCP catalog at /gateway on the HTTP listener
 - Default: `true`
 - Value: `HTTP_GATEWAY`
 
-### `--gateway-only`
-
-Serve only the upstream gateway (/gateway on HTTP). Also supports stdio and authenticated SSE proxy
-
-- Environment: `MCP_V8_GATEWAY_ONLY`
-- Default: `false`
-
 ### `--sse-proxy`
 
 Enable configured MCP proxy features for legacy HTTP+SSE clients. Requires `--sse-port` and JWT authentication with `--jwks-url`

@@ -81,7 +81,7 @@ mcp-v8 --http-port 8080 --http-exec false --http-gateway false
 mcp-v8 --http-port 8080 --http-mcp false
 
 # Gateway only, with upstream servers and policies in gateway.toml
-mcp-v8 --http-port 8080 --config gateway.toml --gateway-only
+mcp-v8 --http-port 8080 --config gateway.toml --http-exec false --http-mcp false
 ```
 
 Each switch controls a route. Disabling REST leaves `run_js` available

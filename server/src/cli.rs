@@ -195,10 +195,6 @@ pub struct Cli {
     #[arg(long, env = "MCP_V8_HTTP_GATEWAY", action = clap::ArgAction::Set, default_value = "true", help_heading = "Core")]
     pub http_gateway: bool,
 
-    /// Serve only the upstream gateway (/gateway on HTTP). Also supports stdio and authenticated SSE proxy.
-    #[arg(long, env = "MCP_V8_GATEWAY_ONLY", default_value = "false", help_heading = "Core")]
-    pub gateway_only: bool,
-
     /// Enable configured MCP proxy features for legacy HTTP+SSE clients.
     /// Requires `--sse-port` and JWT authentication with `--jwks-url`.
     #[arg(long, env = "MCP_V8_SSE_PROXY", default_value = "false", help_heading = "Core")]
