@@ -370,9 +370,10 @@ There are two ways to call the same downstream tool.
 Set `MCP_JS_SERVERS` to a JSON array of HTTP sources. Use a unique alias
 matching `[a-z][a-z0-9-]*` and the full endpoint URL. For production,
 use HTTPS and store the entire setting as a Wasmer secret if it contains
-a `bearer_token`. Omit the token for a public endpoint. The host sends
-that credential only to its configured endpoint. It never copies incoming
-authorization, session headers or request metadata to the downstream server.
+a `bearer_token` or an `oauth` client secret. Omit credentials for a
+public endpoint. The host sends that credential only to its configured
+endpoint. It never copies incoming authorization, session headers or
+request metadata to the downstream server.
 Use trusted servers because they control the content of their tool results.
 
 ```json
@@ -380,6 +381,47 @@ Use trusted servers because they control the content of their tool results.
   {"name":"east","transport":"http","url":"https://east.example/mcp"}
 ]
 ```
+
+Instead of a static `bearer_token`, a source can use OAuth
+client-credentials against an OpenID Connect issuer such as a Keycloak
+realm. The host discovers the token endpoint from
+`{issuer}/.well-known/openid-configuration`, obtains an access token
+with the configured client, caches it for the current invocation only
+(WASIX sessions do not outlive one invocation), and injects it as the
+downstream `Authorization: Bearer` header. The client secret and access
+token never reach guest code, policy inputs, errors or logs. On a
+downstream `401` the host refreshes the token once and retries only
+requests that cannot have dispatched side effects (`initialize`,
+`tools/list`); a dispatched `tools/call` is never replayed. Token
+endpoint failures fail closed. `bearer_token` and `oauth` are mutually
+exclusive. The issuer must be HTTPS (loopback HTTP is accepted for
+local testing). Discovery and token requests count against the same
+per-invocation network budget as downstream MCP requests.
+
+For example, calling a weechat-mcp bridge on Railway that validates
+JWTs from a Keycloak `codex` realm, with mcp-js deployed on Wasmer Edge:
+
+```json
+[
+  {
+    "name": "weechat",
+    "transport": "http",
+    "url": "https://weechat-mcp.example.up.railway.app/mcp",
+    "oauth": {
+      "issuer": "https://keycloak-production-295b.up.railway.app/realms/codex",
+      "client_id": "mcp-js-service",
+      "client_secret": "<from a Wasmer secret, never committed>"
+    }
+  }
+]
+```
+
+Optional `scope` and `resource` fields are sent with the grant when the
+authorization server requires them. Interactive OAuth flows
+(authorization code, device flow, dynamic registration) remain future
+work tracked in
+[#491](https://github.com/r33drichards/mcp-js/issues/491); use native
+hosting for those.
 
 Set `MCP_JS_POLICY` to a Rego policy granting the desired operations.
 [managed.rego](managed.rego) grants both call paths for `east`'s `search`
@@ -427,14 +469,16 @@ can leave the outcome unknown. The host never retries a tool call.
 - Configure at most 16 sources in 64 KiB. Each catalog is limited to 256
   tools and 1 MiB across pages. The combined listing is limited to 1 MiB.
 - The 16-exchange budget includes initialization, notifications, pages,
-  calls, cleanup, guest fetches and imports. A first call to a one-page
-  server takes four exchanges before cleanup. Use targeted discovery
-  for large deployments. Direct listings skip unavailable sources.
+  calls, cleanup, guest fetches, imports and OAuth discovery/token
+  requests. A first call to a one-page server takes four exchanges before
+  cleanup (six with OAuth discovery and token fetch). Use targeted
+  discovery for large deployments. Direct listings skip unavailable sources.
 - Direct requests have a 30-second deadline. Guest calls use the script
   deadline. Network exchanges block the guest. Configure a host timeout too.
 - JSON and finite SSE replies to HTTP POSTs are supported. Use the native
-  server for interactive options, OAuth, long-lived streams, subscriptions,
-  instructional stubs, resource proxying and subprocess transports.
+  server for interactive options, interactive OAuth flows, long-lived
+  streams, subscriptions, instructional stubs, resource proxying and
+  subprocess transports.
 
 ### Artifacts
 
