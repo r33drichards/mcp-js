@@ -1,0 +1,64 @@
+name: Build WASI server
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'wasm/**'
+      - 'server/src/engine/console.js'
+      - 'server/src/engine/timers.js'
+      - 'server/src/engine/web_compat/*.js'
+      - 'server/src/engine/guest.rs'
+      - 'server/tests/fixtures/stateless-run.ts'
+      - 'server/src/engine/limits.rs'
+      - 'server/src/engine/typescript.rs'
+      - 'vendor/rmcp/**'
+      - '.github/workflows/wasm.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      WASI_SDK: ${{ github.workspace }}/.wasi-sdk
+      WASMER_DIR: ${{ github.workspace }}/.wasmer
+    defaults:
+      run:
+        working-directory: wasm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: '1.100.1'
+          shared-key: wasm32-wasip1
+          workspaces: wasm -> target
+          components: rustfmt, clippy
+      - name: Install WASI SDK and Wasmer CLI
+        run: |
+          rustup target add wasm32-wasip1
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/wasi-sdk-35.0-x86_64-linux.tar.gz -o wasi-sdk.tar.gz
+          curl -fsSL --retry 3 https://github.com/wasmerio/wasmer/releases/download/v7.6.0/wasmer-linux-amd64.tar.gz -o wasmer.tar.gz
+          echo '92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72  wasi-sdk.tar.gz' | sha256sum --check
+          echo '82f7efcd2af16a79498d2edde4ea1b6588440c88e7ec82560feea92f6fd5c417  wasmer.tar.gz' | sha256sum --check
+          mkdir -p "$WASI_SDK" "$WASMER_DIR"
+          tar -xzf wasi-sdk.tar.gz --strip-components=1 -C "$WASI_SDK"
+          tar -xzf wasmer.tar.gz -C "$WASMER_DIR" bin/wasmer
+          echo "$WASMER_DIR/bin" >> "$GITHUB_PATH"
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --release --target wasm32-wasip1 -- -D warnings
+      - run: cargo build --locked --release --target wasm32-wasip1
+      - run: wasmer package build --check .
+      - run: python3 tests/smoke.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-js-wasi
+          if-no-files-found: error
+          path: |
+            wasm/README.md
+            wasm/wasmer.toml
+            wasm/target/wasm32-wasip1/release/mcp-js.wasm
+            LICENSE

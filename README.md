@@ -91,6 +91,10 @@ Prefer a hosted server? [Deploy on Railway](./RAILWAY.md) — the repo's
 [RAILWAY.md](./RAILWAY.md) walks through the volume, variables, mandatory
 public-listener authentication, and one-click template setup.
 
+For Wasmer Edge or a local WASI runtime, see the [WebAssembly build](./wasm/README.md).
+It runs the stateless `run_js` tool with QuickJS and supports inline JavaScript
+and TypeScript over stdio or authenticated HTTP.
+
 ### Connect an MCP client
 
 A server needs explicit permission to read requests and send replies. For local
