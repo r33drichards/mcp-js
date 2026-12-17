@@ -32,7 +32,7 @@ runs:
         echo "shell=$shell" >> "$GITHUB_OUTPUT"
         echo "source_shell=$source_shell" >> "$GITHUB_OUTPUT"
     - id: native
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: target/v8-kit
         key: embedded-v8-v1-${{ inputs.target }}-${{ hashFiles('patches/**', 'scripts/*v8*sandbox*.py', 'nix/*v8*sandbox*.nix', 'nix/musl-sdk-shell.nix', 'flake.*', '.github/actions/build-embedded-library/action.yml') }}
@@ -86,7 +86,7 @@ runs:
         fi
         cat "$stage/benchmark.md" >> "$GITHUB_STEP_SUMMARY"
         tar -czf "target/mcp-js-embedded-$TRIPLE.tar.gz" -C "$stage/kit" .
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       if: inputs.verify == 'true'
       with:
         name: embedded-${{ inputs.target }}
