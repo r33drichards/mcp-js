@@ -7,6 +7,8 @@ on:
     paths:
       - 'wasm/**'
       - 'server/src/engine/console.js'
+      - 'server/src/engine/console_page.rs'
+      - 'server/src/engine/execution_service.rs'
       - 'server/src/engine/timers.js'
       - 'server/src/engine/web_compat/**'
       - 'server/src/engine/node_compat/**'

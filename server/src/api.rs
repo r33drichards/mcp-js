@@ -15,6 +15,7 @@ use utoipa::{OpenApi, ToSchema};
 /// body and raw script uploads.
 const MAX_EXEC_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+use crate::engine::execution_service::{ExecutionService, Submit};
 use crate::engine::fs_merge::Prefer;
 use crate::engine::FsPushOutcome;
 use crate::engine::{Engine, ExecutionRequest, FsEntryKind, FsErrorKind, FsView, RuntimeError};
@@ -139,9 +140,9 @@ pub struct ExecutionOutput {
     pub execution_id: String,
     /// Text content for the requested window.
     pub data: String,
-    /// First line number in this page (0-indexed).
+    /// First line number in this page (1-indexed).
     pub start_line: u64,
-    /// Last line number in this page (exclusive).
+    /// Last included line in line mode, or the line at the end byte offset in byte mode.
     pub end_line: u64,
     /// Line offset to use for the next page (pass as `line_offset`).
     pub next_line_offset: u64,
@@ -215,7 +216,7 @@ pub struct ApiError {
 /// Optional pagination query parameters for console output.
 #[derive(Deserialize, ToSchema, utoipa::IntoParams)]
 pub struct OutputQuery {
-    /// Return output starting at this line number (0-indexed).
+    /// Return output starting at this line number (1-indexed).
     #[serde(default)]
     pub line_offset: Option<u64>,
     /// Maximum number of lines to return.
@@ -444,7 +445,7 @@ async fn submit_exec(
         tags: req.tags,
         mcp_headers: None,
     };
-    match runtime.submit_execution(request).await {
+    match runtime.submit(request).await {
         Ok(execution_id) => (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({ "execution_id": execution_id })),
@@ -473,21 +474,8 @@ async fn get_execution_handler(
     State(runtime): State<Arc<Engine>>,
     Path(id): Path<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match runtime.get_execution(id.clone()) {
-        Ok(info) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "execution_id": info.id,
-                "status": info.status,
-                "result": info.result,
-                "heap": info.heap,
-                "fs": info.fs,
-                "error": info.error,
-                "started_at": info.started_at,
-                "completed_at": info.completed_at,
-                "artifacts": info.artifacts,
-            })),
-        ),
+    match runtime.execution_info(&id) {
+        Ok(info) => (StatusCode::OK, Json(serde_json::json!(info))),
         Err(e) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": e.to_string() })),
@@ -741,28 +729,14 @@ async fn get_execution_output_handler(
     Path(id): Path<String>,
     Query(query): Query<OutputQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    let status = runtime.get_execution(id.clone())
-        .map(|info| info.status)
-        .unwrap_or_else(|_| "unknown".to_string());
-
-    match runtime.get_execution_output(id.clone(), query.line_offset, query.line_limit, query.byte_offset, query.byte_limit) {
-        Ok(page) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "execution_id": id,
-                "data": page.data,
-                "start_line": page.start_line,
-                "end_line": page.end_line,
-                "next_line_offset": page.next_line_offset,
-                "total_lines": page.total_lines,
-                "start_byte": page.start_byte,
-                "end_byte": page.end_byte,
-                "next_byte_offset": page.next_byte_offset,
-                "total_bytes": page.total_bytes,
-                "has_more": page.has_more,
-                "status": status,
-            })),
-        ),
+    let page = crate::engine::console_page::OutputQuery {
+        line_offset: query.line_offset,
+        line_limit: query.line_limit,
+        byte_offset: query.byte_offset,
+        byte_limit: query.byte_limit,
+    };
+    match runtime.execution_output(&id, page) {
+        Ok(output) => (StatusCode::OK, Json(serde_json::json!(output))),
         Err(e) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": e.to_string() })),

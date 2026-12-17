@@ -254,7 +254,7 @@ export interface components {
             end_byte: number;
             /**
              * Format: int64
-             * @description Last line number in this page (exclusive).
+             * @description Last included line in line mode, or the line at the end byte offset in byte mode.
              */
             end_line: number;
             execution_id: string;
@@ -277,7 +277,7 @@ export interface components {
             start_byte: number;
             /**
              * Format: int64
-             * @description First line number in this page (0-indexed).
+             * @description First line number in this page (1-indexed).
              */
             start_line: number;
             /** @description Execution status at the time of this query. */
@@ -319,7 +319,7 @@ export interface components {
             line_limit?: number | null;
             /**
              * Format: int64
-             * @description Return output starting at this line number (0-indexed).
+             * @description Return output starting at this line number (1-indexed).
              */
             line_offset?: number | null;
         };
@@ -529,7 +529,7 @@ export interface operations {
     get_execution_output_handler: {
         parameters: {
             query?: {
-                /** @description Return output starting at this line number (0-indexed). */
+                /** @description Return output starting at this line number (1-indexed). */
                 line_offset?: number | null;
                 /** @description Maximum number of lines to return. */
                 line_limit?: number | null;

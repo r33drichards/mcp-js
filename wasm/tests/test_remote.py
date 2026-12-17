@@ -8,12 +8,12 @@ import tempfile
 import unittest
 
 from http_fixture import fixture
-from smoke import HAS_NETWORK, call, network, payload, run_module
+from smoke import HAS_NETWORK, call, network, run_payload, run_module
 
 
 def execute(*scripts, **env):
     data = "".join(call(i, code=code) + "\n" for i, code in enumerate(scripts))
-    return [payload(json.loads(line)) for line in network(data, **env).splitlines()]
+    return [run_payload(json.loads(line)) for line in network(data, **env).splitlines()]
 
 
 def local_certificates(directory):
@@ -113,7 +113,7 @@ class RemoteTest(unittest.TestCase):
         args = call(1, code="console.log(typeof fetch)") + "\n"
         origin = "https://example.org"
         for result in [network(args), run_module(args, MCP_JS_FETCH=origin)]:
-            self.assertEqual(payload(json.loads(result)), {"output": "undefined"})
+            self.assertEqual(run_payload(json.loads(result)), {"output": "undefined"})
 
     def test_https(self):
         with tempfile.TemporaryDirectory() as tmp:

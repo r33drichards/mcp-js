@@ -3,9 +3,9 @@
 Run JavaScript and TypeScript through MCP over stdio, authenticated HTTP
 (`POST /mcp`), or synchronous REST (`POST /api/exec`). Each `run_js` call
 starts a fresh QuickJS context. Files persist only when you opt into a
-mounted directory. The native V8 and WASI builds share program preparation,
-SWC type stripping, execution limits, console and timer wrappers, and the
-stateless result format.
+mounted directory. The native V8 and WASI builds share an execution
+interface, console pagination, program preparation, SWC type stripping,
+execution limits and the console and timer wrappers.
 
 ## Get the module
 
@@ -56,8 +56,10 @@ if [ ! -f "$module" ]; then module=target/wasm32-wasip1/release/mcp-js-wasix.was
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"const n: number = await Promise.resolve(21); console.log(n * 2)"}}}' | wasmer run "$module"
 ```
 
-The first text block contains `{"output":"42"}`. Script failures include
-an `error` field. You can also run `wasmer run -e stdio .`. The default
+Parse the JSON in the first text block. Expect `"output":"42"` and a
+unique `execution_id`. Script failures include an `error` field. The
+example exits after printing the result, clearing its in-memory history.
+To send multiple requests, run `wasmer run -e stdio .`. The default
 package entrypoint serves HTTP.
 
 An MCP client can launch the module directly. Only give trusted clients
@@ -106,30 +108,37 @@ curl -fsS "$APP_URL/api/exec" \
   --data '{"code":"console.log(42); artifact(\"result\", \"text/plain\", \"done\")"}'
 ```
 
-`GET /` and `GET /health` are public. Both execution endpoints require
-JSON, reject browser `Origin` headers and return 503 for missing auth
-configuration. WCGI processes one request per instance. MCP notifications
-receive an empty 202 response. There is no SSE stream or session ID.
+`GET /` and `GET /health` are public. The other endpoints require bearer
+authentication, reject browser `Origin` headers and return 503 for missing
+auth configuration. Both POST routes require JSON. WCGI processes one
+request per instance. MCP notifications receive an empty 202 response.
+There is no SSE stream or session ID.
 
-**REST returns the result immediately** as `{output, error?, artifacts?}`.
-The body accepts the same `code`, `heap_memory_max_mb` and
-`execution_timeout_secs` fields as `run_js`. No execution ID is issued.
-Malformed inputs receive HTTP 400. Check for a script `error` even on 200.
+**REST waits for the script to finish** and returns `output` and any
+`error` or `artifacts`. The body accepts the same `code`, `heap_memory_max_mb`
+and `execution_timeout_secs` fields as `run_js`. Malformed inputs receive
+HTTP 400. Check for a script `error` even on 200. To receive an
+`execution_id` over HTTP, [enable volume history](#execution-history).
 
 ### Local HTTP test
 
 Wasmer 7.6 runs WCGI on Edge only. Wasmer 7.1.0 still has a local WCGI
-runner. To test on loopback, use a disposable token and start it from `wasm/`.
+runner. To test on loopback, use a disposable token and history directory.
 
 ```sh
 export MCP_JS_TOKEN="$(openssl rand -hex 32)"
-export APP_URL=http://127.0.0.1:18999
-wasmer run --addr 127.0.0.1:18999 --env "MCP_JS_TOKEN=$MCP_JS_TOKEN" .
+export APP_URL=http://127.0.0.1:18998
+history_dir=$(mktemp -d)
+wasmer run --addr 127.0.0.1:18998 --env "MCP_JS_TOKEN=$MCP_JS_TOKEN" \
+  --env MCP_JS_EXECUTIONS=volume --volume "$history_dir:/executions" . &
+runner=$!
 ```
 
-Use the same variables in another terminal and try the curl commands above.
-The older runner can stall between separate curl invocations. Adding
-`-H 'Connection: close'` to each local command resolved this in testing.
+In the same shell try the curl commands above and the [execution
+lookups](#execution-history) below. Add `-H 'Connection: close'` to each
+local command if the older runner stalls between requests. Stop the
+runner with `kill "$runner"` and clear the disposable variables with
+`unset MCP_JS_TOKEN APP_URL`.
 
 ### Authentication and local JWKS
 
@@ -147,6 +156,64 @@ Pass a signed RS256 access token as the bearer value. The verifier checks
 the signature by `kid`, issuer, audience, expiration and optional `nbf` with
 no clock skew allowance. Deploy a new key set to rotate keys. The command
 never fetches keys over the network.
+
+## Execution history
+
+By default, stdio retains the last 64 runs in memory for the life of the
+process. Set `MCP_JS_EXECUTIONS=off` to disable history. With history
+enabled, `run_js` and `POST /api/exec` include an `execution_id` in
+the inline result. Both builds finish the script before replying. The
+ID lets you read a saved result without rerunning code.
+
+Pass the ID as `execution_id` to either MCP tool.
+
+| Tool | Result |
+|---|---|
+| `get_execution` | Final status (`completed`, `failed` or `timed_out`), timestamps, error and artifact metadata. Save artifact payloads from the original reply. |
+| `get_execution_output` | Captured console text in `data`, line and byte offsets, totals and `has_more`. |
+
+Start with `line_offset: 1` and `line_limit: 100`, the defaults. Both
+must be positive integers. While `has_more` is true, pass `next_line_offset`
+as `line_offset`. Supplying `byte_offset` selects byte mode, starting
+at 0. Use a positive `byte_limit` (default 4,096) and resume with
+`next_byte_offset`. Byte mode retains the final console newline that
+line mode and inline output drop.
+
+WCGI disables history by default. To look up runs across HTTP requests
+on Edge, merge these settings into `app.yaml` and redeploy.
+
+```yaml
+env:
+  MCP_JS_EXECUTIONS: volume
+volumes:
+  - name: executions
+    mount: /executions
+```
+
+Use a dedicated writable directory for `/executions`. The volume has
+64 slots shared across callers. Keep it separate from the guest's
+`/data` mount. For local persistence on stdio, use
+`wasmer run --env MCP_JS_EXECUTIONS=volume --volume "$PWD/history:/executions" -e stdio .`
+after creating a private `history` directory.
+
+With volume history, replace `UUID` with an ID from an HTTP execution
+and use the same credentials to read the record and its console output.
+
+```sh
+execution_id=UUID
+curl -fsS "$APP_URL/api/executions/$execution_id" \
+  -H "Authorization: Bearer $MCP_JS_TOKEN"
+curl -fsS "$APP_URL/api/executions/$execution_id/output?line_limit=10" \
+  -H "Authorization: Bearer $MCP_JS_TOKEN"
+```
+
+JWT lookups require the original issuer and nonempty subject. For a
+shared token or a JWT with no subject, use the same bearer token.
+Stdio records are separate from HTTP records.
+Missing, evicted and other callers' records return MCP `-32004` or
+REST `404`. With a custom policy, grant each lookup separately.
+If the script finished but saving history failed, check the effects of
+any writes or downstream calls before retrying.
 
 ## Guest APIs
 
@@ -396,6 +463,7 @@ an action. A policy cannot enable a capability that the host has disabled.
 | `input.capability` | Other input fields |
 | --- | --- |
 | `run_js` | `code_bytes` before compilation |
+| `get_execution`, `get_execution_output` | `execution_id` requested by the caller |
 | `module` | `specifier` for each import, including dependencies. Remote imports also include `referrer`, `specifier_type`, `url`, `url_parsed` and `method`. |
 | `fetch` | `method`, `url`, `url_parsed` and `data_length` |
 | `filesystem` | `operation` and absolute `path` |

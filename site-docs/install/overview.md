@@ -14,6 +14,7 @@ MCP over stdio and authenticated HTTP on a WCGI host.
 |---|---|
 | Tutorial | [Call a stock service from a Python MCP client and TypeScript](../tutorials/wasm-server.md) |
 | How-to | [Download, build or deploy the server](../how-to/wasm-server.md) |
+| How-to | [Read console output by ID](../how-to/wasm-server.md#read-console-output-by-execution-id) and [retain history across requests](../how-to/wasm-server.md#keep-execution-history-across-requests) |
 | How-to | [Connect and forward downstream MCP tools](../how-to/wasix-mcp.md) |
 | How-to | [Enable fetch and remote imports](../how-to/wasix-network.md) |
 | Explanation | [Understand request lifetime, permissions and downstream sessions](../concepts/wasm-server.md) |

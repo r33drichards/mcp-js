@@ -33,7 +33,7 @@ as `MCP_JS_POLICY`. Supplying a file path will fail.
 |---|---|
 | Scripts and direct MCP clients | Keep all rules for the initial test. |
 | Scripts only | Keep `run_js` and `mcp_tools`. Remove both `mcp_proxy` rules. |
-| Direct MCP clients only | Keep both `mcp_proxy` rules and the `mcp_tools` rule for `mcp_call_tool`. Remove the `run_js` and guest discovery grants. `run_js` remains listed but execution is denied. |
+| Direct MCP clients only | Keep both `mcp_proxy` rules and the `mcp_tools` rule for `mcp_call_tool`. Remove the guest discovery, `run_js`, `get_execution` and `get_execution_output` grants. `run_js` remains listed but execution is denied. |
 
 Discovery and execution have separate grants. In scripts, `list_servers`
 allows `mcp.servers` and `list_tools` on `east` allows `mcp.listTools("east")`
@@ -69,8 +69,9 @@ RPC
 2. The direct call uses the **qualified** name `east__search`. Expect
    `12` in `result.content[0].text`.
 3. The script passes the alias and **original** name separately. Decode
-   the first text block as JSON and check for `{"output":"30"}`. You
-   can also send this script to [`POST /api/exec`](wasm-server.md#verify-http-access).
+   the first text block as JSON and check that `output` is `"30"`.
+   Only this `run_js` call gets a local `execution_id`. You can also send
+   this script to [`POST /api/exec`](wasm-server.md#verify-http-access).
 
 ## Restrict arguments on both paths
 
@@ -120,7 +121,7 @@ Replace the example domain with your server's domain.
 
 | Symptom | What to check |
 |---|---|
-| Only `run_js` appears | Check the WASIX package, both listing checks, the endpoint, TLS trust and the host network grant. Direct discovery skips unavailable sources. |
+| No forwarded tools appear | Check the WASIX package, both listing checks, the endpoint, TLS trust and the host network grant. Direct discovery skips unavailable sources. |
 | Listing works but the call is denied | Check `mcp_tools` for both paths and `mcp_proxy` for direct calls. Compare the original name and arguments with the [policy inputs](../reference/wasm-server.md#policy-inputs). |
 | The downstream tool returned `isError: true` | Direct callers receive the error result. In a script, catch `McpToolError` and inspect `serverName`, `toolName` and `result`. |
 | A call timed out or lost its reply | Check the operation's outcome downstream before retrying a write. The host never retries tool calls. |

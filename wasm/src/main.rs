@@ -1,8 +1,20 @@
 mod artifacts;
 mod auth;
 mod cgi;
+// The native host derives a UniFFI binding for this same wire type.
+macro_rules! console_page_record {
+    ($item:item) => {
+        $item
+    };
+}
+#[path = "../../server/src/engine/console_page.rs"]
+mod console_page;
 mod engine;
+#[path = "../../server/src/engine/execution_service.rs"]
+mod execution_service;
+mod executions;
 mod files;
+mod history;
 mod host;
 mod mcp;
 mod modules;
@@ -20,6 +32,7 @@ fn main() -> io::Result<()> {
         return cgi::serve();
     }
 
+    let service = executions::Executions::stdio().map_err(|e| io::Error::other(e.message()))?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = Vec::new();
@@ -36,7 +49,7 @@ fn main() -> io::Result<()> {
             input.skip_until(b'\n')?;
             Some(mcp::invalid_request("Message exceeds 256 KiB"))
         } else {
-            mcp::handle(&line, &serde_json::json!({}))
+            mcp::handle(&line, &service)
         };
         if let Some(value) = reply {
             writeln!(output, "{value}")?;

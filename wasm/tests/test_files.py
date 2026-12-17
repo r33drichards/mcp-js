@@ -5,13 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from smoke import call, payload, run_module
+from smoke import call, run_payload, run_module
 
 
 def execute(*scripts, **options):
     data = "".join(call(i, code=script) + "\n" for i, script in enumerate(scripts))
     replies = run_module(data, **options).splitlines()
-    return [payload(json.loads(reply)) for reply in replies]
+    return [run_payload(json.loads(reply)) for reply in replies]
 
 
 ROUND_TRIP = """

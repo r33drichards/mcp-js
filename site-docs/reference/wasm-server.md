@@ -32,10 +32,13 @@ Wasmer 7.6 supports WCGI on Edge.
 |---|---|---|
 | `GET /`, `GET /health` | Public | `200` with `{"status":"ok","endpoint":"/mcp"}` |
 | `POST /mcp` | One MCP JSON-RPC message | `200` with JSON-RPC result or error. Notifications receive an empty `202`. |
-| `POST /api/exec` | A `run_js` arguments object | `200` with a synchronous execution result. No execution ID. |
+| `POST /api/exec` | A `run_js` arguments object | `200` with a synchronous execution result. Includes `execution_id` when history is enabled. |
+| `GET /api/executions/{id}` | Execution ID in the path | `200` with [execution metadata](#execution-history). Requires volume history. |
+| `GET /api/executions/{id}/output` | ID in the path and optional [pagination parameters](#execution-history) in the query string | `200` with one page of console output. Requires volume history. |
 
-Both POST routes require `Content-Type: application/json` and
-`Authorization: Bearer <token>`. They reject requests carrying `Origin`.
+Both POST routes require `Content-Type: application/json`. All routes
+except `/` and `/health` require `Authorization: Bearer <token>`
+and reject requests carrying `Origin`.
 All HTTP responses set `Cache-Control: no-store`.
 
 MCP over stdio and HTTP supports `initialize`, `server/discover`, `ping`,
@@ -58,8 +61,16 @@ for `run_js` and in the body of `POST /api/exec`.
 
 The execution result has `output` (captured console text), optional
 `error` (script or execution failure) and optional `artifacts` (array).
+When history is enabled, the result includes a random UUID v4 in
+`execution_id`. The call always waits for the script to finish.
 **Check the execution result for `error` even on HTTP 200 or MCP success.**
 Output collected before a failure can still be present.
+
+`console.log` joins arguments with spaces and supports format strings.
+`console.info`, `console.warn` and `console.error` add `[INFO]`, `[WARN]`
+and `[ERROR]` prefixes to the same output. Logging an error alone
+leaves the script running. A write that would exceed 256 KiB fails
+the run and preserves earlier writes.
 
 | Transport | Result location | Artifact payload |
 |---|---|---|
@@ -70,8 +81,55 @@ Output collected before a failure can still be present.
 Reusing a key replaces the entry and moves it to the end. Each entry has
 `key`, `mime_type`, `size_bytes`, `inline: true` and `encoding` (`utf-8` or
 `base64`). Image and audio blocks always use Base64. Other data travels
-as text, with Base64 for bytes that aren't valid UTF-8. Artifacts live
-only in the response.
+as text, with Base64 for bytes that aren't valid UTF-8. Artifact
+payloads live only in the original response.
+
+## Execution history
+
+Stdio defaults to in-memory history for the latest 64 runs in one
+process. WCGI defaults to history off. Both support a dedicated
+[history volume](../how-to/wasm-server.md#keep-execution-history-across-requests).
+Volume history has 64 slots across all callers, assigned in the order
+that requests reserve them. A new record can replace an older one.
+With history off, the server omits `execution_id` and the two MCP
+lookup tools. Direct calls to forwarded tools produce no local
+execution record.
+
+Both lookup tools take `execution_id` exactly as returned (a lowercase,
+hyphenated UUID v4) and return JSON in `result.content[0].text`. The
+equivalent REST routes take the same ID in the path and return the JSON
+object directly. On HTTP, `/mcp` and REST can read each other's records.
+
+- `get_execution` returns `execution_id`, `status` (`completed`, `failed`
+  or `timed_out`), `started_at`, `completed_at`, `error` and `artifacts`
+  metadata. The native `result`, `heap` and `fs` fields are null.
+- `get_execution_output` returns `execution_id`, `status`, `data`,
+  `has_more`, `start_line`, `end_line`, `next_line_offset`, `total_lines`,
+  `start_byte`, `end_byte`, `next_byte_offset` and `total_bytes`.
+
+Supply optional pagination parameters as tool arguments or REST
+query parameters. Use the next offset in the same mode while `has_more`
+is true.
+
+| Parameter | Meaning |
+|---|---|
+| `line_offset` | First line to read. Positive integer, defaults to 1. |
+| `line_limit` | Maximum lines per page. Positive integer, defaults to 100, capped at 10,000. |
+| `byte_offset` | First byte to read. Nonnegative integer starting at 0. When present, selects byte mode and overrides line parameters. |
+| `byte_limit` | Maximum bytes per page in byte mode. Positive integer, defaults to 4,096, capped at 1 MiB. |
+
+Each console write adds a newline. Line mode and inline `output` remove
+the final separator. Byte mode includes it and uses an exclusive
+`end_byte`. For `console.log("tea")` the first line is `"tea"`, while
+the first four bytes are `"tea\n"`. Splitting a multibyte UTF-8 character
+can produce a replacement character in `data`. Use line mode to preserve
+characters.
+
+Lookup requires the original caller's identity and any applicable
+[policy grant](#policy-inputs). JWT identity uses the verified issuer and
+nonempty subject. Shared tokens and JWTs without a nonempty subject
+require the same bearer token. Stdio records are separate from HTTP
+records.
 
 ## Environment variables
 
@@ -85,6 +143,7 @@ and CLI policy flags do not apply.
 | `MCP_JS_ISSUER` | Exact JWT `iss` string. | Unset |
 | `MCP_JS_AUDIENCE` | Required JWT `aud` value, matched against a string or array. | Unset |
 | `MCP_JS_POLICY` | Rego v1 source with entry point `data.mcp.wasi.allow`. | Host settings govern access. Managed MCP is disabled. |
+| `MCP_JS_EXECUTIONS` | `off` disables history. `volume` stores execution records on a dedicated writable mount at `/executions`. | In memory on stdio, off on WCGI. |
 | `MCP_JS_MODULES` | JSON object mapping exact import names to JavaScript ESM source, up to 256 KiB. `node:` and `run_js.js` are reserved. | Bundled modules only |
 | `MCP_JS_FS` | `memory` for scratch files per call, `read` or `readwrite` for a host mount at `/data`. Mounted data is shared across callers. | Disabled |
 
@@ -148,6 +207,7 @@ The host's grants remain the upper bound. Every decision includes
 | `input.capability` | Additional fields |
 |---|---|
 | `run_js` | `code_bytes` before compilation |
+| `get_execution`, `get_execution_output` | `execution_id` for the requested record. Each lookup has a separate grant. |
 | `module` | `specifier`. Remote imports also supply `referrer`, `specifier_type` (`url`, `npm` or `jsr`), `url`, `url_parsed` and `method`. |
 | `fetch` | `method`, `url`, `url_parsed`, `data_length` |
 | `filesystem` | `operation`, absolute `path` |
@@ -199,6 +259,7 @@ HTTPS verifies the certificate chain and server name.
 | Resource | Limit |
 |---|---|
 | Request and captured console output | 256 KiB each. Execution diagnostics are truncated to 4,096 bytes. |
+| Execution history | 64 runs in memory per stdio process or 64 slots per volume. Up to 2 MiB of serialized data per volume record. |
 | Inline artifacts | 16 keys and 256 KiB raw data per call. Key 1–256 bytes. MIME `type/subtype` up to 128 printable ASCII bytes without spaces. |
 | Files | 128 operations per call. 256 KiB per transfer, 1 MiB combined reads and writes, 256 names per listing. |
 | Paths | 1,024 bytes, up to 16 components below `/data`, 255 bytes per component. |
@@ -215,10 +276,11 @@ DNS resolution.
 
 | Surface | Signal |
 |---|---|
-| HTTP request | `400` invalid body or protocol version, `404` unknown path, `405` wrong method on a POST route, `413` oversized request, `415` wrong media type. |
-| HTTP access | `401` missing or bad bearer token, `403` Origin present or REST execution denied, `503` invalid authentication configuration or invalid REST policy. |
+| HTTP request | `400` invalid body, execution ID, pagination or protocol version, `404` unknown path, `405` wrong method, `413` oversized request, `415` wrong media type. |
+| HTTP access | `401` missing or bad bearer token, `403` Origin present or REST policy denial, `503` invalid authentication configuration, invalid REST policy or unavailable history storage. |
 | MCP request | `-32700` invalid JSON, `-32600` invalid message, `-32601` unknown method, `-32602` unknown tool, invalid arguments or unsupported continuation. |
-| MCP execution | `-32003` execution denied, `-32001` direct call denied, `-32603` configuration or transport failure. |
+| MCP execution | `-32003` execution or lookup denied, `-32001` direct call denied, `-32603` configuration, storage or transport failure. |
+| Execution lookup | `-32004` over MCP or `404` over REST for an unknown ID, an evicted record or another caller's record. |
 | Guest JavaScript | Denied operations throw. A downstream tool result with `isError: true` throws `McpToolError` with `serverName`, `toolName` and `result`. A direct call returns the error result to the MCP client. |
 
 See the [first run tutorial](../tutorials/wasm-server.md),

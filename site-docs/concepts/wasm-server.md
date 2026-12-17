@@ -20,8 +20,30 @@ client can save the returned bytes. Scratch files live for one call.
 A mounted volume lives outside the instance, so writes can be visible to
 other callers and two requests can update the same file concurrently.
 
-The same lifetime applies to synchronous REST. A response from
-`/api/exec` contains the result. There is no job to poll or resume.
+## What an execution ID keeps
+
+The Wasm server waits for each script to finish, including its top-level
+`await` and active timers. Each `console.log` appends text to a buffer
+for the current call. For example, `6 * 7` alone produces no output.
+`console.log(6 * 7)` puts `"42"` in the `output` field of the `run_js`
+or `POST /api/exec` reply. This keeps stdout available for JSON-RPC on
+stdio. If the script throws, the reply can contain both the output so
+far and an error.
+
+With history enabled, the server also returns an `execution_id`. It
+identifies one finished run. For example, the [inventory tutorial](../tutorials/wasm-server.md)
+makes two stock lookups inside one script. Reading the total again
+through `get_execution_output` uses the saved console text, so neither
+stock lookup runs again. `get_execution` reads the final status, timing,
+diagnostics and artifact metadata. Neither operation restores the
+JavaScript variables or the downstream session.
+
+By default, a stdio client can read recent runs while the process stays
+open. WCGI discards the instance after each HTTP response, so its next
+request needs [a shared history volume](../how-to/wasm-server.md#keep-execution-history-across-requests)
+to find a previous run. The host keeps records on `/executions`,
+separate from files the script can access under `/data`. The caller's
+identity and policy determine which records it can read.
 
 ## Where networking comes from
 
@@ -99,13 +121,19 @@ it twice. The host leaves the decision to the caller.
 
 ## What the builds share
 
-The native V8 and QuickJS implementations share program preparation,
-TypeScript stripping, stateless results and the JavaScript interface
-to managed tools. The Wasm build selects a host profile at compile
-time. Its tool providers own distinct names and implement discovery
-and execution. The portable profile registers only the local provider.
-The WASIX profile can also register the forwarding provider. This
-keeps socket dependencies out of the portable binary.
+The native V8 and QuickJS implementations share an execution interface
+for submitting code and reading status and console pages. Each host
+controls scheduling and storage. The [native server](async-execution.md)
+can return an ID while a job runs. On Wasm the ID refers to a terminal
+result, so there is no running job to poll or resume. Both hosts use
+the same line and byte offsets for console output.
+
+The engines also share program preparation, TypeScript stripping and
+the JavaScript interface to managed tools. The Wasm build selects a
+host profile at compile time. Its tool providers own distinct names
+and implement discovery and execution. Both profiles supply local
+tools. The WASIX profile can also register the forwarding provider.
+This keeps socket dependencies out of the portable binary.
 
 QuickJS can interrupt script execution, but compilation and a blocking
 host operation can outlast a script deadline. The host sets the outer

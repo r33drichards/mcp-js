@@ -4,7 +4,7 @@ import json
 import unittest
 
 from http_fixture import fixture
-from smoke import HAS_NETWORK, call, network, payload
+from smoke import HAS_NETWORK, call, network, run_payload
 
 
 @unittest.skipUnless(HAS_NETWORK, "Requires the network-enabled WASIX build")
@@ -16,7 +16,7 @@ class FetchTest(unittest.TestCase):
         prefix = f"const origin = {json.dumps(self.origin)};\n"
         data = "".join(call(i, code=prefix + code) + "\n" for i, code in enumerate(scripts))
         result = network(data, MCP_JS_FETCH=self.origin, **env)
-        return [payload(json.loads(line)) for line in result.splitlines()]
+        return [run_payload(json.loads(line)) for line in result.splitlines()]
 
     def test_json_headers_and_status(self):
         success, missing = self.execute("""

@@ -7,9 +7,18 @@ use allocator::create_params_with_heap_limit;
 pub mod artifacts;
 pub mod compression;
 pub mod console;
+// Keep the shared page type independent of native FFI dependencies.
+macro_rules! console_page_record {
+    ($item:item) => {
+        #[derive(uniffi::Record)]
+        $item
+    };
+}
+pub(crate) mod console_page;
 pub mod crypto;
 pub mod encoding;
 pub mod execution;
+pub(crate) mod execution_service;
 pub mod execution_worker;
 pub mod fetch;
 pub mod fetch_auth;
@@ -35,6 +44,7 @@ pub mod mcp_client;
 pub mod host_tools;
 pub mod mcp_oauth;
 pub mod module_loader;
+mod native_executions;
 mod native_io;
 pub mod node_compat;
 pub mod opa;
@@ -51,6 +61,7 @@ pub mod net_tcp;
 pub mod websocket;
 
 pub use console::HardeningConfig;
+use execution_service::Submit;
 use guest::GuestProgram;
 use limits::{BYTES_PER_MEGABYTE, normalize_execution_limits};
 #[cfg(test)]
@@ -2105,108 +2116,97 @@ pub struct Engine {
 /// defaults to `None`.
 pub struct RunJsRequest<'a> {
     engine: &'a Engine,
-    code: String,
+    request: NativeExecution,
+}
+
+/// Scheduler input shared by the native builder, MCP and the FFI adapter.
+/// Live host tools and verified request headers stay within the native host.
+#[derive(Default)]
+pub(crate) struct NativeExecution {
+    pub code: String,
     /// Optional path to a file on the server's filesystem whose contents are
     /// executed instead of `code`. Policy-gated (see `run_js_file_policy`).
-    file: Option<String>,
-    heap: Option<String>,
+    pub file: Option<String>,
+    pub heap: Option<String>,
     /// Optional fs snapshot handle (label name or 64-hex CA id). Independent of
     /// `heap` — the two are never coupled.
-    fs: Option<String>,
-    session: Option<String>,
-    heap_memory_max_mb: Option<usize>,
-    execution_timeout_secs: Option<u64>,
-    tags: Option<HashMap<String, String>>,
-    mcp_headers: Option<serde_json::Value>,
-    host_tools: Option<Arc<host_tools::HostToolRun>>,
+    pub fs: Option<String>,
+    pub session: Option<String>,
+    pub heap_memory_max_mb: Option<usize>,
+    pub execution_timeout_secs: Option<u64>,
+    pub tags: Option<HashMap<String, String>>,
+    pub mcp_headers: Option<serde_json::Value>,
+    pub host_tools: Option<Arc<host_tools::HostToolRun>>,
 }
 
 impl<'a> RunJsRequest<'a> {
     /// Read the code from a file on the server's filesystem instead of an
     /// inline `code` string. Subject to the engine's `run_js_file` policy.
     pub fn file(mut self, file: impl Into<String>) -> Self {
-        self.file = Some(file.into());
+        self.request.file = Some(file.into());
         self
     }
 
     /// Set the file path from an `Option`, leaving it unset when `None`.
     pub fn maybe_file(mut self, file: Option<String>) -> Self {
-        self.file = file;
+        self.request.file = file;
         self
     }
 
     pub fn heap(mut self, heap: impl Into<String>) -> Self {
-        self.heap = Some(heap.into());
+        self.request.heap = Some(heap.into());
         self
     }
 
     /// Mount an fs snapshot (label name or 64-hex CA id) for this execution.
     pub fn fs(mut self, fs: impl Into<String>) -> Self {
-        self.fs = Some(fs.into());
+        self.request.fs = Some(fs.into());
         self
     }
 
     /// Set the fs handle from an `Option`, leaving it unset when `None`.
     pub fn maybe_fs(mut self, fs: Option<String>) -> Self {
-        self.fs = fs;
+        self.request.fs = fs;
         self
     }
 
     pub fn session(mut self, session: impl Into<String>) -> Self {
-        self.session = Some(session.into());
+        self.request.session = Some(session.into());
         self
     }
 
     pub fn maybe_session(mut self, session: Option<String>) -> Self {
-        self.session = session;
+        self.request.session = session;
         self
     }
 
     pub fn heap_memory_max_mb(mut self, mb: usize) -> Self {
-        self.heap_memory_max_mb = Some(mb);
+        self.request.heap_memory_max_mb = Some(mb);
         self
     }
 
     pub fn execution_timeout_secs(mut self, secs: u64) -> Self {
-        self.execution_timeout_secs = Some(secs);
+        self.request.execution_timeout_secs = Some(secs);
         self
     }
 
     pub fn tags(mut self, tags: HashMap<String, String>) -> Self {
-        self.tags = Some(tags);
+        self.request.tags = Some(tags);
         self
     }
 
     pub fn mcp_headers(mut self, headers: serde_json::Value) -> Self {
-        self.mcp_headers = Some(headers);
+        self.request.mcp_headers = Some(headers);
         self
     }
 
     pub fn maybe_mcp_headers(mut self, headers: Option<serde_json::Value>) -> Self {
-        self.mcp_headers = headers;
-        self
-    }
-
-    pub(crate) fn maybe_host_tools(mut self, tools: Option<Arc<host_tools::HostToolRun>>) -> Self {
-        self.host_tools = tools;
+        self.request.mcp_headers = headers;
         self
     }
 
     pub async fn execute(self) -> Result<ExecutionId, String> {
-        self.engine
-            .run_js_inner(
-                self.code,
-                self.file,
-                self.heap,
-                self.fs,
-                self.session,
-                self.heap_memory_max_mb,
-                self.execution_timeout_secs,
-                self.tags,
-                self.mcp_headers,
-                self.host_tools,
-            )
-            .await
+        self.engine.submit(self.request).await
     }
 }
 
@@ -2846,34 +2846,26 @@ impl Engine {
     pub fn run_js(&self, code: impl Into<String>) -> RunJsRequest<'_> {
         RunJsRequest {
             engine: self,
-            code: code.into(),
-            file: None,
-            heap: None,
-            fs: None,
-            session: None,
-            heap_memory_max_mb: None,
-            execution_timeout_secs: None,
-            tags: None,
-            mcp_headers: None,
-            host_tools: None,
+            request: NativeExecution {
+                code: code.into(),
+                ..Default::default()
+            },
         }
     }
 
-    /// Internal: actually submit the run_js request.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_js_inner(
-        &self,
-        code: String,
-        file: Option<String>,
-        heap: Option<String>,
-        fs: Option<String>,
-        session: Option<String>,
-        heap_memory_max_mb: Option<usize>,
-        execution_timeout_secs: Option<u64>,
-        tags: Option<HashMap<String, String>>,
-        mcp_headers: Option<serde_json::Value>,
-        host_tools: Option<Arc<host_tools::HostToolRun>>,
-    ) -> Result<ExecutionId, String> {
+    async fn run_js_inner(&self, request: NativeExecution) -> Result<ExecutionId, String> {
+        let NativeExecution {
+            code,
+            file,
+            heap,
+            fs,
+            session,
+            heap_memory_max_mb,
+            execution_timeout_secs,
+            tags,
+            mcp_headers,
+            host_tools,
+        } = request;
         if let Some(key) = heap.as_deref().filter(|key| !key.is_empty()) {
             // Validate caller input before resolving source files or touching storage.
             parse_heap_snapshot_key(key)?;

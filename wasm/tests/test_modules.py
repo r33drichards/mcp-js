@@ -3,12 +3,12 @@
 import json
 import unittest
 
-from smoke import call, payload, run_module
+from smoke import call, run_payload, run_module
 
 
 def execute(code, **environment):
     reply = run_module(call(1, code=code) + "\n", **environment)
-    return payload(json.loads(reply))
+    return run_payload(json.loads(reply))
 
 
 class ModulesTest(unittest.TestCase):

@@ -116,13 +116,13 @@ def main() -> int:
         ("/tutorials/python-sdk/", ["v8_sandbox_enabled", "Total: 42"]),
         (
             "/tutorials/wasm-server/",
-            ["mcp-js-wasix.zip.sha256", "east__search", "Tea 12", "mcp.callTool", "'output': '42'"],
+            ["mcp-js-wasix.zip.sha256", "east__search", "Tea 12", "mcp.callTool", "get_execution_output", "completed 42"],
         ),
-        ("/how-to/wasm-server/", ["wasmer deploy", "MCP_JS_TOKEN", "/api/exec"]),
+        ("/how-to/wasm-server/", ["wasmer deploy", "MCP_JS_TOKEN", "/api/exec", "MCP_JS_EXECUTIONS"]),
         ("/how-to/wasix-mcp/", ["MCP_JS_SERVERS", "mcp_proxy", "input.arguments.q"]),
         ("/how-to/wasix-network/", ["MCP_JS_IMPORTS", "Remote module origin denied"]),
         ("/concepts/wasm-server/", ["QuickJS", "16 exchanges", "notifications/initialized"]),
-        ("/reference/wasm-server/", ["MCP_JS_JWKS", "mcp_call_tool", "McpToolError"]),
+        ("/reference/wasm-server/", ["MCP_JS_JWKS", "mcp_call_tool", "McpToolError", "/api/executions/"]),
         ("/tutorials/static-uniffi/", ["serverFFI.modulemap", "swiftc", "libmcp_v8_uniffi.a"]),
         ("/reference/embedded-runtime/", ["1 MiB transfer", "glibc", "musl", "ArrayBuffer", "Peak RSS"]),
         (

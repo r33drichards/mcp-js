@@ -1012,6 +1012,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "encoding_rs",
+ "futures-executor",
+ "jiff",
  "jsonschema",
  "jsonwebtoken",
  "libc",
@@ -1021,11 +1023,14 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "serde_urlencoded",
+ "sha2",
  "subtle",
  "swc_core",
  "tracing",
  "ureq-proto",
  "url",
+ "uuid",
  "wasix",
  "webpki-roots",
 ]
@@ -1662,6 +1667,18 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_urlencoded"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3491c14715ca2294c4d6a88f15e84739788c1d030eed8c110436aafdaa2f3fd"
+dependencies = [
+ "form_urlencoded",
+ "itoa",
+ "ryu",
+ "serde",
 ]
 
 [[package]]
@@ -2311,6 +2328,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom 0.4.4",
  "js-sys",
  "wasm-bindgen",
 ]

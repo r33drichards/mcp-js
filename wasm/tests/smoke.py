@@ -6,6 +6,7 @@ import subprocess
 import unittest
 from email.parser import Parser
 from pathlib import Path
+from uuid import UUID
 
 
 MODULE = Path(__file__).resolve().parents[1] / "target/wasm32-wasip1/release/mcp-js.wasm"
@@ -13,13 +14,14 @@ NETWORK_MODULE = MODULE.with_name("mcp-js-wasix.wasm")
 HAS_NETWORK = NETWORK_MODULE.is_file()
 SHARED_SCRIPT = Path(__file__).resolve().parents[2] / "server/tests/fixtures/stateless-run.ts"
 TOKEN = "dummy-token-for-local-smoke-tests-only"
+STDIO_TOOLS = ["run_js", "get_execution", "get_execution_output"]
 
 
 def network(data, *args, **env):
     return run_module(data, *args, module=NETWORK_MODULE, **env)
 
 
-def run_module(data, *args, volumes=(), module=MODULE, **env):
+def module_command(*args, volumes=(), module=MODULE, **env):
     command = [os.environ.get("WASMER", "wasmer"), "run"]
     if module == NETWORK_MODULE:
         command.append("--net")
@@ -27,8 +29,12 @@ def run_module(data, *args, volumes=(), module=MODULE, **env):
         command.extend(["--volume", str(volume)])
     for key, value in env.items():
         command.extend(["--env", f"{key}={value}"])
+    return [*command, module, *args]
+
+
+def run_module(data, *args, **env):
     return subprocess.check_output(
-        [*command, module, *args], input=data, encoding="utf-8", timeout=120
+        module_command(*args, **env), input=data, encoding="utf-8", timeout=120
     )
 
 
@@ -47,14 +53,24 @@ def payload(reply):
     return json.loads(reply["result"]["content"][0]["text"])
 
 
+def run_payload(reply):
+    """Validate the stdio run ID before comparing the inline result."""
+    result = payload(reply)
+    value = result.pop("execution_id")
+    if str(UUID(value, version=4)) != value:
+        raise AssertionError(f"Expected canonical UUIDv4, got {value!r}")
+    return result
+
+
 def cgi(data="", *, path="/mcp", token=TOKEN, bearer=TOKEN, **headers):
     env = {
         "REQUEST_METHOD": "POST" if data else "GET",
         "PATH_INFO": path,
-        "CONTENT_TYPE": "application/json",
         "CONTENT_LENGTH": str(len(data.encode())),
         **headers,
     }
+    if data:
+        env.setdefault("CONTENT_TYPE", "application/json")
     if bearer is not None:
         env["HTTP_AUTHORIZATION"] = f"Bearer {bearer}"
     if token is not None:
@@ -93,8 +109,8 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(replies[1]["result"]["protocolVersion"], init["protocolVersion"])
         self.assertIn("QuickJS", replies[1]["result"]["instructions"])
         self.assertIn("tools", replies[1]["result"]["capabilities"])
-        self.assertIn("run_js", [t["name"] for t in replies[2]["result"]["tools"]])
-        self.assertEqual(payload(replies[3]), {"output": "answer 42\n[INFO] done"})
+        self.assertEqual([t["name"] for t in replies[2]["result"]["tools"]], STDIO_TOOLS)
+        self.assertEqual(run_payload(replies[3]), {"output": "answer 42\n[INFO] done"})
         self.assertEqual(payload(replies[4])["output"].split(), ["undefined"] * 6)
         self.assertEqual(payload(replies[5])["output"], "before")
         self.assertIn("boom", payload(replies[5])["error"])

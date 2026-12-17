@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from smoke import call, cgi, payload, run_module
+from smoke import call, cgi, payload, run_module, run_payload
 
 
 class ArtifactTest(unittest.TestCase):
@@ -29,7 +29,7 @@ class ArtifactTest(unittest.TestCase):
         self.assertEqual(audio, {"type": "audio", "mimeType": "audio/wav", "data": "/0FC/w=="})
         self.assertEqual(binary, {"type": "text", "text": "/0E="})
         self.assertEqual(text, {"type": "text", "text": "café"})
-        self.assertEqual(payload(second), {"output": "ok"})
+        self.assertEqual(run_payload(second), {"output": "ok"})
         self.assertEqual(len(second["result"]["content"]), 1)
 
     def test_rest_and_policy(self):

@@ -9,7 +9,7 @@ import unittest
 
 from http_fixture import _Handler
 from test_auth import JwtFixture, ISSUER
-from smoke import HAS_NETWORK, TOKEN, call, network, payload, request, run_module
+from smoke import HAS_NETWORK, STDIO_TOOLS, TOKEN, call, network, payload, request, run_module, run_payload
 
 
 BEARER = "fixture-downstream-credential-12345678"
@@ -169,7 +169,7 @@ class ManagedTest(JwtFixture, unittest.TestCase):
             catch (e) { console.log(e instanceof McpToolError, e.serverName, e.toolName,
                                     e.result.isError, e.result.content[0].text) }
         """), direct("error"))
-        self.assertEqual(payload(guest), {"output": "true east search true failed"})
+        self.assertEqual(run_payload(guest), {"output": "true east search true failed"})
         self.assertTrue(forwarded["result"]["isError"])
         self.assertEqual(forwarded["result"]["content"][0]["text"], "failed")
 
@@ -204,7 +204,7 @@ class ManagedTest(JwtFixture, unittest.TestCase):
             LIST, direct(123), *(direct("hello", f"east__{n}") for n in
                                 ("private", "duplicate", "bad", "unknown")), policy=policy)
         tools = listing["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["run_js", "east__search"])
+        self.assertEqual([t["name"] for t in tools], [*STDIO_TOOLS, "east__search"])
         self.assertEqual(tools[-1]["inputSchema"], SEARCH["inputSchema"])
         for reply in invalid:
             self.assertIn("error", reply)
@@ -218,7 +218,7 @@ class ManagedTest(JwtFixture, unittest.TestCase):
                 self.assertTrue("error" in js or "error" in payload(js))
                 self.assertIn("error", proxy)
         listing, proxy = self.send(LIST, direct("hello"), policy=BASE + GUEST + CALL)
-        self.assertEqual([t["name"] for t in listing["result"]["tools"]], ["run_js"])
+        self.assertEqual([t["name"] for t in listing["result"]["tools"]], STDIO_TOOLS)
         self.assertIn("error", proxy)
         self.assertFalse(self.calls())
 
@@ -238,9 +238,9 @@ class ManagedTest(JwtFixture, unittest.TestCase):
                 console.log(reply.content[0].text);
             }
         """), policy=policy)
-        self.assertEqual([t["name"] for t in listing["result"]["tools"]], ["run_js", "east__search"])
+        self.assertEqual([t["name"] for t in listing["result"]["tools"]], [*STDIO_TOOLS, "east__search"])
         self.assertEqual(proxy["result"]["structuredContent"], {"answer": 42})
-        self.assertEqual(payload(guest), {"output": "42\n42"})
+        self.assertEqual(run_payload(guest), {"output": "42\n42"})
         self.assertEqual(len(self.calls()), 3)
         self.assertEqual(self.peer.closed, [SESSION] * 3)
 
@@ -284,7 +284,7 @@ class ManagedTest(JwtFixture, unittest.TestCase):
                 console.log(server, r.content[0].text);
             }
         """), policy=policy)
-        self.assertEqual(payload(guest), {"output": "east 42\nwest 42"})
+        self.assertEqual(run_payload(guest), {"output": "east 42\nwest 42"})
         auth = [headers["Authorization"] for msg, headers in self.peer.requests
                 if msg["method"] == "tools/call"]
         self.assertEqual(auth, ["Bearer " + BEARER, "Bearer west-token"])
@@ -294,7 +294,7 @@ class ManagedTest(JwtFixture, unittest.TestCase):
         server, = json.loads(self.servers)
         self.servers = json.dumps([dict(server, bearer_token="expired")])
         listing, reply = self.send(LIST, direct("hello"))
-        self.assertEqual([t["name"] for t in listing["result"]["tools"]], ["run_js"])
+        self.assertEqual([t["name"] for t in listing["result"]["tools"]], STDIO_TOOLS)
         self.assertIn("401", reply["error"]["message"])
         self.assertNotIn("private authentication error", str(reply))
         self.assertFalse(self.calls())
@@ -316,7 +316,7 @@ class ManagedTest(JwtFixture, unittest.TestCase):
         self.assertIn("error", bad)
         self.peer.pages["second"]["nextCursor"] = "second"
         listing, bad = self.send(LIST, direct("hello"))
-        self.assertEqual([t["name"] for t in listing["result"]["tools"]], ["run_js"])
+        self.assertEqual([t["name"] for t in listing["result"]["tools"]], STDIO_TOOLS)
         self.assertIn("error", bad)
         self.assertEqual(len(self.calls()), 1)
 
@@ -325,13 +325,13 @@ class ManagedTest(JwtFixture, unittest.TestCase):
             call(1, code='await mcp.callTool("east","search",{q:"slow"})', execution_timeout_secs=1),
             call(2, code="console.log(42)"))
         self.assertIn("error", payload(slow))
-        self.assertEqual(payload(after), {"output": "42"})
+        self.assertEqual(run_payload(after), {"output": "42"})
         self.assertEqual(len(self.calls()), 1)
 
     def test_portable_ignores_managed_servers(self):
         guest, listing, proxy = self.send(call(1, code="console.log(typeof mcp)"),
                                           LIST, direct("hello"), runner=run_module)
-        self.assertEqual(payload(guest), {"output": "undefined"})
-        self.assertEqual([t["name"] for t in listing["result"]["tools"]], ["run_js"])
+        self.assertEqual(run_payload(guest), {"output": "undefined"})
+        self.assertEqual([t["name"] for t in listing["result"]["tools"]], STDIO_TOOLS)
         self.assertIn("error", proxy)
         self.assertFalse(self.peer.requests)

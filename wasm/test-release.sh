@@ -34,7 +34,9 @@ for name in mcp-js-wasi mcp-js-wasix; do
   wasmer package build --check "$tmp/$name/wasm"
   echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"console.log(6 * 7)"}}}' |
     wasmer run -e stdio "$tmp/$name/wasm" |
-    jq -e '(.result.content[0].text | fromjson) == {"output":"42"}' >/dev/null
+    jq -e '.result.content[0].text | fromjson |
+      (.execution_id | test("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))
+      and (del(.execution_id) == {"output":"42"})' >/dev/null
 done
 
 expect_failure() {

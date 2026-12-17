@@ -15,7 +15,7 @@ use super::{
     Network,
     session::{Session, Transport, internal},
 };
-use crate::{mcp::ToolProvider, policy::Policy};
+use crate::{executions::Executions, mcp::ToolProvider, policy::Policy};
 
 #[path = "../../../server/src/engine/mcp_client/catalog.rs"]
 mod catalog;
@@ -322,7 +322,8 @@ impl ToolProvider for Forwarder {
         name.contains("__")
     }
 
-    fn list(&self, claims: &Value) -> Result<Vec<Value>, ErrorData> {
+    fn list(&self, service: &Executions) -> Result<Vec<Value>, ErrorData> {
+        let claims = &service.claims;
         let client = client(claims)?;
         let mut tools = Vec::new();
         for (alias, source) in client.sources.iter() {
@@ -349,7 +350,8 @@ impl ToolProvider for Forwarder {
         bounded(tools)
     }
 
-    fn call(&self, name: &str, args: Value, claims: &Value) -> Result<Value, ErrorData> {
+    fn call(&self, name: &str, args: Value, service: &Executions) -> Result<Value, ErrorData> {
+        let claims = &service.claims;
         let (alias, tool) = name
             .split_once("__")
             .filter(|(alias, tool)| qualified(alias, tool).is_some())

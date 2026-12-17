@@ -1,0 +1,211 @@
+//! Completed executions only. The guest filesystem never exposes this store.
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::fd::FromRawFd;
+use std::path::PathBuf;
+
+use crate::executions::{Error, Record};
+
+const CAPACITY: usize = 64;
+const ROOT: &str = "/executions";
+const MAX_RECORD: usize = 2 * 1024 * 1024;
+const ID_BYTES: usize = 36;
+const HEADER_BYTES: usize = size_of::<u64>() + ID_BYTES;
+
+pub trait History {
+    /// Reserve storage before the script can cause downstream side effects.
+    fn prepare(&self) -> Result<Box<dyn Reservation + '_>, Error>;
+    fn find(&self, id: &str) -> Result<Record, Error>;
+}
+
+pub trait Reservation {
+    fn save(self: Box<Self>, record: Record) -> Result<(), Error>;
+}
+
+#[derive(Default)]
+pub struct Memory(RefCell<VecDeque<Record>>);
+
+impl Reservation for &Memory {
+    fn save(self: Box<Self>, record: Record) -> Result<(), Error> {
+        let mut records = self.0.borrow_mut();
+        if records.len() == CAPACITY {
+            records.pop_front();
+        }
+        records.push_back(record);
+        Ok(())
+    }
+}
+
+impl History for Memory {
+    fn prepare(&self) -> Result<Box<dyn Reservation + '_>, Error> {
+        Ok(Box::new(self))
+    }
+
+    fn find(&self, id: &str) -> Result<Record, Error> {
+        self.0
+            .borrow()
+            .iter()
+            .find(|record| record.info.execution_id == id)
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+}
+
+/// Fixed slots bound both disk usage and lookup work across WCGI instances.
+/// Only the slot number enters a path. Each file starts with a little-endian
+/// sequence number and canonical UUID so only a matching JSON body is read.
+pub struct Volume;
+
+impl Volume {
+    pub fn open() -> Result<Self, Error> {
+        let root = fs::symlink_metadata(ROOT).map_err(|_| Error::Storage)?;
+        root.is_dir().then_some(Self).ok_or(Error::Storage)
+    }
+}
+
+struct Entry {
+    sequence: u64,
+    id: [u8; ID_BYTES],
+    file: File,
+}
+
+impl Entry {
+    fn open(slot: usize) -> Result<Option<Self>, Error> {
+        let path = CString::new(format!("{ROOT}/{slot}.record")).map_err(|_| Error::Storage)?;
+        // SAFETY: path is a live NUL-terminated string. Refuse symlinks and
+        // avoid blocking on a special file even on a misconfigured mount.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return match io::Error::last_os_error().kind() {
+                io::ErrorKind::NotFound => Ok(None),
+                _ => Err(Error::Storage),
+            };
+        }
+        // SAFETY: the successful open above returned a new owned descriptor.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let metadata = file.metadata().map_err(|_| Error::Storage)?;
+        if !metadata.is_file() || metadata.len() > (MAX_RECORD + HEADER_BYTES) as u64 {
+            return Err(Error::Storage);
+        }
+        let mut sequence = [0; 8];
+        let mut id = [0; ID_BYTES];
+        file.read_exact(&mut sequence)
+            .and_then(|_| file.read_exact(&mut id))
+            .map_err(|_| Error::Storage)?;
+        Ok(Some(Self {
+            sequence: u64::from_le_bytes(sequence),
+            id,
+            file,
+        }))
+    }
+
+    fn read(self) -> Result<Record, Error> {
+        let mut data = Vec::new();
+        self.file
+            .take((MAX_RECORD + 1) as u64)
+            .read_to_end(&mut data)
+            .map_err(|_| Error::Storage)?;
+        if data.len() > MAX_RECORD {
+            return Err(Error::Storage);
+        }
+        let record: Record = serde_json::from_slice(&data).map_err(|_| Error::Storage)?;
+        (record.info.execution_id.as_bytes() == self.id)
+            .then_some(record)
+            .ok_or(Error::Storage)
+    }
+}
+
+struct Pending {
+    slot: usize,
+    temporary: Option<PathBuf>,
+    file: File,
+}
+
+impl History for Volume {
+    fn prepare(&self) -> Result<Box<dyn Reservation + '_>, Error> {
+        let mut next = 0;
+        for slot in 0..CAPACITY {
+            if let Some(entry) = Entry::open(slot)? {
+                next = next.max(entry.sequence.checked_add(1).ok_or(Error::Storage)?);
+            }
+        }
+        for offset in 0..CAPACITY {
+            let sequence = next.checked_add(offset as u64).ok_or(Error::Storage)?;
+            let slot = sequence as usize % CAPACITY;
+            let path = PathBuf::from(format!("{ROOT}/{slot}.pending"));
+            let file = match File::create_new(&path) {
+                Ok(file) => file,
+                // Wasmer 7.6 can report EPERM for a racing exclusive create.
+                // Try each slot at most once. A read-only volume still fails
+                // before execution because no reservation can be obtained.
+                Err(e) => match e.kind() {
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied => continue,
+                    _ => return Err(Error::Storage),
+                },
+            };
+            let mut pending = Pending {
+                slot,
+                temporary: Some(path),
+                file,
+            };
+            // Another writer may have committed this slot since our scan.
+            if Entry::open(slot)?.is_some_and(|entry| entry.sequence >= sequence) {
+                continue;
+            }
+            pending
+                .file
+                .write_all(&sequence.to_le_bytes())
+                .map_err(|_| Error::Storage)?;
+            return Ok(Box::new(pending));
+        }
+        Err(Error::Storage)
+    }
+
+    fn find(&self, id: &str) -> Result<Record, Error> {
+        for slot in 0..CAPACITY {
+            let Some(entry) = Entry::open(slot)? else {
+                continue;
+            };
+            if entry.id == id.as_bytes() {
+                return entry.read();
+            }
+        }
+        Err(Error::NotFound)
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(path) = &self.temporary {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Reservation for Pending {
+    fn save(mut self: Box<Self>, record: Record) -> Result<(), Error> {
+        let id = record.info.execution_id.as_bytes();
+        let data = serde_json::to_vec(&record).map_err(|_| Error::Storage)?;
+        if id.len() != ID_BYTES || data.len() > MAX_RECORD {
+            return Err(Error::Storage);
+        }
+        let source = self.temporary.as_ref().ok_or(Error::Storage)?;
+        let target = format!("{ROOT}/{}.record", self.slot);
+        self.file
+            .write_all(id)
+            .and_then(|_| self.file.write_all(&data))
+            .and_then(|_| fs::rename(source, target))
+            .map_err(|_| Error::Storage)?;
+        // The rename released the reservation. Never unlink a later writer's file.
+        self.temporary = None;
+        Ok(())
+    }
+}

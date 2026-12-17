@@ -6,8 +6,9 @@ and coffee are there in total?
 
 For the first answer, your Python MCP client will call a forwarded tool.
 For the second, it will send a TypeScript program to `run_js` that calls
-the same tool twice. Both programs run locally. You won't need an Edge
-account or an API key.
+the same tool twice. You'll use the returned execution ID to read back
+the answer. Both programs run locally. You won't need an Edge account
+or an API key.
 
 ## 1. Prepare the WASIX package
 
@@ -99,6 +100,10 @@ server = StdioServerParameters(
     ],
 )
 
+async def call_json(client, name, arguments):
+    reply = await client.call_tool(name, arguments)
+    return json.loads(reply.content[0].text)
+
 async def check():
     async with stdio_client(server) as streams, ClientSession(*streams) as client:
         await client.initialize()
@@ -107,8 +112,14 @@ async def check():
         tea = await client.call_tool("east__search", {"q": "tea"})
         print("Tea", tea.content[0].text)
         code = Path("total.ts").read_text()
-        result = await client.call_tool("run_js", {"code": code})
-        print(json.loads(result.content[0].text))
+        run = await call_json(client, "run_js", {"code": code})
+        if run.get("error"):
+            raise RuntimeError(run["error"])
+        lookup = {"execution_id": run["execution_id"]}
+        info = await call_json(client, "get_execution", lookup)
+        page = await call_json(client, "get_execution_output", lookup)
+        assert page["data"] == run["output"]
+        print(info["status"], page["data"])
 
 asyncio.run(check())
 ```
@@ -122,19 +133,24 @@ Run the client.
 You should see three lines.
 
 ```text
-['run_js', 'east__search']
+['run_js', 'get_execution', 'get_execution_output', 'east__search']
 Tea 12
-{'output': 'east search undefined'}
+completed east search undefined
 ```
 
 The first line lists the tools your client sees. The prefix in
 `east__search` identifies the server that owns `search`. The client
 called that tool directly and got **12** units of tea.
 
-The last line came from `total.ts`. Inside JavaScript the server and tool
-have separate names, `east` and `search`. The value `undefined` means
-the script has no general-purpose `fetch` function. It can still use the
-MCP tools granted by `wasm/managed.rego`.
+On the last line, `completed` is the status from `get_execution`. The
+rest is the console output from `total.ts`. The client read it back with
+`get_execution_output` and checked that it matched the one line returned
+by `run_js`. Both lookups use the same execution ID.
+
+Inside JavaScript the server and tool have separate names, `east` and
+`search`. The value `undefined` means the script has no general-purpose
+`fetch` function. It can still use the MCP tools granted by
+`wasm/managed.rego`.
 
 ## 4. Add up the inventory in TypeScript
 
@@ -160,11 +176,13 @@ The first two lines stay the same. The last line now shows the sum
 of 12 units of tea and 30 units of coffee.
 
 ```text
-{'output': '42'}
+completed 42
 ```
 
-Each client run closes its Wasmer process automatically. Press
-**Ctrl+C** in the first terminal to stop the stock service.
+Each client run closes its Wasmer process automatically, clearing the
+in-memory history. That's why the client looks up the ID before leaving
+the `async with` block. Press **Ctrl+C** in the first terminal to stop
+the stock service.
 
 You've used the same downstream tool from an MCP client and from
 TypeScript. Next, [connect your own server](../how-to/wasix-mcp.md)

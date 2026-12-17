@@ -6,6 +6,7 @@ use jsonwebtoken::{
     jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 type Rejection = (&'static str, Value);
@@ -134,7 +135,20 @@ fn configured() -> Result<Box<dyn Authenticator>, Rejection> {
     }
 }
 
-pub fn authenticate() -> Result<Value, Rejection> {
+pub fn authenticate() -> Result<(Value, [u8; 32]), Rejection> {
     let auth = env::var("HTTP_AUTHORIZATION").unwrap_or_default();
-    configured()?.verify(auth.strip_prefix("Bearer ").unwrap_or_default())
+    let bearer = auth.strip_prefix("Bearer ").unwrap_or_default();
+    let claims = configured()?.verify(bearer)?;
+    // Keep tokens out of persisted records. A renewed JWT may read earlier
+    // output only for the same issuer and nonempty verified subject.
+    let owner = match (claims["iss"].as_str(), claims["sub"].as_str()) {
+        (Some(issuer), Some(subject)) if !subject.is_empty() => {
+            Sha256::digest(json!(["jwt", issuer, subject]).to_string())
+        }
+        _ => Sha256::new()
+            .chain_update(b"bearer\0")
+            .chain_update(bearer)
+            .finalize(),
+    };
+    Ok((claims, owner.into()))
 }

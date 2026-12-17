@@ -3,17 +3,18 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rquickjs::{CatchResultExt, Context, Ctx, Error, Function, Module, Runtime};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::artifacts::{self, Artifacts};
 use crate::host::{Host, Profile};
-use crate::policy::{self, Policy};
+use crate::policy::Policy;
 use crate::{files, modules, web};
 
 #[path = "../../server/src/engine/guest.rs"]
 mod guest;
-use guest::{GuestProgram, StatelessResult};
+use guest::GuestProgram;
+pub(crate) use guest::StatelessResult;
 
 #[path = "../../server/src/engine/limits.rs"]
 mod limits;
@@ -80,40 +81,51 @@ impl Console {
     }
 }
 
-#[derive(Serialize)]
-pub struct RunResult {
-    #[serde(flatten)]
-    pub result: StatelessResult,
-    #[serde(skip_serializing_if = "Artifacts::is_empty")]
+pub struct Finished {
+    pub output: String,
+    pub status: &'static str,
+    pub error: Option<String>,
     pub artifacts: Artifacts,
 }
 
-pub fn run_js(args: RunJs, claims: &Value) -> Result<RunResult, policy::Error> {
-    let policy = Policy::authorize(claims, args.code.len())?;
+enum Failure {
+    Timeout,
+    Script(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Script(message)
+    }
+}
+
+impl RunJs {
+    pub fn code_bytes(&self) -> usize {
+        self.code.len()
+    }
+}
+
+pub fn run_js(args: RunJs, policy: Policy) -> Finished {
     let outputs = Rc::new(RefCell::new(Artifacts::default()));
     let console = Rc::new(RefCell::new(Console::default()));
     let result = prepare(args)
+        .map_err(Failure::Script)
         .and_then(|program| execute(program, console.clone(), policy, outputs.clone()));
-    let mut output = std::mem::take(&mut console.borrow_mut().output);
-    // Match native line-mode reads. Drop only the final console separator,
-    // preserving newlines supplied by the guest, including trailing ones.
-    if output.ends_with('\n') {
-        output.pop();
-    }
-    let result = match result {
-        Ok(()) => StatelessResult::Completed { output },
-        Err(mut error) => {
+    let (status, error) = match result {
+        Ok(()) => ("completed", None),
+        Err(Failure::Timeout) => ("timed_out", Some("Execution timed out".to_owned())),
+        Err(Failure::Script(mut error)) => {
             error.truncate(error.floor_char_boundary(4096));
-            StatelessResult::Failed {
-                output,
-                error: Some(error),
-            }
+            ("failed", Some(error))
         }
     };
-    Ok(RunResult {
-        result,
+    Finished {
+        // Preserve console separators for byte-based reads.
+        output: std::mem::take(&mut console.borrow_mut().output),
+        status,
+        error,
         artifacts: std::mem::take(&mut *outputs.borrow_mut()),
-    })
+    }
 }
 
 fn prepare(args: RunJs) -> Result<GuestProgram, String> {
@@ -137,7 +149,7 @@ fn execute(
     console: Rc<RefCell<Console>>,
     policy: Policy,
     outputs: Rc<RefCell<Artifacts>>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let start = Instant::now();
     let deadline = start + program.timeout;
 
@@ -175,14 +187,14 @@ fn execute(
         .map_err(|e| e.to_string())
     });
     if Instant::now() >= deadline {
-        return Err("Execution timed out".into());
+        return Err(Failure::Timeout);
     }
     if console.borrow().overflow {
-        return Err("Console output exceeded 256 KiB".into());
+        return Err(Failure::Script("Console output exceeded 256 KiB".into()));
     }
     result?;
     if rejected.get() > 0 {
-        return Err("Unhandled promise rejection".into());
+        return Err(Failure::Script("Unhandled promise rejection".into()));
     }
     Ok(())
 }
@@ -216,9 +228,9 @@ fn evaluate(
     ))?;
 
     web::install(ctx)?;
-    for provider in crate::mcp::providers() {
-        provider.install(ctx, &bindings.host)?;
-    }
+    Host::forwarding()
+        .into_iter()
+        .try_for_each(|provider| provider.install(ctx, &bindings.host))?;
     bindings.host.install(ctx)?;
     files::install(ctx, bindings.policy.clone())?;
     artifacts::install(ctx, bindings.policy, bindings.outputs)?;

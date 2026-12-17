@@ -41,8 +41,8 @@ RPC
 ```
 
 Read the JSON string in each response's `result.content[0].text`.
-The static import and JSON fetch produce `{"output":"42"}`.
-The dynamic import produces `{"output":"10"}`.
+The `output` field should be `"42"` for the static import and JSON fetch
+and `"10"` for the dynamic import. Each run has its own `execution_id`.
 
 To verify isolation, repeat the command with one `--env` line removed.
 
@@ -54,9 +54,9 @@ To verify isolation, repeat the command with one `--env` line removed.
 ## Allow only specific URLs under a policy
 
 When `MCP_JS_POLICY` is set, the policy must allow `run_js` and each
-network operation. The bundled `managed.rego` grants execution and MCP
-tools only. To add the two test URLs, copy it to `network.rego` and append
-these rules.
+network operation. The bundled `managed.rego` grants script execution,
+history lookups and managed MCP access. To add the two test URLs,
+copy it to `network.rego` and append these rules.
 
 ```rego
 allow if {

@@ -841,25 +841,21 @@ impl Engine {
 
         let engine = self.clone();
         self.on_runtime(async move {
-            let mut execution = engine
-                .run_js(request.code)
-                .maybe_file(request.file)
-                .maybe_fs(request.fs)
-                .maybe_session(request.session)
-                .maybe_mcp_headers(mcp_headers);
-            if let Some(heap) = request.heap {
-                execution = execution.heap(heap);
-            }
-            if let Some(heap_memory_max_mb) = heap_memory_max_mb {
-                execution = execution.heap_memory_max_mb(heap_memory_max_mb);
-            }
-            if let Some(execution_timeout_secs) = request.execution_timeout_secs {
-                execution = execution.execution_timeout_secs(execution_timeout_secs);
-            }
-            if let Some(tags) = request.tags {
-                execution = execution.tags(tags);
-            }
-            execution.execute().await.map_err(operation_message)
+            engine
+                .submit(NativeExecution {
+                    code: request.code,
+                    file: request.file,
+                    heap: request.heap,
+                    fs: request.fs,
+                    session: request.session,
+                    heap_memory_max_mb,
+                    execution_timeout_secs: request.execution_timeout_secs,
+                    tags: request.tags,
+                    mcp_headers,
+                    host_tools: None,
+                })
+                .await
+                .map_err(operation_message)
         })
         .await
     }

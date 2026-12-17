@@ -1,4 +1,4 @@
-//! A stateless subset of the native MCP service, shared by stdio and WCGI.
+//! MCP tools shared by the WASI stdio and WCGI transports.
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, CustomNotification, CustomRequest,
     DiscoverResult, ErrorCode, ErrorData, Implementation, InitializeResult, JsonRpcMessage,
@@ -7,9 +7,11 @@ use rmcp::model::{
 use serde_json::{Value, json};
 
 use crate::{
+    console_page::OutputQuery,
     engine,
+    execution_service::ExecutionService,
+    executions::{Error, Executions},
     host::{Host, Profile},
-    policy,
 };
 
 const INSTRUCTIONS: &str = concat!(
@@ -21,9 +23,9 @@ const INSTRUCTIONS: &str = concat!(
     "Host policy applies. No subprocesses."
 );
 
-fn instructions() -> String {
+fn instructions(service: &Executions) -> String {
     let mut text = format!("{INSTRUCTIONS}{}", Host::instructions());
-    for provider in providers() {
+    for provider in providers(service) {
         text.push_str(provider.guest_usage());
     }
     text
@@ -40,12 +42,21 @@ pub trait ToolProvider {
     }
 
     fn accepts(&self, name: &str) -> bool;
-    fn list(&self, claims: &Value) -> Result<Vec<Value>, ErrorData>;
-    fn call(&self, name: &str, args: Value, claims: &Value) -> Result<Value, ErrorData>;
+    fn list(&self, service: &Executions) -> Result<Vec<Value>, ErrorData>;
+    fn call(&self, name: &str, args: Value, service: &Executions) -> Result<Value, ErrorData>;
 }
 
-pub fn providers() -> impl Iterator<Item = &'static dyn ToolProvider> {
-    std::iter::once(&RunJs as &dyn ToolProvider).chain(Host::forwarding())
+fn providers(service: &Executions) -> impl Iterator<Item = &'static dyn ToolProvider> + use<> {
+    let readers: [&dyn ToolProvider; 2] = [&STATUS, &OUTPUT];
+    std::iter::once(&RunJs as &dyn ToolProvider)
+        .chain(
+            service
+                .has_history()
+                .then_some(readers)
+                .into_iter()
+                .flatten(),
+        )
+        .chain(Host::forwarding())
 }
 
 struct RunJs;
@@ -55,21 +66,18 @@ impl ToolProvider for RunJs {
         name == "run_js"
     }
 
-    fn list(&self, _: &Value) -> Result<Vec<Value>, ErrorData> {
+    fn list(&self, service: &Executions) -> Result<Vec<Value>, ErrorData> {
         Ok(vec![json!({
             "name": "run_js",
-            "description": instructions(),
+            "description": instructions(service),
             "inputSchema": engine::input_schema()
         })])
     }
 
-    fn call(&self, _: &str, args: Value, claims: &Value) -> Result<Value, ErrorData> {
+    fn call(&self, _: &str, args: Value, service: &Executions) -> Result<Value, ErrorData> {
         let input = serde_json::from_value(args).map_err(invalid_params)?;
-        let run = engine::run_js(input, claims).map_err(|error| match error {
-            policy::Error::Config => ErrorData::internal_error(error.message(), None),
-            policy::Error::Denied => ErrorData::new(ErrorCode(-32003), error.message(), None),
-        })?;
-        let mut payload = json!(run.result);
+        let run = service.run(input).map_err(execution_error)?;
+        let mut payload = json!(run.summary);
         if !run.artifacts.is_empty() {
             payload["artifacts"] = json!(run.artifacts.metadata());
         }
@@ -79,13 +87,106 @@ impl ToolProvider for RunJs {
     }
 }
 
+fn execution_error(error: Error) -> ErrorData {
+    let code = match error {
+        Error::InvalidId | Error::InvalidRange => ErrorCode::INVALID_PARAMS,
+        Error::Denied => ErrorCode(-32003),
+        Error::NotFound => ErrorCode(-32004),
+        Error::Storage | Error::Commit | Error::Policy => ErrorCode::INTERNAL_ERROR,
+    };
+    ErrorData::new(code, error.message(), None)
+}
+
+struct Lookup {
+    name: &'static str,
+    usage: &'static str,
+    description: &'static str,
+    parameters: &'static [(&'static str, u64)],
+    read: fn(&Executions, &str, Value) -> Result<Value, ErrorData>,
+}
+
+const STATUS: Lookup = Lookup {
+    name: "get_execution",
+    usage: " Pass the returned execution_id to get_execution for status and metadata.",
+    description: "Look up terminal status, errors, timestamps and artifact metadata by execution_id.",
+    parameters: &[],
+    read: |service, id, args| {
+        if args != json!({}) {
+            return Err(ErrorData::invalid_params(
+                "Expected only execution_id",
+                None,
+            ));
+        }
+        service
+            .execution_info(id)
+            .map(|info| json!(info))
+            .map_err(execution_error)
+    },
+};
+
+const OUTPUT: Lookup = Lookup {
+    name: "get_execution_output",
+    usage: " Use get_execution_output with that ID for paged console output.",
+    description: "Read console output by execution_id. Lines start at 1. A byte_offset selects byte mode starting at 0. Resume with the matching next offset.",
+    parameters: &[
+        ("line_offset", 1),
+        ("line_limit", 1),
+        ("byte_offset", 0),
+        ("byte_limit", 1),
+    ],
+    read: |service, id, args| {
+        let query: OutputQuery = serde_json::from_value(args).map_err(invalid_params)?;
+        service
+            .execution_output(id, query)
+            .map(|page| json!(page))
+            .map_err(execution_error)
+    },
+};
+
+impl ToolProvider for Lookup {
+    fn guest_usage(&self) -> &'static str {
+        self.usage
+    }
+
+    fn accepts(&self, name: &str) -> bool {
+        name == self.name
+    }
+
+    fn list(&self, _: &Executions) -> Result<Vec<Value>, ErrorData> {
+        let mut properties = json!({"execution_id":{"type":"string", "format":"uuid"}});
+        for &(name, minimum) in self.parameters {
+            properties[name] = json!({"type":"integer", "minimum":minimum});
+        }
+        Ok(vec![json!({
+            "name": self.name,
+            "description": self.description,
+            "inputSchema": {"type":"object", "properties": properties,
+                "required":["execution_id"], "additionalProperties": false}
+        })])
+    }
+
+    fn call(&self, _: &str, mut args: Value, service: &Executions) -> Result<Value, ErrorData> {
+        let id = args
+            .as_object_mut()
+            .and_then(|object| object.remove("execution_id"))
+            .ok_or_else(|| ErrorData::invalid_params("Expected execution_id", None))?;
+        let id = id
+            .as_str()
+            .ok_or_else(|| ErrorData::invalid_params("Expected execution_id", None))?;
+        let value = (self.read)(service, id, args)?;
+        Ok(json!(CallToolResult::success(vec![ContentBlock::json(
+            value
+        )?])))
+    }
+}
+
 type Message = JsonRpcMessage<CustomRequest, Value, CustomNotification>;
 
 pub fn invalid_request(message: &'static str) -> Value {
     json!({"jsonrpc":"2.0", "id":null, "error":ErrorData::invalid_request(message, None)})
 }
 
-pub fn handle(input: &[u8], claims: &Value) -> Option<Value> {
+pub fn handle(input: &[u8], service: &Executions) -> Option<Value> {
     let message = match serde_json::from_slice::<Message>(input) {
         Ok(Message::Request(message)) => message,
         Ok(_) => return None, // No response or execution for notifications.
@@ -95,13 +196,13 @@ pub fn handle(input: &[u8], claims: &Value) -> Option<Value> {
             return Some(json!({"jsonrpc":"2.0", "id":null, "error":error}));
         }
     };
-    Some(match dispatch(message.request, claims) {
+    Some(match dispatch(message.request, service) {
         Ok(result) => json!(Message::response(result, message.id)),
         Err(error) => json!(Message::error(error, Some(message.id))),
     })
 }
 
-fn dispatch(request: CustomRequest, claims: &Value) -> Result<Value, ErrorData> {
+fn dispatch(request: CustomRequest, service: &Executions) -> Result<Value, ErrorData> {
     let supported = ProtocolVersion::known_up_to(&ProtocolVersion::LATEST_WITH_INITIALIZE);
     let mut capabilities = ServerCapabilities::default();
     capabilities.tools = Some(Default::default());
@@ -111,7 +212,7 @@ fn dispatch(request: CustomRequest, claims: &Value) -> Result<Value, ErrorData> 
                 "mcp-js-wasi",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(instructions())
+            .with_instructions(instructions(service))
     };
     let params = request.params.unwrap_or(Value::Null);
     match request.method.as_str() {
@@ -130,8 +231,8 @@ fn dispatch(request: CustomRequest, claims: &Value) -> Result<Value, ErrorData> 
         "ping" => Ok(json!({})),
         "tools/list" => {
             let mut tools = Vec::new();
-            for provider in providers() {
-                tools.extend(provider.list(claims)?);
+            for provider in providers(service) {
+                tools.extend(provider.list(service)?);
             }
             Ok(json!({"tools": tools}))
         }
@@ -144,13 +245,13 @@ fn dispatch(request: CustomRequest, claims: &Value) -> Result<Value, ErrorData> 
                     None,
                 ));
             }
-            let provider = providers()
+            let provider = providers(service)
                 .find(|provider| provider.accepts(&call.name))
                 .ok_or_else(|| ErrorData::invalid_params("Unknown tool", None))?;
             provider.call(
                 &call.name,
                 Value::Object(call.arguments.unwrap_or_default()),
-                claims,
+                service,
             )
         }
         _ => Err(ErrorData::new(

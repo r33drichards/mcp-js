@@ -3,6 +3,8 @@ package mcp.wasi
 # Run small scripts and return text files. Only allow reads under /data/public.
 default allow := false
 
+allow if { input.capability in {"get_execution", "get_execution_output"} }
+
 allow if {
     input.capability == "run_js"
     input.code_bytes <= 16384
