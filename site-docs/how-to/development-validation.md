@@ -114,6 +114,20 @@ failures. Local TCP integration, bounded model exploration, and real-storage
 restart tests cover different boundaries; none alone proves arbitrary
 network/storage fault behavior or exactly-once external effects.
 
+## Request a load test on a pull request
+
+Add the **`load-test`** label to a PR from this repository targeting
+`main`. The **PR integration tests** workflow benchmarks the current
+merge commit on one node and a three-node cluster, with and without
+heap saves. GitHub Actions posts the results and a link to the workflow
+run in the PR conversation.
+
+To test a later commit, remove and reapply `load-test`. Each addition
+requests one run and refreshes the same comment. Pushing to the PR or
+adding `integration-tests` leaves this benchmark alone. Pushes to `main`
+still run it automatically. To choose different rates or durations,
+use **Actions → Load Test → Run workflow**.
+
 ## Measure the cost of an optional service policy
 
 Run the same release binary twice with k6 and jq installed. Each invocation
