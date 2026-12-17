@@ -14,9 +14,13 @@ on:
         description: Run this comparison on standard GitHub-hosted Ubuntu (otherwise Railway)
         type: boolean
         default: true
+      v8_only:
+        description: Compare V8 builds without running the cluster fuzz jobs
+        type: boolean
+        default: false
 
 concurrency:
-  group: fuzz-${{ github.ref }}
+  group: fuzz-${{ github.ref }}${{ inputs.v8_only && format('-v8-only-{0}', inputs.v8_build_strategy) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -150,7 +154,7 @@ jobs:
     needs: build-fuzz
     if: ${{ !cancelled() && (needs.build-fuzz.result == 'success' || (needs.build-fuzz.result == 'skipped' && inputs.v8_build_strategy == 'per-target')) }}
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.github_hosted) && '["ubuntu-24.04"]' || '["self-hosted","railway"]') }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.v8_only && 60 || 30 }}
 
     strategy:
       fail-fast: false
@@ -247,6 +251,7 @@ jobs:
 
   cluster-fuzz:
     name: Fuzz Cluster Network
+    if: ${{ !inputs.v8_only }}
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.github_hosted) && '["ubuntu-24.04"]' || '["self-hosted","railway"]') }}
     timeout-minutes: 30
     strategy:
