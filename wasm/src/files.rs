@@ -13,17 +13,23 @@ const MAX_TRANSFER: usize = 1024 * 1024;
 const MAX_OPERATIONS: usize = 128;
 const MAX_ENTRIES: usize = 256;
 
-enum Storage {
-    // None marks a directory.
-    Memory(BTreeMap<String, Option<Vec<u8>>>),
-    Mounted { writable: bool },
+struct Stat {
+    directory: bool,
+    size: u64,
 }
 
-enum Reply {
-    Done,
-    Bytes(Vec<u8>),
-    Names(Vec<String>),
-    Stat { directory: bool, size: u64 },
+trait Storage {
+    fn stat(&self, path: &str) -> io::Result<Stat>;
+    fn read_file(&self, path: &str, limit: usize) -> io::Result<Vec<u8>>;
+    fn read_dir(&self, path: &str) -> io::Result<Vec<String>>;
+
+    // Request the write capability before decoding or charging a guest buffer.
+    fn writer(&mut self) -> Option<&mut dyn Writer>;
+}
+
+trait Writer {
+    fn write_file(&mut self, path: &str, data: Vec<u8>) -> io::Result<()>;
+    fn mkdir(&mut self, path: &str) -> io::Result<()>;
 }
 
 fn valid_path(path: &str) -> bool {
@@ -43,10 +49,10 @@ fn valid_path(path: &str) -> bool {
 }
 
 pub fn install<'js>(ctx: &Ctx<'js>, policy: Policy) -> rquickjs::Result<()> {
-    let mut storage = match std::env::var("MCP_JS_FS").as_deref() {
-        Ok("memory") => Storage::Memory(BTreeMap::from([(ROOT.to_string(), None)])),
-        Ok("read") => Storage::Mounted { writable: false },
-        Ok("readwrite") => Storage::Mounted { writable: true },
+    let mut storage: Box<dyn Storage> = match std::env::var("MCP_JS_FS").as_deref() {
+        Ok("memory") => Box::new(Memory(BTreeMap::from([(ROOT.to_owned(), None)]))),
+        Ok("read") => Box::new(Mounted(None)),
+        Ok("readwrite") => Box::new(Mounted(Some(MountWriter))),
         _ => return Ok(()),
     };
     let mut operations = MAX_OPERATIONS;
@@ -66,46 +72,46 @@ pub fn install<'js>(ctx: &Ctx<'js>, policy: Policy) -> rquickjs::Result<()> {
             ) {
                 return Err(fail("Filesystem operation denied by policy"));
             }
-            if matches!(op.as_str(), "writeFile" | "mkdir")
-                && matches!(storage, Storage::Mounted { writable: false })
-            {
-                return Err(fail("Filesystem is read-only"));
-            }
+            let failed = |err: io::Error| fail(&format!("fs.{op}: {err}"));
+            let readonly = || fail("Filesystem is read-only");
             let limit = remaining.min(MAX_FILE);
-            let data = if op == "writeFile" {
-                let bytes = if let Some(text) = arg.as_string() {
-                    text.to_string()?.into_bytes()
-                } else {
-                    let array = TypedArray::<u8>::from_value(arg.clone())?;
-                    // SAFETY: Copy immediately, without re-entering JS while borrowed.
-                    unsafe { array.as_bytes() }
-                        .filter(|bytes| bytes.len() <= limit)
-                        .map(<[u8]>::to_vec)
-                        .ok_or_else(|| fail("Filesystem byte limit exceeded or buffer detached"))?
-                };
-                remaining -= bytes.len().min(remaining);
-                if bytes.len() > limit {
-                    return Err(fail("Filesystem byte limit exceeded"));
+            match op.as_str() {
+                "mkdir" => {
+                    let writer = storage.writer().ok_or_else(readonly)?;
+                    writer.mkdir(&path).map_err(failed)?;
+                    ().into_js(&ctx)
                 }
-                bytes
-            } else {
-                Vec::new()
-            };
-            let response = match &mut storage {
-                Storage::Memory(nodes) => memory(nodes, &op, &path, data),
-                Storage::Mounted { .. } => mounted::access(&op, &path, &data, limit),
-            }
-            .map_err(|err| fail(&format!("fs.{op}: {err}")))?;
-            match response {
-                Reply::Done => ().into_js(&ctx),
-                Reply::Names(names) => names.into_js(&ctx),
-                Reply::Stat { directory, size } => {
+                "writeFile" => {
+                    let writer = storage.writer().ok_or_else(readonly)?;
+                    let bytes = if let Some(text) = arg.as_string() {
+                        text.to_string()?.into_bytes()
+                    } else {
+                        let array = TypedArray::<u8>::from_value(arg)?;
+                        // SAFETY: Copy immediately, without re-entering JS while borrowed.
+                        unsafe { array.as_bytes() }
+                            .filter(|bytes| bytes.len() <= limit)
+                            .map(<[u8]>::to_vec)
+                            .ok_or_else(|| {
+                                fail("Filesystem byte limit exceeded or buffer detached")
+                            })?
+                    };
+                    remaining -= bytes.len().min(remaining);
+                    if bytes.len() > limit {
+                        return Err(fail("Filesystem byte limit exceeded"));
+                    }
+                    writer.write_file(&path, bytes).map_err(failed)?;
+                    ().into_js(&ctx)
+                }
+                "readdir" => storage.read_dir(&path).map_err(failed)?.into_js(&ctx),
+                "stat" => {
+                    let stat = storage.stat(&path).map_err(failed)?;
                     let info = rquickjs::Object::new(ctx.clone())?;
-                    info.set("directory", directory)?;
-                    info.set("size", size)?;
+                    info.set("directory", stat.directory)?;
+                    info.set("size", stat.size)?;
                     Ok(info.into_value())
                 }
-                Reply::Bytes(bytes) => {
+                "readFile" => {
+                    let bytes = storage.read_file(&path, limit).map_err(failed)?;
                     remaining -= bytes.len().min(remaining);
                     if bytes.len() > limit {
                         return Err(fail("Filesystem byte limit exceeded"));
@@ -116,6 +122,7 @@ pub fn install<'js>(ctx: &Ctx<'js>, policy: Policy) -> rquickjs::Result<()> {
                         Ok(TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?.into_value())
                     }
                 }
+                _ => Err(failed(ErrorKind::InvalidInput.into())),
             }
         },
     );
@@ -123,56 +130,126 @@ pub fn install<'js>(ctx: &Ctx<'js>, policy: Policy) -> rquickjs::Result<()> {
     bootstrap.call((Function::new(ctx.clone(), access)?,))
 }
 
-fn memory(
-    nodes: &mut BTreeMap<String, Option<Vec<u8>>>,
-    op: &str,
-    path: &str,
-    data: Vec<u8>,
-) -> io::Result<Reply> {
-    match op {
-        "writeFile" | "mkdir" => {
-            if nodes.get(path) == Some(&None) {
-                return Err(ErrorKind::IsADirectory.into());
-            }
-            if op == "mkdir" && nodes.contains_key(path) {
-                return Err(ErrorKind::AlreadyExists.into());
-            }
-            let parent = path.rsplit_once('/').ok_or(ErrorKind::InvalidInput)?.0;
-            if nodes.get(parent) != Some(&None) {
-                return Err(ErrorKind::NotADirectory.into());
-            }
-            nodes.insert(path.to_string(), (op == "writeFile").then_some(data));
-            Ok(Reply::Done)
+// None marks a directory.
+struct Memory(BTreeMap<String, Option<Vec<u8>>>);
+
+impl Memory {
+    fn node(&self, path: &str) -> io::Result<&Option<Vec<u8>>> {
+        self.0.get(path).ok_or(ErrorKind::NotFound.into())
+    }
+
+    fn insert(&mut self, path: &str, data: Option<Vec<u8>>) -> io::Result<()> {
+        if self.0.get(path) == Some(&None) {
+            return Err(ErrorKind::IsADirectory.into());
         }
-        _ => {
-            let node = nodes.get(path).ok_or(ErrorKind::NotFound)?;
-            match op {
-                "stat" => Ok(Reply::Stat {
-                    directory: node.is_none(),
-                    size: node.as_ref().map_or(0, |b| b.len() as u64),
-                }),
-                "readFile" => Ok(Reply::Bytes(node.clone().ok_or(ErrorKind::IsADirectory)?)),
-                "readdir" if node.is_none() => Ok(Reply::Names(
-                    nodes
-                        .keys()
-                        .filter_map(|key| {
-                            let (parent, name) = key.rsplit_once('/')?;
-                            (parent == path).then(|| name.to_string())
-                        })
-                        .collect(),
-                )),
-                "readdir" => Err(ErrorKind::NotADirectory.into()),
-                _ => Err(ErrorKind::InvalidInput.into()),
-            }
+        if data.is_none() && self.0.contains_key(path) {
+            return Err(ErrorKind::AlreadyExists.into());
         }
+        let parent = path.rsplit_once('/').ok_or(ErrorKind::InvalidInput)?.0;
+        if self.0.get(parent) != Some(&None) {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        self.0.insert(path.to_owned(), data);
+        Ok(())
+    }
+}
+
+impl Storage for Memory {
+    fn stat(&self, path: &str) -> io::Result<Stat> {
+        let node = self.node(path)?;
+        Ok(Stat {
+            directory: node.is_none(),
+            size: node.as_ref().map_or(0, |b| b.len() as u64),
+        })
+    }
+
+    fn read_file(&self, path: &str, _limit: usize) -> io::Result<Vec<u8>> {
+        self.node(path)?
+            .clone()
+            .ok_or(ErrorKind::IsADirectory.into())
+    }
+
+    fn read_dir(&self, path: &str) -> io::Result<Vec<String>> {
+        if self.node(path)?.is_some() {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        Ok(self
+            .0
+            .keys()
+            .filter_map(|key| {
+                let (parent, name) = key.rsplit_once('/')?;
+                (parent == path).then(|| name.to_string())
+            })
+            .collect())
+    }
+
+    fn writer(&mut self) -> Option<&mut dyn Writer> {
+        Some(self)
+    }
+}
+
+impl Writer for Memory {
+    fn write_file(&mut self, path: &str, data: Vec<u8>) -> io::Result<()> {
+        self.insert(path, Some(data))
+    }
+
+    fn mkdir(&mut self, path: &str) -> io::Result<()> {
+        self.insert(path, None)
+    }
+}
+
+struct Mounted(Option<MountWriter>);
+struct MountWriter;
+
+impl Storage for Mounted {
+    fn stat(&self, path: &str) -> io::Result<Stat> {
+        mounted::stat(path)
+    }
+
+    fn read_file(&self, path: &str, limit: usize) -> io::Result<Vec<u8>> {
+        mounted::read_file(path, limit)
+    }
+
+    fn read_dir(&self, path: &str) -> io::Result<Vec<String>> {
+        mounted::read_dir(path)
+    }
+
+    fn writer(&mut self) -> Option<&mut dyn Writer> {
+        self.0.as_mut().map(|writer| writer as &mut dyn Writer)
+    }
+}
+
+impl Writer for MountWriter {
+    fn write_file(&mut self, path: &str, data: Vec<u8>) -> io::Result<()> {
+        mounted::write_file(path, &data)
+    }
+
+    fn mkdir(&mut self, path: &str) -> io::Result<()> {
+        mounted::mkdir(path)
     }
 }
 
 #[cfg(not(target_os = "wasi"))]
 mod mounted {
     use super::*;
-    pub fn access(_: &str, _: &str, _: &[u8], _: usize) -> io::Result<Reply> {
-        Err(Error::other("Mounted storage requires WASI"))
+    fn unsupported() -> Error {
+        Error::other("Mounted storage requires WASI")
+    }
+
+    pub fn stat(_: &str) -> io::Result<Stat> {
+        Err(unsupported())
+    }
+    pub fn read_file(_: &str, _: usize) -> io::Result<Vec<u8>> {
+        Err(unsupported())
+    }
+    pub fn read_dir(_: &str) -> io::Result<Vec<String>> {
+        Err(unsupported())
+    }
+    pub fn write_file(_: &str, _: &[u8]) -> io::Result<()> {
+        Err(unsupported())
+    }
+    pub fn mkdir(_: &str) -> io::Result<()> {
+        Err(unsupported())
     }
 }
 
@@ -202,7 +279,7 @@ mod mounted {
         opened(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags | SAFE_OPEN, 0o600) })
     }
 
-    pub fn access(op: &str, path: &str, data: &[u8], limit: usize) -> io::Result<Reply> {
+    fn resolve(path: &str) -> io::Result<(File, Option<CString>)> {
         // SAFETY: Fixed, NUL-terminated WASI path.
         let mut parent = opened(unsafe { libc::open(c"/data".as_ptr(), DIRECTORY | SAFE_OPEN) })?;
         let mut components = path.split('/');
@@ -213,36 +290,30 @@ mod mounted {
         for component in components {
             parent = child(&parent, &CString::new(component)?, DIRECTORY)?;
         }
-        let Some(last) = last else {
-            return match op {
-                "readdir" => list(parent),
-                "stat" => Ok(Reply::Stat {
-                    directory: true,
-                    size: 0,
-                }),
-                _ => Err(ErrorKind::IsADirectory.into()),
-            };
-        };
-        let name = CString::new(last)?;
-        if op == "mkdir" {
-            // SAFETY: Parent fd and single checked name stay live through mkdirat.
-            if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-                return Err(Error::last_os_error());
-            }
-            return Ok(Reply::Done);
+        Ok((parent, last.map(CString::new).transpose()?))
+    }
+
+    fn regular_file(path: &str, flags: i32) -> io::Result<File> {
+        let (parent, name) = resolve(path)?;
+        let name = name.ok_or(ErrorKind::IsADirectory)?;
+        let file = child(&parent, &name, flags)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::other("Expected a regular file"));
         }
-        if op == "readdir" {
-            return list(child(&parent, &name, DIRECTORY)?);
-        }
-        let flags = if op == "writeFile" {
-            libc::O_WRONLY | libc::O_CREAT
-        } else {
-            libc::O_RDONLY
+        Ok(file)
+    }
+
+    pub fn stat(path: &str) -> io::Result<Stat> {
+        let (parent, name) = resolve(path)?;
+        let Some(name) = name else {
+            return Ok(Stat {
+                directory: true,
+                size: 0,
+            });
         };
-        let mut file = child(&parent, &name, flags)?;
-        let metadata = file.metadata()?;
-        if op == "stat" && metadata.is_dir() {
-            return Ok(Reply::Stat {
+        let metadata = child(&parent, &name, libc::O_RDONLY)?.metadata()?;
+        if metadata.is_dir() {
+            return Ok(Stat {
                 directory: true,
                 size: 0,
             });
@@ -250,26 +321,41 @@ mod mounted {
         if !metadata.is_file() {
             return Err(Error::other("Expected a regular file"));
         }
-        match op {
-            "stat" => Ok(Reply::Stat {
-                directory: false,
-                size: metadata.len(),
-            }),
-            "readFile" => {
-                let mut bytes = Vec::new();
-                file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
-                Ok(Reply::Bytes(bytes))
-            }
-            "writeFile" => {
-                file.set_len(0)?;
-                file.write_all(data)?;
-                Ok(Reply::Done)
-            }
-            _ => Err(ErrorKind::InvalidInput.into()),
-        }
+        Ok(Stat {
+            directory: false,
+            size: metadata.len(),
+        })
     }
 
-    fn list(dir: File) -> io::Result<Reply> {
+    pub fn read_file(path: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let file = regular_file(path, libc::O_RDONLY)?;
+        let mut bytes = Vec::new();
+        file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn write_file(path: &str, data: &[u8]) -> io::Result<()> {
+        let mut file = regular_file(path, libc::O_WRONLY | libc::O_CREAT)?;
+        file.set_len(0)?;
+        file.write_all(data)
+    }
+
+    pub fn mkdir(path: &str) -> io::Result<()> {
+        let (parent, name) = resolve(path)?;
+        let name = name.ok_or(ErrorKind::IsADirectory)?;
+        // SAFETY: Parent fd and single checked name stay live through mkdirat.
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn read_dir(path: &str) -> io::Result<Vec<String>> {
+        let (parent, name) = resolve(path)?;
+        let dir = match name {
+            Some(name) => child(&parent, &name, DIRECTORY)?,
+            None => parent,
+        };
         // SAFETY: fdopendir takes ownership only on success. Read each NUL-
         // terminated entry before the next readdir and always close the stream.
         unsafe {
@@ -287,7 +373,7 @@ mod mounted {
                         break Err(Error::last_os_error());
                     }
                     names.sort_unstable();
-                    break Ok(Reply::Names(names));
+                    break Ok(names);
                 }
                 let name = CStr::from_ptr((*entry).d_name.as_ptr());
                 if !matches!(name.to_bytes(), b"." | b"..") {

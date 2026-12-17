@@ -74,20 +74,19 @@ fn send_one(
         request = request.header(key.as_str(), value.as_str());
     }
     let request = request.body(())?;
-    let tls = (url.scheme() == "https")
+    let mut tls = (url.scheme() == "https")
         .then(|| tls_client(host.as_str()))
         .transpose()?;
     let mut socket = super::socket::connect(&host, port, deadline)?;
-    let response = if let Some(mut tls) = tls {
-        exchange(
-            &mut Stream::new(&mut tls, &mut socket),
-            request,
-            body,
-            deadline,
-        )?
-    } else {
-        exchange(&mut socket, request, body, deadline)?
+    let mut encrypted;
+    let io: &mut dyn Connection = match tls.as_mut() {
+        Some(client) => {
+            encrypted = Stream::new(client, &mut socket);
+            &mut encrypted
+        }
+        None => &mut socket,
     };
+    let response = exchange(io, request, body, deadline)?;
     check_deadline(deadline)?;
     Ok(response)
 }
@@ -124,8 +123,11 @@ fn tls_client(host: &str) -> Result<ClientConnection, Error> {
     )?)
 }
 
+trait Connection: Read + Write {}
+impl<T: Read + Write> Connection for T {}
+
 fn exchange(
-    io: &mut (impl Read + Write),
+    io: &mut dyn Connection,
     request: Request<()>,
     body: &[u8],
     deadline: Instant,

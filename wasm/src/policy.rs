@@ -7,7 +7,20 @@ use serde_json::{Value, json};
 const RULE: &str = "data.mcp.wasi.allow";
 
 #[derive(Clone)]
-pub struct Policy(Option<Rc<Evaluator>>);
+pub struct Policy(Rc<dyn Decision>);
+
+trait Decision {
+    fn allow(&self, capability: &str, details: &Value) -> bool;
+}
+
+struct HostDefaults;
+
+impl Decision for HostDefaults {
+    fn allow(&self, capability: &str, _: &Value) -> bool {
+        // Managed MCP operations always require an explicit policy grant.
+        !matches!(capability, "mcp_tools" | "mcp_proxy")
+    }
+}
 
 struct Evaluator {
     engine: RefCell<regorus::Engine>,
@@ -30,9 +43,17 @@ impl Error {
 
 impl Policy {
     pub fn authorize(claims: &Value, code_bytes: usize) -> Result<Self, Error> {
+        let policy = Self::load(claims)?;
+        policy
+            .allow("run_js", &json!({"code_bytes": code_bytes}))
+            .then_some(policy)
+            .ok_or(Error::Denied)
+    }
+
+    pub fn load(claims: &Value) -> Result<Self, Error> {
         let source = match env::var("MCP_JS_POLICY") {
             Ok(source) => source,
-            Err(env::VarError::NotPresent) => return Ok(Self(None)),
+            Err(env::VarError::NotPresent) => return Ok(Self(Rc::new(HostDefaults))),
             Err(_) => return Err(Error::Config),
         };
         let mut engine = regorus::Engine::new();
@@ -42,24 +63,23 @@ impl Policy {
         engine
             .compile_with_entrypoint(&RULE.into())
             .map_err(|_| Error::Config)?;
-        let policy = Self(Some(Rc::new(Evaluator {
+        Ok(Self(Rc::new(Evaluator {
             engine: RefCell::new(engine),
             claims: claims.clone(),
-        })));
-        if !policy.allow("run_js", &json!({"code_bytes": code_bytes})) {
-            return Err(Error::Denied);
-        }
-        Ok(policy)
+        })))
     }
 
     pub fn allow(&self, capability: &str, details: &Value) -> bool {
-        let Some(evaluator) = &self.0 else {
-            return true;
-        };
+        self.0.allow(capability, details)
+    }
+}
+
+impl Decision for Evaluator {
+    fn allow(&self, capability: &str, details: &Value) -> bool {
         let mut input = details.clone();
         input["capability"] = capability.into();
-        input["claims"] = evaluator.claims.clone();
-        let mut engine = evaluator.engine.borrow_mut();
+        input["claims"] = self.claims.clone();
+        let mut engine = self.engine.borrow_mut();
         engine.set_input(regorus::Value::from(input));
         matches!(
             engine.eval_rule(RULE.into()),
