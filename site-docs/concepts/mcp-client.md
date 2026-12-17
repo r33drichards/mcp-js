@@ -263,6 +263,8 @@ to the disposable execution worker when it uses MCP over stdio.
 | `mcp.webhookReceive` | `server` | Accept a webhook from the source |
 | `mcp.send`, `mcp.receive` | `server` | Before each JSON-RPC transport operation |
 | `mcp.attachCredential` | `server` | Authenticated HTTP sends |
+| `identity.readCredential` | `server`, `origin`, `reference`, `action: "read"` | Approve a [bearer credential reference](../how-to/mcp-client.md#use-a-bearer-token-for-an-http-upstream) before resolving it |
+| `runtime.environment` | `name` | Read the named bearer variable at connection or reconnection |
 | `mcp.listStubs` | Empty object | Before publishing the catalog |
 | `mcp.stub` | `server`, `tool` | Before returning invocation instructions |
 

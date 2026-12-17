@@ -216,7 +216,7 @@ headers separate for each server. Managed operations require no
 | `name` | Required unique alias matching `[a-z][a-z0-9-]*`, at most 125 bytes. |
 | `transport` | Required literal `"http"` for Streamable HTTP. |
 | `url` | Required full HTTP or HTTPS endpoint, without embedded credentials or a fragment. |
-| `bearer_token` | Optional downstream token without the `Bearer ` prefix. 1–8,192 printable ASCII bytes excluding spaces. Treat the entire setting as a secret. |
+| `bearer_token` | Optional downstream token without the `Bearer ` prefix. Requires HTTPS or loopback HTTP. 1–8,192 printable ASCII bytes excluding spaces. Treat the entire setting as a secret. |
 
 | Guest API | Return value |
 |---|---|

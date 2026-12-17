@@ -116,7 +116,8 @@ uses the default features on a native host.
 `Engine.create_with_mcp(config, servers_json)` opens the engine and
 its managed clients. Pass a nonempty JSON array of named HTTP endpoints
 or stdio commands. HTTP accepts `name`, `transport: "http"`, `url` and
-optional `bearer_token`. Stdio accepts `name`, `transport: "stdio"`,
+optional `bearer_token`. Both runtimes require HTTPS or loopback HTTP for
+bearer tokens. Stdio accepts `name`, `transport: "stdio"`,
 `command`, optional `args` (string array) and `env` (string map).
 Close the engine to shut down its clients. See
 [Connect an embedded runtime to MCP](../how-to/generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp)

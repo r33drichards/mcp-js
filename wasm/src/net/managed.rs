@@ -16,6 +16,8 @@ use super::{
 };
 use crate::{executions::Executions, mcp::ToolProvider, policy::Policy};
 
+#[path = "../../../server/src/engine/mcp_client/bearer.rs"]
+mod bearer;
 #[path = "../../../server/src/engine/mcp_client/catalog.rs"]
 mod catalog;
 #[path = "../../../server/src/mcp_proxy/tools/schema.rs"]
@@ -54,10 +56,7 @@ impl Config {
         }
         let mut headers = Vec::new();
         if let Some(token) = self.bearer_token {
-            if token.is_empty()
-                || token.len() > 8192
-                || !token.bytes().all(|b| b.is_ascii_graphic())
-            {
+            if !bearer::valid_token(&token) || !bearer::valid_endpoint(&url) {
                 return Err(CONFIG);
             }
             headers.push(("authorization".into(), format!("Bearer {token}")));

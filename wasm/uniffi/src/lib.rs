@@ -90,6 +90,15 @@ mod tests {
             configured(Some("invalid".into())),
             Err(EmbeddedError::Configuration { .. })
         ));
+        let insecure = QuickJsConfig {
+            servers: Some(servers.to_string().replace("https:", "http:")),
+            policy: Some("package mcp.wasi\ndefault allow := false".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            EmbeddedRuntime::quickjs(insecure),
+            Err(EmbeddedError::Configuration { .. })
+        ));
         let runtime = EmbeddedRuntime::quickjs(Default::default()).unwrap();
         let nested = futures::executor::block_on(async { runtime.list_tools() });
         assert!(matches!(nested, Err(EmbeddedError::Operation { .. })));

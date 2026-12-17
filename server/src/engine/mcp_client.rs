@@ -33,6 +33,7 @@ use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
 use rmcp::service::RunningService;
 
+mod bearer;
 mod catalog;
 pub(crate) use catalog::{has_object_input, model_visible, unique_tools};
 mod lifecycle;
@@ -47,15 +48,17 @@ pub(crate) use lifecycle::{
 
 /// Authentication configuration for HTTP-based MCP server connections.
 ///
-/// Browser OAuth is supported on HTTP sources. SSE rejects it and stdio
-/// continues to use the configured process transport without credentials.
+/// Bearer credentials require an HTTP source. For backwards compatibility,
+/// stdio ignores the legacy browser OAuth setting with a warning.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpServerAuth {
+    /// Read a raw token from the host environment on each HTTP connection.
+    Bearer { bearer_env: String },
     /// Per-source secret supplied by an embedding host. Never accept this
     /// internal variant via the CLI or expose the token in source metadata.
     #[serde(skip_deserializing)]
-    Bearer {
+    EmbeddedBearer {
         #[serde(skip_serializing)]
         token: String,
     },
@@ -79,7 +82,8 @@ pub enum McpServerAuth {
 impl std::fmt::Debug for McpServerAuth {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Bearer { .. } => formatter.write_str("Bearer([REDACTED])"),
+            Self::Bearer { .. } => formatter.write_str("Bearer { .. }"),
+            Self::EmbeddedBearer { .. } => formatter.write_str("Bearer([REDACTED])"),
             Self::OauthBrowser {
                 scope,
                 client_id,
@@ -133,18 +137,29 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
-    /// Check OAuth prerequisites before opening a transport.
+    /// Check credential references and destinations before opening a transport.
     pub fn validate_for_connection(&self) -> Result<(), String> {
-        if let Some(McpServerAuth::Bearer { token }) = &self.auth
-            && (!matches!(self.transport, McpServerTransport::Http { .. })
-                || token.is_empty()
-                || token.len() > 8192
-                || !token.bytes().all(|b| b.is_ascii_graphic()))
-        {
-            return Err("Invalid MCP HTTP bearer credential".into());
-        }
-        if self.auth.is_none() {
-            return Ok(());
+        match &self.auth {
+            None => return Ok(()),
+            Some(McpServerAuth::EmbeddedBearer { token }) => {
+                if !bearer::valid_token(token) {
+                    return Err("Invalid MCP HTTP bearer credential".into());
+                }
+                return self.validate_bearer_endpoint();
+            }
+            Some(McpServerAuth::Bearer { bearer_env }) => {
+                let mut bytes = bearer_env.bytes();
+                if !matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+                    || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return Err(format!(
+                        "MCP server '{}': invalid bearer_env variable name",
+                        self.name
+                    ));
+                }
+                return self.validate_bearer_endpoint();
+            }
+            Some(McpServerAuth::OauthBrowser { .. }) => {}
         }
 
         if let Some(McpServerAuth::OauthBrowser {
@@ -179,6 +194,23 @@ impl McpServerConfig {
                 self.name
             )),
         }
+    }
+
+    fn validate_bearer_endpoint(&self) -> Result<(), String> {
+        let McpServerTransport::Http { url } = &self.transport else {
+            return Err(format!(
+                "MCP server '{}': bearer auth requires HTTP transport",
+                self.name
+            ));
+        };
+        let endpoint = url::Url::parse(url).map_err(|_| "invalid upstream URL")?;
+        if !bearer::valid_endpoint(&endpoint) {
+            return Err(format!(
+                "MCP server '{}': bearer auth requires HTTPS or loopback HTTP without URL credentials or fragments",
+                self.name
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -324,12 +356,23 @@ impl McpClientManager {
     ) -> Result<Self, String> {
         let mut servers = HashMap::new();
         let shutdown = CancellationToken::new();
+        // Reserve names before launching any child, regardless of source order or
+        // whether the caller enabled proxying. Reconnects reuse this same set.
+        let mut excluded_env: Vec<_> = proxy.webhook_key_names().map(str::to_owned).collect();
+        for config in &configs {
+            if let Some(McpServerAuth::Bearer { bearer_env }) = &config.auth {
+                config.validate_for_connection()?;
+                excluded_env.push(bearer_env.clone());
+            }
+        }
+        let excluded_env: Arc<[String]> = excluded_env.into();
         for config in configs {
             let name = config.name.clone();
             if servers.contains_key(&name) {
                 return Err(format!("Duplicate MCP server name: '{name}'"));
             }
-            let server = ServerConn::connect(config, &io, &proxy, &shutdown).await?;
+            let server =
+                ServerConn::connect(config, &io, &proxy, &shutdown, excluded_env.clone()).await?;
             servers.insert(name, Catalog::Live(server));
         }
         // Start watchers only once the whole setup succeeded. Failed startup

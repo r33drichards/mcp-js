@@ -62,7 +62,7 @@ impl Source {
                 McpServerConfig {
                     name,
                     transport: McpServerTransport::Http { url },
-                    auth: bearer_token.map(|token| McpServerAuth::Bearer { token }),
+                    auth: bearer_token.map(|token| McpServerAuth::EmbeddedBearer { token }),
                 }
             }
             Self::Stdio {

@@ -219,6 +219,9 @@ fn reject_bad_sources_and_missing_grants_before_connecting() {
         json!([]),
         json!([source, source]),
         json!([{
+            "transport":"http","url":"http://tools.example/mcp","name":"east","bearer_token":"secret"
+        }]),
+        json!([{
             "transport":"http","url":"http://127.0.0.1:1","name":"east","bearer_token":"secret\nbad"
         }]),
         json!([{"name":"east","transport":"stdio","command":"python","bearer_token":"secret"}]),

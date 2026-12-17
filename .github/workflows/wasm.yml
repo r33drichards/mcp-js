@@ -15,6 +15,7 @@ on:
       - 'server/src/engine/node_compat/**'
       - 'server/src/engine/guest.rs'
       - 'server/src/engine/mcp_tools.js'
+      - 'server/src/engine/mcp_client/bearer.rs'
       - 'server/src/engine/mcp_client/catalog.rs'
       - 'server/src/mcp_proxy/tools/schema.rs'
       - 'server/tests/fixtures/stateless-run.ts'
