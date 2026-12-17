@@ -106,7 +106,10 @@ impl Catalog {
                 view.version.update(head);
                 if source.kind == "agent" {
                     let mut meta = MetaObject::new();
-                    meta.insert(REVISION.to_string(), revision(head, &skill.uri).into());
+                    meta.insert(
+                        REVISION.to_string(),
+                        revision(&skill.uri, &skill.resources).into(),
+                    );
                     skill.meta = Some(meta);
                 }
             }

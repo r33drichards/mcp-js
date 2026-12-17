@@ -34,6 +34,15 @@ for workspace in workspace scheduler-core scheduler-runner; do
             fi
         fi
         export CARGO_LLVM_COV_TARGET_DIR="$PWD/target/llvm-cov-target"
+        # rust-cache can retain v8's build-script fingerprint without the
+        # native archive it writes outside OUT_DIR. Force Cargo to rerun that
+        # script on an incomplete restore. Cargo layouts differ by version.
+        debug="$CARGO_LLVM_COV_TARGET_DIR/debug"
+        if [[ $workspace == workspace && -d $debug &&
+              ! -s $debug/gn_out/obj/librusty_v8.a &&
+              ! -s $debug/build/gn_out/obj/librusty_v8.a ]]; then
+            cargo clean --locked --target-dir "$CARGO_LLVM_COV_TARGET_DIR" -p v8
+        fi
         cargo llvm-cov --locked "${packages[@]}" --ignore-filename-regex "$ignore" \
             --lcov --output-path "$stage/lcov/$workspace.lcov" -- --test-threads=1
         cargo llvm-cov report --ignore-filename-regex "$ignore" \

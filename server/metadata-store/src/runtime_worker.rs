@@ -9,8 +9,9 @@ use std::{
 type MetadataJob =
     Box<dyn FnOnce(Arc<dyn MetadataStore>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 #[derive(Clone)]
-pub(crate) struct MetadataWorker {
-    tx: tokio::sync::mpsc::UnboundedSender<MetadataJob>,
+pub(crate) enum MetadataWorker {
+    Queued(tokio::sync::mpsc::UnboundedSender<MetadataJob>),
+    HostSled(Arc<crate::SledStore>),
 }
 pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 fn remaining(deadline: Instant) -> Result<Duration> {
@@ -67,7 +68,7 @@ impl MetadataWorker {
         let blobs = started
             .recv()
             .map_err(|_| "runtime metadata initialization failed")??;
-        Ok((Self { tx }, blobs))
+        Ok((Self::Queued(tx), blobs))
     }
     pub(crate) fn call<T, F, Fut>(&self, f: F) -> Result<T>
     where
@@ -75,9 +76,23 @@ impl MetadataWorker {
         F: FnOnce(Arc<dyn MetadataStore>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
+        let queue = match self {
+            Self::Queued(queue) => queue,
+            Self::HostSled(store) => {
+                // Host-owned sled can only touch the filesystem on the caller's
+                // thread. Its MetadataStore methods are synchronous, so the
+                // entire transaction must be ready on the first poll.
+                use std::task::{Context, Poll, Waker};
+                let mut operation = std::pin::pin!(f(store.clone()));
+                return match operation.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => Err("host-owned sled operation unexpectedly suspended".into()),
+                };
+            }
+        };
         let deadline = Instant::now() + DEADLINE;
         let (tx, rx) = mpsc::sync_channel(1);
-        self.tx
+        queue
             .send(Box::new(move |store| {
                 Box::pin(async move {
                     let result = match remaining(deadline) {

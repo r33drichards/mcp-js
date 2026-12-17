@@ -291,6 +291,11 @@ flow, discovered metadata must contain that exact issuer and its token endpoint
 must use the same origin, so a protected resource cannot redirect the static
 client secret to another authorization server.
 
+Each browser OAuth response defaults to a 1 MiB limit. Set
+`--oauth-max-response-bytes` to change it for discovery, dynamic registration,
+code exchange and refresh. See [OAuth response limits](site-docs/how-to/authentication.md#oauth-response-limits)
+for the CLI, config file and Rust options.
+
 Protected-resource, authorization, token, and dynamic-registration endpoints
 require HTTPS unless they are loopback endpoints. This permits local OAuth test
 servers while refusing plaintext remote authorization infrastructure.

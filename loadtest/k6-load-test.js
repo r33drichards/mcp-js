@@ -15,6 +15,9 @@ const TARGET_URLS = (__ENV.TARGET_URLS || __ENV.TARGET_URL || "http://localhost:
 const TARGET_RATE = parseInt(__ENV.TARGET_RATE || "1000");
 const DURATION = __ENV.DURATION || "60s";
 const TOPOLOGY = __ENV.TOPOLOGY || "unknown";
+// CI shares a runner with the server(s). Keep the offered rate independent
+// of the client budget and report any arrivals k6 cannot schedule.
+const MAX_VUS = Math.min(TARGET_RATE, Number(__ENV.LOADTEST_MAX_VUS || 5000));
 
 // ── Scenario configuration ──────────────────────────────────────────────
 // constant-arrival-rate attempts exactly TARGET_RATE iterations/sec
@@ -26,8 +29,8 @@ export const options = {
       rate: TARGET_RATE,
       timeUnit: "1s",
       duration: DURATION,
-      preAllocatedVUs: Math.min(Math.ceil(TARGET_RATE * 0.1), 500),
-      maxVUs: Math.min(TARGET_RATE, 5000),
+      preAllocatedVUs: Math.min(Math.ceil(TARGET_RATE * 0.1), 500, MAX_VUS),
+      maxVUs: MAX_VUS,
     },
   },
   summaryTrendStats: ["avg", "min", "med", "max", "p(90)", "p(95)", "p(99)"],
@@ -55,13 +58,9 @@ const JS_SNIPPETS = [
 
 const HEADERS = { "Content-Type": "application/json" };
 
-// Simple round-robin counter for distributing across cluster nodes.
-let rrCounter = 0;
-
 function pickUrl() {
-  const url = TARGET_URLS[rrCounter % TARGET_URLS.length];
-  rrCounter++;
-  return url;
+  // Distribute the first iteration of new VUs across nodes, too.
+  return TARGET_URLS[(__VU - 1 + __ITER) % TARGET_URLS.length];
 }
 
 // ── Main test function ──────────────────────────────────────────────────
@@ -88,6 +87,7 @@ export default function () {
   let execId;
   try {
     execId = JSON.parse(submitRes.body).execution_id;
+    if (!execId) throw new Error("Missing execution_id");
   } catch (_) {
     jsExecCount.add(1);
     jsExecDuration.add(submitRes.timings.duration);
@@ -98,20 +98,21 @@ export default function () {
   // Poll for completion (up to 10 seconds)
   const startTime = Date.now();
   let ok = false;
-  for (let i = 0; i < 100; i++) {
+  while (Date.now() - startTime < 10000) {
     const statusRes = http.get(`${baseUrl}/api/executions/${execId}`, {
       headers: HEADERS,
-      timeout: "5s",
+      tags: { name: "GET /api/executions/:id" },
+      timeout: Math.max(1, Math.min(5000, 10000 - (Date.now() - startTime))),
     });
 
     if (statusRes.status === 200) {
       try {
         const body = JSON.parse(statusRes.body);
-        if (body.status === "Completed" || body.status === "completed") {
+        const status = body.status.toLowerCase();
+        if (status === "completed") {
           ok = body.result !== undefined && !String(body.result).startsWith("Error:");
           break;
-        } else if (body.status === "Failed" || body.status === "failed" ||
-                   body.status === "TimedOut" || body.status === "Cancelled") {
+        } else if (["failed", "timed_out", "timedout", "cancelled"].includes(status)) {
           break;
         }
       } catch (_) {
@@ -119,7 +120,6 @@ export default function () {
       }
     }
     sleep(0.05); // 50ms between polls
-    if (Date.now() - startTime > 10000) break;
   }
 
   const totalDuration = Date.now() - startTime + submitRes.timings.duration;
@@ -139,6 +139,7 @@ export function handleSummary(data) {
   const summary = {
     topology: TOPOLOGY,
     target_rate: TARGET_RATE,
+    max_vus: MAX_VUS,
     duration: DURATION,
     target_urls: TARGET_URLS,
     metrics: {

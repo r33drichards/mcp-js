@@ -15,8 +15,15 @@ LABEL="${TOPOLOGY}-${MODE}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-BINARY="${PROJECT_DIR}/target/release/server"
-DATA_DIR="/tmp/mcp-loadtest-$$"
+BINARY="${LOADTEST_SERVER_BIN:-${PROJECT_DIR}/target/release/server}"
+RESULTS_DIR="${LOADTEST_RESULTS_DIR:-${PROJECT_DIR}/results}"
+if [[ ! "$RATE" =~ ^[1-9][0-9]*$ || ! "$TOPOLOGY" =~ ^(single|cluster)$ || ! "$MODE" =~ ^(stateful|stateless)$ ]]; then
+  echo "Expected single|cluster, stateful|stateless and a positive integer rate" >&2
+  exit 1
+fi
+mkdir -p "$RESULTS_DIR"
+RESULTS_DIR=$(cd "$RESULTS_DIR" && pwd)
+DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mcp-loadtest.XXXXXXXX")
 
 cleanup() {
   echo ""
@@ -28,7 +35,13 @@ cleanup() {
   sleep 1
   for pidfile in "${DATA_DIR}"/*.pid; do
     [ -f "$pidfile" ] || continue
-    kill -9 "$(cat "$pidfile")" 2>/dev/null || true
+    pid=$(cat "$pidfile")
+    kill -9 "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  for log in "$DATA_DIR"/*.log; do
+    [ -f "$log" ] || continue
+    cp "$log" "$RESULTS_DIR/${LABEL}-${RATE}rps-${log##*/}"
   done
   rm -rf "$DATA_DIR"
 }
@@ -40,14 +53,13 @@ if ! command -v k6 &>/dev/null; then
   exit 1
 fi
 
-if [ ! -x "$BINARY" ]; then
+if [ ! -x "$BINARY" ] && [ -z "${LOADTEST_SERVER_BIN:-}" ]; then
   echo "Binary not found at ${BINARY}, building..."
   (cd "$PROJECT_DIR" && nix develop --command bash -c "cargo build --release -p server")
 fi
 
 # ── Data dirs ──────────────────────────────────────────────────────────
 mkdir -p "${DATA_DIR}/node"{1,2,3}/{heaps,sessions}
-mkdir -p "${PROJECT_DIR}/results"
 
 echo "============================================================"
 echo "  Benchmark: ${LABEL} @ ${RATE} req/s for ${DURATION}"
@@ -73,6 +85,9 @@ if [ "$TOPOLOGY" = "single" ]; then
   TARGET_URLS="http://127.0.0.1:3001"
 else
   export MCP_V8_CLUSTER_TOKEN="${MCP_V8_CLUSTER_TOKEN:-$(openssl rand -hex 32)}"
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    echo "::add-mask::$MCP_V8_CLUSTER_TOKEN"
+  fi
   for i in 1 2 3; do
     HTTP_PORT=$((3000 + i))
     CLUSTER_PORT=$((4000 + i))
@@ -112,8 +127,15 @@ echo ""
 echo "Waiting for servers to be ready..."
 
 IFS=',' read -ra URLS <<< "$TARGET_URLS"
-for URL in "${URLS[@]}"; do
+for index in "${!URLS[@]}"; do
+  URL=${URLS[$index]}
+  pid=$(cat "$DATA_DIR/node$((index + 1)).pid")
   for i in $(seq 1 30); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "ERROR: Server exited before becoming ready on $URL"
+      tail -n 30 "$DATA_DIR"/*.log
+      exit 1
+    fi
     if curl -sf --max-time 10 -o /dev/null -X POST "${URL}/api/exec" \
       -H 'Content-Type: application/json' \
       -d '{"code":"1"}' 2>/dev/null; then
@@ -132,33 +154,81 @@ done
 if [ "$TOPOLOGY" = "cluster" ]; then
   echo "Waiting for Raft leader election..."
   for i in $(seq 1 30); do
-    ROLE=$(curl -sf --max-time 5 -H "Authorization: Bearer ${MCP_V8_CLUSTER_TOKEN}" http://127.0.0.1:4001/raft/status 2>/dev/null \
-      | python3 -c "import sys,json; print(json.load(sys.stdin).get('role',''))" 2>/dev/null || true)
-    if [ "$ROLE" = "Leader" ] || [ "$ROLE" = "Follower" ]; then
-      echo "  Raft operational (node1: ${ROLE})"
+    if curl -sf --max-time 5 -H "Authorization: Bearer ${MCP_V8_CLUSTER_TOKEN}" http://127.0.0.1:4001/raft/status \
+      | jq -e '.leader_id != null' >/dev/null; then
+      echo "  Raft leader elected"
       break
+    fi
+    if [ "$i" -eq 30 ]; then
+      echo "ERROR: No Raft leader elected"
+      exit 1
     fi
     sleep 1
   done
 fi
 
+# Check the complete path, including the console policy, before applying load.
+URL=${URLS[0]}
+EXEC_ID=$(curl -fsS --max-time 10 "$URL/api/exec" -H 'Content-Type: application/json' \
+  -d '{"code":"console.log(1 + 1);"}' | jq -er '.execution_id')
+for i in $(seq 1 30); do
+  STATUS=$(curl -fsS --max-time 10 "$URL/api/executions/$EXEC_ID" | jq -er '.status | ascii_downcase')
+  case "$STATUS" in
+    completed) break ;;
+    failed|timed_out|timedout|cancelled) echo "Smoke execution $STATUS"; exit 1 ;;
+  esac
+  sleep 1
+done
+if [ "$STATUS" != completed ] || [ "$(curl -fsS --max-time 10 "$URL/api/executions/$EXEC_ID/output" | jq -er '.data')" != 2 ]; then
+  echo "ERROR: Smoke execution did not produce 2"
+  exit 1
+fi
+echo "Smoke test passed"
+
 # ── Run k6 ─────────────────────────────────────────────────────────────
 echo ""
-k6 run \
-  --out json="${PROJECT_DIR}/results/raw-${LABEL}-${RATE}.json" \
+OUTPUT=()
+if [ "${LOADTEST_RAW:-1}" = 1 ]; then
+  OUTPUT+=(--out "json=${RESULTS_DIR}/raw-${LABEL}-${RATE}.json")
+fi
+# Write to a fresh directory so a previous summary cannot hide a failed run.
+status=0
+(cd "$DATA_DIR" && k6 run "${OUTPUT[@]}" \
   -e TARGET_URLS="${TARGET_URLS}" \
   -e TARGET_RATE="${RATE}" \
   -e DURATION="${DURATION}" \
   -e TOPOLOGY="${LABEL}" \
-  "${SCRIPT_DIR}/k6-load-test.js" \
-  || true
+  "${SCRIPT_DIR}/k6-load-test.js") || status=$?
 
-# Move k6 handleSummary output
-if [ -f "results-${LABEL}-${RATE}rps.json" ]; then
-  mv "results-${LABEL}-${RATE}rps.json" "${PROJECT_DIR}/results/"
+# Save the current measurements even when k6 fails a threshold.
+summary="results-${LABEL}-${RATE}rps.json"
+if [ -s "$DATA_DIR/$summary" ]; then
+  mv "$DATA_DIR/$summary" "$RESULTS_DIR/"
+elif [ "$status" -eq 0 ] || [ "$status" -eq 99 ]; then
+  echo "ERROR: k6 did not produce $summary" >&2
+  exit 1
 fi
+
+# Saturation is useful benchmark data. The light-load baseline is a gate.
+if [ "$status" -eq 99 ] && [ "${LOADTEST_STRICT:-0}" != 1 ]; then
+  echo "WARNING: k6 thresholds missed at $RATE req/s" >&2
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    echo "::warning::k6 thresholds missed for $LABEL at $RATE req/s"
+  fi
+elif [ "$status" -ne 0 ]; then
+  exit "$status"
+fi
+for pidfile in "$DATA_DIR"/*.pid; do
+  if ! kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+    echo "ERROR: Server exited during the benchmark" >&2
+    exit 1
+  fi
+done
+jq -e '.metrics | .js_exec_count > 0 and .js_exec_success_rate > 0' "$RESULTS_DIR/$summary" >/dev/null || {
+  echo "ERROR: No successful JS executions at $RATE req/s" >&2
+  exit 1
+}
 
 # ── Report ─────────────────────────────────────────────────────────────
 echo ""
-chmod +x "${SCRIPT_DIR}/generate-report.sh"
-"${SCRIPT_DIR}/generate-report.sh" "${PROJECT_DIR}/results" || true
+"${SCRIPT_DIR}/generate-report.sh" "$RESULTS_DIR"

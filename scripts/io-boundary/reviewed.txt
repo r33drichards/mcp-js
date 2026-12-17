@@ -107,7 +107,8 @@ server/src/engine/host_fs.rs 00bc021121d3dcff
 server/src/engine/http2.rs cc02698b1177c953
   tokio::net::TcpStream x2
   tokio::net::TcpStream::connect x1
-server/src/engine/mcp_client/lifecycle.rs c654eb7cb748b519
+server/src/engine/mcp_client/lifecycle.rs 7cf76330b1a53fe1
+  std::env::var x1
   tokio::process::Command x2
   tokio::process::Command::new x1
   tokio::time::sleep x1

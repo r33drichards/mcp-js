@@ -93,18 +93,27 @@ async fn dispatch(
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
 }
 
-async fn source() -> (Value, mpsc::UnboundedReceiver<Stream>) {
+async fn source(authenticated: bool) -> (Value, mpsc::UnboundedReceiver<Stream>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let app = Router::new().route(
         "/mcp",
         post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            if authenticated {
+                assert_eq!(headers["authorization"], "Bearer upstream-test-token");
+            } else {
+                assert!(!headers.contains_key("authorization"));
+            }
             dispatch(tx.clone(), headers, body)
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (json!({"name":"east","transport":"http","url":url}), rx)
+    let mut source = json!({"name":"east","transport":"http","url":url});
+    if authenticated {
+        source["auth"] = json!({"type":"bearer", "bearer_env":"TEST_UPSTREAM_TOKEN"});
+    }
+    (source, rx)
 }
 
 pub(super) struct Consumer(pub(super) mpsc::UnboundedSender<Value>);
@@ -147,7 +156,7 @@ fn request(cursor: Value) -> ClientRequest {
 async fn interleaved_streams_rewrite_positions_recover_and_stop_independently() {
     let check = async {
         let dir = tempfile::tempdir().unwrap();
-        let (source, mut opened) = source().await;
+        let (source, mut opened) = source(false).await;
         let command = server(dir.path(), false, json!([source]), false);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (client, _) = connect(command, false, Consumer(tx)).await;
@@ -242,8 +251,9 @@ async fn interleaved_streams_rewrite_positions_recover_and_stop_independently() 
 async fn aborting_the_outer_http_response_releases_the_child_stream() {
     let check = async {
         let dir = tempfile::tempdir().unwrap();
-        let (source, mut opened) = source().await;
-        let command = server(dir.path(), false, json!([source]), false);
+        let (source, mut opened) = source(true).await;
+        let mut command = server(dir.path(), false, json!([source]), false);
+        command.env("TEST_UPSTREAM_TOKEN", "upstream-test-token");
         let (mut child, url, token) = launch_http(command).await;
         let outer = reqwest::Client::new().post(url).bearer_auth(token)
             .header("Accept","application/json, text/event-stream")

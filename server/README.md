@@ -482,6 +482,13 @@ The session database path defaults to `/tmp/mcp-v8-sessions` and can be overridd
 
 ## Integration
 
+## Bearer authentication for upstream MCP servers
+
+For Streamable HTTP, add `"auth": {"type":"bearer","bearer_env":"WEECHAT_MCP_TOKEN"}`
+to a structured source in `--mcp-config` or `mcp_servers`. Set the named
+environment variable to the raw credential. See the
+[configuration examples and service grants](../site-docs/how-to/mcp-client.md#use-a-bearer-token-for-an-http-upstream).
+
 ## Browser OAuth for Upstream MCP Servers
 
 `mcp-v8` can call an OAuth-protected Streamable HTTP MCP server from JavaScript
@@ -521,6 +528,12 @@ noted otherwise:
 - `token_cache` sets the credentials file. Its default is
   `${XDG_CACHE_HOME:-$HOME/.cache}/mcp-js/oauth-<server-name>.json`, with the
   system temporary directory as a final fallback.
+
+Set `--oauth-max-response-bytes` or `MCP_V8_OAUTH_MAX_RESPONSE_BYTES` to
+limit each discovery, registration, code exchange and refresh response.
+The default is 1 MiB. The server accepts 1 through 16,777,216 bytes.
+Rust hosts can set [the same limit on ServiceIo](../site-docs/how-to/authentication.md#oauth-response-limits)
+before connecting.
 
 Protected-resource, authorization, token, and dynamic-registration endpoints
 require HTTPS unless they are loopback endpoints. This permits local OAuth test

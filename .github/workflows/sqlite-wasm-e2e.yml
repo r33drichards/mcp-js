@@ -30,17 +30,22 @@ jobs:
         run: nix build .#default --print-build-logs -L
 
       - name: Run SQLite WASM E2E test
+        shell: bash
         run: |
-          WASM_PATH=$(nix build .#sqlite-wasm --print-out-paths)/sqlite3.wasm
+          SQLITE_WASM_PATH=$(nix build .#sqlite-wasm --print-out-paths)/sqlite3.wasm
+          export SQLITE_WASM_PATH
           SERVER_BIN=$(nix build .#default --print-out-paths)/bin/server
+          POLICIES=$(python3 server/tests/fixtures/e2e_policies.py sqlite-wasm)
+          URL=http://127.0.0.1:8080
 
-          echo "WASM: $WASM_PATH"
+          echo "WASM: $SQLITE_WASM_PATH"
           echo "Server: $SERVER_BIN"
 
           # Start server in HTTP mode with the SQLite WASM module (stateless is
           # the default; WASM is incompatible with heap persistence anyway)
-          $SERVER_BIN --http-port 8080 \
-            --wasm-module sqlite="$WASM_PATH" \
+          "$SERVER_BIN" --bind-host 127.0.0.1 --http-port 8080 \
+            --policies-json "$POLICIES" \
+            --wasm-module sqlite="$SQLITE_WASM_PATH" \
             --heap-memory-max 64 &
           SERVER_PID=$!
 
@@ -48,22 +53,31 @@ jobs:
           cleanup() { kill $SERVER_PID 2>/dev/null || true; }
           trap cleanup EXIT
 
-          # Wait for server to be ready (up to 30s)
-          for i in $(seq 1 30); do
-            HTTP_CODE=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
-              http://localhost:8080/api/exec \
+          # Wait for server to be ready.
+          deadline=$((SECONDS + 30))
+          while true; do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "ERROR: Server exited before becoming ready"
+              exit 1
+            fi
+            HTTP_CODE=$(curl -s --max-time 1 -o /dev/null -w '%{http_code}' \
+              "$URL/api/exec" \
               -H 'Content-Type: application/json' \
-              -d '{"code": "1+1"}' 2>/dev/null || echo "000")
+              -d '{"code": "1+1"}' || true)
             if [ "$HTTP_CODE" = "202" ] || [ "$HTTP_CODE" = "200" ]; then
               echo "Server is ready (HTTP $HTTP_CODE)"
               break
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "ERROR: Server did not become ready (HTTP $HTTP_CODE)"
+              exit 1
             fi
             sleep 1
           done
 
           # Run the SQLite WASM example — submit for async execution
-          HTTP_CODE=$(curl -s -o /tmp/submit.json -w '%{http_code}' \
-            http://localhost:8080/api/exec \
+          HTTP_CODE=$(curl -sS --max-time 10 -o /tmp/submit.json -w '%{http_code}' \
+            "$URL/api/exec" \
             -H 'Content-Type: application/json' \
             -d "$(jq -Rs '{code: .}' < examples/sqlite-wasm/example.js)")
 
@@ -76,26 +90,27 @@ jobs:
             exit 1
           fi
 
-          EXEC_ID=$(cat /tmp/submit.json | jq -r '.execution_id')
+          EXEC_ID=$(jq -er '.execution_id' /tmp/submit.json)
           echo "Execution ID: $EXEC_ID"
 
           # Poll for completion (up to 60s for WASM compilation)
-          for i in $(seq 1 60); do
-            STATUS_RESP=$(curl -s http://localhost:8080/api/executions/${EXEC_ID})
-            STATUS=$(echo "$STATUS_RESP" | jq -r '.status')
-            if [ "$STATUS" = "Completed" ] || [ "$STATUS" = "completed" ]; then
-              echo "Execution completed"
-              break
-            elif [ "$STATUS" = "Failed" ] || [ "$STATUS" = "failed" ] || [ "$STATUS" = "TimedOut" ]; then
-              echo "ERROR: Execution $STATUS"
-              echo "$STATUS_RESP"
-              exit 1
-            fi
+          deadline=$((SECONDS + 60))
+          while (( SECONDS < deadline )); do
+            STATUS_RESP=$(curl -fsS --max-time 10 "$URL/api/executions/$EXEC_ID")
+            STATUS=$(jq -er '.status | ascii_downcase' <<< "$STATUS_RESP")
+            case "$STATUS" in
+              completed) break ;;
+              failed|timed_out|timedout|cancelled) echo "ERROR: $STATUS_RESP"; exit 1 ;;
+            esac
             sleep 1
           done
+          if [ "$STATUS" != completed ]; then
+            echo "ERROR: Execution did not complete ($STATUS_RESP)"
+            exit 1
+          fi
 
           # Get the console output (result is in console.log, not .result)
-          OUTPUT=$(curl -s "http://localhost:8080/api/executions/${EXEC_ID}/output" | jq -r '.data')
+          OUTPUT=$(curl -fsS --max-time 10 "$URL/api/executions/$EXEC_ID/output" | jq -er '.data')
           echo "Output: $OUTPUT"
 
           # Verify we got 3 users back

@@ -458,6 +458,45 @@ mod tests {
     }
 
     #[test]
+    fn oauth_response_limit_uses_the_same_default_and_config_precedence_as_the_cli() {
+        let cli = parse_with_config("", &[]);
+        assert_eq!(cli.oauth_max_response_bytes, 1_048_576);
+        let cli = parse_with_config("oauth_max_response_bytes = 524288", &[]);
+        assert_eq!(cli.oauth_max_response_bytes, 524_288);
+        let cli = parse_with_config(
+            "oauth-max-response-bytes = 524288",
+            &["--oauth-max-response-bytes", "2097152"],
+        );
+        assert_eq!(cli.oauth_max_response_bytes, 2_097_152);
+        for invalid in ["0", "-1", "16777217", "unlimited"] {
+            assert!(build_command()
+                .try_get_matches_from(["server", "--oauth-max-response-bytes", invalid])
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn toml_mcp_server_bearer_env_reaches_the_upstream_config() {
+        let cli = parse_with_config(
+            r#"
+            [[mcp_servers]]
+            name = "weechat"
+            transport = "http"
+            url = "https://chat.example.org/mcp"
+            auth = { type = "bearer", bearer_env = "WEECHAT_MCP_TOKEN" }
+            "#,
+            &[],
+        );
+        let sources: Vec<crate::bootstrap::McpSourceConfig> =
+            serde_json::from_str(cli.mcp_config.as_deref().unwrap()).unwrap();
+        assert!(matches!(
+            &sources[0].server.auth,
+            Some(crate::engine::mcp_client::McpServerAuth::Bearer { bearer_env })
+                if bearer_env == "WEECHAT_MCP_TOKEN"
+        ));
+    }
+
+    #[test]
     fn toml_mcp_server_oauth_browser_config_parses() {
         let cli = parse_with_config(
             r#"

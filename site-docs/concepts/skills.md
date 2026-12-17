@@ -47,7 +47,7 @@ that skill. Activating `format` requires a separate decision.
 | --- | --- |
 | Skill URI | Which entry should the server look up? |
 | SHA-256 digest | Do these file bytes match the manifest I read? |
-| Managed revision | Is the agent label still at the head I used to prepare this edit? |
+| Managed revision | Does this skill still have the file manifest I used to prepare this edit? |
 
 Each request resolves a label once. Between `skills/get` and
 `resources/read` another client can publish a change. The URI stays the
@@ -55,22 +55,34 @@ same, but the bytes may now differ. The digest lets the reader detect that
 change and refresh the manifest. It gives no assurance about the author's
 intent or the safety of following those instructions.
 
-## Why editing one skill can invalidate another edit
+<a id="why-editing-one-skill-can-invalidate-another-edit"></a>
 
-Suppose two clients start with the same agent catalog. One edits `daily`.
-The other edits `weekly`. Both changes would replace the root of the same
-[filesystem snapshot](fs-snapshots.md).
+## How private edits merge into the catalog
 
-The server validates each proposed catalog and writes immutable files and
-tree nodes. At this point the new snapshot is detached. Readers still see
-the published head. A conditional update moves the label and appends a
-reflog entry together, provided the previous head still matches.
+Suppose two agents branch from the same catalog. One edits `daily` and
+the other edits `weekly`. Each saves its skill's revision and prepares a
+batch of files privately. The revision covers the skill URI and its sorted
+file manifest. Publishing `daily` leaves the revision for `weekly` intact.
 
-If `daily` wins, the pending `weekly` edit would publish a snapshot missing
-the new `daily` files. The revision for `weekly` changes because it depends
-on both the URI and the managed head, even if every `weekly` digest stayed
-the same. Refreshing `weekly` lets the second client prepare an edit against
-the new head.
+Each `edit_skill` call stages its batch in a private filesystem overlay.
+The server validates the merged catalog and writes a detached
+[filesystem snapshot](fs-snapshots.md). Readers see the complete published
+catalog until a conditional update moves the label and appends a reflog
+entry together. If `daily` publishes first, the server reapplies the
+`weekly` overlay to that new head and repeats authorization and validation.
+Both changes survive. The server discards the overlay after the call.
+
+Even within `daily`, two agents can work independently. Suppose one changes
+the description in `SKILL.md` and the other adds an example at the end.
+The server uses the revision to find their common base in the managed
+label's recent history. It compares the original, submitted and live files.
+Separate files merge automatically, as do independent line edits in small
+text files. Identical changes converge.
+
+If both agents rewrite the same line differently, the error names the
+conflicting URI. The entire batch stays unpublished. If the server cannot
+recover the original version, it asks the agent to refresh the skill.
+See [merge limits](../reference/skills.md#authoring-tools).
 
 A lost reply can occur after publication. A cluster follower can also lag
 behind the publisher. These are the reasons to

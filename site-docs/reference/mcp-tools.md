@@ -579,7 +579,7 @@ Create a skill on the configured agent label. Returns its URI and revision.
 
 ### `edit_skill`
 
-Publish a batch of files for an existing agent skill at the expected revision. Refresh skills/get on conflict.
+Merge a private file overlay into an agent skill. Independent edits merge automatically. Refresh skills/get on conflict.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |

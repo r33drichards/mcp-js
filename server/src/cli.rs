@@ -11,6 +11,11 @@ fn default_max_concurrent() -> usize {
         .unwrap_or(4)
 }
 
+fn parse_oauth_max_response_bytes(value: &str) -> Result<usize, String> {
+    let bytes = value.parse::<usize>().map_err(|_| "expected a byte count")?;
+    crate::engine::mcp_oauth::validate_response_limit(bytes)
+}
+
 /// Backend selection for an independent state axis (heap or filesystem).
 ///
 /// `none` disables that axis entirely; `dir` uses a node-local directory; `s3`
@@ -825,6 +830,11 @@ pub struct Cli {
     /// reconnect without opening a browser. The callback binds to localhost on
     /// redirect_port (or an available port). See the README for headless
     /// authorization and cache-file security.
+    /// For an HTTP source with a static token, set
+    /// `"auth": {"type": "bearer", "bearer_env": "WEECHAT_MCP_TOKEN"}`.
+    /// Set the named variable to the raw token in the server environment.
+    /// This requires HTTPS or loopback HTTP and service permission to read
+    /// and attach the credential.
     /// Compact and structured sources use the same `policies.mcp_proxy`
     /// hooks. Every operation needs explicit approval. A pre hook returning
     /// `{allow: true}` approves all eligible proxy requests. Return
@@ -842,6 +852,19 @@ pub struct Cli {
         help_heading = "MCP Server Module"
     )]
     pub mcp_config: Option<String>,
+
+    /// Maximum bytes per upstream browser OAuth response during discovery,
+    /// dynamic registration, authorization code exchange and token refresh.
+    /// Accepts 1 to 16777216 bytes (16 MiB). The default is 1 MiB.
+    #[arg(
+        long,
+        env = "MCP_V8_OAUTH_MAX_RESPONSE_BYTES",
+        default_value_t = crate::engine::mcp_oauth::DEFAULT_OAUTH_MAX_RESPONSE_BYTES,
+        value_parser = parse_oauth_max_response_bytes,
+        value_name = "BYTES",
+        help_heading = "MCP Server Module"
+    )]
+    pub oauth_max_response_bytes: usize,
 
     /// Expose upstream MCP server tools on the MCPJS server itself as
     /// `<prefix><server>__<tool>` stubs. When `true` (the default whenever
