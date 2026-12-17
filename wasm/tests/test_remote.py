@@ -46,6 +46,16 @@ class RemoteTest(unittest.TestCase):
             self.assertEqual(static, {"output": "42 undefined"})
             self.assertEqual(dynamic, {"output": "42"})
 
+    def test_fetch_asset_relative_to_module(self):
+        with fixture() as origin:
+            url = f"{origin}/lib/asset.js?v=1#asset"
+            result, = execute(
+                f'import asset, {{ url }} from "{url}";'
+                'console.log(url, (await (await fetch(asset)).json()).answer)',
+                MCP_JS_IMPORTS=origin, MCP_JS_FETCH=origin,
+            )
+            self.assertEqual(result, {"output": f"{url} 42"})
+
     def test_origin_and_dependency_policy(self):
         with fixture() as origin:
             script = f'import n from "{origin}/module.js"; console.log(n)'

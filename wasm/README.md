@@ -214,8 +214,10 @@ console.log(summarize(await response.json()));
   headers. Redirects reject unless `redirect: "manual"` is set, in which
   case the original redirect response is returned. The host never follows
   a redirect. It adds no credentials, cookies or proxy settings.
-- Imports require UTF-8 ESM with a 2xx response. Files ending in `.ts` or
-  `.mts` go through SWC. `npm:pkg@version` and `jsr:@scope/pkg@version`
+- Imports require UTF-8 ESM with a 2xx response. Remote modules can resolve
+  assets with `new URL("./data.json", import.meta.url)`. Fetching those
+  assets still requires `MCP_JS_FETCH`. Files ending in `.ts` or `.mts`
+  go through SWC. `npm:pkg@version` and `jsr:@scope/pkg@version`
   resolve through `https://esm.sh/` and `https://esm.sh/jsr/` respectively.
   This requires explicitly allowing `https://esm.sh`. Prefer pinned URLs
   that serve ESM directly. Packages requiring a redirect, native addons or

@@ -240,6 +240,9 @@ impl Loader for Network {
         if url.path().ends_with(".ts") || url.path().ends_with(".mts") {
             source = strip_typescript_types(&source).map_err(fail)?;
         }
-        Module::declare(ctx.clone(), name, source)
+        let module = Module::declare(ctx.clone(), name, source)?;
+        // Keep the full module identity, including any fragment omitted from HTTP.
+        module.meta()?.set("url", name)?;
+        Ok(module)
     }
 }

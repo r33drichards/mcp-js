@@ -46,6 +46,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(200, script, "text/javascript")
         elif path == "/nested.js":
             self._reply(200, b"export const n = 21;", "text/javascript")
+        elif path == "/lib/asset.js":
+            script = b'export const url = import.meta.url; export default new URL("../json", url);'
+            self._reply(200, script, "text/javascript")
         elif path == "/module.ts":
             self._reply(200, b"const n: number = 42; export default n;", "application/typescript")
         elif path == "/invalid.js":
