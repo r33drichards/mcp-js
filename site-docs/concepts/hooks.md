@@ -89,6 +89,7 @@ Rego, JavaScript, and remote hooks can return these results:
 | *nothing* (undefined Rego rule, JS `undefined`, absent remote result) | Abstain without granting permission |
 | bare `true` / `false` | Abstain / veto |
 | `{"allow": bool, "reason": "...", "input"\|"output": {...}}` | Explicit true approves, false vetoes. A replacement alone abstains. |
+| `{"allow": true, "trust_origin": {...}}` | Only for [`identity.trustOrigin`](../how-to/authentication.md#oauth-endpoint-origins). The object must match the complete service metadata. |
 
 Abstention is what makes partial hooks compose: a hook only speaks when its condition matches, and silence costs nothing. Denials surface in the guest as thrown errors carrying the reason — `denied by pre hook (credentials in query string)` — and the first denial short-circuits the rest of the chain.
 

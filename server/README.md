@@ -529,6 +529,11 @@ noted otherwise:
   `${XDG_CACHE_HOME:-$HOME/.cache}/mcp-js/oauth-<server-name>.json`, with the
   system temporary directory as a final fallback.
 
+OAuth endpoints default to the authorization server's origin. Configure
+[explicit trust in `service.pre`](../site-docs/how-to/authentication.md#oauth-endpoint-origins)
+for providers using separate origins. The issuer and pinned token endpoint
+restrictions still apply.
+
 Set `--oauth-max-response-bytes` or `MCP_V8_OAUTH_MAX_RESPONSE_BYTES` to
 limit each discovery, registration, code exchange and refresh response.
 The default is 1 MiB. The server accepts 1 through 16,777,216 bytes.

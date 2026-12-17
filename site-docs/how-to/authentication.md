@@ -68,6 +68,7 @@ minimum set for the configured issuer and token cache.
 | Operation | Fixed metadata and timing |
 | --- | --- |
 | `identity.discover`, `identity.register` | `origin` on each discovery or client registration request, including redirects |
+| `identity.trustOrigin` | `authorization_server_origin`, `endpoint` and `origin` at discovery and before each use of an endpoint on a different origin |
 | `identity.exchange`, `identity.refresh` | `origin` of the token endpoint on each exchange or refresh |
 | `identity.cachePath` | `name` of a default cache location source, such as `HOME`. An explicit `token_cache` path skips this lookup |
 | `identity.readCredential` | `path` and `action` of `metadata` or `read`, including during invalidation |
@@ -83,6 +84,44 @@ client secrets. Cache actions expose the configured path. A denied write
 may still remove its own unpublished temporary file. The separate
 [`oauth` chain for fetch](fetch.md#inject-oauth-client-credentials-tokens)
 controls client-credentials header injection.
+
+### OAuth endpoint origins
+
+By default, the authorization, token and dynamic registration endpoints
+must share the selected OAuth authorization server's scheme, host and
+effective port. The MCP resource itself can be on a different host.
+Discovery checks every advertised endpoint, including optional registration.
+
+For example, an unpinned public client might use `https://login.example.com`
+for authorization and `https://tokens.example.com` for token exchange.
+Add this local JavaScript hook to the existing `service.pre` chain to
+trust the token endpoint for this provider.
+
+```js
+function pre({ operation, metadata }) {
+  if (operation !== "identity.trustOrigin") return
+  if (metadata.authorization_server_origin === "https://login.example.com" &&
+      metadata.endpoint === "token" &&
+      metadata.origin === "https://tokens.example.com") {
+    return { allow: true, trust_origin: metadata }
+  }
+}
+```
+
+Use `authorization`, `token` or `registration` for `endpoint`. Match all
+three values against trusted constants before returning the grant. Origins
+omit paths, trailing slashes and default ports. A local Rego pre hook or
+an embedded `ServiceIo::native` callback can return the same object.
+An ordinary `{allow: true}` or a boolean policy alone cannot authorize an
+exception. Any veto still blocks it. Keep separate grants for the actual
+requests, including `identity.exchange` and `identity.refresh`. The service
+checks trust again before each use, including after a policy reload.
+
+The issuer must stay on the authorization server's origin. A configured
+`authorization_server` still requires that exact issuer and a same-origin
+token endpoint, including when a static client secret is used. Registration
+redirects must stay on the original registration origin. OAuth endpoints
+must use HTTPS except on loopback and cannot contain URL credentials.
 
 ### OAuth response limits
 

@@ -291,6 +291,11 @@ flow, discovered metadata must contain that exact issuer and its token endpoint
 must use the same origin, so a protected resource cannot redirect the static
 client secret to another authorization server.
 
+Discovered OAuth endpoints default to the authorization server's origin.
+For a provider that uses multiple hosts, a [service pre hook](site-docs/how-to/authentication.md#oauth-endpoint-origins)
+can trust a specific endpoint on another origin. Issuer and token pinning
+still apply.
+
 Each browser OAuth response defaults to a 1 MiB limit. Set
 `--oauth-max-response-bytes` to change it for discovery, dynamic registration,
 code exchange and refresh. See [OAuth response limits](site-docs/how-to/authentication.md#oauth-response-limits)
