@@ -39,6 +39,7 @@ nav:
 
   - Tutorials:
       - Overview: tutorials/overview.md
+      - Call your first downstream MCP tool with Wasmer: tutorials/wasm-server.md
       - Use mcp-js in a Node.js app: tutorials/node-package.md
       - Run JavaScript in Python: tutorials/python-sdk.md
       - Link a Swift app with UniFFI: tutorials/static-uniffi.md
@@ -54,6 +55,9 @@ nav:
 
   - How-to:
       - Overview: how-to/overview.md
+      - Run the WebAssembly server on Wasmer: how-to/wasm-server.md
+      - Connect and forward MCP tools on WASIX: how-to/wasix-mcp.md
+      - Enable fetch and remote imports on WASIX: how-to/wasix-network.md
       - Stop scheduled work: how-to/stop-scheduled-work.md
       - Update and retire HTTP handlers: how-to/manage-http-functions.md
       - Deploy and test scheduler/HTTP on NixOS: how-to/scheduler-http-nixos.md
@@ -88,6 +92,7 @@ nav:
 
   - Concepts:
       - Overview: concepts/overview.md
+      - How the WebAssembly server works: concepts/wasm-server.md
       - Scheduler admission and cancellation: concepts/scheduler-admission.md
       - HTTP revisions and execution lifetime: concepts/http-functions.md
       - Running JavaScript & TypeScript: concepts/js-execution.md
@@ -115,6 +120,7 @@ nav:
 
   - Reference:
       - Overview: reference/overview.md
+      - WASI and WASIX server: reference/wasm-server.md
       - Scheduler and HTTP feature status: reference/scheduler-http-status.md
       - Scheduler: reference/scheduler.md
       - HTTP functions: reference/http-functions.md

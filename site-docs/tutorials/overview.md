@@ -8,7 +8,7 @@ For task-focused recipes ("how do I do X?") see the
 [Concepts](../concepts/overview.md). If you haven't installed the server yet,
 start with [Install](../install/overview.md).
 
-Current server builds need a [service policy](../install/overview.md#start-a-local-server)
+Current native server builds need a [service policy](../install/overview.md#start-a-local-server)
 for startup, and independent grants for guest actions such as console output.
 Tutorials pinned to older releases describe the behavior of those versions.
 
@@ -24,6 +24,8 @@ Use the [library comparison](../install/embedded-libraries.md) to pick a host.
 
 ## Available server tutorials
 
+- [Call your first downstream MCP tool with Wasmer](wasm-server.md).
+  Run the WASIX server locally and total two stock counts in TypeScript.
 - [Read and verify your first MCP skill](first-skill.md) with a local Python
   client. Check the instructions and a reference file against their manifest.
 - [Deploy on Lambda with DynamoDB and S3](lambda-dynamodb.md) — package the

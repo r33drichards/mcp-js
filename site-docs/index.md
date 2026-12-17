@@ -21,6 +21,10 @@ your own application, start with the [embedded libraries](install/embedded-libra
 for Node.js, Python and static UniFFI. Embedded applications can run pure
 computation without a policy.
 
+To run **the server itself as WebAssembly**, [choose a WASI or WASIX
+package](install/overview.md#webassembly-server). Both run scripts with
+QuickJS. The WASIX package can also connect to downstream MCP servers.
+
 <figure class="docs-video" markdown="span">
   <video controls preload="none" playsinline
          poster="media/zero-trust-agent-sandbox-poster.jpg"
@@ -46,6 +50,9 @@ computation without a policy.
 
 ## New capabilities to evaluate
 
+- [Call a downstream MCP tool with Wasmer](tutorials/wasm-server.md) from
+  a Python client and a TypeScript program, then [deploy the server on
+  Wasmer Edge](how-to/wasm-server.md#deploy-to-wasmer-edge).
 - [Read and verify an MCP skill](tutorials/first-skill.md), then
   [serve your own catalog](how-to/skills.md) from a directory or filesystem snapshot.
 - [Schedule work](tutorials/first-schedule.md) with cron/timezones, cancellation,

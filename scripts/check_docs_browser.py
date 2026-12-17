@@ -110,10 +110,16 @@ def main() -> int:
 
     checks = [
         ("/", ["mcp-v8", "Install", "Releases", "https://github.com/r33drichards/mcp-js/releases"]),
-        ("/install/overview/", ["Install"]),
+        ("/install/overview/", ["Install", "mcp-js-wasix", "WebAssembly server"]),
         ("/install/embedded-libraries/", ["mcp-js-node", "mcp_js", "libmcp_v8_uniffi.a", "Explanation"]),
         ("/tutorials/node-package/", ["wiki_search", "v8SandboxEnabled"]),
         ("/tutorials/python-sdk/", ["v8_sandbox_enabled", "Total: 42"]),
+        ("/tutorials/wasm-server/", ["east__search", "Tea 12", "mcp.callTool", "'output': '42'"]),
+        ("/how-to/wasm-server/", ["wasmer deploy", "MCP_JS_TOKEN", "/api/exec"]),
+        ("/how-to/wasix-mcp/", ["MCP_JS_SERVERS", "mcp_proxy", "input.arguments.q"]),
+        ("/how-to/wasix-network/", ["MCP_JS_IMPORTS", "Remote module origin denied"]),
+        ("/concepts/wasm-server/", ["QuickJS", "16 exchanges", "notifications/initialized"]),
+        ("/reference/wasm-server/", ["MCP_JS_JWKS", "mcp_call_tool", "McpToolError"]),
         ("/tutorials/static-uniffi/", ["serverFFI.modulemap", "swiftc", "libmcp_v8_uniffi.a"]),
         ("/reference/embedded-runtime/", ["1 MiB transfer", "glibc", "musl", "ArrayBuffer", "Peak RSS"]),
         ("/install/github-release-packages/", ["npm install", "linux-x64-musl.tar.gz", "mcp-js-client"]),

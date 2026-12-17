@@ -91,12 +91,13 @@ Prefer a hosted server? [Deploy on Railway](./RAILWAY.md) — the repo's
 [RAILWAY.md](./RAILWAY.md) walks through the volume, variables, mandatory
 public-listener authentication, and one-click template setup.
 
-For Wasmer Edge or a local WASI runtime, see the [WebAssembly build](./wasm/README.md).
-Run JavaScript and TypeScript through MCP or synchronous REST with QuickJS,
-bundled modules, inline artifacts, local Rego policies and optional mounted files.
-The WASIX package adds opt-in `fetch()`, remote ESM imports, and
-[managed MCP tools and forwarding](./wasm/README.md#managed-mcp-tools-and-forwarding-on-wasix)
-over Streamable HTTP.
+For Wasmer Edge or a local WASI runtime, see the [WebAssembly server
+documentation](./site-docs/install/overview.md#webassembly-server) or the
+[guide bundled with each package](./wasm/README.md). Try the
+[local Wasmer tutorial](./site-docs/tutorials/wasm-server.md) to call a
+stock service from Python and TypeScript. WASIX adds opt-in
+[fetch and remote imports](./site-docs/how-to/wasix-network.md) and
+[managed MCP tools and forwarding](./site-docs/how-to/wasix-mcp.md).
 
 ### Connect an MCP client
 

@@ -14,6 +14,7 @@ edited by hand:
 
 ## Platform
 
+- [WASI and WASIX server](wasm-server.md) covers packages, HTTP routes, environment variables, managed tools, policy inputs and limits.
 - [Release upgrade notes](release-upgrade.md) — selectors, format compatibility, SDK targets, and experimental boundaries.
 - [Skills over MCP](skills.md) — source configuration, methods, manifests, policy inputs, authoring tools and limits.
 

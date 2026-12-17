@@ -2,6 +2,9 @@
 
 Recipes for connecting upstream MCP servers to mcp-v8 and using them from JavaScript.
 
+For the Wasmer build, use [Connect and forward downstream MCP tools
+on WASIX](wasix-mcp.md).
+
 ## Authorize the service and the guest
 
 The examples use a host-owned `policies.json` passed to `--policies-json`.

@@ -3,6 +3,9 @@
 An explanation of how mcp-v8 loads WebAssembly modules, exposes them to
 JavaScript, and enforces memory budgets.
 
+For the other direction, see [how the server itself runs as
+WebAssembly](wasm-server.md) on WASI and WASIX.
+
 ## Why embed WASM in an MCP server
 
 V8 can execute WebAssembly directly, and compiled C or Rust libraries — SQLite,

@@ -14,6 +14,9 @@ end-to-end, build-something-real walkthroughs, see the
 
 ## Guides by feature
 
+- [Run the WebAssembly server locally or on Wasmer Edge](wasm-server.md).
+- [Connect and forward downstream MCP tools on WASIX](wasix-mcp.md).
+- [Enable fetch and remote imports on WASIX](wasix-network.md).
 - [Running JavaScript & TypeScript](js-execution.md) — run TS, capture output, set per-call limits.
 - [Stateful sessions & heap snapshots](sessions-and-heaps.md) — resume heaps, tag and query snapshots, name sessions.
 - [Heap storage backends](storage-backends.md) — use local FS, S3, S3 + cache, or stateless.

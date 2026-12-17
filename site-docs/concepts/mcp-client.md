@@ -1,5 +1,8 @@
 # Calling upstream MCP servers
 
+For the QuickJS build on Wasmer, see [how the WebAssembly server
+calls tools](wasm-server.md#how-a-call-reaches-the-stock-service).
+
 mcp-v8 is simultaneously an MCP server (it exposes `run_js` and related tools to LLM agents) and an MCP client (it connects to other MCP servers and makes their tools callable from JavaScript running inside the V8 isolate).
 
 ## mcp-v8 as both server and client
