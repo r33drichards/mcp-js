@@ -796,15 +796,16 @@ mod tests {
             assert_eq!(tool.input_schema["type"], "object", "{}", tool.name);
             assert_eq!(tool.input_schema["additionalProperties"], false);
             assert!(
-                tool.description
-                    .as_deref()
-                    .is_some_and(|d| !d.is_empty()),
+                tool.description.as_deref().is_some_and(|d| !d.is_empty()),
                 "{}",
                 tool.name
             );
         }
         let by_name = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
-        assert_eq!(by_name("scheduler_status").input_schema["required"], json!([]));
+        assert_eq!(
+            by_name("scheduler_status").input_schema["required"],
+            json!([])
+        );
         assert_eq!(
             by_name("scheduler_create").input_schema["required"],
             json!(["definition"])
@@ -834,8 +835,7 @@ mod tests {
             json!(["missed", "overlap", "retry"])
         );
         assert_eq!(
-            schema["properties"]["policy"]["properties"]["retry"]["properties"]["max_retries"]
-                ["maximum"],
+            schema["properties"]["policy"]["properties"]["retry"]["properties"]["max_retries"]["maximum"],
             100
         );
     }
@@ -959,7 +959,11 @@ mod tests {
             true
         );
 
-        for body in ["not json", "{\"action\":\"restart\"}", "{\"action\":\"disable\"}"] {
+        for body in [
+            "not json",
+            "{\"action\":\"restart\"}",
+            "{\"action\":\"disable\"}",
+        ] {
             let response = client
                 .post(format!("{base}/scheduler/v1/commands"))
                 .bearer_auth("operator-token")
@@ -984,7 +988,10 @@ mod tests {
                     .send()
                     .await
                     .unwrap();
-                (response.status().as_u16(), response.json::<Value>().await.unwrap())
+                (
+                    response.status().as_u16(),
+                    response.json::<Value>().await.unwrap(),
+                )
             }
         };
         assert_eq!(
