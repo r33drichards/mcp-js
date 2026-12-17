@@ -394,6 +394,7 @@ jobs:
 
   export-fuzz-metrics:
     name: Export fuzz CI metrics to Grafana
+    environment: fuzz-telemetry
     needs: [build-fuzz, fuzz, cluster-fuzz]
     if: ${{ !cancelled() && github.repository == 'r33drichards/mcp-js' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
