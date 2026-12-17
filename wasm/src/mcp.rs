@@ -6,7 +6,11 @@ use rmcp::model::{
 };
 use serde_json::{Value, json};
 
-use crate::{engine, policy};
+use crate::{
+    engine,
+    host::{Host, Profile},
+    policy,
+};
 
 const INSTRUCTIONS: &str = concat!(
     "Run inline JavaScript or TypeScript in a fresh QuickJS context. ",
@@ -18,14 +22,61 @@ const INSTRUCTIONS: &str = concat!(
 );
 
 fn instructions() -> String {
-    let mut text = INSTRUCTIONS.to_owned();
-    if cfg!(feature = "wasix") && std::env::var_os("MCP_JS_FETCH").is_some() {
-        text.push_str(" fetch() is available for configured origins.");
-    }
-    if cfg!(feature = "wasix") && std::env::var_os("MCP_JS_IMPORTS").is_some() {
-        text.push_str(" Remote imports are available for configured origins.");
+    let mut text = format!("{INSTRUCTIONS}{}", Host::instructions());
+    for provider in providers() {
+        text.push_str(provider.guest_usage());
     }
     text
+}
+
+/// Each provider owns a disjoint namespace. Route calls without probing
+/// downstream catalogs when running a local tool.
+pub trait ToolProvider {
+    fn guest_usage(&self) -> &'static str {
+        ""
+    }
+    fn install(&self, _ctx: &rquickjs::Ctx<'_>, _host: &Host) -> rquickjs::Result<()> {
+        Ok(())
+    }
+
+    fn accepts(&self, name: &str) -> bool;
+    fn list(&self, claims: &Value) -> Result<Vec<Value>, ErrorData>;
+    fn call(&self, name: &str, args: Value, claims: &Value) -> Result<Value, ErrorData>;
+}
+
+pub fn providers() -> impl Iterator<Item = &'static dyn ToolProvider> {
+    std::iter::once(&RunJs as &dyn ToolProvider).chain(Host::forwarding())
+}
+
+struct RunJs;
+
+impl ToolProvider for RunJs {
+    fn accepts(&self, name: &str) -> bool {
+        name == "run_js"
+    }
+
+    fn list(&self, _: &Value) -> Result<Vec<Value>, ErrorData> {
+        Ok(vec![json!({
+            "name": "run_js",
+            "description": instructions(),
+            "inputSchema": engine::input_schema()
+        })])
+    }
+
+    fn call(&self, _: &str, args: Value, claims: &Value) -> Result<Value, ErrorData> {
+        let input = serde_json::from_value(args).map_err(invalid_params)?;
+        let run = engine::run_js(input, claims).map_err(|error| match error {
+            policy::Error::Config => ErrorData::internal_error(error.message(), None),
+            policy::Error::Denied => ErrorData::new(ErrorCode(-32003), error.message(), None),
+        })?;
+        let mut payload = json!(run.result);
+        if !run.artifacts.is_empty() {
+            payload["artifacts"] = json!(run.artifacts.metadata());
+        }
+        let mut content = vec![ContentBlock::json(payload)?];
+        content.extend(run.artifacts.content());
+        Ok(json!(CallToolResult::success(content)))
+    }
 }
 
 type Message = JsonRpcMessage<CustomRequest, Value, CustomNotification>;
@@ -77,32 +128,30 @@ fn dispatch(request: CustomRequest, claims: &Value) -> Result<Value, ErrorData> 
             info()
         ))),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({
-            "tools": [{
-                "name": "run_js",
-                "description": instructions(),
-                "inputSchema": engine::input_schema()
-            }]
-        })),
+        "tools/list" => {
+            let mut tools = Vec::new();
+            for provider in providers() {
+                tools.extend(provider.list(claims)?);
+            }
+            Ok(json!({"tools": tools}))
+        }
         "tools/call" => {
             let call: CallToolRequestParams =
                 serde_json::from_value(params).map_err(invalid_params)?;
-            if call.name != "run_js" {
-                return Err(ErrorData::invalid_params("Unknown tool", None));
+            if call.request_state.is_some() || call.input_responses.is_some() {
+                return Err(ErrorData::invalid_params(
+                    "Interactive tool continuations unsupported",
+                    None,
+                ));
             }
-            let args = Value::Object(call.arguments.unwrap_or_default());
-            let input = serde_json::from_value(args).map_err(invalid_params)?;
-            let run = engine::run_js(input, claims).map_err(|error| match error {
-                policy::Error::Config => ErrorData::internal_error(error.message(), None),
-                policy::Error::Denied => ErrorData::new(ErrorCode(-32003), error.message(), None),
-            })?;
-            let mut payload = json!(run.result);
-            if !run.artifacts.is_empty() {
-                payload["artifacts"] = json!(run.artifacts.metadata());
-            }
-            let mut content = vec![ContentBlock::json(payload)?];
-            content.extend(run.artifacts.content());
-            Ok(json!(CallToolResult::success(content)))
+            let provider = providers()
+                .find(|provider| provider.accepts(&call.name))
+                .ok_or_else(|| ErrorData::invalid_params("Unknown tool", None))?;
+            provider.call(
+                &call.name,
+                Value::Object(call.arguments.unwrap_or_default()),
+                claims,
+            )
         }
         _ => Err(ErrorData::new(
             ErrorCode::METHOD_NOT_FOUND,

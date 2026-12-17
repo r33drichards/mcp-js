@@ -94,8 +94,9 @@ public-listener authentication, and one-click template setup.
 For Wasmer Edge or a local WASI runtime, see the [WebAssembly build](./wasm/README.md).
 Run JavaScript and TypeScript through MCP or synchronous REST with QuickJS,
 bundled modules, inline artifacts, local Rego policies and optional mounted files.
-The WASIX package adds opt-in `fetch()` and remote ESM imports. Use the native
-server for managed connections to other MCP servers.
+The WASIX package adds opt-in `fetch()`, remote ESM imports, and
+[managed MCP tools and forwarding](./wasm/README.md#managed-mcp-tools-and-forwarding-on-wasix)
+over Streamable HTTP.
 
 ### Connect an MCP client
 

@@ -24,7 +24,7 @@ def jwks(*keys):
     return json.dumps({"keys": keys})
 
 
-class JwtTest(unittest.TestCase):
+class JwtFixture:
     @classmethod
     def setUpClass(cls):
         directory = tempfile.TemporaryDirectory()
@@ -54,6 +54,8 @@ class JwtTest(unittest.TestCase):
         )
         return f"{signing_input}.{b64(signature)}"
 
+
+class JwtTest(JwtFixture, unittest.TestCase):
     def test_signed_jwt(self):
         for aud in (AUDIENCE, ["other", AUDIENCE]):
             token = self.sign(aud=aud, nbf=int(time.time()) - 10)

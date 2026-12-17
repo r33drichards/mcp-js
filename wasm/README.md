@@ -14,7 +14,7 @@ Choose an artifact from **Build WASI server**.
 | Package | Host | Network |
 | --- | --- | --- |
 | **mcp-js-wasi** | Standard WASI Preview 1 | No sockets |
-| **mcp-js-wasix** | Wasmer with WASIX sockets | Opt-in [fetch and remote imports](#fetch-and-remote-imports-on-wasix) |
+| **mcp-js-wasix** | Wasmer with WASIX sockets | Opt-in [fetch and imports](#fetch-and-remote-imports-on-wasix) and [managed MCP tools](#managed-mcp-tools-and-forwarding-on-wasix) |
 
 Extract the ZIP and enter `wasm/`. Each package has its own `wasmer.toml`
 and binary. You can skip compilation.
@@ -232,15 +232,87 @@ console.log(summarize(await response.json()));
   operations use the remaining execution deadline. WASIX DNS has no timeout
   argument, so configure a host deadline as well.
 
-### Calling another MCP server
+### Managed MCP tools and forwarding on WASIX
 
-WASIX scripts can POST JSON-RPC to an allowed HTTP MCP endpoint with `fetch`.
-For a server returning JSON, send `initialize`, `notifications/initialized`,
-`tools/list` and `tools/call`. Handle any negotiated version, authentication
-and session headers in the client. Never put host secrets in guest source.
-This works for stateless HTTP servers with JSON responses. Use the native
-server for automatic discovery, `mcp.callTool`, managed credentials, SSE,
-stdio subprocesses and proxy sessions.
+Use the WASIX package to call tools on one or more Streamable HTTP servers.
+There are two ways to call the same downstream tool.
+
+- In `run_js` or `/api/exec`, use `mcp.servers`, `mcp.listTools("east")`
+  and `await mcp.callTool("east", "search", args)`. The first two return
+  arrays synchronously. Omit the server name to list all sources when
+  the policy allows that operation.
+- An MCP client can discover `east__search` alongside `run_js` and invoke
+  it directly with the downstream input schema. This path requires an
+  additional proxy grant. No guest JavaScript runs on a direct call.
+
+Set `MCP_JS_SERVERS` to a JSON array of HTTP sources. Use a unique alias
+matching `[a-z][a-z0-9-]*` and the full endpoint URL. For production,
+use HTTPS and store the entire setting as a Wasmer secret if it contains
+a `bearer_token`. Omit the token for a public endpoint. The host sends
+that credential only to its configured endpoint. It never copies incoming
+authorization, session headers or request metadata to the downstream server.
+Use trusted servers because they control the content of their tool results.
+
+```json
+[
+  {"name":"east","transport":"http","url":"https://east.example/mcp"}
+]
+```
+
+Set `MCP_JS_POLICY` to a Rego policy granting the desired operations.
+[managed.rego](managed.rego) grants both call paths for `east`'s `search`
+tool. Remove its `mcp_proxy` rules for guest-only calls. Adjust the
+server, tool and argument checks for your deployment. These grants are
+independent of `MCP_JS_FETCH` and `MCP_JS_IMPORTS`. The Wasmer host still
+needs network permission for the destination.
+
+For example, after setting `MCP_JS_SERVERS` in the shell and replacing
+the example domain with your own, run this from the extracted WASIX
+package's `wasm/` directory. Use a public test endpoint for this example
+because command-line arguments may be visible to other local users.
+
+```sh
+wasmer run --net=dns:allow=east.example:443 \
+  --env "MCP_JS_SERVERS=$MCP_JS_SERVERS" \
+  --env "MCP_JS_POLICY=$(cat managed.rego)" -e stdio . <<'RPC'
+{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"east__search","arguments":{"q":"Wasmer"}}}
+RPC
+```
+
+The equivalent guest call uses the original names.
+
+```js
+console.log(mcp.servers);
+console.log(mcp.listTools("east").map(t => t.name));
+const answer = await mcp.callTool("east", "search", { q: "Wasmer" });
+console.log(answer.content);
+```
+
+A downstream `isError: true` result throws `McpToolError` in JavaScript.
+Inspect `error.serverName`, `error.toolName` and `error.result`. Direct
+calls return the error result to the MCP client. Both paths check the
+input and structured output schemas locally. They omit ambiguous names,
+app-only tools, private metadata and resource blocks. Qualified names
+are limited to 128 characters. The `runjs__` stub prefix is reserved.
+
+The host connects on first use and handles initialization, paginated
+discovery, protocol and session headers, and best-effort session deletion.
+It reuses the catalog and session within one request only. Each new
+`run_js`, direct call or discovery request starts fresh. A lost reply
+can leave the outcome unknown. The host never retries a tool call.
+
+- Configure at most 16 sources in 64 KiB. Each catalog is limited to 256
+  tools and 1 MiB across pages. The combined listing is limited to 1 MiB.
+- The 16-exchange budget includes initialization, notifications, pages,
+  calls, cleanup, guest fetches and imports. A first call to a one-page
+  server takes four exchanges before cleanup. Use targeted discovery
+  for large deployments. Direct listings skip unavailable sources.
+- Direct requests have a 30-second deadline. Guest calls use the script
+  deadline. Network exchanges block the guest. Configure a host timeout too.
+- JSON and finite SSE replies to HTTP POSTs are supported. Use the native
+  server for interactive options, OAuth, long-lived streams, subscriptions,
+  instructional stubs, resource proxying and subprocess transports.
 
 ### Artifacts
 
@@ -312,8 +384,8 @@ when redeployed.
 ### Local policy
 
 Set `MCP_JS_POLICY` to trusted Rego v1 source, such as [example.rego](example.rego).
-The entrypoint is `data.mcp.wasi.allow`. With no policy, host settings
-determine available operations. With a policy, only a boolean `true` permits
+The entrypoint is `data.mcp.wasi.allow`. With no policy, only the configured non-MCP guest capabilities are available.
+Managed MCP calls always require explicit grants. With a policy, only a boolean `true` permits
 an action. A policy cannot enable a capability that the host has disabled.
 
 | `input.capability` | Other input fields |
@@ -322,6 +394,8 @@ an action. A policy cannot enable a capability that the host has disabled.
 | `module` | `specifier` for each import, including dependencies. Remote imports also include `referrer`, `specifier_type`, `url`, `url_parsed` and `method`. |
 | `fetch` | `method`, `url`, `url_parsed` and `data_length` |
 | `filesystem` | `operation` and absolute `path` |
+| `mcp_tools` | `operation` is `list_servers`, `list_tools` (with `server_name`, empty for all), or `mcp_call_tool` (with `server`, original `tool` and `arguments`). Both call paths require the last grant. |
+| `mcp_proxy` | `surface` is `mcp`. Both `method` and `operation` are `tools/list` or `tools/call`. Includes `server`, `caller.transport` (`stdio` or `http`), verified `caller.issuer` and `caller.subject` if present. Listing checks each source, then each original `name`. Calling checks the original `name` and `arguments`. |
 | `artifact` | `operation` (`write`), `key`, `mime` and `data_length` |
 
 `url_parsed` includes `scheme`, `host`, `port`, `path` and `query`.
@@ -339,8 +413,7 @@ from the native server's per-service policies.
   of 30 seconds. Checks are cooperative. The limits do not cover compilation,
   all engine operations, host callbacks or the whole Wasm instance. Configure
   host memory, time and request limits too.
-- Use the native server for managed downstream MCP connections, subprocesses,
-  nested WebAssembly, V8 snapshots,
+- Use the native server for subprocesses, nested WebAssembly, V8 snapshots,
   durable artifact APIs, background jobs and clustering. See
   [issue #491](https://github.com/r33drichards/mcp-js/issues/491).
 
@@ -351,5 +424,5 @@ From the source `wasm/` directory run
 `python3 -m unittest discover -s tests -p '*.py' -v`. The suite exercises the
 compiled module through stdio and WCGI variables, including signed JWTs,
 policy decisions and persistence across separate Wasmer processes.
-WASIX tests run against local HTTP and HTTPS servers. They are skipped
+WASIX tests use local HTTP and HTTPS servers for fetch, imports and managed MCP. They are skipped
 if the WASIX binary is absent.

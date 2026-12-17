@@ -1,6 +1,9 @@
 //! Opt-in WASIX networking. All capabilities are scoped to one invocation.
-//! Only the Rust adapter can open sockets. The guest sees fetch and ESM.
+//! Only the Rust adapter can open sockets. The guest sees only the configured APIs.
+mod guest;
 mod http_client;
+mod managed;
+mod session;
 mod socket;
 
 use std::cell::Cell;
@@ -18,11 +21,15 @@ use ureq_proto::http::{HeaderName, HeaderValue, StatusCode};
 use url::{Origin, Url};
 
 use crate::engine::typescript::strip_typescript_types;
+use crate::host::Profile;
+use crate::mcp::ToolProvider;
 use crate::policy::Policy;
 
 const MAX_URL: usize = 8192;
 const MAX_UPLOAD: usize = 256 * 1024;
 const MAX_REQUESTS: usize = 16;
+
+pub type Host = Network;
 
 #[derive(Clone)]
 pub struct Network(Rc<Settings>);
@@ -108,7 +115,7 @@ fn input(url: &Url, method: &str) -> Value {
 }
 
 impl Network {
-    pub fn new(policy: Policy, deadline: Instant) -> Result<Self, String> {
+    fn new(policy: Policy, deadline: Instant) -> Result<Self, String> {
         Ok(Self(Rc::new(Settings {
             fetch: origins("MCP_JS_FETCH")?,
             imports: origins("MCP_JS_IMPORTS")?,
@@ -125,6 +132,17 @@ impl Network {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<http_client::Response, String> {
+        self.send_before(url, method, headers, body, self.0.deadline)
+    }
+
+    fn send_before(
+        &self,
+        url: &Url,
+        method: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        deadline: Instant,
+    ) -> Result<http_client::Response, String> {
         let remaining = &self.0.remaining;
         remaining.set(
             remaining
@@ -132,7 +150,7 @@ impl Network {
                 .checked_sub(1)
                 .ok_or("Network request limit exceeded")?,
         );
-        http_client::send(url, method, headers, body, self.0.deadline)
+        http_client::send(url, method, headers, body, self.0.deadline.min(deadline))
     }
 
     fn fetch(&self, raw: &str, method: &str, headers: &str, body: &[u8]) -> Result<String, String> {
@@ -166,7 +184,7 @@ impl Network {
         .to_string())
     }
 
-    pub fn install(self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    fn install_fetch(self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         if self.0.fetch.is_empty() {
             return Ok(());
         }
@@ -191,17 +209,62 @@ impl Network {
         let install: Function = ctx.eval(include_str!("../fetch.js"))?;
         install.call((request,))
     }
+}
 
-    pub fn resolve(&self, base: &str, name: &str) -> rquickjs::Result<String> {
+impl Profile for Network {
+    fn open(policy: Policy, deadline: Instant) -> Result<Self, String> {
+        Self::new(policy, deadline)
+    }
+
+    fn instructions() -> String {
+        let mut text = String::new();
+        for (setting, description) in [
+            (
+                "MCP_JS_FETCH",
+                " fetch() is available for configured origins.",
+            ),
+            (
+                "MCP_JS_IMPORTS",
+                " Remote imports are available for configured origins.",
+            ),
+        ] {
+            if env::var_os(setting).is_some() {
+                text.push_str(description);
+            }
+        }
+        text
+    }
+
+    fn forwarding() -> Option<&'static dyn ToolProvider> {
+        managed::configured().then_some(&managed::Forwarder)
+    }
+
+    fn register(
+        &self,
+        runtime: &rquickjs::Runtime,
+        resolver: impl rquickjs::loader::Resolver + 'static,
+        loader: rquickjs::loader::BuiltinLoader,
+    ) {
+        runtime.set_loader(resolver, (loader, self.clone()));
+    }
+
+    fn install(self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        self.install_fetch(ctx)
+    }
+
+    fn resolve(&self, base: &str, name: &str) -> rquickjs::Result<String> {
         let fail = |why| Error::new_resolving_message(base, name, why);
-        let (kind, parsed) = if let Some(rest) = name.strip_prefix("npm:") {
-            ("npm", Url::parse(&format!("https://esm.sh/{rest}")))
-        } else if let Some(rest) = name.strip_prefix("jsr:") {
-            ("jsr", Url::parse(&format!("https://esm.sh/jsr/{rest}")))
-        } else if name.starts_with('/') || name.starts_with("./") || name.starts_with("../") {
-            ("url", Url::parse(base).and_then(|url| url.join(name)))
-        } else {
-            ("url", Url::parse(name))
+        let registries = [("npm", "https://esm.sh/"), ("jsr", "https://esm.sh/jsr/")];
+        let (kind, parsed) = match name.split_once(':') {
+            _ if name.starts_with('/') || name.starts_with("./") || name.starts_with("../") => {
+                ("url", Url::parse(base).and_then(|url| url.join(name)))
+            }
+            Some((scheme, path)) => registries
+                .into_iter()
+                .find(|(kind, _)| *kind == scheme)
+                .map(|(kind, root)| (kind, Url::parse(&format!("{root}{path}"))))
+                .unwrap_or_else(|| ("url", Url::parse(name))),
+            None => return Err(fail("Not a bundled module or HTTP(S) URL")),
         };
         let url = parsed.map_err(|_| fail("Not a bundled module or HTTP(S) URL"))?;
         if !web_url(&url) || !self.0.imports.contains(&url.origin()) {

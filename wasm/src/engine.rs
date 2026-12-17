@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::artifacts::{self, Artifacts};
+use crate::host::{Host, Profile};
 use crate::policy::{self, Policy};
 use crate::{files, modules, web};
 
@@ -128,8 +129,7 @@ fn prepare(args: RunJs) -> Result<GuestProgram, String> {
 struct Bindings {
     policy: Policy,
     outputs: Rc<RefCell<Artifacts>>,
-    #[cfg(feature = "wasix")]
-    network: crate::net::Network,
+    host: Host,
 }
 
 fn execute(
@@ -154,19 +154,12 @@ fn execute(
         count.set(count.get() + if handled { -1 } else { 1 });
     })));
 
-    #[cfg(feature = "wasix")]
-    let network = crate::net::Network::new(policy.clone(), deadline)?;
-    modules::install(
-        &runtime,
-        policy.clone(),
-        #[cfg(feature = "wasix")]
-        network.clone(),
-    )?;
+    let host = Host::open(policy.clone(), deadline)?;
+    modules::install(&runtime, policy.clone(), host.clone())?;
     let bindings = Bindings {
         policy,
         outputs,
-        #[cfg(feature = "wasix")]
-        network,
+        host,
     };
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
     let result = context.with(|ctx| {
@@ -223,8 +216,10 @@ fn evaluate(
     ))?;
 
     web::install(ctx)?;
-    #[cfg(feature = "wasix")]
-    bindings.network.install(ctx)?;
+    for provider in crate::mcp::providers() {
+        provider.install(ctx, &bindings.host)?;
+    }
+    bindings.host.install(ctx)?;
     files::install(ctx, bindings.policy.clone())?;
     artifacts::install(ctx, bindings.policy, bindings.outputs)?;
 

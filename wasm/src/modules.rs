@@ -7,13 +7,13 @@ use rquickjs::loader::{BuiltinLoader, ImportAttributes, Resolver};
 use rquickjs::{Ctx, Error, Runtime};
 use serde_json::json;
 
+use crate::host::{Host, Profile};
 use crate::policy::Policy;
 
 struct ModuleResolver {
     names: HashSet<String>,
     policy: Policy,
-    #[cfg(feature = "wasix")]
-    network: crate::net::Network,
+    host: Host,
 }
 
 impl Resolver for ModuleResolver {
@@ -25,14 +25,7 @@ impl Resolver for ModuleResolver {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
         if !self.names.contains(name) {
-            #[cfg(feature = "wasix")]
-            return self.network.resolve(base, name);
-            #[cfg(not(feature = "wasix"))]
-            return Err(Error::new_resolving_message(
-                base,
-                name,
-                "Not a bundled module",
-            ));
+            return self.host.resolve(base, name);
         }
         if !self.policy.allow("module", &json!({ "specifier": name })) {
             return Err(Error::new_resolving_message(
@@ -82,11 +75,7 @@ const BUILTINS: &[(&str, &str)] = &[
     node!("util/types", "util_types"),
 ];
 
-pub fn install(
-    runtime: &Runtime,
-    policy: Policy,
-    #[cfg(feature = "wasix")] network: crate::net::Network,
-) -> Result<(), String> {
+pub fn install(runtime: &Runtime, policy: Policy, host: Host) -> Result<(), String> {
     let mut names = HashSet::new();
     let mut loader = BuiltinLoader::default();
     for &(name, source) in BUILTINS {
@@ -118,16 +107,11 @@ pub fn install(
             loader.add_module(name, source);
         }
     }
-    #[cfg(feature = "wasix")]
-    let loader = (loader, network.clone());
-    runtime.set_loader(
-        ModuleResolver {
-            names,
-            policy,
-            #[cfg(feature = "wasix")]
-            network,
-        },
-        loader,
-    );
+    let resolver = ModuleResolver {
+        names,
+        policy,
+        host: host.clone(),
+    };
+    host.register(runtime, resolver, loader);
     Ok(())
 }

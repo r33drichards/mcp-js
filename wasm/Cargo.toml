@@ -9,7 +9,7 @@ license = "AGPL-3.0-only"
 [workspace]
 
 [features]
-wasix = ["dep:wasix", "dep:ureq-proto", "dep:rustls", "dep:webpki-roots"]
+wasix = ["dep:wasix", "dep:ureq-proto", "dep:rustls", "dep:webpki-roots", "dep:jsonschema"]
 
 [dependencies]
 wasix = { version = "0.13.2", optional = true }
@@ -35,6 +35,7 @@ swc_core = { version = "54", features = [
     "ecma_visit",
 ] }
 tracing = "0.1"
+jsonschema = { version = "0.30", default-features = false, optional = true }
 
 [profile.release]
 opt-level = "s"
