@@ -538,4 +538,572 @@ mod tests {
         assert!(parse_command(value).is_err());
         assert!(parse_command(json!({"action":"status","unexpected":true})).is_err());
     }
+
+    fn definition() -> Value {
+        json!({"name":"nightly","code":"1+1","cron":"0 0 * * *","timezone":"UTC","policy":{"missed":"Skip","overlap":"Queue","retry":{"max_retries":2,"delay_seconds":30}}})
+    }
+
+    #[test]
+    fn parse_command_accepts_every_action_and_rejects_malformed_input() {
+        assert!(matches!(
+            parse_command(json!({"action":"status"})),
+            Ok(Command::Status)
+        ));
+        assert!(matches!(
+            parse_command(json!({"action":"list"})),
+            Ok(Command::List)
+        ));
+        match parse_command(json!({"action":"create","definition":definition()})).unwrap() {
+            Command::Create { definition } => {
+                assert_eq!(definition.name.as_deref(), Some("nightly"));
+                assert_eq!(definition.code, "1+1");
+            }
+            other => panic!("expected create, got {other:?}"),
+        }
+        assert!(matches!(
+            parse_command(json!({"action":"disable","id":7})),
+            Ok(Command::Disable { id: 7 })
+        ));
+        assert!(matches!(
+            parse_command(json!({"action":"delete","id":7})),
+            Ok(Command::Delete { id: 7 })
+        ));
+        assert!(matches!(
+            parse_command(json!({"action":"cancel","occurrence_id":9})),
+            Ok(Command::Cancel { occurrence_id: 9 })
+        ));
+        let recovery = parse_command(json!({
+            "action":"acknowledge_stopped","occurrence_id":9,
+            "dispatcher_and_work_quiesced":true
+        }))
+        .unwrap();
+        assert!(recovery.recovery());
+        assert!(!Command::Status.recovery());
+
+        // Missing, mistyped, or unknown actions never parse.
+        for value in [
+            json!(null),
+            json!("status"),
+            json!([]),
+            json!({}),
+            json!({"action":42}),
+            json!({"action":"restart"}),
+            json!({"action":"Status"}),
+        ] {
+            assert!(parse_command(value.clone()).is_err(), "{value}");
+        }
+        // Extra keys are rejected per action, including keys that belong to
+        // a different action.
+        for value in [
+            json!({"action":"list","id":1}),
+            json!({"action":"disable","id":1,"occurrence_id":2}),
+            json!({"action":"cancel","id":1}),
+            json!({"action":"acknowledge_stopped","occurrence_id":1,"dispatcher_and_work_quiesced":true,"id":2}),
+            json!({"action":"create","definition":definition(),"id":1}),
+        ] {
+            assert!(parse_command(value.clone()).is_err(), "{value}");
+        }
+        // Missing or mistyped payload fields are rejected.
+        for value in [
+            json!({"action":"disable"}),
+            json!({"action":"disable","id":"7"}),
+            json!({"action":"disable","id":-1}),
+            json!({"action":"disable","id":1.5}),
+            json!({"action":"cancel","occurrence_id":null}),
+            json!({"action":"acknowledge_stopped","occurrence_id":1}),
+            json!({"action":"acknowledge_stopped","occurrence_id":1,"dispatcher_and_work_quiesced":"yes"}),
+            json!({"action":"create"}),
+            json!({"action":"create","definition":null}),
+            json!({"action":"create","definition":{"code":"1"}}),
+        ] {
+            assert!(parse_command(value.clone()).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn parse_command_validates_nested_definition_keys() {
+        // CatchUp missed policy, with and without a name.
+        let mut value = json!({"action":"create","definition":definition()});
+        value["definition"]["policy"]["missed"] = json!({"CatchUp":{"cap":3}});
+        assert!(parse_command(value.clone()).is_ok());
+        value["definition"]["name"] = json!(null);
+        assert!(parse_command(value.clone()).is_ok());
+
+        // Unknown keys at every nesting level are rejected.
+        let mut bad = json!({"action":"create","definition":definition()});
+        bad["definition"]["unexpected"] = json!(true);
+        assert!(parse_command(bad).is_err());
+        let mut bad = json!({"action":"create","definition":definition()});
+        bad["definition"]["policy"]["unexpected"] = json!(true);
+        assert!(parse_command(bad).is_err());
+        let mut bad = json!({"action":"create","definition":definition()});
+        bad["definition"]["policy"]["missed"] = json!({"CatchUp":{"cap":3},"Skip":null});
+        assert!(parse_command(bad).is_err());
+        let mut bad = json!({"action":"create","definition":definition()});
+        bad["definition"]["policy"]["missed"] = json!({"CatchUp":{"cap":3,"extra":1}});
+        assert!(parse_command(bad).is_err());
+        // A non-object definition/policy/retry cannot smuggle fields past
+        // the key checks; deserialization rejects it.
+        let mut bad = json!({"action":"create","definition":definition()});
+        bad["definition"]["policy"] = json!("Skip");
+        assert!(parse_command(bad).is_err());
+        let mut bad = json!({"action":"create","definition":definition()});
+        bad["definition"]["policy"]["retry"] = json!(0);
+        assert!(parse_command(bad).is_err());
+    }
+
+    fn transport(recovery: Option<&str>) -> (Transport, mpsc::Receiver<Call>) {
+        let (tx, rx) = mpsc::channel(4);
+        (
+            Transport {
+                operator: "operator-token".into(),
+                recovery: recovery.map(Into::into),
+                tx,
+            },
+            rx,
+        )
+    }
+
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn authorized_separates_operator_and_recovery_credentials() {
+        let (state, _rx) = transport(Some("recovery-token"));
+        assert!(state.authorized(&bearer("operator-token"), false));
+        assert!(!state.authorized(&bearer("operator-token"), true));
+        assert!(state.authorized(&bearer("recovery-token"), false));
+        assert!(state.authorized(&bearer("recovery-token"), true));
+        assert!(!state.authorized(&bearer("wrong"), false));
+        assert!(!state.authorized(&bearer("operator-token "), false));
+        assert!(!state.authorized(&HeaderMap::new(), false));
+
+        // Non-Bearer schemes and non-UTF8 header values are never authorized.
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Basic operator-token".parse().unwrap());
+        assert!(!state.authorized(&headers, false));
+        headers.insert("authorization", "bearer operator-token".parse().unwrap());
+        assert!(!state.authorized(&headers, false));
+        headers.insert(
+            "authorization",
+            axum::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert!(!state.authorized(&headers, false));
+
+        // Without a recovery credential, recovery is impossible and the
+        // operator token does not gain recovery authority.
+        let (state, _rx) = transport(None);
+        assert!(state.authorized(&bearer("operator-token"), false));
+        assert!(!state.authorized(&bearer("operator-token"), true));
+        assert!(!state.authorized(&bearer("recovery-token"), true));
+
+        assert!(same("secret", "secret"));
+        assert!(!same("secret", "secreT"));
+        assert!(!same("secret", "secret-longer"));
+    }
+
+    #[test]
+    fn transport_new_accepts_separate_loopback_credentials() {
+        let (tx, _rx) = mpsc::channel(1);
+        let config = Config {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            bearer_env: "PATH".into(),
+            recovery_bearer_env: Some("HOME".into()),
+        };
+        let state = Transport::new(&config, "admission", "worker", "cluster", tx.clone())
+            .expect("separate loopback credentials");
+        assert!(state.recovery.is_some());
+        // A missing credential reference is an error, never an empty token.
+        let missing = Config {
+            addr: "127.0.0.1:0".parse().unwrap(),
+            bearer_env: "MCP_JS_COVERAGE_TEST_MISSING_CREDENTIAL".into(),
+            recovery_bearer_env: None,
+        };
+        assert_eq!(
+            Transport::new(&missing, "a", "w", "c", tx).err().as_deref(),
+            Some("credential reference unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn call_returns_reply_and_rejects_unattested_recovery_before_enqueue() {
+        let (state, mut rx) = transport(Some("recovery-token"));
+        let headers = bearer("operator-token");
+        let call = state.call(Command::Disable { id: 5 }, &headers);
+        let responder = async {
+            let (command, reply) = rx.recv().await.unwrap();
+            assert!(matches!(command, Command::Disable { id: 5 }));
+            let _ = reply.send(Ok(json!({"ok":true})));
+        };
+        let (result, _) = tokio::join!(call, responder);
+        assert_eq!(result.unwrap(), json!({"ok":true}));
+
+        // A false attestation is rejected even with the recovery credential,
+        // and nothing is enqueued.
+        let denied = state
+            .call(
+                Command::AcknowledgeStopped {
+                    occurrence_id: 1,
+                    dispatcher_and_work_quiesced: false,
+                },
+                &bearer("recovery-token"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            denied,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error":"explicit_quiescence_attestation_required"})
+            )
+        );
+        assert!(rx.try_recv().is_err());
+
+        // A generic backend error is reported as uncertain without leaking
+        // the backend message.
+        let headers = bearer("operator-token");
+        let call = state.call(Command::List, &headers);
+        let responder = async {
+            let (_, reply) = rx.recv().await.unwrap();
+            let _ = reply.send(Err("store path /secret/detail".into()));
+        };
+        let (result, _) = tokio::join!(call, responder);
+        let error = result.unwrap_err();
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!error.1.to_string().contains("secret"), "{error:?}");
+    }
+
+    #[test]
+    fn tools_and_definition_schema_describe_the_operator_surface() {
+        let tools = tools();
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            [
+                "scheduler_status",
+                "scheduler_list",
+                "scheduler_create",
+                "scheduler_disable",
+                "scheduler_cancel",
+                "scheduler_delete",
+                "scheduler_acknowledge_stopped",
+            ]
+        );
+        for tool in &tools {
+            assert_eq!(tool.input_schema["type"], "object", "{}", tool.name);
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+            assert!(
+                tool.description
+                    .as_deref()
+                    .is_some_and(|d| !d.is_empty()),
+                "{}",
+                tool.name
+            );
+        }
+        let by_name = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(by_name("scheduler_status").input_schema["required"], json!([]));
+        assert_eq!(
+            by_name("scheduler_create").input_schema["required"],
+            json!(["definition"])
+        );
+        assert_eq!(
+            by_name("scheduler_disable").input_schema["properties"]["id"]["minimum"],
+            1
+        );
+        let recovery = by_name("scheduler_acknowledge_stopped");
+        assert_eq!(
+            recovery.input_schema["required"],
+            json!(["occurrence_id", "dispatcher_and_work_quiesced"])
+        );
+        assert_eq!(
+            recovery.input_schema["properties"]["dispatcher_and_work_quiesced"]["const"],
+            true
+        );
+
+        let schema = definition_schema();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["required"],
+            json!(["code", "cron", "timezone", "policy"])
+        );
+        assert_eq!(
+            schema["properties"]["policy"]["required"],
+            json!(["missed", "overlap", "retry"])
+        );
+        assert_eq!(
+            schema["properties"]["policy"]["properties"]["retry"]["properties"]["max_retries"]
+                ["maximum"],
+            100
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_without_acquired_owner_reports_status_and_rejects_mutations() {
+        use crate::cluster::ClusterConfig;
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let node = ClusterNode::new(ClusterConfig::default(), db);
+        let mut owner: Option<Replicated> = None;
+
+        let status = execute(Command::Status, &node, &mut owner).await.unwrap();
+        assert_eq!(status["owner_acquired"], false);
+        assert_eq!(status["cluster"]["node_id"], "node1");
+
+        for command in [
+            Command::List,
+            Command::Disable { id: 1 },
+            Command::Cancel { occurrence_id: 1 },
+            Command::Delete { id: 1 },
+            Command::AcknowledgeStopped {
+                occurrence_id: 1,
+                dispatcher_and_work_quiesced: true,
+            },
+            // Ownership is checked before the attestation, so even a false
+            // attestation reports the missing owner here; the transport
+            // layer rejects false attestations before enqueue.
+            Command::AcknowledgeStopped {
+                occurrence_id: 1,
+                dispatcher_and_work_quiesced: false,
+            },
+        ] {
+            assert_eq!(
+                execute(command, &node, &mut owner).await.unwrap_err(),
+                "no acquired leader; send command to current leader"
+            );
+        }
+        let definition: Definition = serde_json::from_value(definition()).unwrap();
+        assert_eq!(
+            execute(Command::Create { definition }, &node, &mut owner)
+                .await
+                .unwrap_err(),
+            "no acquired leader; send command to current leader"
+        );
+    }
+
+    /// In-process router: the integration suite drives the real binary as a
+    /// subprocess, so these handler paths need in-process coverage too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn router_enforces_auth_origin_and_command_validation() {
+        let (state, mut rx) = transport(Some("recovery-token"));
+        let responder = tokio::spawn(async move {
+            while let Some((command, reply)) = rx.recv().await {
+                let result = match command {
+                    Command::Status => Ok(json!({"owner_acquired":true})),
+                    Command::List => Ok(json!({"schedules":[],"stale_local_view":true})),
+                    Command::Disable { id: 999 } => Err("backend detail".into()),
+                    _ => Ok(json!({"ok":true})),
+                };
+                let _ = reply.send(result);
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, state.router()).into_future());
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let response = client
+            .get(format!("{base}/scheduler/v1/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"unauthorized"})
+        );
+        let response = client
+            .get(format!("{base}/scheduler/v1/status"))
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+
+        let response = client
+            .get(format!("{base}/scheduler/v1/status"))
+            .bearer_auth("operator-token")
+            .header("origin", "https://example.org")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"origin_not_allowed"})
+        );
+
+        let response = client
+            .get(format!("{base}/scheduler/v1/status"))
+            .bearer_auth("operator-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"owner_acquired":true})
+        );
+        // The recovery credential also satisfies ordinary operator routes.
+        let response = client
+            .get(format!("{base}/scheduler/v1/schedules"))
+            .bearer_auth("recovery-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["stale_local_view"],
+            true
+        );
+
+        for body in ["not json", "{\"action\":\"restart\"}", "{\"action\":\"disable\"}"] {
+            let response = client
+                .post(format!("{base}/scheduler/v1/commands"))
+                .bearer_auth("operator-token")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400, "{body}");
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"error":"invalid_command"})
+            );
+        }
+        let command = |token: &'static str, body: Value| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                let response = client
+                    .post(format!("{base}/scheduler/v1/commands"))
+                    .bearer_auth(token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                (response.status().as_u16(), response.json::<Value>().await.unwrap())
+            }
+        };
+        assert_eq!(
+            command("operator-token", json!({"action":"disable","id":5})).await,
+            (200, json!({"ok":true}))
+        );
+        assert_eq!(
+            command("operator-token", json!({"action":"disable","id":999})).await,
+            (
+                503,
+                json!({"error":"operation_failed","outcome":"uncertain","retry_safe":false})
+            )
+        );
+        assert_eq!(
+            command(
+                "operator-token",
+                json!({"action":"acknowledge_stopped","occurrence_id":1,"dispatcher_and_work_quiesced":true})
+            )
+            .await,
+            (403, json!({"error":"recovery_authorization_required"}))
+        );
+        assert_eq!(
+            command(
+                "recovery-token",
+                json!({"action":"acknowledge_stopped","occurrence_id":1,"dispatcher_and_work_quiesced":false})
+            )
+            .await,
+            (400, json!({"error":"explicit_quiescence_attestation_required"}))
+        );
+        assert_eq!(
+            command(
+                "recovery-token",
+                json!({"action":"acknowledge_stopped","occurrence_id":1,"dispatcher_and_work_quiesced":true})
+            )
+            .await,
+            (200, json!({"ok":true}))
+        );
+
+        // MCP surface over the same router and auth middleware.
+        let rpc = |token: &'static str, method: &'static str, params: Value| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                let response = client
+                    .post(format!("{base}/mcp"))
+                    .bearer_auth(token)
+                    .header("accept", "application/json, text/event-stream")
+                    .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(response.status().is_success(), "{}", response.status());
+                response.json::<Value>().await.unwrap()
+            }
+        };
+        let initialized = rpc(
+            "operator-token",
+            "initialize",
+            json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"coverage-test","version":"0"}}),
+        )
+        .await;
+        assert!(
+            initialized["result"]["instructions"]
+                .as_str()
+                .is_some_and(|i| i.contains("must not be automatically retried")),
+            "{initialized}"
+        );
+        let listed = rpc("operator-token", "tools/list", json!({})).await;
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 6, "{names:?}");
+        assert!(!names.contains(&"scheduler_acknowledge_stopped"));
+        let listed = rpc("recovery-token", "tools/list", json!({})).await;
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 7);
+
+        let called = rpc(
+            "operator-token",
+            "tools/call",
+            json!({"name":"scheduler_status","arguments":{}}),
+        )
+        .await;
+        assert_eq!(called["result"]["isError"], false, "{called}");
+        assert!(
+            called["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("owner_acquired")
+        );
+        // Recovery via MCP with only the operator credential is a tool
+        // error carrying the HTTP status, not a protocol error.
+        let denied = rpc(
+            "operator-token",
+            "tools/call",
+            json!({"name":"scheduler_acknowledge_stopped","arguments":{"occurrence_id":1,"dispatcher_and_work_quiesced":true}}),
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(
+            denied["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"status\":403")
+        );
+        for params in [
+            json!({"name":"status","arguments":{}}),
+            json!({"name":"scheduler_nope","arguments":{}}),
+            json!({"name":"scheduler_disable","arguments":{"action":"disable","id":1}}),
+            json!({"name":"scheduler_disable","arguments":{"id":"one"}}),
+            json!({"name":"scheduler_disable","arguments":{"id":1,"extra":true}}),
+        ] {
+            let invalid = rpc("operator-token", "tools/call", params.clone()).await;
+            assert_eq!(invalid["error"]["code"], -32602, "{params}: {invalid}");
+        }
+
+        server.abort();
+        responder.abort();
+    }
 }
