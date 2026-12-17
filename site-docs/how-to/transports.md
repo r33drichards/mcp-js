@@ -58,9 +58,41 @@ Use `--http-port` to serve MCP over HTTP. The flag accepts any available port nu
 mcp-v8 --http-port=8080
 ```
 
-The server binds on `0.0.0.0:8080`. The MCP endpoint is `POST /mcp`. The REST sidecar endpoints (`/api/*`) and the OpenAPI spec (`/api-doc/openapi.json`) are also available on the same port.
+### Choose HTTP interfaces
 
-Authenticated HTTP also supports [source-specific Apps endpoints](../concepts/mcp-client.md#isolated-apps-endpoints)
+All three interfaces share one listener and default to enabled. Set each
+switch to `true` or `false` independently. The switches apply to `--http-port`,
+including when the server selects it from `PORT`.
+
+| CLI option | TOML or JSON | Environment variable | Controls |
+| --- | --- | --- | --- |
+| `--http-exec` | `http_exec` | `MCP_V8_HTTP_EXEC` | REST API including `/api/exec`, artifact uploads and HTTP function routes |
+| `--http-mcp` | `http_mcp` | `MCP_V8_HTTP_MCP` | Standard `/mcp` catalog with `run_js`, local tools and configured proxy features |
+| `--http-gateway` | `http_gateway` | `MCP_V8_HTTP_GATEWAY` | [Upstream-only MCP catalog](mcp-client.md#deploy-as-a-gateway-for-upstream-code-mode) at `/gateway` |
+
+```bash
+# REST execution only
+mcp-v8 --http-port 8080 --http-mcp false --http-gateway false
+
+# Standard MCP only
+mcp-v8 --http-port 8080 --http-exec false --http-gateway false
+
+# REST execution and the upstream gateway
+mcp-v8 --http-port 8080 --http-mcp false
+
+# Gateway only, with upstream servers and policies in gateway.toml
+mcp-v8 --http-port 8080 --config gateway.toml --http-exec false --http-mcp false
+```
+
+Each switch controls a route. Disabling REST leaves `run_js` available
+through an enabled `/mcp`. Disabling `/gateway` preserves the proxy features
+already configured on `/mcp`. The two MCP endpoints share upstream connections
+and policies and use separate client sessions. To prevent local code execution
+through either API, disable both REST and standard MCP. The public health
+check at `/api-doc/openapi.json` remains available even with all three off
+and returns an empty paths map when REST is off.
+
+When either MCP endpoint is enabled, authenticated HTTP also supports [source-specific Apps endpoints](../concepts/mcp-client.md#isolated-apps-endpoints)
 under `/mcp/apps/` and [webhook receivers](mcp-client.md#deliver-events-by-webhook)
 under `/mcp/events/webhooks/` for configured sources. Apps calls use the
 client's bearer token. Producers sign callbacks with an independent

@@ -2,6 +2,37 @@
 
 Recipes for connecting upstream MCP servers to mcp-v8 and using them from JavaScript.
 
+## Deploy as a gateway for upstream Code Mode
+
+Point a Code Mode client at `http://127.0.0.1:8080/gateway` after starting
+the server with a working [proxy configuration](#control-proxy-access-with-hooks).
+
+```bash
+mcp-v8 --config gateway.toml --http-port 8080 --bind-host 127.0.0.1
+```
+
+The gateway omits local tools (including `run_js`), instructional stubs and
+local documentation. Check `tools/list` from the client. An authorized
+`search` tool on source `east` appears as `east__search`. Call it directly
+with its original arguments. The service, `mcp_proxy` and `mcp_tools` checks
+still apply. Missing approvals can leave the catalog empty. Configure caller
+authentication for network deployments.
+
+By default the same listener also serves `/mcp` and REST execution. To
+[disable those interfaces](transports.md#choose-http-interfaces), set
+`http_exec = false` and `http_mcp = false` at the top of `gateway.toml`,
+or pass both switches when starting the server.
+
+```bash
+mcp-v8 --config gateway.toml --http-port 8080 --bind-host 127.0.0.1 \
+  --http-exec false --http-mcp false
+```
+
+This leaves `/gateway` and the public OpenAPI health check available.
+Omit any local skill catalog, which requires `/mcp`. The separate gateway
+catalog is available over Streamable HTTP. The HTTP switches leave stdio
+and legacy SSE unchanged.
+
 ## Authorize the service and the guest
 
 The examples use a host-owned `policies.json` passed to `--policies-json`.

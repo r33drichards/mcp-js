@@ -1032,7 +1032,11 @@ macro_rules! proxy_methods {
             request: Option<PaginatedRequestParams>,
             context: RequestContext<RoleServer>,
         ) -> Result<ListResourcesResult, McpError> {
-            let mut docs = doc_resources(self.runtime.heap_enabled(), self.runtime.fs_enabled());
+            let mut docs = if self.runtime.is_gateway_view() {
+                Vec::new()
+            } else {
+                doc_resources(self.runtime.heap_enabled(), self.runtime.fs_enabled())
+            };
             let manager = self.runtime.mcp_client_manager();
             let local = self.skills.as_ref().filter(|_| inline(&context));
             let mut request = request;
@@ -1095,6 +1099,9 @@ macro_rules! proxy_methods {
                 )
             };
             let is_doc = request.uri.starts_with("docs://");
+            if is_doc && self.runtime.is_gateway_view() {
+                return Err(McpError::resource_not_found("Unknown resource URI", None));
+            }
             if let Some(catalog) = &self.skills
                 && ((is_doc && inline(&context))
                     || (!is_doc && local_skill(&self.runtime, &request.uri)))
@@ -1256,6 +1263,24 @@ macro_rules! proxy_methods {
             router.run(router.complete(request)).await
         }
 
+        // rmcp's synchronous schema lookup has no verified request context.
+        // Authoring tools are resolved only by the guarded handlers above.
+        fn get_tool(&self, name: &str) -> Option<Tool> {
+            if self.runtime.is_gateway_view() {
+                return mcp_proxy::tools::get(&self.runtime, name);
+            }
+            self.tool_router
+                .get(name)
+                .cloned()
+                .or_else(|| mcp_proxy::tools::get(&self.runtime, name))
+                .or_else(|| {
+                    self.runtime.http_functions.get()?;
+                    crate::http_functions::tools()
+                        .into_iter()
+                        .find(|tool| tool.name.as_ref() == name)
+                })
+        }
+
         async fn list_tools(
             &self,
             _request: Option<PaginatedRequestParams>,
@@ -1325,21 +1350,6 @@ impl ServerHandler for McpService {
 
     proxy_methods!();
 
-    // rmcp's synchronous schema lookup has no verified request context.
-    // Authoring tools are resolved only by the guarded handlers above.
-    fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tool_router
-            .get(name)
-            .cloned()
-            .or_else(|| mcp_proxy::tools::get(&self.runtime, name))
-            .or_else(|| {
-                self.runtime.http_functions.get()?;
-                crate::http_functions::tools()
-                    .into_iter()
-                    .find(|tool| tool.name.as_ref() == name)
-            })
-    }
-
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -1357,6 +1367,11 @@ impl ServerHandler for McpService {
                 self.verifier.as_ref(),
             )
             .await;
+        }
+        if self.runtime.is_gateway_view() {
+            return Box::pin(mcp_proxy::tools::call(&self.runtime, &request, &context))
+                .await
+                .unwrap_or_else(|| Err(McpError::invalid_params("Unknown tool", None)));
         }
         if self.skills.is_some() && matches!(request.name.as_ref(), "register_skill" | "edit_skill")
         {
@@ -1636,21 +1651,6 @@ impl ServerHandler for StatelessMcpService {
 
     proxy_methods!();
 
-    // rmcp's synchronous schema lookup has no verified request context.
-    // Authoring tools are resolved only by the guarded handlers above.
-    fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tool_router
-            .get(name)
-            .cloned()
-            .or_else(|| mcp_proxy::tools::get(&self.runtime, name))
-            .or_else(|| {
-                self.runtime.http_functions.get()?;
-                crate::http_functions::tools()
-                    .into_iter()
-                    .find(|tool| tool.name.as_ref() == name)
-            })
-    }
-
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -1661,6 +1661,11 @@ impl ServerHandler for StatelessMcpService {
         // this request's headers on the fresh per-request service instance.
         if self.mcp_headers.get().is_none() {
             capture_mcp_headers(&context, None, &self.mcp_headers, self.verifier.as_ref()).await;
+        }
+        if self.runtime.is_gateway_view() {
+            return Box::pin(mcp_proxy::tools::call(&self.runtime, &request, &context))
+                .await
+                .unwrap_or_else(|| Err(McpError::invalid_params("Unknown tool", None)));
         }
         if self.skills.is_some() && matches!(request.name.as_ref(), "register_skill" | "edit_skill")
         {

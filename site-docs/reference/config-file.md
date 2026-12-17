@@ -272,6 +272,33 @@ SSE port using the legacy HTTP+SSE transport (served by a vendored rmcp 0.1.5; n
 - CLI flag: `--sse-port`
 - Environment: `MCP_V8_SSE_PORT`
 
+### `http_exec`
+
+Serve REST execution, artifact uploads and HTTP functions on the HTTP listener
+
+- CLI flag: `--http-exec`
+- Environment: `MCP_V8_HTTP_EXEC`
+- Default: `true`
+- Possible values: `true`, `false`
+
+### `http_mcp`
+
+Serve the standard MCP catalog, including run_js, at /mcp on the HTTP listener
+
+- CLI flag: `--http-mcp`
+- Environment: `MCP_V8_HTTP_MCP`
+- Default: `true`
+- Possible values: `true`, `false`
+
+### `http_gateway`
+
+Serve a separate upstream-only MCP catalog at /gateway on the HTTP listener
+
+- CLI flag: `--http-gateway`
+- Environment: `MCP_V8_HTTP_GATEWAY`
+- Default: `true`
+- Possible values: `true`, `false`
+
 ### `sse_proxy`
 
 Enable configured MCP proxy features for legacy HTTP+SSE clients. Requires `--sse-port` and JWT authentication with `--jwks-url`

@@ -238,6 +238,13 @@ mcp-v8 --print-openapi   # print the REST OpenAPI spec
 
 ### Proxy upstream MCP servers
 
+With `--http-port`, the server offers REST execution, the standard `/mcp`
+catalog and a separate `/gateway` catalog by default. Point an upstream
+Code Mode client at [the gateway](site-docs/how-to/mcp-client.md#deploy-as-a-gateway-for-upstream-code-mode)
+to call approved tools such as `east__search` without exposing local tools
+to that client through its catalog. [Choose any combination](site-docs/how-to/transports.md#choose-http-interfaces)
+with `--http-exec`, `--http-mcp` and `--http-gateway`.
+
 Use the same pre hooks as other operations. For example, this TOML
 fragment approves every proxy request at the `mcp_proxy` gate, including
 requests from guest JavaScript and background catalog watches.

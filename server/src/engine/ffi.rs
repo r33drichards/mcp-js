@@ -1919,6 +1919,9 @@ impl Engine {
     }
 
     pub fn mcp_tools(&self) -> Vec<rmcp::model::Tool> {
+        if self.is_gateway_view() {
+            return Vec::new();
+        }
         let mut tools = self.core_mcp_tools();
         if self.run_js_description_override.is_none()
             && let Some(manager) = &self.mcp_client_manager

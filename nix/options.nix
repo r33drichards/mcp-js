@@ -165,6 +165,21 @@
     default = null;
     description = "Heartbeat interval in milliseconds. Config-file key for the `--heartbeat-interval` flag. Environment variable: `MCP_V8_HEARTBEAT_INTERVAL`. Server default: `100`.";
   };
+  http_exec = lib.mkOption {
+    type = lib.types.nullOr lib.types.bool;
+    default = null;
+    description = "Serve REST execution, artifact uploads and HTTP functions on the HTTP listener. Config-file key for the `--http-exec` flag. Environment variable: `MCP_V8_HTTP_EXEC`. Server default: `true`.";
+  };
+  http_gateway = lib.mkOption {
+    type = lib.types.nullOr lib.types.bool;
+    default = null;
+    description = "Serve a separate upstream-only MCP catalog at /gateway on the HTTP listener. Config-file key for the `--http-gateway` flag. Environment variable: `MCP_V8_HTTP_GATEWAY`. Server default: `true`.";
+  };
+  http_mcp = lib.mkOption {
+    type = lib.types.nullOr lib.types.bool;
+    default = null;
+    description = "Serve the standard MCP catalog, including run_js, at /mcp on the HTTP listener. Config-file key for the `--http-mcp` flag. Environment variable: `MCP_V8_HTTP_MCP`. Server default: `true`.";
+  };
   http_port = lib.mkOption {
     type = lib.types.nullOr lib.types.port;
     default = null;
