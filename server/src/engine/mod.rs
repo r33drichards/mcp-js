@@ -24,11 +24,13 @@ pub mod fs_merge;
 pub mod fs_mount;
 pub mod fs_store;
 pub mod fs_tree;
+pub(crate) mod guest;
 pub mod heap_storage;
 pub mod heap_tags;
 pub(crate) mod host_fs;
 pub mod hooks;
 pub mod http2;
+mod limits;
 pub mod mcp_client;
 pub mod host_tools;
 pub mod mcp_oauth;
@@ -40,6 +42,7 @@ pub mod run_js_file;
 pub mod session_log;
 pub mod subprocess;
 pub mod timers;
+mod typescript;
 pub mod url_support;
 pub mod urlpattern_support;
 pub mod wasm_stub;
@@ -48,6 +51,12 @@ pub mod net_tcp;
 pub mod websocket;
 
 pub use console::HardeningConfig;
+use guest::GuestProgram;
+use limits::{BYTES_PER_MEGABYTE, normalize_execution_limits};
+#[cfg(test)]
+use limits::MAX_EXECUTION_TIMEOUT_SECS;
+pub use limits::{DEFAULT_EXECUTION_TIMEOUT_SECS, MIN_HEAP_MEMORY_MB};
+pub use typescript::strip_typescript_types;
 
 use deno_core::v8;
 use deno_core::{
@@ -61,15 +70,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-
-use swc_core::common::{
-    GLOBALS, Globals, Mark, SourceMap, comments::SingleThreadedComments, sync::Lrc,
-};
-use swc_core::ecma::codegen::{Emitter, text_writer::JsWriter};
-use swc_core::ecma::parser::{Parser, StringInput, Syntax, TsSyntax, lexer::Lexer};
-use swc_core::ecma::transforms::base::{fixer::fixer, hygiene::hygiene, resolver};
-use swc_core::ecma::transforms::typescript::strip;
-use swc_core::ecma::visit::swc_ecma_ast::Pass;
 
 use tokio::sync::Semaphore;
 
@@ -97,48 +97,9 @@ use crate::engine::fs_merge::Prefer;
 use crate::mcp::{ToolCatalog, built_in_tool_catalog};
 use crate::mcp_proxy::JS_CALLER;
 
-pub const DEFAULT_EXECUTION_TIMEOUT_SECS: u64 = 30;
 /// Default maximum native memory (bytes) a WASM module may declare when no
 /// per-module limit is set. 16 MiB.
 pub const DEFAULT_WASM_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Minimum heap memory in MB. deno_core runs bootstrap JavaScript during
-/// JsRuntime creation (before our near-heap-limit callback is installed),
-/// and the web-compat layer (streams polyfill, fetch classes, URL,
-/// encoding, node: modules) adds to that baseline. The heap must be large
-/// enough for this bootstrap to complete — smaller values cause
-/// `FatalProcessOutOfMemory` → `abort()` or spurious OOM errors before
-/// user code runs.
-pub const MIN_HEAP_MEMORY_MB: usize = 16;
-const MAX_EXECUTION_TIMEOUT_SECS: u64 = 300;
-const BYTES_PER_MEGABYTE: usize = 1024 * 1024;
-
-fn normalize_execution_limits(
-    heap_memory_max_bytes: usize,
-    execution_timeout_secs: u64,
-    requested_heap_memory_max_mb: Option<usize>,
-    requested_execution_timeout_secs: Option<u64>,
-) -> Result<(usize, u64), String> {
-    let heap_ceiling_bytes =
-        heap_memory_max_bytes.max(MIN_HEAP_MEMORY_MB * BYTES_PER_MEGABYTE);
-    let max_bytes = match requested_heap_memory_max_mb {
-        Some(mb) => mb
-            .max(MIN_HEAP_MEMORY_MB)
-            .checked_mul(BYTES_PER_MEGABYTE)
-            .ok_or_else(|| "heap_memory_max_mb is too large for this platform".to_string())?
-            .min(heap_ceiling_bytes),
-        None => heap_ceiling_bytes,
-    };
-    let timeout = match requested_execution_timeout_secs {
-        Some(secs) if !(1..=MAX_EXECUTION_TIMEOUT_SECS).contains(&secs) => {
-            return Err(format!(
-                "execution_timeout_secs must be between 1 and {MAX_EXECUTION_TIMEOUT_SECS}"
-            ));
-        }
-        Some(secs) => secs.min(execution_timeout_secs),
-        None => execution_timeout_secs,
-    };
-    Ok((max_bytes, timeout))
-}
 
 // ── V8 initialization ───────────────────────────────────────────────────
 
@@ -419,13 +380,6 @@ fn classify_termination_error(
     }
 }
 
-// ── TypeScript type stripping ────────────────────────────────────────────
-//
-// Uses SWC to strip TypeScript type annotations from the input code,
-// producing plain JavaScript that V8 can execute. This is type *removal*
-// only — no type checking is performed. Plain JavaScript passes through
-// unchanged.
-
 /// Parse a 64-char lowercase/uppercase hex string into a 32-byte CA id.
 /// Returns `None` for anything that is not exactly a 32-byte hex blob (e.g. a
 /// human-readable label name).
@@ -629,73 +583,6 @@ pub fn ca_to_hex(id: &[u8; 32]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-
-pub fn strip_typescript_types(code: &str) -> Result<String, String> {
-    let cm: Lrc<SourceMap> = Default::default();
-
-    let fm = cm.new_source_file(swc_core::common::FileName::Anon.into(), code.to_string());
-
-    let comments = SingleThreadedComments::default();
-
-    let lexer = Lexer::new(
-        // JSX/TSX is intentionally disabled: the pipeline only strips TypeScript
-        // types and does not transform JSX, so accepting JSX would emit code that
-        // V8 rejects at runtime. Disabling tsx also re-enables `<T>value` type
-        // assertions, which are ambiguous with JSX when tsx is on.
-        Syntax::Typescript(TsSyntax {
-            tsx: false,
-            ..Default::default()
-        }),
-        Default::default(),
-        StringInput::from(&*fm),
-        Some(&comments),
-    );
-
-    let mut parser = Parser::new_from(lexer);
-
-    let mut program = parser
-        .parse_program()
-        .map_err(|e| format!("TypeScript parse error: {:?}", e))?;
-
-    // Report non-fatal parse errors but don't fail on them
-    for e in parser.take_errors() {
-        tracing::warn!("TypeScript parse warning: {:?}", e);
-    }
-
-    let globals = Globals::default();
-    GLOBALS.set(&globals, || {
-        let unresolved_mark = Mark::new();
-        let top_level_mark = Mark::new();
-
-        // Conduct identifier scope analysis
-        resolver(unresolved_mark, top_level_mark, true).process(&mut program);
-
-        // Remove typescript types
-        strip(unresolved_mark, top_level_mark).process(&mut program);
-
-        // Fix up any identifiers with the same name, but different contexts
-        hygiene().process(&mut program);
-
-        // Ensure that we have enough parenthesis
-        fixer(Some(&comments)).process(&mut program);
-
-        let mut buf = vec![];
-        {
-            let mut emitter = Emitter {
-                cfg: swc_core::ecma::codegen::Config::default(),
-                cm: cm.clone(),
-                comments: Some(&comments),
-                wr: JsWriter::new(cm.clone(), "\n", &mut buf, None),
-            };
-
-            emitter
-                .emit_program(&program)
-                .map_err(|e| format!("Failed to emit JavaScript: {:?}", e))?;
-        }
-
-        String::from_utf8(buf).map_err(|e| format!("Non-UTF8 output: {}", e))
-    })
 }
 
 /// Size of a single WASM memory page in bytes (64 KiB per the spec).
@@ -2991,7 +2878,7 @@ impl Engine {
             // Validate caller input before resolving source files or touching storage.
             parse_heap_snapshot_key(key)?;
         }
-        let (heap_memory_max_bytes, execution_timeout_secs) = normalize_execution_limits(
+        let limits = normalize_execution_limits(
             self.heap_memory_max_bytes,
             self.execution_timeout_secs,
             heap_memory_max_mb,
@@ -3015,8 +2902,7 @@ impl Engine {
             None => code,
         };
 
-        // Strip TypeScript types before V8 execution (no-op for plain JS)
-        let code = strip_typescript_types(&code)?;
+        let program = GuestProgram::javascript(&code, limits)?;
 
         // Resolve which heap snapshot to restore. An explicit `heap` always
         // wins. Otherwise, when a `session` is given, fall back to that
@@ -3097,7 +2983,7 @@ impl Engine {
                     // backend operation. In particular, absolute and parent
                     // paths never reach a filesystem-backed store.
                     parse_heap_snapshot_key(h)?;
-                    let max_bytes = snapshot_read_limit(heap_memory_max_bytes)?;
+                    let max_bytes = snapshot_read_limit(program.memory_bytes)?;
                     let data = self
                         .io_hooks
                         .runtime(
@@ -3152,12 +3038,10 @@ impl Engine {
             let run = engine.execute_in_background(
                 id_bg,
                 activity,
-                code,
+                program,
                 heap,
                 fs,
                 session,
-                heap_memory_max_bytes,
-                execution_timeout_secs,
                 tags,
                 raw_snapshot,
                 console_tree,
@@ -3223,12 +3107,10 @@ impl Engine {
         &self,
         id: ExecutionId,
         activity: Arc<ExecutionActivity>,
-        code: String,
+        program: GuestProgram,
         heap: Option<String>,
         fs: Option<String>,
         session: Option<String>,
-        heap_memory_max_bytes: usize,
-        execution_timeout_secs: u64,
         tags: Option<HashMap<String, String>>,
         raw_snapshot: Option<Vec<u8>>,
         console_tree: mcp_metadata_store::RuntimeTree,
@@ -3241,9 +3123,8 @@ impl Engine {
             None => return,
         };
 
-        let max_bytes = heap_memory_max_bytes;
-        let timeout = execution_timeout_secs;
-        let timeout_dur = Duration::from_secs(timeout);
+        let GuestProgram { code, memory_bytes: max_bytes, timeout: timeout_dur } = program;
+        let timeout = timeout_dur.as_secs();
 
         // Bound concurrent V8 executions to avoid OS thread exhaustion.
         let permit = match self.v8_semaphore.acquire().await {

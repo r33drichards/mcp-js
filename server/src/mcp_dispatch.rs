@@ -20,6 +20,7 @@ use crate::engine::{Engine, FsSnapshotPolicyContext};
 use crate::engine::artifacts::{
     ArtifactContent, ArtifactMeta, DEFAULT_UPLOAD_TTL_SECS, MAX_ARTIFACT_BYTES,
 };
+use crate::engine::guest::StatelessResult;
 use crate::engine::heap_tags::HeapTagEntry;
 use crate::engine::host_tools::HostToolRun;
 
@@ -300,10 +301,11 @@ pub async fn run_js_blocking(
         .unwrap_or_default();
 
     let (contents, artifacts_json) = render_inline_artifacts(runtime, &artifact_metas);
-    let mut json = match status.as_str() {
-        "completed" => json!({ "output": output }),
-        _ => json!({ "output": output, "error": error_msg }),
+    let result = match status.as_str() {
+        "completed" => StatelessResult::Completed { output },
+        _ => StatelessResult::Failed { output, error: error_msg },
     };
+    let mut json = json!(result);
     if !artifacts_json.is_empty() {
         json["artifacts"] = Value::Array(artifacts_json);
     }
