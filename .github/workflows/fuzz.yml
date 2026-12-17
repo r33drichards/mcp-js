@@ -40,10 +40,21 @@ jobs:
       - name: Build all address-sanitized targets once
         working-directory: server
         run: |
-          nix develop ..#fuzz --command bash -euo pipefail -c '
+          python3 "$GITHUB_WORKSPACE/.github/scripts/fuzz-ci-metrics.py" measure build all -- nix develop ..#fuzz --command bash -euo pipefail -c '
             cargo install cargo-fuzz --version 0.13.2 --locked
             cargo fuzz build --sanitizer=address --target x86_64-unknown-linux-gnu --target-dir "$RUNNER_TEMP/fuzz-build"
           '
+      - name: Save CI resource measurements
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-ci-metrics-${{ github.run_attempt }}-all
+          path: ${{ runner.temp }}/fuzz-ci-metrics/*.json
+          if-no-files-found: ignore
+          retention-days: 1
+          overwrite: true
+
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_snapshot_deserialization
@@ -196,7 +207,7 @@ jobs:
 
       - name: Build fuzz targets
         if: ${{ inputs.v8_build_strategy == 'per-target' }}
-        run: nix develop .#fuzz --command bash -c "cd server && cargo fuzz build --sanitizer=address ${{ matrix.target }}"
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/fuzz-ci-metrics.py" measure build "${{ matrix.target }}" -- nix develop .#fuzz --command bash -c "cd server && cargo fuzz build --sanitizer=address ${{ matrix.target }}"
 
       - name: Run fuzzer (${{ matrix.target }})
         env:
@@ -217,7 +228,7 @@ jobs:
           # can exceed tighter limits. Genuine resource-exhaustion bugs are
           # caught by wasmparser resource validation (memory page / table size
           # limits) before reaching V8.
-          nix develop .#fuzz --command bash -euo pipefail -c '
+          python3 "$GITHUB_WORKSPACE/.github/scripts/fuzz-ci-metrics.py" measure fuzz "$FUZZ_TARGET" -- nix develop .#fuzz --command bash -euo pipefail -c '
             cd server
             flags=(-fork=1 -max_total_time=300 -rss_limit_mb=8192 -max_len=65536 -timeout=120)
             if [[ "$BUILD_STRATEGY" == per-target ]]; then
@@ -232,6 +243,17 @@ jobs:
             export ASAN_OPTIONS="$ASAN_OPTIONS:detect_odr_violation=0"
             exec "$binary" "-artifact_prefix=$artifacts/" "${flags[@]}" "$corpus"
           '
+
+      - name: Save CI resource measurements
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-ci-metrics-${{ github.run_attempt }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/fuzz-ci-metrics/*.json
+          if-no-files-found: ignore
+          retention-days: 1
+          overwrite: true
 
       - name: Upload fuzz artifacts
         if: always()
@@ -280,16 +302,27 @@ jobs:
         run: nix develop .#fuzz --command bash -c "cargo install cargo-fuzz"
 
       - name: Build fuzz target (${{ matrix.target }})
-        run: nix develop .#fuzz --command bash -c "cd ${{ matrix.crate }} && cargo fuzz build --sanitizer=address ${{ matrix.target }}"
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/fuzz-ci-metrics.py" measure build "${{ matrix.target }}" -- nix develop .#fuzz --command bash -c "cd ${{ matrix.crate }} && cargo fuzz build --sanitizer=address ${{ matrix.target }}"
 
       - name: Run fuzzer (${{ matrix.target }})
         env:
           ASAN_OPTIONS: quarantine_size_mb=64:malloc_context_size=5:allocator_may_return_null=1
           LSAN_OPTIONS: suppressions=${{ github.workspace }}/server/fuzz/lsan-suppressions.txt:print_suppressions=0
         run: |
-          nix develop .#fuzz --command bash -c \
+          python3 "$GITHUB_WORKSPACE/.github/scripts/fuzz-ci-metrics.py" measure fuzz "${{ matrix.target }}" -- nix develop .#fuzz --command bash -c \
             "cd ${{ matrix.crate }} && cargo fuzz run --sanitizer=address ${{ matrix.target }} \
               -- -fork=1 -max_total_time=300 -rss_limit_mb=8192 -max_len=64 -timeout=120"
+
+      - name: Save CI resource measurements
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-ci-metrics-${{ github.run_attempt }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/fuzz-ci-metrics/*.json
+          if-no-files-found: ignore
+          retention-days: 1
+          overwrite: true
 
       - name: Upload fuzz artifacts
         if: always()
@@ -358,3 +391,30 @@ jobs:
           for job, duration in sorted(zip(jobs, durations), key=lambda pair: pair[0]["name"]):
               print(f"| {job['name']} | {job['conclusion']} | {', '.join(job['labels'])} | {duration:.1f} |")
           PY
+
+  export-fuzz-metrics:
+    name: Export fuzz CI metrics to Grafana
+    needs: [build-fuzz, fuzz, cluster-fuzz]
+    if: ${{ !cancelled() && github.repository == 'r33drichards/mcp-js' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fuzz-ci-metrics-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/fuzz-ci-upload
+      - name: Send aggregate metrics only
+        env:
+          GRAFANA_OTLP_ENDPOINT: ${{ vars.GRAFANA_OTLP_ENDPOINT }}
+          GRAFANA_OTLP_AUTHORIZATION: ${{ secrets.GRAFANA_OTLP_AUTHORIZATION }}
+          RUNNER_CLASS: ${{ github.event_name == 'workflow_dispatch' && inputs.github_hosted && 'github-hosted' || 'railway' }}
+          BUILD_STRATEGY: ${{ inputs.v8_build_strategy || 'shared' }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: python3 .github/scripts/fuzz-ci-metrics.py export "$RUNNER_TEMP/fuzz-ci-upload" "$RUNNER_CLASS" "$BUILD_STRATEGY" "$RUN_ATTEMPT"
