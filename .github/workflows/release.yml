@@ -18,6 +18,9 @@ env:
   GLIBC_FLOOR_SERVER: "2.27"
 
 jobs:
+  build-wasm:
+    uses: ./.github/workflows/wasm.yml
+
   # ── Pass 1: CLI binary builds (mcp-v8-cli) ────────────────────────────────
   # Pure HTTP client generated from openapi.json via progenitor.
   # Uses reqwest + rustls-tls — no V8, no OpenSSL dependency.
@@ -253,7 +256,7 @@ jobs:
 
   # Build and verify the same bundle for a dry run and a real tag.
   assemble:
-    needs: [build-cli, build-server]
+    needs: [build-cli, build-server, build-wasm]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

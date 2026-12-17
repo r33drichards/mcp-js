@@ -13,12 +13,17 @@ account or an API key.
 
 Use a Unix shell, Python 3.11 or later, `unzip` and the
 [Wasmer CLI](https://docs.wasmer.io/install) (tested with 7.6.0).
-Download **mcp-js-wasix** from the artifacts of a successful
-[Build WASI server](https://github.com/r33drichards/mcp-js/actions/workflows/wasm.yml)
-run while signed in to GitHub. Choose the package ending in **x** because
-the server needs a socket to reach the stock service.
+You'll use **WASIX** because the server needs a socket to reach the
+stock service.
 
-Put `mcp-js-wasix.zip` in an empty directory and run these commands there.
+Open [GitHub Releases](https://github.com/r33drichards/mcp-js/releases)
+and choose a release that lists `mcp-js-wasix.zip` and
+`mcp-js-wasix.zip.sha256` under **Assets**. Download both files into
+an empty directory. You can do this without signing in.
+
+In that directory, run `sha256sum -c mcp-js-wasix.zip.sha256` on Linux
+or `shasum -a 256 -c mcp-js-wasix.zip.sha256` on macOS. Once you see
+`mcp-js-wasix.zip: OK`, unpack the server and install the Python MCP SDK.
 
 ```sh
 unzip mcp-js-wasix.zip
@@ -27,10 +32,10 @@ python3 -m venv .venv
 .venv/bin/python -m pip install 'mcp==1.30.0'
 ```
 
-If the artifact has expired, [build from source](../how-to/wasm-server.md#build-from-source)
-and copy the resulting `target/packages/wasix/wasm` directory here
-in place of the unzip step. Keep both terminals in the directory that
-contains `wasm/` and `.venv/`.
+If no release has the ZIP yet, [build from source](../how-to/wasm-server.md#build-from-source)
+and copy the resulting `target/packages/wasix/wasm` directory here.
+Start the commands above at `wasmer package build`. Keep both terminals
+in the directory that contains `wasm/` and `.venv/`.
 
 ## 2. Start the stock service
 

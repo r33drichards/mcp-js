@@ -8,14 +8,35 @@ HTTP even when the module has no socket access.
 
 ## Download a package
 
-Sign in to GitHub, open [Build WASI server](https://github.com/r33drichards/mcp-js/actions/workflows/wasm.yml)
-and select a successful run for the revision you trust. Under
-**Artifacts**, download the package you chose. Extract the ZIP into
-an empty directory and enter the extracted `wasm/` directory.
+Open [GitHub Releases](https://github.com/r33drichards/mcp-js/releases)
+and choose a tag whose **Assets** include the ZIP and its matching
+`.zip.sha256` file. Both are public downloads. If a release predates
+the Wasm packages or you need an unreleased revision, [build from
+source](#build-from-source) using a checkout that includes `wasm/build.sh`.
+
+To download a specific version into an empty directory, replace
+`vVERSION` with the full tag, including the leading `v` and any
+prerelease suffix such as `-rc.1`. Set `archive=mcp-js-wasix.zip`
+for the network-enabled build.
+
+```sh
+tag=vVERSION
+archive=mcp-js-wasi.zip
+base="https://github.com/r33drichards/mcp-js/releases/download/$tag"
+curl -fsSLO "$base/$archive" &&
+  curl -fsSLO "$base/$archive.sha256"
+```
+
+Verify the download with `sha256sum -c "$archive.sha256"` on Linux
+or `shasum -a 256 -c "$archive.sha256"` on macOS. Continue only when
+the check reports `OK`.
+
+```sh
+unzip "$archive" && cd wasm
+```
 
 With the [Wasmer CLI](https://docs.wasmer.io/install) on your path,
-[check the package](#check-the-package) before use. If the artifact
-has expired, build the same revision locally.
+[check the package](#check-the-package) before use.
 
 ## Build from source
 

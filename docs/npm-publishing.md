@@ -182,8 +182,9 @@ release and publishes all four npm packages at the same tag-derived version.
    for a prerelease tag, and click **Publish release**. If a workflow has
    created the release by then, use that release entry for the notes.
 5. Watch the tag-push runs of **Release Rust Server** and **Publish npm
-   Packages**. These workflows attach the tested Rust binaries and Node, musl,
-   and client tarballs to the GitHub release. The npm workflow publishes the
+   Packages**. The Rust workflow attaches the native binaries, `mcp-js-wasi.zip`,
+   `mcp-js-wasix.zip` and both `.zip.sha256` files to the GitHub release.
+   The npm workflow attaches the Node, musl and client tarballs and publishes the
    platform packages before the Node SDK and publishes the HTTP client. Each
    publish uses OIDC with provenance.
 6. Verify the GitHub release, its assets and prerelease status, and all npm

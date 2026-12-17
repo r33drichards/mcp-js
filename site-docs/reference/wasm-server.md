@@ -6,10 +6,15 @@ API](../concepts/wasm-modules.md) covers loading guest modules into V8.
 
 ## Packages and commands
 
-| Build artifact | Binary under `wasm/target/wasm32-wasip1/release/` | Host requirements |
+Both server ZIPs on [GitHub Releases](https://github.com/r33drichards/mcp-js/releases)
+contain `LICENSE` and the `wasm/` package directory. The
+corresponding `.zip.sha256` file records the SHA-256 digest and ZIP
+filename. See [download and verification](../how-to/wasm-server.md#download-a-package).
+
+| Release archive | Binary under `wasm/target/wasm32-wasip1/release/` | Host requirements |
 |---|---|---|
-| `mcp-js-wasi` | `mcp-js.wasm` | WASI Preview 1. No socket or DNS access. |
-| `mcp-js-wasix` | `mcp-js-wasix.wasm` | Wasmer with WASIX sockets. Outbound connections require host network permission. |
+| `mcp-js-wasi.zip` | `mcp-js.wasm` | WASI Preview 1. No socket or DNS access. |
+| `mcp-js-wasix.zip` | `mcp-js-wasix.wasm` | Wasmer with WASIX sockets. Outbound connections require host network permission. |
 
 | Invocation from the package's `wasm/` directory | Behavior |
 |---|---|

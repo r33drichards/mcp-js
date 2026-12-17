@@ -9,15 +9,20 @@ stateless result format.
 
 ## Get the module
 
-Choose an artifact from **Build WASI server**.
+Choose a [GitHub Release](https://github.com/r33drichards/mcp-js/releases)
+that lists the ZIP you need and its matching `.zip.sha256` file under
+**Assets**. Both are public downloads.
 
 | Package | Host | Network |
 | --- | --- | --- |
-| **mcp-js-wasi** | Standard WASI Preview 1 | No sockets |
-| **mcp-js-wasix** | Wasmer with WASIX sockets | Opt-in [fetch and imports](#fetch-and-remote-imports-on-wasix) and [managed MCP tools](#managed-mcp-tools-and-forwarding-on-wasix) |
+| `mcp-js-wasi.zip` | Standard WASI Preview 1 | No sockets |
+| `mcp-js-wasix.zip` | Wasmer with WASIX sockets | Opt-in [fetch and imports](#fetch-and-remote-imports-on-wasix) and [managed MCP tools](#managed-mcp-tools-and-forwarding-on-wasix) |
 
-Extract the ZIP and enter `wasm/`. Each package has its own `wasmer.toml`
-and binary. You can skip compilation.
+Download both files into an empty directory. For example, verify WASIX
+with `sha256sum -c mcp-js-wasix.zip.sha256` on Linux or
+`shasum -a 256 -c mcp-js-wasix.zip.sha256` on macOS. When the check
+reports `OK`, extract the ZIP and enter `wasm/`. Each package has its
+own `wasmer.toml` and binary. You can skip compilation.
 
 To build from a checkout, install Rust with rustup, a host C toolchain and
 [WASI SDK 35](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-35).
@@ -426,3 +431,7 @@ compiled module through stdio and WCGI variables, including signed JWTs,
 policy decisions and persistence across separate Wasmer processes.
 WASIX tests use local HTTP and HTTPS servers for fetch, imports and managed MCP. They are skipped
 if the WASIX binary is absent.
+
+On Linux, run `bash test-release.sh` to verify the release ZIPs with
+`zip`, `unzip`, `sha256sum` and `jq`. It runs both extracted packages
+under Wasmer without publishing anything.
