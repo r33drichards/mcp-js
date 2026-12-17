@@ -34,6 +34,23 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use utoipa::OpenApi as _;
 
+#[derive(Clone, Copy)]
+struct HttpInterfaces {
+    exec: bool,
+    mcp: bool,
+    gateway: bool,
+}
+
+impl HttpInterfaces {
+    fn from_cli(cli: &Cli) -> Self {
+        Self {
+            exec: cli.http_exec && !cli.gateway_only,
+            mcp: cli.http_mcp && !cli.gateway_only,
+            gateway: cli.http_gateway,
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let worker_environment =
         server::engine::execution_worker::take_child_environment().map_err(anyhow::Error::msg)?;
@@ -47,9 +64,14 @@ fn main() -> Result<()> {
         if cli.sse_port.is_some() && !cli.sse_proxy {
             anyhow::bail!("--gateway-only with --sse-port requires --sse-proxy and --jwks-url");
         }
-        if cli.skills_config.is_some() {
-            anyhow::bail!("--gateway-only cannot serve a local --skills-config");
+        if cli.http_port.is_some() && !cli.http_gateway {
+            anyhow::bail!("--gateway-only requires --http-gateway true on HTTP");
         }
+    }
+    if !worker_mode && cli.skills_config.is_some()
+        && (cli.gateway_only || (cli.http_port.is_some() && !cli.http_mcp))
+    {
+        anyhow::bail!("local --skills-config requires the standard MCP service");
     }
     let owner = server::owner_storage::OwnerStorage::from_cli(&cli).map_err(anyhow::Error::msg)?;
     if cli.allow_insecure_loopback_jwks && cli.jwks_url.is_none() {
@@ -79,7 +101,7 @@ fn main() -> Result<()> {
 
     // ── --print-openapi: dump spec and exit ─────────────────────────────
     if !worker_mode && cli.print_openapi {
-        let spec = openapi_spec(cli.gateway_only);
+        let spec = openapi_spec(HttpInterfaces::from_cli(&cli).exec);
         println!(
             "{}",
             serde_json::to_string_pretty(&spec).expect("serialize OpenAPI spec")
@@ -221,6 +243,7 @@ async fn async_main(
     mut policy_config: PolicyBootstrapConfig,
     service_io: ServiceIo,
 ) -> Result<()> {
+    let interfaces = HttpInterfaces::from_cli(&cli);
     let startup = startup_log_summary(&cli);
     tracing::info!(
         has_config_file = startup.has_config_file,
@@ -707,7 +730,9 @@ async fn async_main(
             .map_err(anyhow::Error::msg)?;
     }
     // Initialize once; HTTP and every MCP session share revisions and capacity.
-    if !cli.gateway_only && !execution_worker && !server::scheduled_worker::configured() {
+    if !execution_worker && !server::scheduled_worker::configured()
+        && !cli.gateway_only && (cli.http_port.is_none() || interfaces.exec || interfaces.mcp)
+    {
         let _ = server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?;
     }
 
@@ -730,7 +755,7 @@ async fn async_main(
         } else {
             tracing::info!("Origin header allowlist: {}", allowed_origins.join(", "));
         }
-        // One TaskManager for the whole transport: services are created per
+        // One TaskManager for the standard MCP endpoint: services are created per
         // session — and per request for session-less (2026-07-28) clients —
         // so SEP-2663 task state must outlive any single service instance.
         let tasks = rmcp::task_manager::TaskManager::new();
@@ -744,6 +769,7 @@ async fn async_main(
                 allowed_origins,
                 session_verifier.clone(),
                 authoring,
+                interfaces,
                 move |e| McpService::new(e, verifier.clone()).with_skills(skills.clone()).with_task_manager(tasks.clone()),
             )
             .await
@@ -757,6 +783,7 @@ async fn async_main(
                 allowed_origins,
                 session_verifier.clone(),
                 authoring,
+                interfaces,
                 move |e| {
                     StatelessMcpService::new(e, verifier.clone()).with_skills(skills.clone()).with_task_manager(tasks.clone())
                 },
@@ -1039,12 +1066,13 @@ mod request_security_tests {
     };
     use tower::ServiceExt;
 
-    const REQUEST_PATHS: [&str; 7] = [
+    const REQUEST_PATHS: [&str; 8] = [
         "/api/exec",
         "/functions/v1/run",
         "/sse",
         "/message",
         "/mcp",
+        "/gateway",
         "/api-doc/openapi.json",
         "/api/artifact-uploads/token",
     ];
@@ -1062,6 +1090,7 @@ mod request_security_tests {
             .route("/sse", any(counted_handler))
             .route("/message", any(counted_handler))
             .route("/mcp", any(counted_handler))
+            .route("/gateway", any(counted_handler))
             .route("/api-doc/openapi.json", any(counted_handler))
             .route("/api/artifact-uploads/{token}", any(counted_handler))
             .with_state(calls.clone());
@@ -1129,6 +1158,7 @@ mod request_security_tests {
             "/functions/v1/run",
             "/message",
             "/mcp",
+            "/gateway",
             "/api/artifact-uploads/token",
         ];
         let (app, calls) = guarded_app(&["localhost"], &["https://trusted.example"]);
@@ -1243,31 +1273,42 @@ mod request_security_tests {
 }
 
 
-fn openapi_spec(gateway_only: bool) -> utoipa::openapi::OpenApi {
-    if gateway_only {
+fn openapi_spec(exec: bool) -> utoipa::openapi::OpenApi {
+    if !exec {
         use utoipa::openapi::{Info, OpenApi, Paths};
-        OpenApi::new(Info::new("MCP gateway", env!("CARGO_PKG_VERSION")), Paths::default())
+        OpenApi::new(
+            Info::new("mcp-v8", env!("CARGO_PKG_VERSION")),
+            Paths::default(),
+        )
     } else {
         api::ApiDoc::openapi()
     }
 }
 
 /// Both listeners keep the public OpenAPI health check used by Railway.
-fn local_http_routes(runtime: &Arc<Engine>) -> Result<(axum::Router, axum::Router)> {
+fn local_http_routes(runtime: &Arc<Engine>, exec: bool) -> Result<(axum::Router, axum::Router)> {
     let public = axum::Router::new().route(
         "/api-doc/openapi.json",
         axum::routing::get({
-            let spec = axum::body::Bytes::from(serde_json::to_vec(&openapi_spec(runtime.gateway_only()))?);
-            move || async move { ([(axum::http::header::CONTENT_TYPE, "application/json")], spec) }
+            let spec = axum::body::Bytes::from(serde_json::to_vec(&openapi_spec(exec))?);
+            move || async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    spec,
+                )
+            }
         }),
     );
-    if runtime.gateway_only() {
+    if !exec {
         return Ok((axum::Router::new(), public));
     }
     let protected = api::api_router(runtime.clone()).merge(
         server::http_functions::configured_router(runtime.clone()).map_err(anyhow::Error::msg)?,
     );
-    Ok((protected, public.merge(api::artifact_upload_router(runtime.clone()))))
+    Ok((
+        protected,
+        public.merge(api::artifact_upload_router(runtime.clone())),
+    ))
 }
 
 // ── Streamable HTTP transport (--http-port) ─────────────────────────────
@@ -1283,6 +1324,7 @@ async fn start_streamable_http<S, F>(
     allowed_origins: Vec<String>,
     verifier: Option<Arc<SessionVerifier>>,
     authoring: bool,
+    interfaces: HttpInterfaces,
     make_service: F,
 ) -> Result<()>
 where
@@ -1291,36 +1333,17 @@ where
 {
     let service = runtime.service_io();
     if host.parse::<std::net::IpAddr>().is_err() {
-        service.check("transport.resolve",serde_json::json!({"host":host,"port":port})).map_err(anyhow::Error::msg)?;
+        service
+            .check(
+                "transport.resolve",
+                serde_json::json!({"host":host,"port":port}),
+            )
+            .map_err(anyhow::Error::msg)?;
     }
     let bind: std::net::SocketAddr = resolve_bind_addr(&host, port)?;
     let ct = CancellationToken::new();
     let auth_allowed_origins = allowed_origins.clone();
 
-    // The Streamable HTTP transport is a tower service mounted at /mcp. With
-    // `legacy_session_mode` (the default) it serves BOTH legacy stateful
-    // sessions (protocol < 2026-07-28, `Mcp-Session-Id` header) and
-    // session-less per-request-negotiated POSTs (protocol 2026-07-28, per
-    // SEP-2567/SEP-2575) on the same endpoint. The MCP tasks extension
-    // (SEP-2663) backs task execution of `run_js` (see `mcp.rs`). A fresh
-    // service is created per session — and per request for session-less
-    // clients.
-    let factory_runtime = runtime.clone();
-    let mut transport_config = StreamableHttpServerConfig::default();
-    if authoring {
-        transport_config = transport_config.with_max_request_body_bytes(SKILL_REQUEST_BYTES);
-    }
-    let mcp_service = StreamableHttpService::new(
-        move || Ok(make_service(factory_runtime.clone())),
-        LocalSessionManager::default().into(),
-        transport_config
-            .with_allowed_hosts(allowed_hosts.clone())
-            .with_allowed_origins(allowed_origins.clone()),
-    );
-
-    // Mount the MCP service at /mcp alongside the plain HTTP API. Both run
-    // arbitrary JS, so when JWKS enforcement is active they sit behind the
-    // bearer-auth layer; the openapi spec route stays public.
     let app = if server::scheduled_worker::configured() {
         // Dedicated mode: the scheduled credential has no legacy API/MCP path.
         apply_auth_enforcement_with_origins(
@@ -1329,25 +1352,64 @@ where
             &auth_allowed_origins,
         )
     } else {
-        let (api_routes, public) = local_http_routes(&runtime)?;
-        // Unknown Apps paths must never fall through to aggregate tools.
-        let apps = if verifier.is_some() {
-            server::app_router(runtime.clone(), &allowed_hosts, &allowed_origins)
-        } else {
-            axum::Router::new()
+        let (mut protected, public) = local_http_routes(&runtime, interfaces.exec)?;
+        // Use independent session managers so a session can never switch catalogs.
+        let transport = || {
+            StreamableHttpServerConfig::default()
+                .with_allowed_hosts(allowed_hosts.clone())
+                .with_allowed_origins(allowed_origins.clone())
         };
-        let protected = axum::Router::new()
-            .route_service("/mcp", mcp_service.clone())
-            .route_service("/mcp/", mcp_service)
-            .layer(axum::middleware::from_fn_with_state(
-                ct.clone(),
-                subscription_adapter,
-            ))
-            .merge(apps)
-            .merge(api_routes);
+        if interfaces.mcp {
+            let engine = runtime.clone();
+            let mut config = transport();
+            if authoring {
+                config = config.with_max_request_body_bytes(SKILL_REQUEST_BYTES);
+            }
+            let mcp = StreamableHttpService::new(
+                move || Ok(make_service(engine.clone())),
+                LocalSessionManager::default().into(),
+                config,
+            );
+            protected = protected.merge(
+                axum::Router::new()
+                    .route_service("/mcp", mcp.clone())
+                    .route_service("/mcp/", mcp)
+                    .layer(axum::middleware::from_fn_with_state(
+                        ct.clone(),
+                        subscription_adapter,
+                    )),
+            );
+        }
+        if interfaces.gateway {
+            let engine = runtime.gateway_view();
+            let auth = verifier.clone();
+            let gateway = StreamableHttpService::new(
+                move || Ok(StatelessMcpService::new(engine.clone(), auth.clone())),
+                LocalSessionManager::default().into(),
+                transport(),
+            );
+            protected = protected.merge(
+                axum::Router::new()
+                    .route_service("/gateway", gateway.clone())
+                    .route_service("/gateway/", gateway)
+                    .layer(axum::middleware::from_fn_with_state(
+                        ct.clone(),
+                        subscription_adapter,
+                    )),
+            );
+        }
+        // Source-specific Apps and webhooks support both MCP catalogs.
+        let proxy_routes = verifier.is_some() && (interfaces.mcp || interfaces.gateway);
+        if proxy_routes {
+            protected = protected.merge(server::app_router(
+                runtime.clone(),
+                &allowed_hosts,
+                &allowed_origins,
+            ));
+        }
         // Source callbacks authenticate exact HTTP bytes with their own
         // Standard Webhooks signatures. Bearer tokens stay on the MCP route.
-        let callbacks = if verifier.is_some() {
+        let callbacks = if proxy_routes {
             server::webhook_router(runtime.clone(), ct.clone()).map_err(anyhow::Error::msg)?
         } else {
             axum::Router::new()
@@ -1360,15 +1422,21 @@ where
     // listener-wide Host/Origin boundary or consume a rejected request body.
     let app = apply_request_security(app, allowed_hosts, allowed_origins);
 
-    let app = app.layer(axum::middleware::from_fn_with_state(service.clone(),transport::authorize));
-    let listener = Listener::bind(service,"http",bind).await?;
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        service.clone(),
+        transport::authorize,
+    ));
+    let listener = Listener::bind(service, "http", bind).await?;
     tracing::info!("Streamable HTTP server listening on {}", bind);
 
     let signal_policy = service.clone();
     let ct_shutdown = ct.clone();
     let server_result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            if signal_policy.check("runtime.signal", serde_json::json!({"signal":"interrupt"})).is_err() {
+            if signal_policy
+                .check("runtime.signal", serde_json::json!({"signal":"interrupt"}))
+                .is_err()
+            {
                 return std::future::pending::<()>().await;
             }
             let _ = tokio::signal::ctrl_c().await;
@@ -1424,7 +1492,7 @@ async fn start_sse_server(
         (Some(server), router)
     };
 
-    let (api_routes, public) = local_http_routes(&runtime)?;
+    let (api_routes, public) = local_http_routes(&runtime, !runtime.gateway_only())?;
     let app = apply_auth_enforcement(sse_router.merge(api_routes), &verifier).merge(public);
     // Legacy SSE shares the same outer boundary as Streamable HTTP, including
     // /message and the REST/function routers merged beside it.

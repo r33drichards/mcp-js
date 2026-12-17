@@ -199,9 +199,33 @@ SSE port using the legacy HTTP+SSE transport (served by a vendored rmcp 0.1.5; n
 - Environment: `MCP_V8_SSE_PORT`
 - Value: `SSE_PORT`
 
+### `--http-exec`
+
+Serve REST execution, artifact uploads and HTTP functions on the HTTP listener
+
+- Environment: `MCP_V8_HTTP_EXEC`
+- Default: `true`
+- Value: `HTTP_EXEC`
+
+### `--http-mcp`
+
+Serve the standard MCP catalog, including run_js, at /mcp on the HTTP listener
+
+- Environment: `MCP_V8_HTTP_MCP`
+- Default: `true`
+- Value: `HTTP_MCP`
+
+### `--http-gateway`
+
+Serve a separate upstream-only MCP catalog at /gateway on the HTTP listener
+
+- Environment: `MCP_V8_HTTP_GATEWAY`
+- Default: `true`
+- Value: `HTTP_GATEWAY`
+
 ### `--gateway-only`
 
-Expose only policy-approved MCP proxy operations, without local tools or REST execution
+Serve only the upstream gateway (/gateway on HTTP). Also supports stdio and authenticated SSE proxy
 
 - Environment: `MCP_V8_GATEWAY_ONLY`
 - Default: `false`

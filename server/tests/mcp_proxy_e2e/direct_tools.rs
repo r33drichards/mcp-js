@@ -47,7 +47,15 @@ async fn gateway_only_forwards_authorized_calls_and_rejects_local_tools() {
         let directory = tempfile::tempdir().unwrap();
         let mut command = direct_server(directory.path(), stateful);
         command.arg("--gateway-only");
-        let (client, _proxy) = start_client(command, http).await;
+        let (client, _proxy) = if http {
+            let (child, url, token) = launch_http(command).await;
+            (
+                catalog_client(url.replace("/mcp", "/gateway"), &token).await,
+                Some(child),
+            )
+        } else {
+            start_client(command, false).await
+        };
         let tools = client.list_all_tools().await.unwrap();
         assert!(tools.iter().any(|tool| tool.name == "east__search"));
         assert!(
@@ -96,7 +104,7 @@ async fn gateway_only_omits_http_execution_routes() {
         .unwrap();
     assert_eq!(spec.status().as_u16(), 200);
     assert_eq!(spec.json::<Value>().await.unwrap()["paths"], json!({}));
-    for path in ["/api/exec", "/functions/v1/demo"] {
+    for path in ["/api/exec", "/functions/v1/demo", "/mcp"] {
         let response = client
             .post(format!("{base}{path}"))
             .bearer_auth(&token)
@@ -104,6 +112,82 @@ async fn gateway_only_omits_http_execution_routes() {
             .await
             .unwrap();
         assert_eq!(response.status().as_u16(), 404, "{path}");
+    }
+}
+
+async fn catalog_client(url: String, token: &str) -> Client {
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(url).auth_header(token.to_owned()),
+    );
+    ClientConfig::default()
+        .serve_with_lifecycle(transport, modern())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn http_interfaces_are_independent_and_default_on() {
+    for mask in 0..8 {
+        let (exec, mcp, gateway) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+        let directory = tempfile::tempdir().unwrap();
+        let mut command = direct_server(directory.path(), false);
+        // Leave all three unset when checking the default deployment.
+        if !exec {
+            command.args(["--http-exec", "false"]);
+        }
+        if !mcp {
+            command.env("MCP_V8_HTTP_MCP", "false");
+        }
+        if !gateway {
+            let path = directory.path().join("config.json");
+            let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            config["http_gateway"] = json!(false);
+            std::fs::write(path, config.to_string()).unwrap();
+        }
+        let (_child, url, token) = launch_http(command).await;
+        let base = url.strip_suffix("/mcp").unwrap();
+        let http = reqwest::Client::new();
+        let response = http
+            .post(format!("{base}/api/exec"))
+            .bearer_auth(&token)
+            .json(&json!({"code":"1 + 1"}))
+            .send()
+            .await
+            .unwrap();
+        if exec {
+            assert!(response.status().is_success(), "mask {mask}: {response:?}");
+        } else {
+            assert_eq!(response.status().as_u16(), 404);
+        }
+        for (path, enabled) in [("/gateway", gateway), ("/mcp", mcp)] {
+            let endpoint = format!("{base}{path}");
+            if !enabled {
+                for suffix in ["", "/"] {
+                    let response = http
+                        .post(format!("{endpoint}{suffix}"))
+                        .bearer_auth(&token)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status().as_u16(), 404, "mask {mask}: {path}");
+                }
+                continue;
+            }
+            assert_eq!(
+                http.post(&endpoint).send().await.unwrap().status().as_u16(),
+                401
+            );
+            let client = catalog_client(endpoint, &token).await;
+            let tools = client.list_all_tools().await.unwrap();
+            let has = |name: &str| tools.iter().any(|tool| tool.name == name);
+            assert!(has("east__search"));
+            assert_eq!(has("run_js"), path == "/mcp");
+            assert_eq!(has("runjs__east__search"), path == "/mcp");
+            let run = CallToolRequestParams::new("run_js")
+                .with_arguments([("code".into(), json!("1 + 1"))].into_iter().collect());
+            assert_eq!(client.call_tool(run).await.is_ok(), path == "/mcp");
+            client.cancel().await.unwrap();
+        }
     }
 }
 

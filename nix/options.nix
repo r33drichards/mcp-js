@@ -123,7 +123,7 @@
   gateway_only = lib.mkOption {
     type = lib.types.nullOr lib.types.bool;
     default = null;
-    description = "Expose only policy-approved MCP proxy operations, without local tools or REST execution. Config-file key for the `--gateway-only` flag. Environment variable: `MCP_V8_GATEWAY_ONLY`. Server default: `false`.";
+    description = "Serve only the upstream gateway (/gateway on HTTP). Also supports stdio and authenticated SSE proxy. Config-file key for the `--gateway-only` flag. Environment variable: `MCP_V8_GATEWAY_ONLY`. Server default: `false`.";
   };
   harden_freeze_ops = lib.mkOption {
     type = lib.types.nullOr lib.types.bool;
@@ -169,6 +169,21 @@
     type = lib.types.nullOr lib.types.ints.unsigned;
     default = null;
     description = "Heartbeat interval in milliseconds. Config-file key for the `--heartbeat-interval` flag. Environment variable: `MCP_V8_HEARTBEAT_INTERVAL`. Server default: `100`.";
+  };
+  http_exec = lib.mkOption {
+    type = lib.types.nullOr lib.types.bool;
+    default = null;
+    description = "Serve REST execution, artifact uploads and HTTP functions on the HTTP listener. Config-file key for the `--http-exec` flag. Environment variable: `MCP_V8_HTTP_EXEC`. Server default: `true`.";
+  };
+  http_gateway = lib.mkOption {
+    type = lib.types.nullOr lib.types.bool;
+    default = null;
+    description = "Serve a separate upstream-only MCP catalog at /gateway on the HTTP listener. Config-file key for the `--http-gateway` flag. Environment variable: `MCP_V8_HTTP_GATEWAY`. Server default: `true`.";
+  };
+  http_mcp = lib.mkOption {
+    type = lib.types.nullOr lib.types.bool;
+    default = null;
+    description = "Serve the standard MCP catalog, including run_js, at /mcp on the HTTP listener. Config-file key for the `--http-mcp` flag. Environment variable: `MCP_V8_HTTP_MCP`. Server default: `true`.";
   };
   http_port = lib.mkOption {
     type = lib.types.nullOr lib.types.port;

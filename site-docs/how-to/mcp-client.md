@@ -4,27 +4,30 @@ Recipes for connecting upstream MCP servers to mcp-v8 and using them from JavaSc
 
 ## Deploy as a gateway for upstream Code Mode
 
-If another service runs Code Mode, point it at the gateway's `/mcp` endpoint.
-Start with a working [proxy configuration](#control-proxy-access-with-hooks)
-and enable `--gateway-only` (also `MCP_V8_GATEWAY_ONLY=true` or top-level
-`gateway_only = true` in TOML).
+Point a Code Mode client at `http://127.0.0.1:8080/gateway` after starting
+the server with a working [proxy configuration](#control-proxy-access-with-hooks).
 
 ```bash
-mcp-v8 --config gateway.toml --gateway-only --http-port 8080 --bind-host 127.0.0.1
+mcp-v8 --config gateway.toml --http-port 8080 --bind-host 127.0.0.1
 ```
 
-Check `tools/list` from the Code Mode client. An authorized `search` tool on
-source `east` appears as `east__search`. Call it directly with its original
-arguments. The gateway keeps the same service, `mcp_proxy` and `mcp_tools`
-checks. The flag grants no permissions, so missing approvals can leave the
-catalog empty. Keep caller authentication configured for network deployments.
+The gateway omits local tools (including `run_js`), instructional stubs and
+local documentation. Check `tools/list` from the client. An authorized
+`search` tool on source `east` appears as `east__search`. Call it directly
+with its original arguments. The service, `mcp_proxy` and `mcp_tools` checks
+still apply. Missing approvals can leave the catalog empty. Configure caller
+authentication for network deployments.
 
-Gateway mode omits local tools (including `run_js`), instructional stubs,
-local documentation, REST endpoints, artifact uploads and HTTP functions.
-The public `/api-doc/openapi.json` health check returns an empty paths map.
-The binary still includes V8 and can run operator-configured policy hooks.
-Local skill catalogs and dedicated worker modes are incompatible. For stdio,
-omit the HTTP flags. Legacy SSE requires `--sse-proxy` and `--jwks-url`.
+By default the same listener also serves `/mcp` and REST execution. To
+[disable those interfaces](transports.md#choose-http-interfaces), add
+`--gateway-only` (also `MCP_V8_GATEWAY_ONLY=true` or top-level
+`gateway_only = true` in TOML). This shorthand keeps `/gateway` and the
+public OpenAPI health check. It cannot be combined with a local skill
+catalog or a dedicated worker mode. The binary still includes V8 for
+operator-configured policy hooks.
+
+For a gateway on stdio, use `--gateway-only` without HTTP flags.
+Legacy SSE also requires `--sse-proxy` and `--jwks-url`.
 
 ## Authorize the service and the guest
 

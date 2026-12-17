@@ -183,7 +183,19 @@ pub struct Cli {
     )]
     pub sse_port: Option<u16>,
 
-    /// Expose only policy-approved MCP proxy operations, without local tools or REST execution.
+    /// Serve REST execution, artifact uploads and HTTP functions on the HTTP listener.
+    #[arg(long, env = "MCP_V8_HTTP_EXEC", action = clap::ArgAction::Set, default_value = "true", help_heading = "Core")]
+    pub http_exec: bool,
+
+    /// Serve the standard MCP catalog, including run_js, at /mcp on the HTTP listener.
+    #[arg(long, env = "MCP_V8_HTTP_MCP", action = clap::ArgAction::Set, default_value = "true", help_heading = "Core")]
+    pub http_mcp: bool,
+
+    /// Serve a separate upstream-only MCP catalog at /gateway on the HTTP listener.
+    #[arg(long, env = "MCP_V8_HTTP_GATEWAY", action = clap::ArgAction::Set, default_value = "true", help_heading = "Core")]
+    pub http_gateway: bool,
+
+    /// Serve only the upstream gateway (/gateway on HTTP). Also supports stdio and authenticated SSE proxy.
     #[arg(long, env = "MCP_V8_GATEWAY_ONLY", default_value = "false", help_heading = "Core")]
     pub gateway_only: bool,
 

@@ -2702,6 +2702,15 @@ impl Engine {
         })
     }
 
+    /// Share upstream connections and policies without carrying local MCP instructions
+    /// into the dedicated HTTP gateway.
+    pub fn gateway_view(&self) -> Arc<Self> {
+        let mut view = self.clone();
+        view.gateway_only = true;
+        view.instructions_override = None;
+        Arc::new(view)
+    }
+
     pub fn gateway_only(&self) -> bool {
         self.gateway_only
     }
