@@ -1,7 +1,6 @@
 //! Exact bundled names have priority. Remote resolution is available
 //! only in the WASIX profile, with separate host settings and policy checks.
 use std::collections::{HashMap, HashSet};
-use std::env;
 
 use rquickjs::loader::{BuiltinLoader, ImportAttributes, Resolver};
 use rquickjs::{Ctx, Error, Runtime};
@@ -128,13 +127,12 @@ pub fn install(runtime: &Runtime, policy: Policy, host: Host) -> Result<(), Stri
 
     // The deployment can supply extra JavaScript modules. Neither the host
     // environment nor any mechanism for changing this registry reaches JS.
-    if let Some(raw) = env::var_os("MCP_JS_MODULES") {
+    if let Some(raw) = &policy.settings.config.modules {
         if raw.len() > 256 * 1024 {
             return Err("MCP_JS_MODULES exceeds 256 KiB".into());
         }
-        let modules: HashMap<String, String> = raw
-            .to_str()
-            .and_then(|s| serde_json::from_str(s).ok())
+        let modules: HashMap<String, String> = serde_json::from_str(raw)
+            .ok()
             .ok_or("MCP_JS_MODULES must be a JSON object mapping names to ESM source strings")?;
         for (name, source) in modules {
             if name.is_empty()

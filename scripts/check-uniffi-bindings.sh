@@ -38,6 +38,9 @@ require_symbol "$ruby_file" 'class McpRequestHeaders'
 for binding in "$swift_file" "$kotlin_file" "$python_file" "$ruby_file"; do
   require_symbol "$binding" 'engineconfigbuilder_policies_json'
   require_symbol "$binding" 'engine_v8_sandbox_enabled'
+  require_symbol "$binding" 'embeddedruntime_quickjs'
+  require_symbol "$binding" 'embeddedruntime_v8'
+  require_symbol "$binding" 'engine_create_with_mcp'
 done
 
 if grep -R -Fq 'mcpHeadersJson' "$out_root"; then

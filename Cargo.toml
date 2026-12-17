@@ -9,7 +9,7 @@ members = [
 # The standalone server and CLI use upstream V8. Embedded builds use the
 # patched workspace selected by scripts/build-embedded.sh.
 default-members = ["server/metadata-store", "server", "mcp-v8-client"]
-exclude = [".v8-sandbox", ".v8-bundle", "sandbox-deps", "vendor/rmcp"]
+exclude = ["wasm", ".v8-sandbox", ".v8-bundle", "sandbox-deps", "vendor/rmcp"]
 resolver = "2"
 
 # V8-linked binaries with full debug info are ~600MB each and slow to link;

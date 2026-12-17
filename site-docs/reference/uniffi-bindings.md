@@ -4,8 +4,9 @@ The static library is a Linux x86-64 archive for native hosts.
 [Link a Swift example](../tutorials/static-uniffi.md),
 [generate bindings](../how-to/generate-uniffi-bindings.md) or
 [read about static linking](../concepts/static-uniffi.md).
-The [embedded runtime limits](embedded-runtime.md) apply to both static and
-shared libraries, including the copy of Rust-owned binary buffers.
+The [V8 runtime limits](embedded-runtime.md) apply to V8 through both
+static and shared libraries. [QuickJS](#embedded-tool-interface) has
+separate limits.
 
 ## Source crate
 
@@ -52,6 +53,75 @@ these names.
 | `engine.callTool(name:argumentsJson:sessionId:mcpHeaders:)` | Returns a JSON string or throws a native error. Pass `nil` for absent session and headers. Check the decoded `error` field for guest failures. |
 | `engine.close()` | Throws on native failure. The shutdown result includes `alreadyShutdown`. |
 
+## Embedded tool interface
+
+The generated `server` bindings expose a common MCP interface. Use a
+matching library and wrapper that both include `EmbeddedRuntime`. The
+names here follow the generated Python bindings.
+
+| Operation | Contract |
+|---|---|
+| `EmbeddedRuntime.quickjs(config)` | Creates a QuickJS engine with its own worker, execution history and artifacts. |
+| `EmbeddedRuntime.v8(engine)` | Uses an existing V8 `Engine` with its policies and storage. Keep the engine open while using the adapter. |
+| `runtime.list_tools()` | Returns `ToolDefinition` records with `name`, optional `description` and `input_schema_json`. The catalog depends on the engine and grants. |
+| `runtime.call_tool(name, arguments_json)` | Takes a JSON object encoded as a string and returns a serialized MCP `CallToolResult`. |
+| `runtime.list_tools_async()`, `runtime.call_tool_async(name, arguments_json)` | Asynchronous versions with the same results. |
+
+Decode the returned JSON, check `isError` and read `content`. For
+`run_js`, decode the first text block as JSON and check its `error`
+field for script failures. Additional blocks can carry artifacts. A
+direct downstream call returns the tool's own content. The original V8
+`Engine.call_tool` retains its local JSON response format.
+
+### QuickJS
+
+Each `run_js` starts a new context. The engine keeps up to 64 completed
+executions and 128 artifact keys in memory. It supports `list_executions`,
+`get_execution`, `get_execution_output`, `list_artifacts` and `get_artifact`.
+The [guest APIs](wasm-server.md#guest-apis) and
+[execution limits](wasm-server.md#limits) apply, including a 32 MiB
+heap ceiling and 30-second cooperative deadline. Tool names are limited
+to 256 bytes and argument JSON to 256 KiB. The worker runs one call at
+a time and accepts up to eight waiting requests. A full queue returns
+`EmbeddedError.Operation`. Cancelling a wait cannot undo a dispatched
+downstream call.
+
+`QuickJsConfig` takes optional strings. `policy` contains Rego source
+defining `data.mcp.wasi.allow`. `servers` contains the
+[managed HTTP server array](wasm-server.md#managed-mcp-tools) as JSON
+and requires an explicit policy. `init_script` and `pre_run_script`
+contain inline JS or TS. The engine reads no `MCP_JS_*` environment
+variables and exposes no host filesystem. The [policy inputs](wasm-server.md#policy-inputs)
+use empty claims and `caller.transport` of `embedded` for direct calls.
+
+### QuickJS in a Rust host
+
+The standalone `mcp-js-uniffi` crate in `wasm/uniffi/` supplies QuickJS
+[without a V8 dependency](../how-to/generate-uniffi-bindings.md#generate-quickjs-bindings-without-v8).
+Import `mcp_js_uniffi::{EmbeddedRuntime, QuickJsConfig}`
+directly in Rust. `EmbeddedRuntime::quickjs(config)` returns
+`Result<Arc<EmbeddedRuntime>, EmbeddedError>`. A successful `list_tools()`
+returns `Vec<ToolDefinition>`. `call_tool` accepts two `String` arguments
+and returns `Result<String, EmbeddedError>`. Use the async methods in
+an async host. Dropping the last handle closes the worker queue.
+
+Networking is built in by default. A managed server requires an explicit
+registration and policy. General guest `fetch` and remote imports stay
+disabled. On `wasm32-wasmer-wasi`, enable the `generate-bindings` feature
+for the target's QuickJS C bindings. The [Rust example](../tutorials/wasm-server.md#embed-quickjs-in-rust)
+uses the default features on a native host.
+
+### V8 with downstream MCP
+
+`Engine.create_with_mcp(config, servers_json)` opens the engine and
+its managed clients. Pass a nonempty JSON array of named HTTP endpoints
+or stdio commands. HTTP accepts `name`, `transport: "http"`, `url` and
+optional `bearer_token`. Stdio accepts `name`, `transport: "stdio"`,
+`command`, optional `args` (string array) and `env` (string map).
+Close the engine to shut down its clients. See
+[Connect an embedded runtime to MCP](../how-to/generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp)
+for grants and call examples.
+
 ## Exported API groups
 
 The generated bindings expose these stable groups:
@@ -88,7 +158,7 @@ for its Linux x64 glibc and musl packages.
 
 ## Generation command
 
-Use the repository script rather than invoking `uniffi-bindgen` directly:
+For the combined library, run the repository script from the source root.
 
 ```bash
 ./scripts/generate-uniffi-bindings.sh swift

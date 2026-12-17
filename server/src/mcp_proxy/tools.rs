@@ -98,7 +98,7 @@ pub(crate) async fn list(
     runtime: &Engine,
     context: &RequestContext<RoleServer>,
 ) -> Result<ListToolsResult, ErrorData> {
-    let mut tools = runtime.mcp_tools();
+    let tools = runtime.mcp_tools();
     let Some(manager) = runtime.mcp_client_manager().filter(|m| {
         runtime.mcp_tools_hooks.is_some()
             && m.proxy()
@@ -108,6 +108,15 @@ pub(crate) async fn list(
         return Ok(ListToolsResult::with_all_items(tools));
     };
     let router = Router::native(&manager, context);
+    list_routed(runtime, &router, tools).await
+}
+
+pub(crate) async fn list_routed(
+    runtime: &Engine,
+    router: &Router<'_>,
+    mut tools: Vec<Tool>,
+) -> Result<ListToolsResult, ErrorData> {
+    let manager = router.manager;
     router
         .run(async {
             let mut names: HashSet<_> = tools.iter().map(|t| t.name.clone()).collect();
@@ -127,7 +136,7 @@ pub(crate) async fn list(
                     {
                         continue;
                     }
-                    if let Some(mut exposed) = publish(runtime, &manager, alias, tool)
+                    if let Some(mut exposed) = publish(runtime, manager, alias, tool)
                         && names.insert(exposed.name.clone())
                     {
                         if let Some(metadata) = ui.remove(tool.name.as_ref()) {
@@ -280,7 +289,7 @@ pub(crate) async fn call(
     Some(invoke(runtime, &router, alias, name, request).await)
 }
 
-pub(super) async fn invoke(
+pub(crate) async fn invoke(
     runtime: &Engine,
     router: &Router<'_>,
     alias: &str,

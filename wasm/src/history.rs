@@ -1,10 +1,8 @@
 //! Completed executions only. The guest filesystem never exposes this store.
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 
 use serde::{Deserialize, de::DeserializeOwned};
@@ -95,14 +93,18 @@ struct CatalogRecord {
 
 /// Open a host-owned execution or artifact slot. Check the size and type on
 /// the same descriptor that will supply the bytes, even during replacement.
+#[cfg(any(unix, target_os = "wasi"))]
 pub(crate) fn open_volume_file(path: &str) -> io::Result<Option<(File, u64)>> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+
     let path = CString::new(path)?;
     // SAFETY: path is a live NUL-terminated string. Refuse symlinks and
     // avoid blocking on a special file even on a misconfigured mount.
     let fd = unsafe {
         libc::open(
             path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -119,6 +121,12 @@ pub(crate) fn open_volume_file(path: &str) -> io::Result<Option<(File, u64)>> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(Some((file, metadata.len())))
+}
+
+// Never follow links via a fallback open on hosts without the required flags.
+#[cfg(not(any(unix, target_os = "wasi")))]
+pub(crate) fn open_volume_file(_: &str) -> io::Result<Option<(File, u64)>> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 impl Entry {

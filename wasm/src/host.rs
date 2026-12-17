@@ -8,18 +8,25 @@ use rquickjs::{
     loader::{BuiltinLoader, Resolver},
 };
 
-#[cfg_attr(feature = "wasix", path = "net/mod.rs")]
-#[cfg_attr(not(feature = "wasix"), path = "portable.rs")]
+#[cfg_attr(feature = "network", path = "net/mod.rs")]
+#[cfg_attr(not(feature = "network"), path = "portable.rs")]
 mod platform;
 pub use platform::Host;
 
 pub trait Profile: Clone + 'static {
     fn open(policy: Policy, deadline: Instant) -> Result<Self, String>;
 
-    fn instructions() -> String {
+    fn validate(policy: Policy) -> Result<(), String> {
+        let config = &policy.settings.config;
+        if config.servers.is_some() || config.fetch.is_some() || config.imports.is_some() {
+            return Err("This host has no network adapter".into());
+        }
+        Ok(())
+    }
+    fn instructions(_config: &crate::Config) -> String {
         String::new()
     }
-    fn forwarding() -> Option<&'static dyn ToolProvider> {
+    fn forwarding(_config: &crate::Config) -> Option<&'static dyn ToolProvider> {
         None
     }
     fn install(self, _ctx: &Ctx<'_>) -> rquickjs::Result<()> {

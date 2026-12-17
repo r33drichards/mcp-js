@@ -11,6 +11,9 @@ let
       ../Cargo.lock
       ../server
       ../vendor/rmcp
+      ../wasm/Cargo.toml
+      ../wasm/src
+      ../wasm/uniffi
       ../policies/mcp_proxy.rego
       ../mcp-v8-client
       ../mcp-v8-uniffi

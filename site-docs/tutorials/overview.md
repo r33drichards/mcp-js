@@ -21,6 +21,7 @@ Use the [library comparison](../install/embedded-libraries.md) to pick a host.
   JavaScript. [Use mcp-js in a Node.js app](node-package.md)
 - [Run JavaScript in Python](python-sdk.md) and handle an invalid input.
 - [Link a Swift app with the static UniFFI library](static-uniffi.md) and decode the guest's output.
+- [Embed QuickJS in Rust](wasm-server.md#embed-quickjs-in-rust) and call a local stock service from the host and the script.
 
 ## Available server tutorials
 

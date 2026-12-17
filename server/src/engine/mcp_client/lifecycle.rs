@@ -656,27 +656,31 @@ async fn start<H: rmcp::ClientHandler + Clone>(
                 // without a new approval. Recovery belongs to ServerConn.
                 let mut http = StreamableHttpClientTransportConfig::with_uri(url.clone())
                     .reinit_on_expired_session(false);
-                if let Some(McpServerAuth::OauthBrowser {
-                    scope,
-                    client_id,
-                    client_secret,
-                    authorization_server,
-                    redirect_port,
-                    token_cache,
-                }) = &config.auth
-                {
-                    let token = Box::pin(mcp_oauth::resolve_browser_oauth(
-                        io,
-                        &config.name,
-                        url,
-                        scope.as_deref(),
-                        client_id.as_deref(),
-                        client_secret.as_deref(),
-                        authorization_server.as_deref(),
-                        *redirect_port,
-                        token_cache.as_deref(),
-                    ))
-                    .await?;
+                if let Some(auth) = &config.auth {
+                    let token = match auth {
+                        McpServerAuth::Bearer { token } => token.clone(),
+                        McpServerAuth::OauthBrowser {
+                            scope,
+                            client_id,
+                            client_secret,
+                            authorization_server,
+                            redirect_port,
+                            token_cache,
+                        } => {
+                            Box::pin(mcp_oauth::resolve_browser_oauth(
+                                io,
+                                &config.name,
+                                url,
+                                scope.as_deref(),
+                                client_id.as_deref(),
+                                client_secret.as_deref(),
+                                authorization_server.as_deref(),
+                                *redirect_port,
+                                token_cache.as_deref(),
+                            ))
+                            .await?
+                        }
+                    };
                     http = http.auth_header(token);
                 }
                 let result = if mode.http_extensions {

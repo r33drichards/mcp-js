@@ -12,6 +12,7 @@ on:
       - 'Cargo.lock'
       - 'server/**'
       - 'vendor/rmcp/**'
+      - 'wasm/**'
       - 'policies/mcp_proxy.rego'
       - 'mcp-v8-client/**'
       - 'mcp-v8-uniffi/**'

@@ -192,7 +192,9 @@ fn artifact_block(artifact: crate::engine::artifacts::ArtifactContent) -> Conten
 
 /// Wrap a dispatch `ToolResponse` as a successful `CallToolResult`: the JSON
 /// body first, then one content block per rendered artifact.
-fn tool_result(response: crate::mcp_dispatch::ToolResponse) -> Result<CallToolResult, McpError> {
+pub(crate) fn tool_result(
+    response: crate::mcp_dispatch::ToolResponse,
+) -> Result<CallToolResult, McpError> {
     let mut contents = vec![match ContentBlock::json(response.json) {
         Ok(content) => content,
         Err(e) => ContentBlock::text(format!("Failed to serialize response: {e}")),

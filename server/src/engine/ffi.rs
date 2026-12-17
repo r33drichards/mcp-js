@@ -18,6 +18,8 @@ use crate::bootstrap::{
 use crate::cli::StoreKind;
 use uniffi_builder_derive::UniffiBuilder;
 
+mod embedded_mcp;
+
 /// Runtime clones can be released on a Tokio worker when an execution ends.
 /// Nonblocking teardown avoids Tokio's panic when the last owner drops there.
 pub(super) struct OwnedRuntime(Option<tokio::runtime::Runtime>);
@@ -471,6 +473,27 @@ impl Engine {
     /// when unset. The engine owns a Tokio runtime for foreign callers.
     #[uniffi::constructor]
     pub fn create(config: EngineConfig) -> Result<Arc<Self>, RuntimeError> {
+        Self::create_embedded(config, Vec::new())
+    }
+
+    /// Connect operator-configured MCP servers on the engine's owned runtime.
+    /// Pass an array of named Streamable HTTP or stdio sources. The host must
+    /// authorize service I/O and mcp_tools. A separate mcp_proxy policy enables
+    /// direct calls to qualified names. Guest code cannot change this catalog.
+    #[uniffi::constructor]
+    pub fn create_with_mcp(
+        config: EngineConfig,
+        servers_json: String,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        Self::create_embedded(config, embedded_mcp::sources(&servers_json)?)
+    }
+}
+
+impl Engine {
+    fn create_embedded(
+        config: EngineConfig,
+        servers: Vec<mcp_client::McpServerConfig>,
+    ) -> Result<Arc<Self>, RuntimeError> {
         #[cfg(feature = "v8-sandbox")]
         if !super::v8_sandbox_enabled() {
             return Err(RuntimeError::Initialization {
@@ -591,6 +614,11 @@ impl Engine {
         }
         policies.filesystem = filesystem.or(policies.filesystem);
         policies.mcp_tools = mcp_tools.or(policies.mcp_tools);
+        if !servers.is_empty() && policies.mcp_tools.is_none() {
+            return Err(RuntimeError::InvalidConfig {
+                message: "Embedded MCP servers require an mcp_tools policy".into(),
+            });
+        }
 
         let (data_dir, ephemeral) = match config.data_dir {
             Some(path) if path.trim().is_empty() => return Err(RuntimeError::InvalidConfig {
@@ -655,29 +683,16 @@ impl Engine {
             .as_ref()
             .and_then(|access| access.passthrough)
             .unwrap_or(false);
-        // The storage bootstrap is async (S3 clients capture the runtime they
-        // are built on). Drive it on the engine's own runtime from a helper
-        // thread so `create` works whether or not the caller is inside Tokio.
-        let bootstrap = (|| -> Result<RuntimeBootstrap, RuntimeError> {
-            let bootstrap = std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        runtime.block_on(build_storage_engine_with_artifact_blobs(
-                            storage,
-                            None,
-                            artifact_blobs,
-                            service_io,
-                        ))
-                    })
-                    .join()
-                    .map_err(|_| RuntimeError::Initialization {
-                        message: "storage bootstrap panicked".into(),
-                    })
-            })?
-            .map_err(|error| RuntimeError::Initialization {
-                message: error.to_string(),
-            })?;
-            bootstrap
+        // Storage and MCP clients capture the executor that starts them.
+        // Use the engine's own runtime, even when called from inside Tokio.
+        let bootstrap = async {
+            let bootstrap =
+                build_storage_engine_with_artifact_blobs(storage, None, artifact_blobs, service_io)
+                    .await
+                    .map_err(|error| RuntimeError::Initialization {
+                        message: error.to_string(),
+                    })?;
+            let configured = bootstrap
                 .with_feature_config(FeatureBootstrapConfig {
                     wasm_modules,
                     pre_run_script: config.pre_run_script,
@@ -689,8 +704,17 @@ impl Engine {
                         filesystem_passthrough,
                         ..CapabilityBootstrapConfig::default()
                     },
-                )
-        })();
+                )?;
+            embedded_mcp::connect(configured, servers).await
+        };
+        let bootstrap = std::thread::scope(|scope| {
+            scope.spawn(|| runtime.block_on(Box::pin(bootstrap))).join()
+        })
+        .unwrap_or_else(|_| {
+            Err(RuntimeError::Initialization {
+                message: "embedded runtime bootstrap panicked".into(),
+            })
+        });
         let bootstrap = match bootstrap {
             Ok(bootstrap) => bootstrap,
             Err(error) => {
@@ -742,7 +766,10 @@ impl Engine {
         engine_mut.artifact_store_override = Some(store);
         Ok(engine)
     }
+}
 
+#[uniffi::export]
+impl Engine {
     /// Synchronous counterpart of shutdown for Python callers.
     pub fn close(&self) -> Result<RuntimeShutdownResult, RuntimeError> {
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -1128,25 +1155,14 @@ impl Engine {
     }
 
     pub fn list_tools(&self) -> Result<Vec<ToolDefinition>, RuntimeError> {
-        self.mcp_tools()
-            .into_iter()
-            .map(|tool| {
-                let input_schema_json =
-                    serde_json::to_string(tool.input_schema.as_ref()).map_err(|error| {
-                        RuntimeError::Initialization {
-                            message: format!(
-                                "failed to serialize schema for '{}': {error}",
-                                tool.name
-                            ),
-                        }
-                    })?;
-                Ok(ToolDefinition {
-                    name: tool.name.to_string(),
-                    description: tool.description.map(|description| description.to_string()),
-                    input_schema_json,
-                })
-            })
-            .collect()
+        embedded_mcp::list(self)
+    }
+
+    /// Evaluate the current caller policy without blocking the host thread.
+    pub async fn list_tools_async(&self) -> Result<Vec<ToolDefinition>, RuntimeError> {
+        let engine = self.clone();
+        self.on_runtime(async move { embedded_mcp::catalog(&engine).await })
+            .await
     }
 
     pub fn call_tool(
@@ -1238,8 +1254,8 @@ impl Engine {
     pub async fn invoke_tool(&self, request: ToolCallRequest) -> Result<String, RuntimeError> {
         let engine = self.clone();
         self.on_runtime(async move {
-            let result = engine.invoke_tool_response(request).await?;
-            serde_json::to_string(&result.json).map_err(|error| RuntimeError::ToolCall {
+            let result = embedded_mcp::invoke(&engine, request).await?.json()?;
+            serde_json::to_string(&result).map_err(|error| RuntimeError::ToolCall {
                 message: format!("failed to serialize result: {error}"),
             })
         })
@@ -1256,6 +1272,27 @@ impl Drop for CloseHostToolRun<'_> {
 }
 
 impl Engine {
+    /// Invoke through the embedded provider catalog and retain the original
+    /// MCP envelope, including binary blocks and downstream structured content.
+    pub async fn invoke_mcp_tool(
+        &self,
+        name: String,
+        arguments_json: String,
+    ) -> Result<rmcp::model::CallToolResult, RuntimeError> {
+        let engine = self.clone();
+        self.on_runtime(async move {
+            let request = ToolCallRequest {
+                name,
+                arguments_json,
+                session_id: None,
+                mcp_headers: None,
+                host_tools: None,
+            };
+            embedded_mcp::invoke(&engine, request).await?.mcp()
+        })
+        .await
+    }
+
     pub(crate) async fn fs_list_labels_with_context(
         &self,
         context: FsSnapshotPolicyContext<'_>,

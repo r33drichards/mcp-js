@@ -11,6 +11,7 @@ use crate::artifact_service::{Artifact, ArtifactMeta, ArtifactService};
 use crate::artifact_store::{self, Store};
 use crate::artifacts::{Access, Artifacts};
 use crate::console_page::OutputQuery;
+use crate::embedded::Settings;
 use crate::engine::{self, RunJs, StatelessResult};
 use crate::execution_service::{
     ExecutionDetails, ExecutionOutput, ExecutionService, ExecutionSummary, Submit,
@@ -97,6 +98,7 @@ impl Error {
 }
 
 pub struct Executions {
+    pub settings: Rc<Settings>,
     pub claims: Value,
     owner: [u8; 32],
     history: Option<Box<dyn History>>,
@@ -104,8 +106,23 @@ pub struct Executions {
 }
 
 impl Executions {
+    pub fn embedded(settings: Rc<Settings>) -> Self {
+        Self {
+            settings,
+            claims: json!({}),
+            owner: [0; 32],
+            history: Some(Box::new(Memory::default())),
+            artifacts: Some(Rc::new(artifact_store::Memory::default())),
+        }
+    }
+
+    pub fn policy(&self) -> Result<Policy, Error> {
+        Ok(Policy::load(&self.claims, self.settings.clone())?)
+    }
+
     pub fn stdio() -> Result<Self, Error> {
         Self::open(
+            "stdio",
             json!({}),
             [0; 32],
             Some(Box::new(Memory::default())),
@@ -114,10 +131,11 @@ impl Executions {
     }
 
     pub fn http(claims: Value, owner: [u8; 32]) -> Result<Self, Error> {
-        Self::open(claims, owner, None, None)
+        Self::open("http", claims, owner, None, None)
     }
 
     fn open(
+        transport: &'static str,
         claims: Value,
         owner: [u8; 32],
         default_history: Option<Box<dyn History>>,
@@ -136,6 +154,7 @@ impl Executions {
             _ => return Err(Error::ArtifactStorage),
         };
         Ok(Self {
+            settings: Settings::command(transport)?,
             claims,
             owner,
             history,
@@ -153,7 +172,7 @@ impl Executions {
 
     fn artifact_access(&self) -> Result<Access, Error> {
         let store = self.artifacts.clone().ok_or(Error::ArtifactMissing)?;
-        Ok(Access::new(store, Policy::load(&self.claims)?))
+        Ok(Access::new(store, self.policy()?))
     }
 
     fn read(&self, capability: &str, id: &str) -> Result<(Record, Policy), Error> {
@@ -165,7 +184,7 @@ impl Executions {
         {
             return Err(Error::InvalidId);
         }
-        let policy = Policy::load(&self.claims)?;
+        let policy = self.policy()?;
         if !policy.allow(capability, &json!({"execution_id": id})) {
             return Err(Error::Denied);
         }
@@ -224,7 +243,7 @@ impl Submit<RunJs> for Executions {
     type SubmitError = Error;
 
     async fn submit(&self, input: RunJs) -> Result<Receipt, Error> {
-        let policy = Policy::authorize(&self.claims, input.code_bytes())?;
+        let policy = self.policy()?.authorize(input.code_bytes())?;
         let pending = self.history.as_deref().map(Pending::begin).transpose()?;
         let outputs = Artifacts::new(
             self.artifacts.clone(),
@@ -269,7 +288,7 @@ impl ExecutionService for Executions {
 
     fn execution_summaries(&self) -> Result<Vec<ExecutionSummary>, Error> {
         let history = self.history.as_deref().ok_or(Error::NotFound)?;
-        let policy = Policy::load(&self.claims)?;
+        let policy = self.policy()?;
         if !policy.allow("list_executions", &json!({})) {
             return Err(Error::Denied);
         }

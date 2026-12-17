@@ -60,7 +60,9 @@ jobs:
           tar -xzf wasi-sdk.tar.gz --strip-components=1 -C "$WASI_SDK"
           tar -xzf wasmer.tar.gz -C "$WASMER_DIR" bin/wasmer
           echo "$WASMER_DIR/bin" >> "$GITHUB_PATH"
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
+      - name: Test the native QuickJS UniFFI library and network transport
+        run: cargo test --locked --workspace --lib
       - run: cargo clippy --locked --release --target wasm32-wasip1 -- -D warnings
       - run: cargo clippy --locked --release --target wasm32-wasip1 --features wasix -- -D warnings
       - run: ./build.sh

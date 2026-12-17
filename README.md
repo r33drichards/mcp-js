@@ -39,6 +39,12 @@ MCP servers) are all **off by default** and unlocked only by explicit
 
 ## Documentation
 
+Rust applications can [embed QuickJS](site-docs/tutorials/wasm-server.md#embed-quickjs-in-rust)
+with `mcp-js-uniffi`. Native applications can [choose QuickJS or V8 through
+UniFFI](site-docs/reference/uniffi-bindings.md#embedded-tool-interface).
+Both engines support [calling downstream MCP tools](site-docs/how-to/generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp)
+from JavaScript or directly from the host.
+
 Embedding in Python, Node.js or a native host on Linux x86-64? The
 [embedded build and upgrade guide](docs/embedded-v8-sandbox/README.md)
 covers the glibc and musl sandbox packages and recovery of existing heaps.

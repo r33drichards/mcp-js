@@ -4,11 +4,11 @@ mod guest;
 mod http_client;
 mod managed;
 mod session;
+#[cfg_attr(not(target_os = "wasi"), path = "native_socket.rs")]
 mod socket;
 
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::env;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -50,12 +50,10 @@ fn web_url(url: &Url) -> bool {
         && url.as_str().len() <= MAX_URL
 }
 
-fn origins(var: &str) -> Result<HashSet<Origin>, String> {
+fn origins(var: &str, value: Option<&str>) -> Result<HashSet<Origin>, String> {
     let invalid = || format!("{var} requires comma-separated HTTP(S) origins");
-    let value = match env::var(var) {
-        Err(env::VarError::NotPresent) => return Ok(HashSet::new()),
-        Err(_) => return Err(invalid()),
-        Ok(value) => value,
+    let Some(value) = value else {
+        return Ok(HashSet::new());
     };
     value
         .split(',')
@@ -117,8 +115,8 @@ fn input(url: &Url, method: &str) -> Value {
 impl Network {
     fn new(policy: Policy, deadline: Instant) -> Result<Self, String> {
         Ok(Self(Rc::new(Settings {
-            fetch: origins("MCP_JS_FETCH")?,
-            imports: origins("MCP_JS_IMPORTS")?,
+            fetch: origins("MCP_JS_FETCH", policy.settings.config.fetch.as_deref())?,
+            imports: origins("MCP_JS_IMPORTS", policy.settings.config.imports.as_deref())?,
             policy,
             remaining: Cell::new(MAX_REQUESTS),
             deadline,
@@ -150,7 +148,14 @@ impl Network {
                 .checked_sub(1)
                 .ok_or("Network request limit exceeded")?,
         );
-        http_client::send(url, method, headers, body, self.0.deadline.min(deadline))
+        http_client::send(
+            url,
+            method,
+            headers,
+            body,
+            self.0.deadline.min(deadline),
+            self.0.policy.settings.config.ca_cert.as_deref(),
+        )
     }
 
     fn fetch(&self, raw: &str, method: &str, headers: &str, body: &[u8]) -> Result<String, String> {
@@ -216,27 +221,34 @@ impl Profile for Network {
         Self::new(policy, deadline)
     }
 
-    fn instructions() -> String {
+    fn validate(policy: Policy) -> Result<(), String> {
+        let host = Self::new(policy, Instant::now())?;
+        Self::forwarding(&host.0.policy.settings.config)
+            .map(|_| managed::Client::new(host))
+            .transpose()?;
+        Ok(())
+    }
+    fn instructions(config: &crate::Config) -> String {
         let mut text = String::new();
         for (setting, description) in [
             (
-                "MCP_JS_FETCH",
+                &config.fetch,
                 " fetch() is available for configured origins.",
             ),
             (
-                "MCP_JS_IMPORTS",
+                &config.imports,
                 " Remote imports are available for configured origins.",
             ),
         ] {
-            if env::var_os(setting).is_some() {
+            if setting.is_some() {
                 text.push_str(description);
             }
         }
         text
     }
 
-    fn forwarding() -> Option<&'static dyn ToolProvider> {
-        managed::configured().then_some(&managed::Forwarder)
+    fn forwarding(config: &crate::Config) -> Option<&'static dyn ToolProvider> {
+        (config.servers.is_some() && config.policy.is_some()).then_some(&managed::Forwarder)
     }
 
     fn register(

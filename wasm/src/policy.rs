@@ -1,13 +1,17 @@
 //! One trusted, locally compiled Rego policy per execution. A policy can
 //! restrict the host's configured capabilities, never turn them on.
-use std::{cell::RefCell, env, rc::Rc};
+use crate::embedded::Settings;
+use std::{cell::RefCell, rc::Rc};
 
 use serde_json::{Value, json};
 
 const RULE: &str = "data.mcp.wasi.allow";
 
 #[derive(Clone)]
-pub struct Policy(Rc<dyn Decision>);
+pub struct Policy {
+    decisions: Rc<dyn Decision>,
+    pub settings: Rc<Settings>,
+}
 
 trait Decision {
     fn allow(&self, capability: &str, details: &Value) -> bool;
@@ -42,19 +46,18 @@ impl Error {
 }
 
 impl Policy {
-    pub fn authorize(claims: &Value, code_bytes: usize) -> Result<Self, Error> {
-        let policy = Self::load(claims)?;
-        policy
-            .allow("run_js", &json!({"code_bytes": code_bytes}))
-            .then_some(policy)
+    pub fn authorize(self, code_bytes: usize) -> Result<Self, Error> {
+        self.allow("run_js", &json!({"code_bytes": code_bytes}))
+            .then_some(self)
             .ok_or(Error::Denied)
     }
 
-    pub fn load(claims: &Value) -> Result<Self, Error> {
-        let source = match env::var("MCP_JS_POLICY") {
-            Ok(source) => source,
-            Err(env::VarError::NotPresent) => return Ok(Self(Rc::new(HostDefaults))),
-            Err(_) => return Err(Error::Config),
+    pub fn load(claims: &Value, settings: Rc<Settings>) -> Result<Self, Error> {
+        let Some(source) = settings.config.policy.clone() else {
+            return Ok(Self {
+                decisions: Rc::new(HostDefaults),
+                settings,
+            });
         };
         let mut engine = regorus::Engine::new();
         engine
@@ -63,14 +66,17 @@ impl Policy {
         engine
             .compile_with_entrypoint(&RULE.into())
             .map_err(|_| Error::Config)?;
-        Ok(Self(Rc::new(Evaluator {
-            engine: RefCell::new(engine),
-            claims: claims.clone(),
-        })))
+        Ok(Self {
+            settings,
+            decisions: Rc::new(Evaluator {
+                engine: RefCell::new(engine),
+                claims: claims.clone(),
+            }),
+        })
     }
 
     pub fn allow(&self, capability: &str, details: &Value) -> bool {
-        self.0.allow(capability, details)
+        self.decisions.allow(capability, details)
     }
 
     /// Apply the same key visibility rule to both catalogs and execution history.

@@ -84,6 +84,7 @@ pub(crate) struct Caller {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Transport {
+    Embedded,
     Stdio,
     Http,
 }
@@ -93,6 +94,16 @@ tokio::task_local! {
 }
 
 impl Caller {
+    pub(crate) fn embedded() -> Self {
+        Self {
+            transport: Transport::Embedded,
+            issuer: None,
+            subject: None,
+            execution_id: None,
+            app_source: None,
+        }
+    }
+
     pub(crate) fn new(context: &RequestContext<RoleServer>) -> Self {
         let http = context.extensions.get::<http::request::Parts>();
         let principal = http.and_then(|p| p.extensions.get::<AuthenticatedPrincipal>());
@@ -328,6 +339,20 @@ pub(crate) struct Router<'a> {
 }
 
 impl<'a> Router<'a> {
+    /// A foreign host has no negotiated MCP client, app identity or input
+    /// continuation channel. Caller-supplied headers cannot grant any of them.
+    pub(crate) fn embedded(manager: &'a McpClientManager) -> Self {
+        Self {
+            manager,
+            context: None,
+            guest: None,
+            caller: Caller::embedded(),
+            target: None,
+            modern: false,
+            cancel: CancellationToken::new(),
+        }
+    }
+
     pub(crate) fn native(
         manager: &'a McpClientManager,
         context: &'a RequestContext<RoleServer>,

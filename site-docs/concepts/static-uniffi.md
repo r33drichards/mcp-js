@@ -8,7 +8,10 @@ those pieces come from the same release.
 
 The Rust `server` crate describes its exported types and operations with
 UniFFI metadata. The `mcp-v8-uniffi` crate packages that metadata and the
-implementation into `libmcp_v8_uniffi.a`. The archive already contains V8.
+implementation into `libmcp_v8_uniffi.a`. The archive contains the engines
+linked by that build. A Rust application that only needs QuickJS can use
+the [`mcp-js-uniffi` crate directly](../tutorials/wasm-server.md#embed-quickjs-in-rust).
+Rust calls the exported methods directly and needs no generated wrapper.
 
 The generator reads the metadata to produce a Swift wrapper, a C header
 and a module map. When Swift calls `Engine.callTool`, the wrapper converts
@@ -36,9 +39,34 @@ for rebuilding the Rust crates. Those files describe the Rust-to-V8
 interface. Swift uses the UniFFI wrapper. Mixing the two interfaces or
 linking another copy of V8 into the same host can break initialization.
 
+## What an embedded runtime keeps
+
+An application chooses an engine when it constructs `EmbeddedRuntime`.
+From then on it can ask for the tool catalog and call a tool in exactly
+the same way. A V8 runtime uses the supplied `Engine`, including its
+configured policies, stores and managed clients. The QuickJS runtime
+owns a worker so its thread-local engine stays on one thread even when
+different callers use the bindings.
+
+In QuickJS, each `run_js` starts a fresh context. Its variables and
+downstream sessions end with that invocation. Execution history and
+artifact bytes belong to the engine and remain available across calls
+through the same handle. Give unrelated callers separate engines. For
+example, sharing the stock service's URL need not mean sharing its
+credential, console history or results.
+
+The same tool can be available to scripts through `mcp.callTool` and to
+the host under a name such as `east__search`. The latter is a direct
+call that skips JavaScript. [Grant each path](../how-to/generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp)
+according to the caller's needs. A host exposing only `run_js` must still
+restrict which tools the script can call.
+
 ## What static linking leaves unchanged
 
-The guest still runs in the application's process. V8 reserves the sandbox
+The guest still runs in the application's process. Native QuickJS shares
+the process address space and has neither a WebAssembly boundary nor the
+V8 Sandbox. A worker thread keeps calls serialized but cannot contain a
+fatal engine failure. V8 reserves the sandbox
 at initialization. A static link cannot prove that the reservation succeeded
 on the deployment host. The linked probe checks this at runtime.
 

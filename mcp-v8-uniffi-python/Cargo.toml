@@ -14,4 +14,4 @@ v8-sandbox = ["server/v8-sandbox"]
 legacy-v8 = ["server/legacy-v8"]
 
 [dependencies]
-server = { path = "../server" }
+server = { path = "../server", features = ["embedded-quickjs"] }

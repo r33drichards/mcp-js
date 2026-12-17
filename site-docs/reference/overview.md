@@ -23,7 +23,7 @@ edited by hand:
 - [Runtime limits and overhead](embedded-runtime.md) covers supported builds, memory budgets, measured latency and fatal errors.
 - [Node.js SDK](node-sdk.md) lists engine methods and host-tool limits.
 - [Python SDK](python-sdk.md) lists constructor arguments, results and exceptions.
-- [Static UniFFI library](uniffi-bindings.md) lists native artifacts, generated wrappers and Swift signatures.
+- [Static UniFFI library](uniffi-bindings.md) lists native artifacts, generated wrappers and the [QuickJS and V8 tool interface](uniffi-bindings.md#embedded-tool-interface).
 
 For feature-level explanations and behaviour, see the
 [Concepts](../concepts/overview.md) section; for task recipes, see the

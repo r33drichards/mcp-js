@@ -1,7 +1,9 @@
 # Generate native UniFFI bindings
 
-Use this guide to generate language wrappers for the canonical `Engine`
-API from a local checkout. For a complete executable, follow
+Use this guide to generate language wrappers for `Engine` and
+`EmbeddedRuntime` from a local checkout. Rust applications can
+[import the QuickJS UniFFI crate directly](../tutorials/wasm-server.md#embed-quickjs-in-rust).
+For a complete executable, follow
 [Link a Swift app with the static UniFFI library](../tutorials/static-uniffi.md).
 To run JavaScript from Python, start with the
 [public Python SDK](python-sdk.md).
@@ -9,13 +11,39 @@ To run JavaScript from Python, start with the
 ## Prerequisites
 
 - A Rust toolchain that can build the workspace.
-- The repository's V8 build environment. `nix develop` is the supported setup
-  when Nix is available.
+- A C compiler for QuickJS. To build both engines, use the repository's
+  V8 build environment. `nix develop` is the supported setup when Nix
+  is available.
 - `uniffi-bindgen` version 0.32.0:
 
 ```bash
 cargo install uniffi --version 0.32.0 --locked --features cli
 ```
+
+## Generate QuickJS bindings without V8
+
+For a Linux host that needs only QuickJS, build `mcp-js-uniffi` and
+generate bindings in its own workspace. From the repository root run
+
+```bash
+(
+  cd wasm
+  cargo rustc --locked --release -p mcp-js-uniffi --crate-type cdylib
+  uniffi-bindgen generate --language python --no-format \
+    --out-dir target/quickjs-python target/release/libmcp_js_uniffi.so
+  cp target/release/libmcp_js_uniffi.so target/quickjs-python/
+)
+PYTHONPATH="$PWD/wasm/target/quickjs-python" python3 - <<'PY'
+import json
+import mcp_js_uniffi as js
+
+runtime = js.EmbeddedRuntime.quickjs(js.QuickJsConfig())
+print(runtime.call_tool("run_js", json.dumps({"code": "console.log(42)"})))
+PY
+```
+
+Look for `42` in the first content block. This wrapper exports QuickJS as
+`mcp_js_uniffi`. The remaining steps use the combined `server` wrapper.
 
 ## Use an existing archive
 
@@ -186,7 +214,110 @@ Bytes cross the boundary as `bytes`, never as JSON text, and failures are
 Node.js shape of this API and `node/tests/filesystem.test.ts` for the
 guest/native parity checks CI runs.
 
-### Check all generated languages
+## Connect an embedded runtime to MCP
+
+Start the [tutorial's stock service](../tutorials/wasm-server.md#2-start-the-stock-service).
+Set up the [raw Python bindings](#call-the-raw-python-bindings) from a build
+that includes `EmbeddedRuntime`. Run the following snippets together from
+the repository root. Both engines use the same host-supplied JSON array.
+
+```python
+from pathlib import Path
+import json
+import server
+
+sources = json.dumps([{
+    "name": "east", "transport": "http", "url": "http://127.0.0.1:18999/mcp"
+}])
+
+def check(runtime):
+    def call(name, arguments):
+        result = json.loads(runtime.call_tool(name, json.dumps(arguments)))
+        assert not result.get("isError"), result
+        return result["content"][0]["text"]
+
+    assert "east__search" in {tool.name for tool in runtime.list_tools()}
+    assert call("east__search", {"q": "tea"}) == "12"
+    code = """
+        const item = await mcp.callTool("east", "search", {q: "coffee"})
+        console.log(item.content[0].text)
+    """
+    run = json.loads(call("run_js", {"code": code}))
+    assert not run.get("error") and run["output"].strip() == "30", run
+```
+
+### QuickJS with a local Rego policy
+
+Pass policy **source** and the server list directly. The example grants
+guest calls through `mcp_tools` and direct forwarding through `mcp_proxy`.
+To allow scripts alone, remove the proxy rules and skip the direct lookup
+and call in `check`.
+
+```python
+quick = server.EmbeddedRuntime.quickjs(server.QuickJsConfig(
+    policy=Path("wasm/managed.rego").read_text(), servers=sources,
+))
+check(quick)
+```
+
+### V8 with host and guest grants
+
+Give the host permission to generate execution IDs, connect to the exact
+origin, discover tools, exchange messages and call `search`. Restrict
+the guest to that tool.
+The direct route also checks the `embedded` caller and the original tool
+name. Run this example with a stateless engine.
+
+```python
+def gate(expression):
+    source = "inline:js:function pre(i) { return {allow: (" + expression + ")} }"
+    return {"pre": [{"url": source}]}
+
+grants = {
+    "console": gate("i.level === 0"),
+    "service": gate("""
+        (i.operation === 'runtime.entropy' && i.metadata.purpose === 'executionId') ||
+        (i.metadata.server === 'east' && (
+            (i.operation === 'mcp.connect' && i.metadata.transport === 'http'
+                && i.metadata.origin === 'http://127.0.0.1:18999') ||
+            ['mcp.discover', 'mcp.send', 'mcp.receive', 'mcp.proxy'].includes(i.operation) ||
+            (i.operation === 'mcp.call' && i.metadata.tool === 'search')
+        ))
+    """),
+    "mcp_tools": gate("""
+        i.operation === 'mcp_call_tool' && i.server === 'east' && i.tool === 'search'
+    """),
+    "mcp_proxy": gate("""
+        i.surface === 'mcp' && i.caller.transport === 'embedded' && i.server === 'east'
+        && ['tools/list', 'tools/call'].includes(i.method)
+        && (i.name == null || i.name === 'search')
+    """),
+}
+limits = server.ExecutionLimitsBuilder().heap_memory_max_mb(64).execution_timeout_secs(5).build()
+config = server.EngineConfigBuilder().limits(limits).policies_json(json.dumps(grants)).build()
+engine = server.Engine.create_with_mcp(config, sources)
+try:
+    check(server.EmbeddedRuntime.v8(engine))
+finally:
+    engine.close()
+```
+
+For authenticated HTTP, use HTTPS and load `bearer_token` without the
+`Bearer ` prefix from a host secret. V8 also needs `mcp.attachCredential`
+in the [service grants](../concepts/mcp-client.md#service-operations).
+Grant `list_servers` and `list_tools` separately if a script needs
+discovery. Keep tokens out of scripts, logs and error messages.
+
+Both checks pass silently when the direct call returns 12 and the guest
+prints 30. During V8 protocol negotiation, FastMCP can log an initial
+HTTP 400 for `server/discover` before accepting `initialize`. Look for
+two successful `CallToolRequest` entries for each engine.
+
+Stop the stock service with **Ctrl+C** after testing. With
+`PYTHONPATH` still set, `python3 scripts/ci/check-embedded-runtimes.py`
+also tests authenticated calls and denied arguments on loopback.
+
+## Check all generated languages
 
 Run the repository smoke check:
 

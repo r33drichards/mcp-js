@@ -25,7 +25,10 @@ const INSTRUCTIONS: &str = concat!(
 );
 
 fn instructions(service: &Executions) -> String {
-    let mut text = format!("{INSTRUCTIONS}{}", Host::instructions());
+    let mut text = format!(
+        "{INSTRUCTIONS}{}",
+        Host::instructions(&service.settings.config)
+    );
     for provider in providers(service) {
         text.push_str(provider.guest_usage());
     }
@@ -65,7 +68,7 @@ fn providers(service: &Executions) -> impl Iterator<Item = &'static dyn ToolProv
                 .into_iter()
                 .flatten(),
         )
-        .chain(Host::forwarding())
+        .chain(Host::forwarding(&service.settings.config))
 }
 
 struct RunJs;
@@ -321,13 +324,7 @@ fn dispatch(request: CustomRequest, service: &Executions) -> Result<Value, Error
             info()
         ))),
         "ping" => Ok(json!({})),
-        "tools/list" => {
-            let mut tools = Vec::new();
-            for provider in providers(service) {
-                tools.extend(provider.list(service)?);
-            }
-            Ok(json!({"tools": tools}))
-        }
+        "tools/list" => Ok(json!({"tools": list_tools(service)?})),
         "tools/call" => {
             let call: CallToolRequestParams =
                 serde_json::from_value(params).map_err(invalid_params)?;
@@ -337,13 +334,10 @@ fn dispatch(request: CustomRequest, service: &Executions) -> Result<Value, Error
                     None,
                 ));
             }
-            let provider = providers(service)
-                .find(|provider| provider.accepts(&call.name))
-                .ok_or_else(|| ErrorData::invalid_params("Unknown tool", None))?;
-            provider.call(
+            call_tool(
+                service,
                 &call.name,
                 Value::Object(call.arguments.unwrap_or_default()),
-                service,
             )
         }
         _ => Err(ErrorData::new(
@@ -352,6 +346,25 @@ fn dispatch(request: CustomRequest, service: &Executions) -> Result<Value, Error
             None,
         )),
     }
+}
+
+pub(crate) fn list_tools(service: &Executions) -> Result<Vec<Value>, ErrorData> {
+    let mut tools = Vec::new();
+    for provider in providers(service) {
+        tools.extend(provider.list(service)?);
+    }
+    Ok(tools)
+}
+
+pub(crate) fn call_tool(
+    service: &Executions,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, ErrorData> {
+    providers(service)
+        .find(|provider| provider.accepts(name))
+        .ok_or_else(|| ErrorData::invalid_params("Unknown tool", None))?
+        .call(name, arguments, service)
 }
 
 fn invalid_params(error: serde_json::Error) -> ErrorData {

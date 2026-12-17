@@ -18,8 +18,8 @@ Start with the [local service policy](how-to/policies.md#start-a-local-server).
 The CLI needs authority for its own transport and storage. Grant guest
 operations separately, including console output. To run JavaScript inside
 your own application, start with the [embedded libraries](install/embedded-libraries.md)
-for Node.js, Python and static UniFFI. Embedded applications can run pure
-computation without a policy.
+for Node.js, Python, Rust and UniFFI. You can [embed QuickJS in Rust](tutorials/wasm-server.md#embed-quickjs-in-rust)
+or [connect either embedded engine to downstream MCP tools](how-to/generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp).
 
 To run **the server itself as WebAssembly**, [choose a WASI or WASIX
 package](install/overview.md#webassembly-server). Both run scripts with

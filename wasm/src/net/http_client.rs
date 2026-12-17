@@ -1,4 +1,4 @@
-//! One HTTP/1.1 exchange on a fresh, deadline-bound WASIX socket. ureq-proto
+//! One HTTP/1.1 exchange on a fresh, deadline-bound host socket. ureq-proto
 //! handles framing only. Never follow redirects or consult ambient proxies.
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -30,8 +30,9 @@ pub fn send(
     headers: &[(String, String)],
     body: &[u8],
     deadline: Instant,
+    ca_cert: Option<&str>,
 ) -> Result<Response, String> {
-    send_one(url, method, headers, body, deadline).map_err(|e| e.to_string())
+    send_one(url, method, headers, body, deadline, ca_cert).map_err(|e| e.to_string())
 }
 
 fn check_deadline(deadline: Instant) -> Result<(), Error> {
@@ -47,6 +48,7 @@ fn send_one(
     headers: &[(String, String)],
     body: &[u8],
     deadline: Instant,
+    ca_cert: Option<&str>,
 ) -> Result<Response, Error> {
     check_deadline(deadline)?;
     if !matches!(url.scheme(), "http" | "https")
@@ -75,7 +77,7 @@ fn send_one(
     }
     let request = request.body(())?;
     let mut tls = (url.scheme() == "https")
-        .then(|| tls_client(host.as_str()))
+        .then(|| tls_client(host.as_str(), ca_cert))
         .transpose()?;
     let mut socket = super::socket::connect(&host, port, deadline)?;
     let mut encrypted;
@@ -91,11 +93,11 @@ fn send_one(
     Ok(response)
 }
 
-fn tls_client(host: &str) -> Result<ClientConnection, Error> {
+fn tls_client(host: &str, ca_cert: Option<&str>) -> Result<ClientConnection, Error> {
     let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(extra) = std::env::var_os("MCP_JS_CA_CERT") {
+    if let Some(extra) = ca_cert {
         const INVALID: &str = "MCP_JS_CA_CERT must contain one valid PEM CA certificate";
-        let pem = extra.to_str().ok_or(INVALID)?.trim();
+        let pem = extra.trim();
         // PemObject accepts bundles and ignores surrounding prose. The
         // deployment setting is deliberately restricted to a single PEM.
         if !pem.starts_with("-----BEGIN CERTIFICATE-----")

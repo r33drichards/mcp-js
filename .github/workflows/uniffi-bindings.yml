@@ -6,6 +6,7 @@ on:
     paths:
       - "mcp-v8-uniffi/**"
       - "mcp-v8-uniffi-python/**"
+      - "wasm/**"
       - ".github/actions/build-embedded-library/**"
       - "python/**"
       - "scripts/prepare-python-package.py"

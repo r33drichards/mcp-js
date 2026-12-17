@@ -2,7 +2,6 @@
 //! catalog and invocation path. Only the host knows the URLs and credentials.
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashSet};
-use std::env;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -28,10 +27,6 @@ const UNKNOWN: &str = "Unknown or unavailable MCP tool";
 const INVALID: &str = "Invalid downstream MCP tool catalog";
 const BAD_ARGS: &str = "Invalid MCP tool arguments";
 const LIMIT: usize = 1024 * 1024;
-
-pub(super) fn configured() -> bool {
-    env::var_os("MCP_JS_SERVERS").is_some() && env::var_os("MCP_JS_POLICY").is_some()
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,11 +180,18 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn new(network: Network) -> Result<Self, &'static str> {
-        let config = env::var("MCP_JS_SERVERS").map_err(|_| CONFIG)?;
+        let config = network
+            .0
+            .policy
+            .settings
+            .config
+            .servers
+            .as_deref()
+            .ok_or(CONFIG)?;
         if config.len() > 64 * 1024 {
             return Err(CONFIG);
         }
-        let servers: Vec<Config> = serde_json::from_str(&config).map_err(|_| CONFIG)?;
+        let servers: Vec<Config> = serde_json::from_str(config).map_err(|_| CONFIG)?;
         if servers.is_empty() || servers.len() > 16 {
             return Err(CONFIG);
         }
@@ -254,10 +256,7 @@ impl Client {
         name: Option<&str>,
         args: Option<&Value>,
     ) -> bool {
-        let transport = match env::var_os("REQUEST_METHOD") {
-            Some(_) => "http",
-            None => "stdio",
-        };
+        let transport = self.policy.settings.transport;
         let mut input = json!({"server":server, "operation":method, "method":method,
             "surface":"mcp", "caller":{"transport":transport}});
         for (claim, field) in [("iss", "issuer"), ("sub", "subject")] {
@@ -300,8 +299,8 @@ fn qualified(server: &str, name: &str) -> Option<String> {
     schema::qualified_name(server, name, &["runjs__"])
 }
 
-fn client(claims: &Value) -> Result<Client, ErrorData> {
-    let policy = Policy::load(claims).map_err(|e| internal(e.message()))?;
+fn client(service: &Executions) -> Result<Client, ErrorData> {
+    let policy = service.policy().map_err(|e| internal(e.message()))?;
     let network =
         Network::new(policy, Instant::now() + Duration::from_secs(30)).map_err(internal)?;
     Client::new(network).map_err(internal)
@@ -324,7 +323,7 @@ impl ToolProvider for Forwarder {
 
     fn list(&self, service: &Executions) -> Result<Vec<Value>, ErrorData> {
         let claims = &service.claims;
-        let client = client(claims)?;
+        let client = client(service)?;
         let mut tools = Vec::new();
         for (alias, source) in client.sources.iter() {
             if !client.proxy(claims, alias, "tools/list", None, None) {
@@ -356,7 +355,7 @@ impl ToolProvider for Forwarder {
             .split_once("__")
             .filter(|(alias, tool)| qualified(alias, tool).is_some())
             .ok_or_else(unknown)?;
-        let client = client(claims)?;
+        let client = client(service)?;
         if !client.proxy(claims, alias, "tools/call", Some(tool), Some(&args)) {
             return Err(denied());
         }

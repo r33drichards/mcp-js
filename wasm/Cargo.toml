@@ -7,12 +7,16 @@ license = "AGPL-3.0-only"
 
 # Keep WASI builds independent of the native workspace's V8 and OS dependencies.
 [workspace]
+members = ["uniffi"]
+default-members = ["."]
+resolver = "3"
 
 [features]
-wasix = ["dep:wasix", "dep:ureq-proto", "dep:rustls", "dep:webpki-roots", "dep:jsonschema"]
+generate-bindings = ["rquickjs/bindgen"]
+wasix = ["network"]
+network = ["dep:wasix", "dep:ureq-proto", "dep:rustls", "dep:webpki-roots", "dep:jsonschema"]
 
 [dependencies]
-wasix = { version = "0.13.2", optional = true }
 ureq-proto = { version = "0.7.2", default-features = false, features = ["client"], optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
@@ -44,6 +48,9 @@ swc_core = { version = "54", features = [
 ] }
 tracing = "0.1"
 jsonschema = { version = "0.30", default-features = false, optional = true }
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+wasix = { version = "0.13.2", optional = true }
 
 [profile.release]
 opt-level = "s"

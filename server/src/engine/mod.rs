@@ -24,6 +24,13 @@ pub mod execution_worker;
 pub mod fetch;
 pub mod fetch_auth;
 pub mod ffi;
+#[cfg(feature = "embedded-quickjs")]
+#[path = "../../../wasm/uniffi/src/runtime.rs"]
+mod embedded_runtime;
+#[cfg(feature = "embedded-quickjs")]
+mod embedded_v8;
+#[cfg(feature = "embedded-quickjs")]
+pub use embedded_runtime::{EmbeddedError, EmbeddedRuntime, QuickJsConfig};
 pub mod ffi_config;
 pub mod fs;
 pub mod fs_chunker;

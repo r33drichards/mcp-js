@@ -52,6 +52,13 @@ pub(crate) use lifecycle::{
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpServerAuth {
+    /// Per-source secret supplied by an embedding host. Never accept this
+    /// internal variant via the CLI or expose the token in source metadata.
+    #[serde(skip_deserializing)]
+    Bearer {
+        #[serde(skip_serializing)]
+        token: String,
+    },
     /// Interactive browser OAuth 2.1 authorization-code flow configuration.
     OauthBrowser {
         #[serde(default)]
@@ -72,6 +79,7 @@ pub enum McpServerAuth {
 impl std::fmt::Debug for McpServerAuth {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Bearer { .. } => formatter.write_str("Bearer([REDACTED])"),
             Self::OauthBrowser {
                 scope,
                 client_id,
@@ -127,6 +135,14 @@ pub struct McpServerConfig {
 impl McpServerConfig {
     /// Check OAuth prerequisites before opening a transport.
     pub fn validate_for_connection(&self) -> Result<(), String> {
+        if let Some(McpServerAuth::Bearer { token }) = &self.auth
+            && (!matches!(self.transport, McpServerTransport::Http { .. })
+                || token.is_empty()
+                || token.len() > 8192
+                || !token.bytes().all(|b| b.is_ascii_graphic()))
+        {
+            return Err("Invalid MCP HTTP bearer credential".into());
+        }
         if self.auth.is_none() {
             return Ok(());
         }

@@ -3,7 +3,8 @@
 Recipes for connecting upstream MCP servers to mcp-v8 and using them from JavaScript.
 
 For the Wasmer build, use [Connect and forward downstream MCP tools
-on WASIX](wasix-mcp.md).
+on WASIX](wasix-mcp.md). For in-process QuickJS or V8, see
+[Connect an embedded runtime to MCP](generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp).
 
 ## Authorize the service and the guest
 

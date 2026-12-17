@@ -11,6 +11,7 @@ const ROOT: &str = "/data";
 const MAX_FILE: usize = 256 * 1024;
 const MAX_TRANSFER: usize = 1024 * 1024;
 const MAX_OPERATIONS: usize = 128;
+#[cfg(target_os = "wasi")]
 const MAX_ENTRIES: usize = 256;
 
 struct Stat {
@@ -49,10 +50,10 @@ fn valid_path(path: &str) -> bool {
 }
 
 pub fn install<'js>(ctx: &Ctx<'js>, policy: Policy) -> rquickjs::Result<()> {
-    let mut storage: Box<dyn Storage> = match std::env::var("MCP_JS_FS").as_deref() {
-        Ok("memory") => Box::new(Memory(BTreeMap::from([(ROOT.to_owned(), None)]))),
-        Ok("read") => Box::new(Mounted(None)),
-        Ok("readwrite") => Box::new(Mounted(Some(MountWriter))),
+    let mut storage: Box<dyn Storage> = match policy.settings.filesystem.as_deref() {
+        Some("memory") => Box::new(Memory(BTreeMap::from([(ROOT.to_owned(), None)]))),
+        Some("read") => Box::new(Mounted(None)),
+        Some("readwrite") => Box::new(Mounted(Some(MountWriter))),
         _ => return Ok(()),
     };
     let mut operations = MAX_OPERATIONS;

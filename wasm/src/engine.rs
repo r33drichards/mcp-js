@@ -154,15 +154,13 @@ struct Script {
 
 impl Script {
     fn configured(
+        source: Option<&str>,
         setting: &str,
         module: &'static str,
         prefix: &'static str,
     ) -> Result<Option<Self>, String> {
-        std::env::var_os(setting)
+        source
             .map(|source| {
-                let source = source
-                    .to_str()
-                    .ok_or_else(|| format!("{prefix}invalid UTF-8"))?;
                 if source.len() > crate::MAX_REQUEST as usize {
                     return Err(format!("{prefix}{setting} exceeds 256 KiB"));
                 }
@@ -180,9 +178,18 @@ impl Script {
             .transpose()
     }
 
-    fn stages(code: String) -> Result<impl Iterator<Item = Self>, String> {
-        let init = Self::configured("MCP_JS_INIT_SCRIPT", "init.js", "init script failed: ")?;
+    fn stages(
+        code: String,
+        config: &crate::Config,
+    ) -> Result<impl Iterator<Item = Self> + use<>, String> {
+        let init = Self::configured(
+            config.init_script.as_deref(),
+            "MCP_JS_INIT_SCRIPT",
+            "init.js",
+            "init script failed: ",
+        )?;
         let before = Self::configured(
+            config.pre_run_script.as_deref(),
             "MCP_JS_PRE_RUN_SCRIPT",
             "pre_run.js",
             "pre-run script failed: ",
@@ -204,7 +211,7 @@ fn execute(
 ) -> Result<(), Failure> {
     let start = Instant::now();
     let deadline = start + program.timeout;
-    let stages = Script::stages(program.code)?;
+    let stages = Script::stages(program.code, &policy.settings.config)?;
 
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(program.memory_bytes);
@@ -280,7 +287,7 @@ fn install<'js>(
     ))?;
 
     web::install(ctx, bindings.policy.clone())?;
-    Host::forwarding()
+    Host::forwarding(&bindings.policy.settings.config)
         .into_iter()
         .try_for_each(|provider| provider.install(ctx, &bindings.host))?;
     bindings.host.install(ctx)?;

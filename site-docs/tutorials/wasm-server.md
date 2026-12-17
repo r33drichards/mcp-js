@@ -40,6 +40,10 @@ in the directory that contains `wasm/` and `.venv/`.
 
 ## 2. Start the stock service
 
+If you came here for an embedded runtime, you can skip Wasmer and the
+ZIP. Run just the two Python setup commands in step 1 in an empty
+directory.
+
 Save this as `stock.py`. It offers one tool called `search` over
 Streamable HTTP. The tool takes a product name and returns a count.
 
@@ -185,10 +189,79 @@ completed 42
 
 Each client run closes its Wasmer process automatically, clearing the
 in-memory history. That's why the client looks up the ID before leaving
-the `async with` block. Press **Ctrl+C** in the first terminal to stop
-the stock service.
+the `async with` block. Leave the stock service running to try the Rust
+example below, or press **Ctrl+C** to stop it.
 
 You've used the same downstream tool from an MCP client and from
 TypeScript. Next, [connect your own server](../how-to/wasix-mcp.md),
 [save and retrieve an artifact](../how-to/wasm-server.md#keep-artifacts-across-requests)
 or explore [how calls and permissions work](../concepts/wasm-server.md).
+
+## Embed QuickJS in Rust
+
+Now run the same calculation inside a Rust program. You can start here
+with just the [stock service](#2-start-the-stock-service) running, a Rust
+toolchain, a C compiler and a checkout of mcp-js containing `wasm/uniffi/`.
+The release ZIPs only supply the commands.
+
+In the parent directory of the `mcp-js` checkout, run `cargo new stock-client`.
+Add these lines under `[dependencies]` in `stock-client/Cargo.toml`.
+
+```toml
+mcp-js-uniffi = { path = "../mcp-js/wasm/uniffi" }
+serde_json = "1"
+```
+
+Replace `stock-client/src/main.rs` with this program. The host registers
+`east` and gives the engine the same policy used in the Wasmer example.
+
+```rust
+use mcp_js_uniffi::{EmbeddedRuntime, QuickJsConfig};
+use serde_json::{Value, json};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = EmbeddedRuntime::quickjs(QuickJsConfig {
+        policy: Some(include_str!("../../mcp-js/wasm/managed.rego").into()),
+        servers: Some(json!([{
+            "name": "east", "transport": "http", "url": "http://127.0.0.1:18999/mcp"
+        }]).to_string()),
+        ..QuickJsConfig::default()
+    })?;
+    assert!(engine.list_tools()?.iter().any(|tool| tool.name == "east__search"));
+    let call = |name: &str, args: Value| -> Result<String, Box<dyn std::error::Error>> {
+        let raw = engine.call_tool(name.into(), args.to_string())?;
+        let reply: Value = serde_json::from_str(&raw)?;
+        let text = reply["content"][0]["text"].as_str().ok_or("missing result")?;
+        if reply["isError"] == true {
+            return Err(text.into());
+        }
+        Ok(text.to_owned())
+    };
+    println!("Tea {}", call("east__search", json!({"q": "tea"}))?);
+
+    let code = r#"
+        let total: number = 0
+        for (const q of ["tea", "coffee"]) {
+            const item = await mcp.callTool("east", "search", { q })
+            total += Number(item.content[0].text)
+        }
+        console.log(total)
+    "#;
+    let text = call("run_js", json!({"code": code}))?;
+    let run: Value = serde_json::from_str(&text)?;
+    if let Some(error) = run["error"].as_str() {
+        return Err(error.into());
+    }
+    println!("Total {}", run["output"].as_str().ok_or("missing output")?);
+    Ok(())
+}
+```
+
+Run `cargo run` inside `stock-client/`. Expect `Tea 12` and `Total 42`.
+The first line came directly from a forwarded MCP tool. For the second,
+the embedded engine ran TypeScript and returned its console output in the
+first MCP text block. Only the stock service runs in a separate process.
+Press **Ctrl+C** in its terminal when finished.
+
+See the [Rust and UniFFI reference](../reference/uniffi-bindings.md#embedded-tool-interface)
+to integrate the same tool calls into another host.

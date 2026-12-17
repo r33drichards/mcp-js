@@ -1,0 +1,65 @@
+//! MCP JavaScript runtime with a reusable in-process QuickJS host.
+mod embedded;
+pub use embedded::{Config, QuickJs};
+mod artifacts;
+mod auth;
+mod cgi;
+// The native host derives UniFFI bindings for these shared wire types.
+macro_rules! host_record {
+    ($item:item) => {
+        $item
+    };
+}
+#[path = "../../server/src/engine/artifact_service.rs"]
+mod artifact_service;
+mod artifact_store;
+#[path = "../../server/src/engine/console_page.rs"]
+mod console_page;
+mod engine;
+#[path = "../../server/src/engine/execution_service.rs"]
+mod execution_service;
+mod executions;
+mod files;
+mod history;
+mod host;
+mod mcp;
+mod modules;
+mod policy;
+mod web;
+
+use std::io::{self, BufRead, Read, Write};
+
+const MAX_REQUEST: u64 = 256 * 1024;
+
+pub fn serve() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--cgi")
+        || std::env::var_os("REQUEST_METHOD").is_some()
+    {
+        return cgi::serve();
+    }
+
+    let service = executions::Executions::stdio().map_err(|e| io::Error::other(e.message()))?;
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let count = input
+            .by_ref()
+            .take(MAX_REQUEST + 1)
+            .read_until(b'\n', &mut line)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let reply = if line.len() as u64 > MAX_REQUEST && !line.ends_with(b"\n") {
+            input.skip_until(b'\n')?;
+            Some(mcp::invalid_request("Message exceeds 256 KiB"))
+        } else {
+            mcp::handle(&line, &service)
+        };
+        if let Some(value) = reply {
+            writeln!(output, "{value}")?;
+            output.flush()?;
+        }
+    }
+}

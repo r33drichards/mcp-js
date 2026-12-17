@@ -260,8 +260,10 @@ The host's grants remain the upper bound. Every decision includes
 | `mcp_proxy` | Direct access only. `surface: "mcp"`, `server`, `caller` and matching `method` and `operation`. `tools/list` checks the source first, then each original `name`. `tools/call` checks the original `name` and `arguments`. |
 
 `url_parsed` contains `scheme`, `host`, `port`, `path` and `query`.
-`caller.transport` is `stdio` or `http`. Verified JWT strings `iss` and
-`sub` supply `caller.issuer` and `caller.subject` when present.
+`caller.transport` is `stdio` or `http` for the command and `embedded`
+for [in-process calls](uniffi-bindings.md#embedded-tool-interface).
+Verified JWT strings `iss` and `sub` supply `caller.issuer` and
+`caller.subject` when present.
 
 ## Guest APIs
 

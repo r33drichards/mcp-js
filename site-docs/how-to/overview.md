@@ -10,6 +10,7 @@ end-to-end, build-something-real walkthroughs, see the
 - [Embed the Node.js SDK](native-javascript-sdk.md) and register a host tool.
 - [Embed the Python SDK](python-sdk.md) and handle errors and permissions.
 - [Generate native UniFFI bindings](generate-uniffi-bindings.md) and verify a static link.
+- [Connect an embedded runtime to MCP](generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp) with QuickJS or V8.
 - [Measure and upgrade an embedded runtime](embedded-runtime.md) and recover saved state.
 
 ## Guides by feature

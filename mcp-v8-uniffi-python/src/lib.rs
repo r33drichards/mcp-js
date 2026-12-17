@@ -27,3 +27,5 @@ pub use server::engine::host_tools::{
 };
 
 pub use server::engine::mcp_js_v8_sandbox_enabled;
+
+pub use server::engine::{EmbeddedError, EmbeddedRuntime, QuickJsConfig};
