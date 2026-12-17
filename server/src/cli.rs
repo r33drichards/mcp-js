@@ -833,6 +833,11 @@ pub struct Cli {
     /// reconnect without opening a browser. The callback binds to localhost on
     /// redirect_port (or an available port). See the README for headless
     /// authorization and cache-file security.
+    /// For an HTTP source with a static token, set
+    /// `"auth": {"type": "bearer", "bearer_env": "WEECHAT_MCP_TOKEN"}`.
+    /// Set the named variable to the raw token in the server environment.
+    /// Use HTTPS or loopback HTTP. If a service policy is configured,
+    /// it must allow reading and attaching the credential.
     /// Compact and structured sources use the same `policies.mcp_proxy`
     /// hooks. Every operation needs explicit approval. A pre hook returning
     /// `{allow: true}` approves all eligible proxy requests. Return

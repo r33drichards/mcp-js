@@ -482,6 +482,13 @@ The session database path defaults to `/tmp/mcp-v8-sessions` and can be overridd
 
 ## Integration
 
+## Bearer authentication for upstream MCP servers
+
+For Streamable HTTP, add `"auth": {"type":"bearer","bearer_env":"WEECHAT_MCP_TOKEN"}`
+to a structured source in `--mcp-config` or `mcp_servers`. Set the named
+environment variable to the raw credential. See the
+[configuration examples and service grants](../site-docs/how-to/mcp-client.md#use-a-bearer-token-for-an-http-upstream).
+
 ## Browser OAuth for Upstream MCP Servers
 
 `mcp-v8` can call an OAuth-protected Streamable HTTP MCP server from JavaScript

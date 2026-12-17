@@ -111,6 +111,64 @@ mcp-v8 --policies-json policies.json --http-port 8080 --mcp-config mcp-servers.j
 
 `--mcp-server` entries and `--mcp-config` entries are merged at startup; all server names must be unique across both sources.
 
+## Use a bearer token for an HTTP upstream
+
+Set the raw token in the server process environment through your secret
+manager. Reference the variable in `--config` using this TOML fragment.
+
+```toml
+[[mcp_servers]]
+name = "weechat"
+transport = "http"
+url = "https://chat.example.org/mcp"
+auth = { type = "bearer", bearer_env = "WEECHAT_MCP_TOKEN" }
+```
+
+The equivalent array for `--mcp-config` or the JSON `mcp_servers` field is
+
+```json
+[
+  {
+    "name": "weechat",
+    "transport": "http",
+    "url": "https://chat.example.org/mcp",
+    "auth": { "type": "bearer", "bearer_env": "WEECHAT_MCP_TOKEN" }
+  }
+]
+```
+
+Use HTTPS or local loopback HTTP. Supply just the token, without the
+`Bearer ` prefix. The host reads it at connection and reconnection.
+A missing, empty or malformed value fails the connection before the
+first request. Restart the service to load a new process environment.
+The compact `--mcp-server` syntax has no auth fields.
+
+If you use a [service policy](../concepts/mcp-client.md#service-operations),
+allow the host to read this variable for this upstream and attach the
+credential. You can add these decisions to your existing service pre hook.
+
+```js
+if (operation === "runtime.environment" && metadata.name === "WEECHAT_MCP_TOKEN") {
+  return { allow: true }
+}
+if (operation === "identity.readCredential" && metadata.server === "weechat" &&
+    metadata.origin === "https://chat.example.org" &&
+    metadata.reference === "WEECHAT_MCP_TOKEN" && metadata.action === "read") {
+  return { allow: true }
+}
+if (operation === "mcp.attachCredential" && metadata.server === "weechat") {
+  return { allow: true }
+}
+```
+
+The credential identifies the host to the upstream. All permitted callers
+share that upstream account. Restrict callers and methods with
+`policies.mcp_proxy` and tool calls with `policies.mcp_tools`. With
+[event streaming](#stream-events) enabled, the example source qualifies
+`message.created` as `weechat__message.created`. Discovery, tool calls
+and streams use the same credential. The server removes reserved token
+variables from configured stdio upstream environments.
+
 ## Control proxy access with hooks
 
 Use `policies.mcp_proxy` in a TOML file passed to `--config`. The same
