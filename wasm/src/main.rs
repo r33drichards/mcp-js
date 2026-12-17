@@ -1,6 +1,12 @@
+mod artifacts;
+mod auth;
 mod cgi;
 mod engine;
+mod files;
 mod mcp;
+mod modules;
+mod policy;
+mod web;
 
 use std::io::{self, BufRead, Read, Write};
 
@@ -29,7 +35,7 @@ fn main() -> io::Result<()> {
             input.skip_until(b'\n')?;
             Some(mcp::invalid_request("Message exceeds 256 KiB"))
         } else {
-            mcp::handle(&line)
+            mcp::handle(&line, &serde_json::json!({}))
         };
         if let Some(value) = reply {
             writeln!(output, "{value}")?;

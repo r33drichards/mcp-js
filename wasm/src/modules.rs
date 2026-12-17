@@ -1,0 +1,114 @@
+//! Resolve exact specifiers against in-memory ESM only. No URL, filesystem,
+//! package lookup, or access to the native server's host-backed modules.
+use std::collections::{HashMap, HashSet};
+use std::env;
+
+use rquickjs::loader::{BuiltinLoader, ImportAttributes, Resolver};
+use rquickjs::{Ctx, Error, Runtime};
+use serde_json::json;
+
+use crate::policy::Policy;
+
+struct BundledResolver {
+    names: HashSet<String>,
+    policy: Policy,
+}
+
+impl Resolver for BundledResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        if !self.names.contains(name) {
+            return Err(Error::new_resolving_message(
+                base,
+                name,
+                "Not a bundled module",
+            ));
+        }
+        if !self.policy.allow("module", &json!({ "specifier": name })) {
+            return Err(Error::new_resolving_message(
+                base,
+                name,
+                "Module denied by policy",
+            ));
+        }
+        Ok(name.to_owned())
+    }
+}
+
+// Keep this allowlist independent of the native module registry. In particular,
+// the generated path/events modules use a virtual process, never WASI's env.
+macro_rules! node {
+    ($name:literal, $file:literal) => {
+        (
+            concat!("node:", $name),
+            include_str!(concat!(
+                "../../server/src/engine/node_compat/",
+                $file,
+                ".js"
+            )),
+        )
+    };
+}
+
+const BUILTINS: &[(&str, &str)] = &[
+    node!("assert", "assert"),
+    ("node:assert/strict", include_str!("assert_strict.js")),
+    node!("buffer", "gen/buffer"),
+    node!("console", "console"),
+    node!("diagnostics_channel", "diagnostics_channel"),
+    node!("events", "gen/events"),
+    ("node:fs", include_str!("node_fs.js")),
+    ("node:fs/promises", include_str!("node_fs_promises.js")),
+    node!("path", "gen/path"),
+    node!("perf_hooks", "perf_hooks"),
+    ("node:process", include_str!("process.js")),
+    node!("querystring", "gen/querystring"),
+    node!("stream", "stream"),
+    node!("stream/web", "stream_web"),
+    node!("timers", "timers"),
+    node!("timers/promises", "timers_promises"),
+    node!("url", "url"),
+    node!("util", "util"),
+    node!("util/types", "util_types"),
+];
+
+pub fn install(runtime: &Runtime, policy: Policy) -> Result<(), String> {
+    let mut names = HashSet::new();
+    let mut loader = BuiltinLoader::default();
+    for &(name, source) in BUILTINS {
+        names.insert(name.to_owned());
+        loader.add_module(name, source);
+    }
+
+    // The deployment can supply extra JavaScript modules. Neither the host
+    // environment nor any mechanism for changing this registry reaches JS.
+    if let Some(raw) = env::var_os("MCP_JS_MODULES") {
+        if raw.len() > 256 * 1024 {
+            return Err("MCP_JS_MODULES exceeds 256 KiB".into());
+        }
+        let modules: HashMap<String, String> = raw
+            .to_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .ok_or("MCP_JS_MODULES must be a JSON object mapping names to ESM source strings")?;
+        for (name, source) in modules {
+            if name.is_empty()
+                || name.trim() != name
+                || name.starts_with("node:")
+                || name == "run_js.js"
+                || name.contains('\0')
+                || source.contains('\0')
+            {
+                return Err("Invalid or reserved module in MCP_JS_MODULES".into());
+            }
+            names.insert(name.clone());
+            loader.add_module(name, source);
+        }
+    }
+    runtime.set_loader(BundledResolver { names, policy }, loader);
+    Ok(())
+}

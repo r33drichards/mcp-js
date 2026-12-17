@@ -7,7 +7,8 @@ on:
       - 'wasm/**'
       - 'server/src/engine/console.js'
       - 'server/src/engine/timers.js'
-      - 'server/src/engine/web_compat/*.js'
+      - 'server/src/engine/web_compat/**'
+      - 'server/src/engine/node_compat/**'
       - 'server/src/engine/guest.rs'
       - 'server/tests/fixtures/stateless-run.ts'
       - 'server/src/engine/limits.rs'
@@ -24,6 +25,8 @@ jobs:
     timeout-minutes: 20
     env:
       WASI_SDK: ${{ github.workspace }}/.wasi-sdk
+      CC_wasm32_wasip1: ${{ github.workspace }}/.wasi-sdk/bin/clang
+      AR_wasm32_wasip1: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
       WASMER_DIR: ${{ github.workspace }}/.wasmer
     defaults:
       run:
@@ -52,13 +55,16 @@ jobs:
       - run: cargo clippy --locked --release --target wasm32-wasip1 -- -D warnings
       - run: cargo build --locked --release --target wasm32-wasip1
       - run: wasmer package build --check .
-      - run: python3 tests/smoke.py
+      - name: Test compiled WASI command and WCGI routes
+        run: python3 -m unittest discover -s tests -p '*.py' -v
       - uses: actions/upload-artifact@v4
         with:
           name: mcp-js-wasi
           if-no-files-found: error
           path: |
             wasm/README.md
+            wasm/THIRD_PARTY_NOTICES.txt
+            wasm/example.rego
             wasm/wasmer.toml
             wasm/target/wasm32-wasip1/release/mcp-js.wasm
             LICENSE

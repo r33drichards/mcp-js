@@ -3,8 +3,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rquickjs::{CatchResultExt, Context, Ctx, Error, Function, Module, Runtime};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::artifacts::{self, Artifacts};
+use crate::policy::{self, Policy};
+use crate::{files, modules, web};
 
 #[path = "../../server/src/engine/guest.rs"]
 mod guest;
@@ -75,16 +79,27 @@ impl Console {
     }
 }
 
-pub fn run_js(args: RunJs) -> StatelessResult {
+#[derive(Serialize)]
+pub struct RunResult {
+    #[serde(flatten)]
+    pub result: StatelessResult,
+    #[serde(skip_serializing_if = "Artifacts::is_empty")]
+    pub artifacts: Artifacts,
+}
+
+pub fn run_js(args: RunJs, claims: &Value) -> Result<RunResult, policy::Error> {
+    let policy = Policy::authorize(claims, args.code.len())?;
+    let outputs = Rc::new(RefCell::new(Artifacts::default()));
     let console = Rc::new(RefCell::new(Console::default()));
-    let result = prepare(args).and_then(|program| execute(program, console.clone()));
+    let result = prepare(args)
+        .and_then(|program| execute(program, console.clone(), policy, outputs.clone()));
     let mut output = std::mem::take(&mut console.borrow_mut().output);
     // Match native line-mode reads. Drop only the final console separator,
     // preserving newlines supplied by the guest, including trailing ones.
     if output.ends_with('\n') {
         output.pop();
     }
-    match result {
+    let result = match result {
         Ok(()) => StatelessResult::Completed { output },
         Err(mut error) => {
             error.truncate(error.floor_char_boundary(4096));
@@ -93,7 +108,11 @@ pub fn run_js(args: RunJs) -> StatelessResult {
                 error: Some(error),
             }
         }
-    }
+    };
+    Ok(RunResult {
+        result,
+        artifacts: std::mem::take(&mut *outputs.borrow_mut()),
+    })
 }
 
 fn prepare(args: RunJs) -> Result<GuestProgram, String> {
@@ -106,11 +125,16 @@ fn prepare(args: RunJs) -> Result<GuestProgram, String> {
     GuestProgram::javascript(&args.code, limits)
 }
 
-fn execute(program: GuestProgram, console: Rc<RefCell<Console>>) -> Result<(), String> {
+fn execute(
+    program: GuestProgram,
+    console: Rc<RefCell<Console>>,
+    policy: Policy,
+    outputs: Rc<RefCell<Artifacts>>,
+) -> Result<(), String> {
     let start = Instant::now();
     let deadline = start + program.timeout;
 
-    // No module loader, OS bindings or WASI handles are exposed to JavaScript.
+    // Resolve only registered in-memory modules. No default OS loader.
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(program.memory_bytes);
     runtime.set_max_stack_size(256 * 1024);
@@ -124,11 +148,20 @@ fn execute(program: GuestProgram, console: Rc<RefCell<Console>>) -> Result<(), S
         count.set(count.get() + if handled { -1 } else { 1 });
     })));
 
+    modules::install(&runtime, policy.clone())?;
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
     let result = context.with(|ctx| {
-        evaluate(&ctx, program.code, start, deadline, console.clone())
-            .catch(&ctx)
-            .map_err(|e| e.to_string())
+        evaluate(
+            &ctx,
+            program.code,
+            start,
+            deadline,
+            console.clone(),
+            policy,
+            outputs,
+        )
+        .catch(&ctx)
+        .map_err(|e| e.to_string())
     });
     if Instant::now() >= deadline {
         return Err("Execution timed out".into());
@@ -149,6 +182,8 @@ fn evaluate(
     start: Instant,
     deadline: Instant,
     console: Rc<RefCell<Console>>,
+    policy: Policy,
+    outputs: Rc<RefCell<Artifacts>>,
 ) -> rquickjs::Result<()> {
     let sink = console.clone();
     let write = Function::new(ctx.clone(), move |message: String, level: i32| {
@@ -169,6 +204,10 @@ fn evaluate(
         include_str!("../../server/src/engine/web_compat/structured_clone.js"),
         include_str!("../../server/src/engine/web_compat/globals.js")
     ))?;
+
+    web::install(ctx)?;
+    files::install(ctx, policy.clone())?;
+    artifacts::install(ctx, policy, outputs)?;
 
     let module = Module::evaluate(ctx.clone(), "run_js.js", code)?;
     loop {

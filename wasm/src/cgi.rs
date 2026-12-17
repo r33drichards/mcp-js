@@ -4,9 +4,8 @@ use std::io::{self, Read, Write};
 
 use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 
-use crate::{MAX_REQUEST, mcp};
+use crate::{MAX_REQUEST, auth, engine, mcp, policy};
 
 pub fn serve() -> io::Result<()> {
     let mut body = Vec::new();
@@ -40,29 +39,22 @@ fn route(body: &[u8]) -> (&'static str, Value) {
     if matches!(path.as_str(), "" | "/" | "/health") && method == "GET" {
         return ("200 OK", json!({"status":"ok","endpoint":"/mcp"}));
     }
-    if path != "/mcp" {
+    if !matches!(path.as_str(), "/mcp" | "/api/exec") {
         return ("404 Not Found", json!({"error":"Not found"}));
     }
     if method != "POST" {
         return ("405 Method Not Allowed", Value::Null);
     }
-    // This endpoint is for non-browser MCP clients.
+    // Both endpoints are for non-browser clients.
     if env::var_os("HTTP_ORIGIN").is_some() {
         return ("403 Forbidden", json!({"error":"Origin not allowed"}));
     }
-    let token = env::var("MCP_JS_TOKEN").unwrap_or_default();
-    if token.trim().len() < 32 {
-        return (
-            "503 Service Unavailable",
-            json!({"error":"Configure MCP_JS_TOKEN"}),
-        );
-    }
-    let auth = env::var("HTTP_AUTHORIZATION").unwrap_or_default();
-    let bearer = auth.strip_prefix("Bearer ").unwrap_or_default();
-    if !bool::from(bearer.as_bytes().ct_eq(token.as_bytes())) {
-        return ("401 Unauthorized", json!({"error":"Unauthorized"}));
-    }
-    if let Ok(version) = env::var("HTTP_MCP_PROTOCOL_VERSION")
+    let claims = match auth::authenticate() {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    if path == "/mcp"
+        && let Ok(version) = env::var("HTTP_MCP_PROTOCOL_VERSION")
         && !ProtocolVersion::KNOWN_VERSIONS
             .iter()
             .any(|v| v.as_str() == version)
@@ -81,16 +73,43 @@ fn route(body: &[u8]) -> (&'static str, Value) {
         );
     }
     if body.len() as u64 > MAX_REQUEST {
-        return (
-            "413 Content Too Large",
-            mcp::invalid_request("Message exceeds 256 KiB"),
-        );
+        let message = "Message exceeds 256 KiB";
+        let error = if path == "/mcp" {
+            mcp::invalid_request(message)
+        } else {
+            json!({"error": message})
+        };
+        return ("413 Content Too Large", error);
     }
-    match mcp::handle(body) {
+    if path == "/api/exec" {
+        return rest(body, &claims);
+    }
+    match mcp::handle(body, &claims) {
         Some(value) if value["error"].is_object() && value["id"].is_null() => {
             ("400 Bad Request", value)
         }
         Some(value) => ("200 OK", value),
         None => ("202 Accepted", Value::Null),
+    }
+}
+
+// WCGI responses are synchronous. Both transports use the same typed request,
+// verified claims, execution limits and guest bindings.
+fn rest(body: &[u8], claims: &Value) -> (&'static str, Value) {
+    let Ok(args) = serde_json::from_slice::<engine::RunJs>(body) else {
+        return (
+            "400 Bad Request",
+            json!({"error": "Invalid run_js arguments"}),
+        );
+    };
+    match engine::run_js(args, claims) {
+        Ok(run) => ("200 OK", json!(run)),
+        Err(error) => {
+            let status = match error {
+                policy::Error::Config => "503 Service Unavailable",
+                policy::Error::Denied => "403 Forbidden",
+            };
+            (status, json!({"error": error.message()}))
+        }
     }
 }

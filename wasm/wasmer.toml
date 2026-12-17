@@ -1,6 +1,6 @@
 [package]
 entrypoint = "serve"
-description = "Stateless JavaScript and TypeScript execution over MCP"
+description = "JavaScript and TypeScript execution over MCP or REST"
 license = "AGPL-3.0-only"
 
 [[module]]

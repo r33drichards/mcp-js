@@ -9,7 +9,13 @@ license = "AGPL-3.0-only"
 [workspace]
 
 [dependencies]
-rquickjs = "0.15"
+base64 = "0.22"
+encoding_rs = "0.8"
+jsonwebtoken = { version = "9.3.1", default-features = false }
+libc = "0.2"
+regorus = { version = "0.5", default-features = false, features = ["std", "regex", "glob"] }
+rquickjs = { version = "0.15", features = ["loader", "array-buffer"] }
+url = "2"
 rmcp = { path = "../vendor/rmcp", default-features = false }
 subtle = "2.6"
 serde = { version = "1", features = ["derive"] }

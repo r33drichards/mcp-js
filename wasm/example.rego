@@ -1,0 +1,25 @@
+package mcp.wasi
+
+# Run small scripts and return text files. Only allow reads under /data/public.
+default allow := false
+
+allow if {
+    input.capability == "run_js"
+    input.code_bytes <= 16384
+}
+
+allow if {
+    input.capability == "module"
+    input.specifier in {"node:assert", "node:util", "node:buffer"}
+}
+
+allow if {
+    input.capability == "artifact"
+    startswith(input.mime, "text/")
+}
+
+allow if {
+    input.capability == "filesystem"
+    input.operation == "readFile"
+    startswith(input.path, "/data/public/")
+}

@@ -6,12 +6,15 @@ use rmcp::model::{
 };
 use serde_json::{Value, json};
 
-use crate::engine;
+use crate::{engine, policy};
 
 const INSTRUCTIONS: &str = concat!(
     "Run inline JavaScript or TypeScript in a fresh QuickJS context. ",
     "Use console.log for output. Supports top-level await and timers. ",
-    "No imports, network, file, process or persistent state access."
+    "Use artifact(key, mime, data) to return a string or bytes with the result. ",
+    "Supports Web APIs and bundled ESM including node:buffer and node:util. ",
+    "If enabled, use fs or node:fs/promises under /data. ",
+    "Host policy applies. No outbound network, remote imports or subprocesses."
 );
 
 type Message = JsonRpcMessage<CustomRequest, Value, CustomNotification>;
@@ -20,7 +23,7 @@ pub fn invalid_request(message: &'static str) -> Value {
     json!({"jsonrpc":"2.0", "id":null, "error":ErrorData::invalid_request(message, None)})
 }
 
-pub fn handle(input: &[u8]) -> Option<Value> {
+pub fn handle(input: &[u8], claims: &Value) -> Option<Value> {
     let message = match serde_json::from_slice::<Message>(input) {
         Ok(Message::Request(message)) => message,
         Ok(_) => return None, // No response or execution for notifications.
@@ -30,13 +33,13 @@ pub fn handle(input: &[u8]) -> Option<Value> {
             return Some(json!({"jsonrpc":"2.0", "id":null, "error":error}));
         }
     };
-    Some(match dispatch(message.request) {
+    Some(match dispatch(message.request, claims) {
         Ok(result) => json!(Message::response(result, message.id)),
         Err(error) => json!(Message::error(error, Some(message.id))),
     })
 }
 
-fn dispatch(request: CustomRequest) -> Result<Value, ErrorData> {
+fn dispatch(request: CustomRequest, claims: &Value) -> Result<Value, ErrorData> {
     let supported = ProtocolVersion::known_up_to(&ProtocolVersion::LATEST_WITH_INITIALIZE);
     let mut capabilities = ServerCapabilities::default();
     capabilities.tools = Some(Default::default());
@@ -78,8 +81,17 @@ fn dispatch(request: CustomRequest) -> Result<Value, ErrorData> {
             }
             let args = Value::Object(call.arguments.unwrap_or_default());
             let input = serde_json::from_value(args).map_err(invalid_params)?;
-            let text = ContentBlock::json(engine::run_js(input))?;
-            Ok(json!(CallToolResult::success(vec![text])))
+            let run = engine::run_js(input, claims).map_err(|error| match error {
+                policy::Error::Config => ErrorData::internal_error(error.message(), None),
+                policy::Error::Denied => ErrorData::new(ErrorCode(-32003), error.message(), None),
+            })?;
+            let mut payload = json!(run.result);
+            if !run.artifacts.is_empty() {
+                payload["artifacts"] = json!(run.artifacts.metadata());
+            }
+            let mut content = vec![ContentBlock::json(payload)?];
+            content.extend(run.artifacts.content());
+            Ok(json!(CallToolResult::success(content)))
         }
         _ => Err(ErrorData::new(
             ErrorCode::METHOD_NOT_FOUND,

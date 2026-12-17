@@ -13,8 +13,10 @@ SHARED_SCRIPT = Path(__file__).resolve().parents[2] / "server/tests/fixtures/sta
 TOKEN = "dummy-token-for-local-smoke-tests-only"
 
 
-def run_module(data, *args, **env):
+def run_module(data, *args, volumes=(), **env):
     command = [os.environ.get("WASMER", "wasmer"), "run"]
+    for volume in volumes:
+        command.extend(["--volume", str(volume)])
     for key, value in env.items():
         command.extend(["--env", f"{key}={value}"])
     return subprocess.check_output(
