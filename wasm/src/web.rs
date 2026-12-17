@@ -3,15 +3,25 @@
 use base64::{Engine, alphabet, engine::general_purpose};
 use encoding_rs::{CoderResult, DecoderResult, Encoding};
 use rquickjs::function::{Func, MutFn, Opt};
-use rquickjs::{Ctx, Exception, Function, Result, TypedArray};
+use rquickjs::{Ctx, Exception, Function, Object, Result, TypedArray};
 use url::{Url, quirks};
 
-pub fn install(ctx: &Ctx<'_>) -> Result<()> {
+use crate::policy::Policy;
+
+mod crypto;
+mod url_pattern;
+
+pub fn install(ctx: &Ctx<'_>, policy: Policy) -> Result<()> {
+    let ops = Object::new(ctx.clone())?;
+    crypto::bind(&ops, policy)?;
+    url_pattern::bind(&ops)?;
     let install: Function = ctx.eval(concat!(
-        "(function (parse, reparse, normalize, newDecoder, encode64, decode64) {\n",
+        "(function (ops, parse, reparse, normalize, newDecoder, encode64, decode64) {\n",
         include_str!("web.js"),
         include_str!("../../server/src/engine/web_compat/encoding.js"),
         include_str!("../../server/src/engine/web_compat/url.js"),
+        include_str!("../../server/src/engine/web_compat/urlpattern.js"),
+        include_str!("../../server/src/engine/web_compat/crypto.js"),
         include_str!("../../server/src/engine/web_compat/vendor/web-streams-polyfill.js"),
         "\n;",
         include_str!("../../server/src/engine/web_compat/streams_extra.js"),
@@ -19,6 +29,7 @@ pub fn install(ctx: &Ctx<'_>) -> Result<()> {
         "\n})"
     ))?;
     install.call((
+        ops,
         Func::new(parse),
         Func::new(reparse),
         Func::new(normalize),

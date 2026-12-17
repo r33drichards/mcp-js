@@ -75,6 +75,10 @@ Add `--env "MCP_JS_POLICY=$(cat network.rego)"` before `-e stdio` in
 the command above. Keep both origin grants. Check that the results are
 still `42` and `10`, then press Ctrl+C in the first terminal.
 
+If you send a `FormData` body, also grant `entropy` for
+`input.operation == "getRandomValues"` with `input.out_length == 12`.
+The serializer needs those bytes to generate the multipart boundary.
+
 ## Configure production origins
 
 Use HTTPS. Imported code runs with the caller's permissions, so choose

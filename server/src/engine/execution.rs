@@ -83,15 +83,7 @@ pub struct ExecutionRecord {
     pub artifacts: Vec<ArtifactMeta>,
 }
 
-/// Summary returned by `list()`.
-#[derive(Debug, Clone, Serialize, uniffi::Record)]
-pub struct ExecutionSummary {
-    #[serde(rename = "execution_id")]
-    pub id: ExecutionId,
-    pub status: String,
-    pub started_at: String,
-    pub completed_at: Option<String>,
-}
+pub use super::execution_service::ExecutionSummary;
 
 // ── ExecutionRegistry ────────────────────────────────────────────────────
 

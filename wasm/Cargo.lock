@@ -1017,7 +1017,9 @@ dependencies = [
  "jsonschema",
  "jsonwebtoken",
  "libc",
+ "percent-encoding",
  "regorus",
+ "ring",
  "rmcp",
  "rquickjs",
  "rustls",
@@ -1030,6 +1032,7 @@ dependencies = [
  "tracing",
  "ureq-proto",
  "url",
+ "urlpattern",
  "uuid",
  "wasix",
  "webpki-roots",
@@ -2305,6 +2308,18 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+]
+
+[[package]]
+name = "urlpattern"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df16f50ef4cc145211879a3867ba757076b25dfee812040dcb0658bd9ae7904b"
+dependencies = [
+ "icu_properties",
+ "regex",
+ "serde",
+ "url",
 ]
 
 [[package]]

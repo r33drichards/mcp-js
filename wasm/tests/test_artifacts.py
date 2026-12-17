@@ -1,4 +1,4 @@
-"""Artifacts travel with the run_js response and live for one execution."""
+"""Each inline response contains only the artifacts written during that call."""
 
 import json
 import unittest

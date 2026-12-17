@@ -1,6 +1,9 @@
 //! Adapter over the existing V8 scheduler and indexed execution registry.
+use super::artifact_service::{Artifact, ArtifactMeta, ArtifactService};
 use super::console_page::OutputQuery;
-use super::execution_service::{ExecutionDetails, ExecutionOutput, ExecutionService, Submit};
+use super::execution_service::{
+    ExecutionDetails, ExecutionOutput, ExecutionService, ExecutionSummary, Submit,
+};
 use super::{Engine, ExecutionRequest, NativeExecution, RuntimeError};
 
 impl Submit<NativeExecution> for Engine {
@@ -25,6 +28,10 @@ impl Submit<ExecutionRequest> for Engine {
 
 impl ExecutionService for Engine {
     type Error = RuntimeError;
+
+    fn execution_summaries(&self) -> Result<Vec<ExecutionSummary>, RuntimeError> {
+        self.list_executions()
+    }
 
     fn execution_info(&self, id: &str) -> Result<ExecutionDetails, RuntimeError> {
         let info = self.get_execution(id.to_owned())?;
@@ -62,5 +69,17 @@ impl ExecutionService for Engine {
             status,
             page,
         })
+    }
+}
+
+impl ArtifactService for Engine {
+    type Error = String;
+
+    fn stored_artifact(&self, key: &str) -> Result<Artifact, String> {
+        self.get_artifact(key)
+    }
+
+    fn artifact_catalog(&self) -> Result<Vec<ArtifactMeta>, String> {
+        self.list_artifacts()
     }
 }

@@ -1,12 +1,15 @@
 mod artifacts;
 mod auth;
 mod cgi;
-// The native host derives a UniFFI binding for this same wire type.
-macro_rules! console_page_record {
+// The native host derives UniFFI bindings for these shared wire types.
+macro_rules! host_record {
     ($item:item) => {
         $item
     };
 }
+#[path = "../../server/src/engine/artifact_service.rs"]
+mod artifact_service;
+mod artifact_store;
 #[path = "../../server/src/engine/console_page.rs"]
 mod console_page;
 mod engine;

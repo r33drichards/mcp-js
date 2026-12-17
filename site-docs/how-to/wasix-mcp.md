@@ -33,7 +33,7 @@ as `MCP_JS_POLICY`. Supplying a file path will fail.
 |---|---|
 | Scripts and direct MCP clients | Keep all rules for the initial test. |
 | Scripts only | Keep `run_js` and `mcp_tools`. Remove both `mcp_proxy` rules. |
-| Direct MCP clients only | Keep both `mcp_proxy` rules and the `mcp_tools` rule for `mcp_call_tool`. Remove the guest discovery, `run_js`, `get_execution` and `get_execution_output` grants. `run_js` remains listed but execution is denied. |
+| Direct MCP clients only | Keep both `mcp_proxy` rules and the `mcp_tools` rule for `mcp_call_tool`. Remove guest discovery, `run_js` and all execution history grants. `run_js` remains listed but execution is denied. |
 
 Discovery and execution have separate grants. In scripts, `list_servers`
 allows `mcp.servers` and `list_tools` on `east` allows `mcp.listTools("east")`

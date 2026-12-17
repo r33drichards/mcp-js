@@ -2,10 +2,12 @@
 
 Run JavaScript and TypeScript through MCP over stdio, authenticated HTTP
 (`POST /mcp`), or synchronous REST (`POST /api/exec`). Each `run_js` call
-starts a fresh QuickJS context. Files persist only when you opt into a
-mounted directory. The native V8 and WASI builds share an execution
-interface, console pagination, program preparation, SWC type stripping,
-execution limits and the console and timer wrappers.
+starts a fresh QuickJS context. Stdio retains [execution history](#execution-history)
+and [artifacts](#artifacts) in memory by default. Configure separate
+volumes for persistence on HTTP or across restarts. The native V8 and
+WASI builds share execution and artifact interfaces, console pagination,
+program preparation, SWC type stripping, execution limits and the
+console and timer wrappers.
 
 ## Get the module
 
@@ -123,19 +125,21 @@ HTTP 400. Check for a script `error` even on 200. To receive an
 ### Local HTTP test
 
 Wasmer 7.6 runs WCGI on Edge only. Wasmer 7.1.0 still has a local WCGI
-runner. To test on loopback, use a disposable token and history directory.
+runner. To test on loopback, use a disposable token and private directories.
 
 ```sh
 export MCP_JS_TOKEN="$(openssl rand -hex 32)"
 export APP_URL=http://127.0.0.1:18998
 history_dir=$(mktemp -d)
+artifact_dir=$(mktemp -d)
 wasmer run --addr 127.0.0.1:18998 --env "MCP_JS_TOKEN=$MCP_JS_TOKEN" \
-  --env MCP_JS_EXECUTIONS=volume --volume "$history_dir:/executions" . &
+  --env MCP_JS_EXECUTIONS=volume --volume "$history_dir:/executions" \
+  --env MCP_JS_ARTIFACTS=volume --volume "$artifact_dir:/artifacts" . &
 runner=$!
 ```
 
-In the same shell try the curl commands above and the [execution
-lookups](#execution-history) below. Add `-H 'Connection: close'` to each
+In the same shell try the curl commands above and the [execution](#execution-history)
+and [artifact](#artifacts) lookups below. Add `-H 'Connection: close'` to each
 local command if the older runner stalls between requests. Stop the
 runner with `kill "$runner"` and clear the disposable variables with
 `unset MCP_JS_TOKEN APP_URL`.
@@ -165,11 +169,13 @@ enabled, `run_js` and `POST /api/exec` include an `execution_id` in
 the inline result. Both builds finish the script before replying. The
 ID lets you read a saved result without rerunning code.
 
-Pass the ID as `execution_id` to either MCP tool.
+Use `list_executions` with `{}` to find an ID. Pass it as `execution_id`
+to the other two MCP tools.
 
 | Tool | Result |
 |---|---|
-| `get_execution` | Final status (`completed`, `failed` or `timed_out`), timestamps, error and artifact metadata. Save artifact payloads from the original reply. |
+| `list_executions` | An `executions` array of visible runs, newest first. Each entry has `execution_id`, `status`, `started_at` and `completed_at`. |
+| `get_execution` | Final status (`completed`, `failed` or `timed_out`), timestamps, error and artifact metadata. |
 | `get_execution_output` | Captured console text in `data`, line and byte offsets, totals and `has_more`. |
 
 Start with `line_offset: 1` and `line_limit: 100`, the defaults. Both
@@ -200,6 +206,7 @@ With volume history, replace `UUID` with an ID from an HTTP execution
 and use the same credentials to read the record and its console output.
 
 ```sh
+curl -fsS "$APP_URL/api/executions" -H "Authorization: Bearer $MCP_JS_TOKEN"
 execution_id=UUID
 curl -fsS "$APP_URL/api/executions/$execution_id" \
   -H "Authorization: Bearer $MCP_JS_TOKEN"
@@ -215,12 +222,40 @@ REST `404`. With a custom policy, grant each lookup separately.
 If the script finished but saving history failed, check the effects of
 any writes or downstream calls before retrying.
 
+## Initialization and pre-run scripts
+
+Use `MCP_JS_INIT_SCRIPT` to define helpers and `MCP_JS_PRE_RUN_SCRIPT`
+to prepare values before the submitted code. Both settings accept
+inline JS or TS modules of up to 256 KiB each. File references such
+as `@file` are unsupported. For example, the following returns `42`.
+
+```sh
+wasmer run \
+  --env 'MCP_JS_INIT_SCRIPT=globalThis.twice = (x: number) => 2 * x' \
+  --env 'MCP_JS_PRE_RUN_SCRIPT=globalThis.answer = twice(21)' -e stdio . <<'RPC'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"console.log(answer)"}}}
+RPC
+```
+
+Each `run_js` or `POST /api/exec` creates a context and repeats both
+steps in that order. Use `globalThis` to share values across modules.
+Keep secrets out of scripts and globals. All three modules share policy,
+the execution deadline, heap and output budgets. A setup failure stops
+the run. Direct MCP forwarding and lookups skip the scripts.
+
 ## Guest APIs
 
 Use `console.log` for output. Top-level await, promises, timers,
 `structuredClone`, text encoders and decoders, `atob`, `btoa`, URL APIs,
 Web Streams, `Headers`, `Request`, `Response`, `Blob`, `File` and `FormData`
 are available. Outbound `fetch` requires the WASIX build and a host grant.
+
+`URLPattern` supports component and string patterns with `test` and
+`exec`. Normalized JSON input plus the base URL is limited to 8,192
+bytes per operation. Web Crypto includes `crypto.randomUUID()`,
+`crypto.getRandomValues` for integer typed arrays up to 65,536 bytes
+and `crypto.subtle` for SHA-1, SHA-256, SHA-384 and SHA-512 digests
+and HMAC. Randomness requires an `entropy` grant with a custom policy.
 
 ### Bundled modules
 
@@ -233,11 +268,17 @@ modules provide subsets of these Node APIs.
   `node:timers/promises`, `node:url`, `node:util`, `node:util/types`
 - `node:process` is virtual with an empty environment and `/` as its cwd.
 - `node:fs` and `node:fs/promises` require file access below.
+- `node:crypto` provides hashing, HMAC, random bytes, UUIDs,
+  `timingSafeEqual` and Web Crypto. `node:os` describes the WASI guest.
+- `node:path/posix`, `node:path/win32`, `node:string_decoder` and
+  `node:stream/consumers` support path and data processing.
+- `node:module` provides `builtinModules` and `isBuiltin`. There is no
+  `require` loader.
 
 Set `MCP_JS_MODULES` to a JSON object mapping import names to JavaScript ESM
-source, up to 256 KiB total. Use plain JavaScript for modules. TypeScript
-stripping applies to the entry script. The `node:` prefix and `run_js.js`
-are reserved. Registered names take priority over remote resolution.
+source, up to 256 KiB total. Use plain JavaScript for these modules.
+The `node:` prefix and `init.js`, `pre_run.js` and `run_js.js` are
+reserved. Registered names take priority over remote resolution.
 Treat module contents as visible to guests.
 
 ```sh
@@ -300,7 +341,9 @@ console.log(summarize(await response.json()));
 - A run has a shared budget of 16 network exchanges, 256 KiB per upload and
   1 MiB per response. Request headers are limited to 16 KiB of serialized
   pairs and response headers to 32 KiB. Each HTTP/1.1 exchange blocks the
-  guest. An abort signal can stop dispatch before the host call. Socket
+  guest. Sending `FormData` requires an `entropy` grant for 12 bytes from
+  `getRandomValues` when a policy is set. An abort signal can stop
+  dispatch before the host call. Socket
   operations use the remaining execution deadline. WASIX DNS has no timeout
   argument, so configure a host deadline as well.
 
@@ -402,8 +445,51 @@ artifact("bytes", "application/octet-stream", Buffer.from([0, 255]));
 MCP returns an `artifacts` metadata array in the first text block and one
 content block per artifact in order. Images and audio use the matching MCP
 types. Other payloads use UTF-8 or Base64 text as indicated by `encoding`.
-REST includes `data` directly in each metadata entry. Clients must save
-results they want to keep. To retain files across calls use a mounted volume.
+REST includes `data` directly in each metadata entry.
+
+Artifact storage is independent of history. Stdio retains artifacts
+in memory until the process exits. WCGI disables storage by default.
+Set `MCP_JS_ARTIFACTS=off` to keep only inline responses, or
+`MCP_JS_ARTIFACTS=volume` to retain artifacts across requests and restarts.
+On Edge, merge these settings into `app.yaml` and redeploy.
+
+```yaml
+env:
+  MCP_JS_ARTIFACTS: volume
+volumes:
+  - name: artifacts
+    mount: /artifacts
+```
+
+Keep the writable `/artifacts` directory separate from `/data` and
+`/executions`. The store supports 128 keys per process or volume, up to
+256 KiB each. A full store accepts replacements only. Reusing a key
+replaces its contents for that caller. Stored writes survive a later
+script failure or history eviction. An abrupt host shutdown can leave `.pending` files on
+either storage volume. Stop all writers before removing stale files
+with that suffix.
+
+Use the same caller identity as for [execution history](#execution-history).
+After the HTTP example above, list metadata and download the `result`
+artifact. Expect `done` from the second request.
+
+```sh
+curl -fsS "$APP_URL/api/artifacts" -H "Authorization: Bearer $MCP_JS_TOKEN"
+curl -fsS "$APP_URL/api/artifacts/result" -H "Authorization: Bearer $MCP_JS_TOKEN"
+```
+
+The listing contains an `artifacts` array sorted by key, with `key`,
+`mime_type`, `size_bytes`, `created_at` and, when known, `execution_id`.
+REST downloads return raw bytes. When storage is enabled, the following
+interfaces also read the caller's data.
+
+- MCP `list_artifacts` takes `{}` and returns the same listing as REST.
+  `get_artifact` takes `{"key":"result"}`. The first text block contains
+  metadata and `encoding`. The second block contains the payload as
+  `image` or `audio` (Base64 media), `utf-8` or `base64` (text).
+- JavaScript `artifact.list()` returns the metadata array. `artifact.get(key)`
+  returns metadata with `bytes` as a `Uint8Array`, or `null` if missing.
+  Each run allows 128 guest artifact operations including writes.
 
 ### Files and persistence
 
@@ -463,13 +549,15 @@ an action. A policy cannot enable a capability that the host has disabled.
 | `input.capability` | Other input fields |
 | --- | --- |
 | `run_js` | `code_bytes` before compilation |
+| `list_executions` | No extra fields. Only entries with `get_execution` approval are returned. |
 | `get_execution`, `get_execution_output` | `execution_id` requested by the caller |
 | `module` | `specifier` for each import, including dependencies. Remote imports also include `referrer`, `specifier_type`, `url`, `url_parsed` and `method`. |
 | `fetch` | `method`, `url`, `url_parsed` and `data_length` |
 | `filesystem` | `operation` and absolute `path` |
 | `mcp_tools` | `operation` is `list_servers`, `list_tools` (with `server_name`, empty for all), or `mcp_call_tool` (with `server`, original `tool` and `arguments`). Both call paths require the last grant. |
 | `mcp_proxy` | `surface` is `mcp`. Both `method` and `operation` are `tools/list` or `tools/call`. Includes `server`, `caller.transport` (`stdio` or `http`), verified `caller.issuer` and `caller.subject` if present. Listing checks each source, then each original `name`. Calling checks the original `name` and `arguments`. |
-| `artifact` | `operation` (`write`), `key`, `mime` and `data_length` |
+| `artifact` | `operation` is `write` (with `key`, `mime` and `data_length`), `list`, `meta` or `read` (both with `key`). Listing needs `list`. Both `list_artifacts` and `get_execution` filter metadata by `meta`. Retrieval needs `meta` and `read`. |
+| `entropy` | `operation` is `getRandomValues` or `randomUUID`. `out_length` is the requested number of bytes, 16 for UUIDs. |
 
 `url_parsed` includes `scheme`, `host`, `port`, `path` and `query`.
 `input.claims` contains verified JWT claims or `{}` for stdio and shared
@@ -487,7 +575,7 @@ from the native server's per-service policies.
   all engine operations, host callbacks or the whole Wasm instance. Configure
   host memory, time and request limits too.
 - Use the native server for subprocesses, nested WebAssembly, V8 snapshots,
-  durable artifact APIs, background jobs and clustering. See
+  artifact uploads, background jobs and clustering. See
   [issue #491](https://github.com/r33drichards/mcp-js/issues/491).
 
 ## Verify a checkout

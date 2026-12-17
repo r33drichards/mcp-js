@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from smoke import (
-    HAS_NETWORK, MODULE, NETWORK_MODULE, STDIO_TOOLS, TOKEN,
+    ARTIFACT_TOOLS, HAS_NETWORK, HISTORY_TOOLS, MODULE, NETWORK_MODULE, TOKEN,
     call, cgi, module_command, payload, request, run_module,
 )
 from test_auth import ISSUER, JwtFixture
@@ -127,6 +127,8 @@ class ExecutionTest(unittest.TestCase):
         with stdio() as send:
             ids = [payload(send("run_js", code="42"))["execution_id"] for _ in range(65)]
             self.assertEqual(len(set(ids)), 65)
+            summaries = payload(send("list_executions"))["executions"]
+            self.assertEqual([row["execution_id"] for row in summaries], ids[:0:-1])
             for name in (STATUS, OUTPUT):
                 self.assertEqual(send(name, execution_id=ids[0])["error"]["code"], -32004)
             for value in (ids[1], ids[-1]):
@@ -170,7 +172,7 @@ class ExecutionTest(unittest.TestCase):
             LIST + "\n" + call(2, code="console.log(42)") + "\n", MCP_JS_EXECUTIONS="off"
         ).splitlines())
         self.assertEqual(payload(run), {"output": "42"})
-        self.assertEqual([t["name"] for t in listing["result"]["tools"]], ["run_js"])
+        self.assertEqual([t["name"] for t in listing["result"]["tools"]], ["run_js", *ARTIFACT_TOOLS])
         status, body = cgi(LIST)
         self.assertEqual(status, 200)
         self.assertEqual([t["name"] for t in json.loads(body)["result"]["tools"]], ["run_js"])
@@ -193,6 +195,8 @@ class VolumeTest(JwtFixture, unittest.TestCase):
             ids = [payload(send("run_js", code=f"console.log({i})"))["execution_id"]
                    for i in range(65)]
         with stdio(**self.volume, MCP_JS_FS="read") as send:
+            summaries = payload(send("list_executions"))["executions"]
+            self.assertEqual([row["execution_id"] for row in summaries], ids[:0:-1])
             self.assertEqual(send(STATUS, execution_id=ids[0])["error"]["code"], -32004)
             for i in (1, 64):
                 self.assertEqual(payload(send(OUTPUT, execution_id=ids[i]))["data"], str(i))
@@ -202,7 +206,7 @@ class VolumeTest(JwtFixture, unittest.TestCase):
 
     def test_mcp_and_rest_share_only_authenticated_history(self):
         listing = self.http("/mcp", LIST)
-        self.assertEqual([t["name"] for t in listing["result"]["tools"]], STDIO_TOOLS)
+        self.assertEqual([t["name"] for t in listing["result"]["tools"]], ["run_js", *HISTORY_TOOLS])
         run = payload(self.http("/mcp", call(2, code="console.log(1); console.log(2)")))
         path = "/api/executions/" + run["execution_id"]
         info = self.http(path)

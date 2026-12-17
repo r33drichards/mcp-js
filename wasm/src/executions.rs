@@ -1,16 +1,20 @@
 //! QuickJS always settles before replying. Only a host with a history
 //! backend issues IDs. No guest code or heap is kept with an execution.
-use std::env;
+use std::{env, rc::Rc};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::artifacts::Artifacts;
+use crate::artifact_service::{Artifact, ArtifactMeta, ArtifactService};
+use crate::artifact_store::{self, Store};
+use crate::artifacts::{Access, Artifacts};
 use crate::console_page::OutputQuery;
 use crate::engine::{self, RunJs, StatelessResult};
-use crate::execution_service::{ExecutionDetails, ExecutionOutput, ExecutionService, Submit};
+use crate::execution_service::{
+    ExecutionDetails, ExecutionOutput, ExecutionService, ExecutionSummary, Submit,
+};
 use crate::history::{History, Memory, Reservation, Volume};
 use crate::policy::{self, Policy};
 
@@ -19,6 +23,17 @@ pub struct Record {
     pub info: ExecutionDetails,
     owner: [u8; 32],
     console: String,
+}
+
+impl Record {
+    pub fn summary(&self, owner: &[u8; 32]) -> Option<ExecutionSummary> {
+        (&self.owner == owner).then(|| ExecutionSummary {
+            id: self.info.execution_id.clone(),
+            status: self.info.status.clone(),
+            started_at: self.info.started_at.clone(),
+            completed_at: self.info.completed_at.clone(),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -39,6 +54,10 @@ pub struct Receipt {
 
 #[derive(Debug)]
 pub enum Error {
+    ArtifactStorage,
+    ArtifactFull,
+    ArtifactMissing,
+    InvalidKey,
     InvalidId,
     InvalidRange,
     NotFound,
@@ -60,6 +79,10 @@ impl From<policy::Error> for Error {
 impl Error {
     pub fn message(&self) -> &'static str {
         match self {
+            Self::ArtifactStorage => "Artifact storage unavailable",
+            Self::ArtifactFull => "Artifact storage is full",
+            Self::ArtifactMissing => "Artifact not found",
+            Self::InvalidKey => "Expected an artifact key of 1 to 256 bytes",
             Self::InvalidId => "Expected a canonical UUID v4 execution_id",
             Self::InvalidRange => "line_offset, line_limit and byte_limit must be positive",
             Self::NotFound => "Execution not found",
@@ -77,32 +100,46 @@ pub struct Executions {
     pub claims: Value,
     owner: [u8; 32],
     history: Option<Box<dyn History>>,
+    artifacts: Option<Rc<dyn Store>>,
 }
 
 impl Executions {
     pub fn stdio() -> Result<Self, Error> {
-        Self::open(json!({}), [0; 32], Some(Box::new(Memory::default())))
+        Self::open(
+            json!({}),
+            [0; 32],
+            Some(Box::new(Memory::default())),
+            Some(Rc::new(artifact_store::Memory::default())),
+        )
     }
 
     pub fn http(claims: Value, owner: [u8; 32]) -> Result<Self, Error> {
-        Self::open(claims, owner, None)
+        Self::open(claims, owner, None, None)
     }
 
     fn open(
         claims: Value,
         owner: [u8; 32],
-        default: Option<Box<dyn History>>,
+        default_history: Option<Box<dyn History>>,
+        default_artifacts: Option<Rc<dyn Store>>,
     ) -> Result<Self, Error> {
         let history: Option<Box<dyn History>> = match env::var("MCP_JS_EXECUTIONS").as_deref() {
-            Err(env::VarError::NotPresent) => default,
+            Err(env::VarError::NotPresent) => default_history,
             Ok("off") => None,
             Ok("volume") => Some(Box::new(Volume::open()?)),
             _ => return Err(Error::Storage),
+        };
+        let artifacts: Option<Rc<dyn Store>> = match env::var("MCP_JS_ARTIFACTS").as_deref() {
+            Err(env::VarError::NotPresent) => default_artifacts,
+            Ok("off") => None,
+            Ok("volume") => Some(Rc::new(artifact_store::Volume::open(owner)?)),
+            _ => return Err(Error::ArtifactStorage),
         };
         Ok(Self {
             claims,
             owner,
             history,
+            artifacts,
         })
     }
 
@@ -110,7 +147,16 @@ impl Executions {
         self.history.is_some()
     }
 
-    fn read(&self, capability: &str, id: &str) -> Result<Record, Error> {
+    pub fn has_artifacts(&self) -> bool {
+        self.artifacts.is_some()
+    }
+
+    fn artifact_access(&self) -> Result<Access, Error> {
+        let store = self.artifacts.clone().ok_or(Error::ArtifactMissing)?;
+        Ok(Access::new(store, Policy::load(&self.claims)?))
+    }
+
+    fn read(&self, capability: &str, id: &str) -> Result<(Record, Policy), Error> {
         let history = self.history.as_deref().ok_or(Error::NotFound)?;
         let uuid = Uuid::parse_str(id).map_err(|_| Error::InvalidId)?;
         if uuid.get_version_num() != 4
@@ -125,7 +171,7 @@ impl Executions {
         }
         let record = history.find(id)?;
         (record.owner == self.owner)
-            .then_some(record)
+            .then_some((record, policy))
             .ok_or(Error::NotFound)
     }
 
@@ -180,7 +226,11 @@ impl Submit<RunJs> for Executions {
     async fn submit(&self, input: RunJs) -> Result<Receipt, Error> {
         let policy = Policy::authorize(&self.claims, input.code_bytes())?;
         let pending = self.history.as_deref().map(Pending::begin).transpose()?;
-        let finished = engine::run_js(input, policy);
+        let outputs = Artifacts::new(
+            self.artifacts.clone(),
+            pending.as_ref().map(|run| run.id.clone()),
+        );
+        let finished = engine::run_js(input, policy, outputs);
         let execution_id = pending
             .map(|run| run.finish(self.owner, &finished))
             .transpose()?;
@@ -217,15 +267,33 @@ impl Submit<RunJs> for Executions {
 impl ExecutionService for Executions {
     type Error = Error;
 
+    fn execution_summaries(&self) -> Result<Vec<ExecutionSummary>, Error> {
+        let history = self.history.as_deref().ok_or(Error::NotFound)?;
+        let policy = Policy::load(&self.claims)?;
+        if !policy.allow("list_executions", &json!({})) {
+            return Err(Error::Denied);
+        }
+        let mut summaries = history.summaries(&self.owner)?;
+        summaries.retain(|row| policy.allow("get_execution", &json!({"execution_id": row.id})));
+        Ok(summaries)
+    }
+
     fn execution_info(&self, id: &str) -> Result<ExecutionDetails, Error> {
-        self.read("get_execution", id).map(|record| record.info)
+        let (mut record, policy) = self.read("get_execution", id)?;
+        let metadata = record.info.artifacts.as_array_mut().ok_or(Error::Storage)?;
+        metadata.retain(|item| {
+            item["key"]
+                .as_str()
+                .is_some_and(|key| policy.artifact_visible(key))
+        });
+        Ok(record.info)
     }
 
     fn execution_output(&self, id: &str, query: OutputQuery) -> Result<ExecutionOutput, Error> {
         if [query.line_offset, query.line_limit, query.byte_limit].contains(&Some(0)) {
             return Err(Error::InvalidRange);
         }
-        let record = self.read("get_execution_output", id)?;
+        let (record, _) = self.read("get_execution_output", id)?;
         let page = query
             .read_text(&record.console)
             .map_err(|_| Error::Storage)?;
@@ -234,5 +302,19 @@ impl ExecutionService for Executions {
             status: record.info.status,
             page,
         })
+    }
+}
+
+impl ArtifactService for Executions {
+    type Error = Error;
+
+    fn stored_artifact(&self, key: &str) -> Result<Artifact, Error> {
+        self.artifact_access()?
+            .get(key)?
+            .ok_or(Error::ArtifactMissing)
+    }
+
+    fn artifact_catalog(&self) -> Result<Vec<ArtifactMeta>, Error> {
+        self.artifact_access()?.list()
     }
 }

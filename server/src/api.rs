@@ -15,6 +15,7 @@ use utoipa::{OpenApi, ToSchema};
 /// body and raw script uploads.
 const MAX_EXEC_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+use crate::engine::artifact_service::ArtifactService;
 use crate::engine::execution_service::{ExecutionService, Submit};
 use crate::engine::fs_merge::Prefer;
 use crate::engine::FsPushOutcome;
@@ -496,7 +497,7 @@ async fn get_execution_handler(
 async fn list_artifacts_handler(
     State(engine): State<Arc<Engine>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match engine.list_artifacts() {
+    match engine.artifact_catalog() {
         Ok(artifacts) => (
             StatusCode::OK,
             Json(serde_json::json!({ "artifacts": artifacts })),
@@ -684,7 +685,7 @@ async fn get_artifact_handler(
     State(engine): State<Arc<Engine>>,
     Path(key): Path<String>,
 ) -> Response {
-    match engine.get_artifact(&key) {
+    match engine.stored_artifact(&key) {
         // nosniff + attachment: the payload and its Content-Type are script-
         // controlled, so keep browsers from rendering active content (e.g.
         // text/html) in the API's origin.
@@ -786,7 +787,7 @@ async fn cancel_execution_handler(
 async fn list_executions_handler(
     State(runtime): State<Arc<Engine>>,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    match runtime.list_executions() {
+    match runtime.execution_summaries() {
         Ok(executions) => (
             StatusCode::OK,
             Json(serde_json::json!({ "executions": executions })),

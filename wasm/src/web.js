@@ -1,5 +1,7 @@
 // Lexical bindings for the server's Web API wrappers only.
 const Deno = { core: { ops: {
+    ...ops,
+    op_crypto_get_random_values(view) { view.set(ops.randomBytes(view)); },
     op_url_parse: parse,
     op_url_reparse: reparse,
     op_encoding_normalize: normalize,

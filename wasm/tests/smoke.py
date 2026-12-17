@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 import unittest
-from email.parser import Parser
+from email.parser import BytesParser
 from pathlib import Path
 from uuid import UUID
 
@@ -14,7 +14,9 @@ NETWORK_MODULE = MODULE.with_name("mcp-js-wasix.wasm")
 HAS_NETWORK = NETWORK_MODULE.is_file()
 SHARED_SCRIPT = Path(__file__).resolve().parents[2] / "server/tests/fixtures/stateless-run.ts"
 TOKEN = "dummy-token-for-local-smoke-tests-only"
-STDIO_TOOLS = ["run_js", "get_execution", "get_execution_output"]
+HISTORY_TOOLS = ["get_execution", "get_execution_output", "list_executions"]
+ARTIFACT_TOOLS = ["get_artifact", "list_artifacts"]
+STDIO_TOOLS = ["run_js", *HISTORY_TOOLS, *ARTIFACT_TOOLS]
 
 
 def network(data, *args, **env):
@@ -62,7 +64,8 @@ def run_payload(reply):
     return result
 
 
-def cgi(data="", *, path="/mcp", token=TOKEN, bearer=TOKEN, **headers):
+def cgi_bytes(data="", *, path="/mcp", token=TOKEN, bearer=TOKEN, **headers):
+    """Preserve binary response bytes, including any CRLF inside the payload."""
     env = {
         "REQUEST_METHOD": "POST" if data else "GET",
         "PATH_INFO": path,
@@ -75,10 +78,17 @@ def cgi(data="", *, path="/mcp", token=TOKEN, bearer=TOKEN, **headers):
         env["HTTP_AUTHORIZATION"] = f"Bearer {bearer}"
     if token is not None:
         env["MCP_JS_TOKEN"] = token
-    response = run_module(data, "--", "--cgi", **env)
-    headers, body = response.split("\n\n", 1)
-    status = Parser().parsestr(headers).get("Status", "200 OK")
-    return int(status.split()[0]), body
+    response = subprocess.check_output(
+        module_command("--", "--cgi", **env), input=data.encode(), timeout=120
+    )
+    raw, body = response.split(b"\r\n\r\n", 1)
+    headers = BytesParser().parsebytes(raw)
+    return int(headers.get("Status", "200 OK").split()[0]), headers, body
+
+
+def cgi(data="", **options):
+    status, _, body = cgi_bytes(data, **options)
+    return status, body.decode()
 
 
 class SmokeTest(unittest.TestCase):

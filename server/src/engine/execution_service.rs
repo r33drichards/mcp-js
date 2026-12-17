@@ -9,6 +9,7 @@ use super::console_page::{ConsoleOutputPage, OutputQuery};
 pub(crate) trait ExecutionService {
     type Error;
 
+    fn execution_summaries(&self) -> Result<Vec<ExecutionSummary>, Self::Error>;
     fn execution_info(&self, id: &str) -> Result<ExecutionDetails, Self::Error>;
     fn execution_output(
         &self,
@@ -43,4 +44,16 @@ pub(crate) struct ExecutionOutput {
     pub status: String,
     #[serde(flatten)]
     pub page: ConsoleOutputPage,
+}
+
+host_record! {
+    /// Summary returned by `list()`.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ExecutionSummary {
+        #[serde(rename = "execution_id")]
+        pub id: String,
+        pub status: String,
+        pub started_at: String,
+        pub completed_at: Option<String>,
+    }
 }

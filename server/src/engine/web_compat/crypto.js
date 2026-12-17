@@ -106,6 +106,23 @@
     var subtleBrand = new WeakMap();
     var allowSubtle = false;
 
+    // Verification computes a MAC internally but requires only 'verify'.
+    // Never dispatch through the public sign() method or expose that MAC.
+    function computeMac(subtle, usage, algorithm, key, data) {
+        if (!subtleBrand.has(subtle)) throw new TypeError('Illegal invocation');
+        var d = keyData.get(key);
+        if (!d) throw new TypeError("parameter 2 is not of type 'CryptoKey'.");
+        var name = typeof algorithm === 'string' ? algorithm : (algorithm && algorithm.name);
+        if (typeof name !== 'string' || name.toUpperCase() !== 'HMAC') {
+            throw new DOMException('Unsupported algorithm', 'NotSupportedError');
+        }
+        if (d.usages.indexOf(usage) === -1) {
+            throw new DOMException(
+                'Key does not support the ' + usage + ' operation.', 'InvalidAccessError');
+        }
+        return opHmacSign(d.algorithm.hash.name, d.secret, toBytes(data, usage));
+    }
+
     class SubtleCrypto {
         constructor() {
             if (!allowSubtle) throw new TypeError('Illegal constructor');
@@ -160,14 +177,7 @@
         }
         sign(algorithm, key, data) {
             try {
-                if (!subtleBrand.has(this)) throw new TypeError('Illegal invocation');
-                var d = keyData.get(key);
-                if (!d) throw new TypeError("parameter 2 is not of type 'CryptoKey'.");
-                if (d.usages.indexOf('sign') === -1) {
-                    throw new DOMException(
-                        'Key does not support the sign operation.', 'InvalidAccessError');
-                }
-                var out = opHmacSign(d.algorithm.hash.name, d.secret, toBytes(data, 'sign'));
+                var out = computeMac(this, 'sign', algorithm, key, data);
                 return Promise.resolve(
                     out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength));
             } catch (e) {
@@ -175,20 +185,16 @@
             }
         }
         verify(algorithm, key, signature, data) {
-            var self_ = this;
-            var sig;
             try {
-                sig = toBytes(signature, 'verify');
+                var sig = toBytes(signature, 'verify');
+                var exp = computeMac(this, 'verify', algorithm, key, data);
+                if (exp.length !== sig.length) return Promise.resolve(false);
+                var diff = 0;
+                for (var i = 0; i < exp.length; i++) diff |= exp[i] ^ sig[i];
+                return Promise.resolve(diff === 0);
             } catch (e) {
                 return Promise.reject(e);
             }
-            return this.sign(algorithm, key, data).then(function (expected) {
-                var exp = new Uint8Array(expected);
-                if (exp.length !== sig.length) return false;
-                var diff = 0;
-                for (var i = 0; i < exp.length; i++) diff |= exp[i] ^ sig[i];
-                return diff === 0;
-            });
         }
         generateKey() { return notSupported('generateKey'); }
         deriveKey() { return notSupported('deriveKey'); }

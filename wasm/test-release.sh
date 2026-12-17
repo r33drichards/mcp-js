@@ -32,11 +32,20 @@ for name in mcp-js-wasi mcp-js-wasix; do
   unzip -q "$dist/final/$name.zip" -d "$tmp/$name"
   diff -r "$dist/$name" "$tmp/$name"
   wasmer package build --check "$tmp/$name/wasm"
-  echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"console.log(6 * 7)"}}}' |
-    wasmer run -e stdio "$tmp/$name/wasm" |
-    jq -e '.result.content[0].text | fromjson |
-      (.execution_id | test("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))
-      and (del(.execution_id) == {"output":"42"})' >/dev/null
+  wasmer run --env 'MCP_JS_INIT_SCRIPT=globalThis.price = 6' \
+    --env 'MCP_JS_PRE_RUN_SCRIPT=globalThis.total = price * 7' \
+    -e stdio "$tmp/$name/wasm" > "$tmp/$name.jsonl" <<'RPC'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"console.log(total); artifact('answer','text/plain',String(total))"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_executions","arguments":{}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_artifact","arguments":{"key":"answer"}}}
+RPC
+  jq -es '
+    map(.result.content[0].text | fromjson) as [$run, $history, $item] |
+    ($run.execution_id | test("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))
+    and ($run.output == "42" and ($run | has("error") | not))
+    and ($history.executions[0].execution_id == $run.execution_id)
+    and ($item.execution_id == $run.execution_id and .[2].result.content[1].text == "42")
+  ' "$tmp/$name.jsonl" >/dev/null
 done
 
 expect_failure() {

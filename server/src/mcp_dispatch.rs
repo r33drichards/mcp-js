@@ -21,6 +21,7 @@ use crate::engine::artifacts::{
     ArtifactContent, ArtifactMeta, DEFAULT_UPLOAD_TTL_SECS, MAX_ARTIFACT_BYTES,
 };
 use crate::engine::console_page::OutputQuery;
+use crate::engine::artifact_service::ArtifactService;
 use crate::engine::execution_service::{ExecutionService, Submit};
 use crate::engine::guest::StatelessResult;
 use crate::engine::heap_tags::HeapTagEntry;
@@ -330,7 +331,7 @@ fn get_execution(runtime: &Engine, args: &Value) -> Value {
 /// block (ImageContent for image/*, AudioContent for audio/*, text otherwise).
 pub fn get_artifact(runtime: &Engine, args: &Value) -> ToolResponse {
     let key = string_arg(args, "key").unwrap_or_default();
-    match runtime.get_artifact(&key) {
+    match runtime.stored_artifact(&key) {
         Ok(artifact) => {
             // Render once — content() base64-encodes media payloads.
             let content = artifact.content();
@@ -392,7 +393,7 @@ pub fn get_artifact_upload_url(runtime: &Engine, args: &Value) -> Value {
 
 /// List metadata for all stored artifacts.
 pub fn list_artifacts(runtime: &Engine) -> Value {
-    match runtime.list_artifacts() {
+    match runtime.artifact_catalog() {
         Ok(artifacts) => json!({ "artifacts": artifacts }),
         Err(e) => json!({ "error": e }),
     }
@@ -430,7 +431,7 @@ fn cancel_execution(runtime: &Engine, args: &Value) -> Value {
 }
 
 fn list_executions(runtime: &Engine) -> Value {
-    match runtime.list_executions() {
+    match runtime.execution_summaries() {
         Ok(executions) => json!({ "executions": executions }),
         Err(e) => json!({ "error": e.message() }),
     }

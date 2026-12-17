@@ -96,8 +96,10 @@ For Wasmer Edge or a local WASI runtime, look for `mcp-js-wasi.zip` or
 See the [WebAssembly server documentation](./site-docs/install/overview.md#webassembly-server) or the
 [guide bundled with each package](./wasm/README.md). Try the
 [local Wasmer tutorial](./site-docs/tutorials/wasm-server.md) to call a
-stock service from Python and TypeScript. Both builds support
-[reading status and console output by execution ID](./site-docs/reference/wasm-server.md#execution-history).
+stock service from Python and TypeScript. Both builds can
+[list executions and read console output](./site-docs/reference/wasm-server.md#execution-history),
+[store and retrieve artifacts](./site-docs/how-to/wasm-server.md#keep-artifacts-across-requests)
+and [run initialization and pre-run scripts](./site-docs/how-to/wasm-server.md#prepare-each-run).
 WASIX adds opt-in
 [fetch and remote imports](./site-docs/how-to/wasix-network.md) and
 [managed MCP tools and forwarding](./site-docs/how-to/wasix-mcp.md).

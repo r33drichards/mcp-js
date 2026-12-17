@@ -17,6 +17,9 @@ ureq-proto = { version = "0.7.2", default-features = false, features = ["client"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
 base64 = "0.22"
+percent-encoding = "2.3"
+ring = "0.17.14"
+urlpattern = "0.6.0"
 encoding_rs = "0.8"
 futures-executor = "0.3"
 jiff = { version = "1", default-features = false, features = ["std"] }

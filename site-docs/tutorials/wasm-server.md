@@ -115,6 +115,8 @@ async def check():
         run = await call_json(client, "run_js", {"code": code})
         if run.get("error"):
             raise RuntimeError(run["error"])
+        history = await call_json(client, "list_executions", {})
+        assert [entry["execution_id"] for entry in history["executions"]] == [run["execution_id"]]
         lookup = {"execution_id": run["execution_id"]}
         info = await call_json(client, "get_execution", lookup)
         page = await call_json(client, "get_execution_output", lookup)
@@ -133,14 +135,16 @@ Run the client.
 You should see three lines.
 
 ```text
-['run_js', 'get_execution', 'get_execution_output', 'east__search']
+['run_js', 'get_execution', 'get_execution_output', 'list_executions', 'get_artifact', 'list_artifacts', 'east__search']
 Tea 12
 completed east search undefined
 ```
 
 The first line lists the tools your client sees. The prefix in
 `east__search` identifies the server that owns `search`. The client
-called that tool directly and got **12** units of tea.
+called that tool directly and got **12** units of tea. The client also
+checked that `list_executions` returned just one run. The direct call
+didn't run any local JavaScript, so only `run_js` created an execution.
 
 On the last line, `completed` is the status from `get_execution`. The
 rest is the console output from `total.ts`. The client read it back with
@@ -185,5 +189,6 @@ the `async with` block. Press **Ctrl+C** in the first terminal to stop
 the stock service.
 
 You've used the same downstream tool from an MCP client and from
-TypeScript. Next, [connect your own server](../how-to/wasix-mcp.md)
+TypeScript. Next, [connect your own server](../how-to/wasix-mcp.md),
+[save and retrieve an artifact](../how-to/wasm-server.md#keep-artifacts-across-requests)
 or explore [how calls and permissions work](../concepts/wasm-server.md).

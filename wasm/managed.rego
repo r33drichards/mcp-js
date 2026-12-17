@@ -4,7 +4,7 @@ package mcp.wasi
 # rules to make the same tool callable only through JavaScript.
 default allow := false
 
-allow if { input.capability in {"get_execution", "get_execution_output"} }
+allow if { input.capability in {"list_executions", "get_execution", "get_execution_output"} }
 
 allow if { input.capability == "run_js" }
 

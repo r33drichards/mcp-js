@@ -9,7 +9,7 @@ pub const MAX_CONSOLE_OUTPUT_PAGE_BYTES: u64 = 1024 * 1024;
 /// Maximum logical lines selected by one console-output response.
 pub const MAX_CONSOLE_OUTPUT_PAGE_LINES: u64 = 10_000;
 
-console_page_record! {
+host_record! {
     /// A page of console output, including both line and byte coordinates.
     #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
     pub struct ConsoleOutputPage {

@@ -7,13 +7,14 @@ use allocator::create_params_with_heap_limit;
 pub mod artifacts;
 pub mod compression;
 pub mod console;
-// Keep the shared page type independent of native FFI dependencies.
-macro_rules! console_page_record {
+// Derive UniFFI records for the native host only.
+macro_rules! host_record {
     ($item:item) => {
         #[derive(uniffi::Record)]
         $item
     };
 }
+pub(crate) mod artifact_service;
 pub(crate) mod console_page;
 pub mod crypto;
 pub mod encoding;

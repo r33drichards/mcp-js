@@ -105,8 +105,8 @@ impl RunJs {
     }
 }
 
-pub fn run_js(args: RunJs, policy: Policy) -> Finished {
-    let outputs = Rc::new(RefCell::new(Artifacts::default()));
+pub fn run_js(args: RunJs, policy: Policy, artifacts: Artifacts) -> Finished {
+    let outputs = Rc::new(RefCell::new(artifacts));
     let console = Rc::new(RefCell::new(Console::default()));
     let result = prepare(args)
         .map_err(Failure::Script)
@@ -144,6 +144,58 @@ struct Bindings {
     host: Host,
 }
 
+/// A fresh context is its own heap lineage. Each configured operator module
+/// runs once, in order, before the submitted module. Only globals are shared.
+struct Script {
+    module: &'static str,
+    prefix: &'static str,
+    code: String,
+}
+
+impl Script {
+    fn configured(
+        setting: &str,
+        module: &'static str,
+        prefix: &'static str,
+    ) -> Result<Option<Self>, String> {
+        std::env::var_os(setting)
+            .map(|source| {
+                let source = source
+                    .to_str()
+                    .ok_or_else(|| format!("{prefix}invalid UTF-8"))?;
+                if source.len() > crate::MAX_REQUEST as usize {
+                    return Err(format!("{prefix}{setting} exceeds 256 KiB"));
+                }
+                if source.starts_with('@') {
+                    return Err(format!("{prefix}{setting} requires inline source"));
+                }
+                let code = typescript::strip_typescript_types(source)
+                    .map_err(|error| format!("{prefix}{error}"))?;
+                Ok(Self {
+                    module,
+                    prefix,
+                    code,
+                })
+            })
+            .transpose()
+    }
+
+    fn stages(code: String) -> Result<impl Iterator<Item = Self>, String> {
+        let init = Self::configured("MCP_JS_INIT_SCRIPT", "init.js", "init script failed: ")?;
+        let before = Self::configured(
+            "MCP_JS_PRE_RUN_SCRIPT",
+            "pre_run.js",
+            "pre-run script failed: ",
+        )?;
+        let guest = Self {
+            module: "run_js.js",
+            prefix: "",
+            code,
+        };
+        Ok(init.into_iter().chain(before).chain(std::iter::once(guest)))
+    }
+}
+
 fn execute(
     program: GuestProgram,
     console: Rc<RefCell<Console>>,
@@ -152,6 +204,7 @@ fn execute(
 ) -> Result<(), Failure> {
     let start = Instant::now();
     let deadline = start + program.timeout;
+    let stages = Script::stages(program.code)?;
 
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(program.memory_bytes);
@@ -174,42 +227,41 @@ fn execute(
         host,
     };
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
-    let result = context.with(|ctx| {
-        evaluate(
-            &ctx,
-            program.code,
-            start,
-            deadline,
-            console.clone(),
-            bindings,
-        )
-        .catch(&ctx)
-        .map_err(|e| e.to_string())
-    });
-    if Instant::now() >= deadline {
-        return Err(Failure::Timeout);
-    }
-    if console.borrow().overflow {
-        return Err(Failure::Script("Console output exceeded 256 KiB".into()));
-    }
-    result?;
-    if rejected.get() > 0 {
-        return Err(Failure::Script("Unhandled promise rejection".into()));
-    }
-    Ok(())
+    context.with(|ctx| {
+        let advance = install(&ctx, start, console.clone(), bindings)
+            .catch(&ctx)
+            .map_err(|e| e.to_string())?;
+        for script in stages {
+            let prefix = script.prefix;
+            let result = evaluate(&ctx, script, &advance, deadline, &console).catch(&ctx);
+            // Check budgets between stages even when JS caught an exception.
+            if Instant::now() >= deadline {
+                return Err(Failure::Timeout);
+            }
+            if console.borrow().overflow {
+                return Err(Failure::Script(format!(
+                    "{prefix}Console output exceeded 256 KiB"
+                )));
+            }
+            result.map_err(|error| format!("{prefix}{error}"))?;
+            if rejected.get() > 0 {
+                return Err(Failure::Script(format!(
+                    "{prefix}Unhandled promise rejection"
+                )));
+            }
+        }
+        Ok(())
+    })
 }
 
-fn evaluate(
-    ctx: &Ctx<'_>,
-    code: String,
+fn install<'js>(
+    ctx: &Ctx<'js>,
     start: Instant,
-    deadline: Instant,
     console: Rc<RefCell<Console>>,
     bindings: Bindings,
-) -> rquickjs::Result<()> {
-    let sink = console.clone();
+) -> rquickjs::Result<Function<'js>> {
     let write = Function::new(ctx.clone(), move |message: String, level: i32| {
-        sink.borrow_mut().write(message, level);
+        console.borrow_mut().write(message, level);
     })?;
     let now = Function::new(ctx.clone(), move || start.elapsed().as_millis() as f64)?;
     // Keep the native wrappers' Deno binding lexical, never global.
@@ -227,15 +279,24 @@ fn evaluate(
         include_str!("../../server/src/engine/web_compat/globals.js")
     ))?;
 
-    web::install(ctx)?;
+    web::install(ctx, bindings.policy.clone())?;
     Host::forwarding()
         .into_iter()
         .try_for_each(|provider| provider.install(ctx, &bindings.host))?;
     bindings.host.install(ctx)?;
     files::install(ctx, bindings.policy.clone())?;
     artifacts::install(ctx, bindings.policy, bindings.outputs)?;
+    Ok(advance)
+}
 
-    let module = Module::evaluate(ctx.clone(), "run_js.js", code)?;
+fn evaluate(
+    ctx: &Ctx<'_>,
+    script: Script,
+    advance: &Function<'_>,
+    deadline: Instant,
+    console: &RefCell<Console>,
+) -> rquickjs::Result<()> {
+    let module = Module::evaluate(ctx.clone(), script.module, script.code)?;
     loop {
         if let Err(err) = ctx.drain_jobs() {
             return Err(ctx.throw(err.into_value(ctx)?));

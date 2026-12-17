@@ -7,6 +7,9 @@ use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 
+use serde::{Deserialize, de::DeserializeOwned};
+
+use crate::execution_service::ExecutionSummary;
 use crate::executions::{Error, Record};
 
 const CAPACITY: usize = 64;
@@ -19,6 +22,7 @@ pub trait History {
     /// Reserve storage before the script can cause downstream side effects.
     fn prepare(&self) -> Result<Box<dyn Reservation + '_>, Error>;
     fn find(&self, id: &str) -> Result<Record, Error>;
+    fn summaries(&self, owner: &[u8; 32]) -> Result<Vec<ExecutionSummary>, Error>;
 }
 
 pub trait Reservation {
@@ -40,6 +44,16 @@ impl Reservation for &Memory {
 }
 
 impl History for Memory {
+    fn summaries(&self, owner: &[u8; 32]) -> Result<Vec<ExecutionSummary>, Error> {
+        Ok(self
+            .0
+            .borrow()
+            .iter()
+            .rev()
+            .filter_map(|record| record.summary(owner))
+            .collect())
+    }
+
     fn prepare(&self) -> Result<Box<dyn Reservation + '_>, Error> {
         Ok(Box::new(self))
     }
@@ -72,27 +86,49 @@ struct Entry {
     file: File,
 }
 
+// Ignore console strings, errors and artifact metadata when listing history.
+#[derive(Deserialize)]
+struct CatalogRecord {
+    owner: [u8; 32],
+    info: ExecutionSummary,
+}
+
+/// Open a host-owned execution or artifact slot. Check the size and type on
+/// the same descriptor that will supply the bytes, even during replacement.
+pub(crate) fn open_volume_file(path: &str) -> io::Result<Option<(File, u64)>> {
+    let path = CString::new(path)?;
+    // SAFETY: path is a live NUL-terminated string. Refuse symlinks and
+    // avoid blocking on a special file even on a misconfigured mount.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return match error.kind() {
+            io::ErrorKind::NotFound => Ok(None),
+            _ => Err(error),
+        };
+    }
+    // SAFETY: the successful open above returned a new owned descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some((file, metadata.len())))
+}
+
 impl Entry {
     fn open(slot: usize) -> Result<Option<Self>, Error> {
-        let path = CString::new(format!("{ROOT}/{slot}.record")).map_err(|_| Error::Storage)?;
-        // SAFETY: path is a live NUL-terminated string. Refuse symlinks and
-        // avoid blocking on a special file even on a misconfigured mount.
-        let fd = unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            )
+        let Some((mut file, len)) =
+            open_volume_file(&format!("{ROOT}/{slot}.record")).map_err(|_| Error::Storage)?
+        else {
+            return Ok(None);
         };
-        if fd < 0 {
-            return match io::Error::last_os_error().kind() {
-                io::ErrorKind::NotFound => Ok(None),
-                _ => Err(Error::Storage),
-            };
-        }
-        // SAFETY: the successful open above returned a new owned descriptor.
-        let mut file = unsafe { File::from_raw_fd(fd) };
-        let metadata = file.metadata().map_err(|_| Error::Storage)?;
-        if !metadata.is_file() || metadata.len() > (MAX_RECORD + HEADER_BYTES) as u64 {
+        if len > (MAX_RECORD + HEADER_BYTES) as u64 {
             return Err(Error::Storage);
         }
         let mut sequence = [0; 8];
@@ -107,7 +143,7 @@ impl Entry {
         }))
     }
 
-    fn read(self) -> Result<Record, Error> {
+    fn read<T: DeserializeOwned>(self, id: fn(&T) -> &str) -> Result<T, Error> {
         let mut data = Vec::new();
         self.file
             .take((MAX_RECORD + 1) as u64)
@@ -116,8 +152,8 @@ impl Entry {
         if data.len() > MAX_RECORD {
             return Err(Error::Storage);
         }
-        let record: Record = serde_json::from_slice(&data).map_err(|_| Error::Storage)?;
-        (record.info.execution_id.as_bytes() == self.id)
+        let record: T = serde_json::from_slice(&data).map_err(|_| Error::Storage)?;
+        (id(&record).as_bytes() == self.id)
             .then_some(record)
             .ok_or(Error::Storage)
     }
@@ -130,6 +166,24 @@ struct Pending {
 }
 
 impl History for Volume {
+    fn summaries(&self, owner: &[u8; 32]) -> Result<Vec<ExecutionSummary>, Error> {
+        // Retain only summaries between iterations. Slot numbers wrap, so
+        // sort by the monotonic reservation sequence, newest first.
+        let mut rows = Vec::new();
+        for slot in 0..CAPACITY {
+            let Some(entry) = Entry::open(slot)? else {
+                continue;
+            };
+            let sequence = entry.sequence;
+            let row = entry.read(|row: &CatalogRecord| &row.info.id)?;
+            if &row.owner == owner {
+                rows.push((sequence, row.info));
+            }
+        }
+        rows.sort_unstable_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
+    }
+
     fn prepare(&self) -> Result<Box<dyn Reservation + '_>, Error> {
         let mut next = 0;
         for slot in 0..CAPACITY {
@@ -175,7 +229,7 @@ impl History for Volume {
                 continue;
             };
             if entry.id == id.as_bytes() {
-                return entry.read();
+                return entry.read(|row| &row.info.execution_id);
             }
         }
         Err(Error::NotFound)

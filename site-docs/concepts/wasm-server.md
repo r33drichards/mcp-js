@@ -13,12 +13,19 @@ host such as Wasmer Edge, the host starts an instance for each HTTP
 request. In both cases, `run_js` starts a fresh QuickJS context. A
 variable created by one script is gone when the next script starts.
 
-That choice lets two requests run on different instances without moving
-a JavaScript heap between them. It also means the caller has to decide
-what to keep. A script can return a file as an inline artifact, and the
-client can save the returned bytes. Scratch files live for one call.
-A mounted volume lives outside the instance, so writes can be visible to
-other callers and two requests can update the same file concurrently.
+Each context runs the operator's optional initialization script, then
+the optional pre-run script, then the caller's code. For example, the
+operator can define a formatting function in the first module and use it
+to prepare a report header in the second. A value assigned to `globalThis`
+is visible to the caller. Module-local variables stay private to their
+module. All three stages have the caller's permissions and share the
+same time, memory and output budgets. A setup script that makes a
+downstream call spends part of the request's network budget.
+
+This lets requests run on different instances without moving a heap
+between them. It also means [setup scripts](../how-to/wasm-server.md#prepare-each-run)
+run again for every new script submission, even in one stdio process.
+Direct tool forwarding and lookups skip these stages.
 
 ## What an execution ID keeps
 
@@ -34,9 +41,10 @@ With history enabled, the server also returns an `execution_id`. It
 identifies one finished run. For example, the [inventory tutorial](../tutorials/wasm-server.md)
 makes two stock lookups inside one script. Reading the total again
 through `get_execution_output` uses the saved console text, so neither
-stock lookup runs again. `get_execution` reads the final status, timing,
-diagnostics and artifact metadata. Neither operation restores the
-JavaScript variables or the downstream session.
+stock lookup runs again. `list_executions` lets a caller find a recent
+ID. `get_execution` reads the final status, timing, diagnostics and
+artifact metadata. Neither the variables nor the downstream session
+survive the run.
 
 By default, a stdio client can read recent runs while the process stays
 open. WCGI discards the instance after each HTTP response, so its next
@@ -44,6 +52,30 @@ request needs [a shared history volume](../how-to/wasm-server.md#keep-execution-
 to find a previous run. The host keeps records on `/executions`,
 separate from files the script can access under `/data`. The caller's
 identity and policy determine which records it can read.
+
+## What an artifact key keeps
+
+Suppose two runs write a CSV with `artifact("stock", "text/csv", csv)`.
+Both return their own CSV inline. With artifact storage enabled,
+`get_artifact` returns the latest value for that caller and key. The
+first run's history still describes its original output. Each write
+takes effect immediately, so an exception later in a script leaves
+earlier writes in place. A client that needs a particular version should
+save the inline bytes or use a distinct key and check the stored
+`execution_id` when history is enabled.
+
+The server keeps three kinds of data separately.
+
+| Mount | Access | Lifetime |
+|---|---|---|
+| `/executions` | By caller and execution ID | 64 slots shared across callers. Older runs can be evicted. |
+| `/artifacts` | By caller and artifact key | Survives history eviction. A new write to the same key replaces its bytes. |
+| `/data` | By guest filesystem path | Shared across callers with file permissions. Concurrent scripts can change the same file. |
+
+Stdio defaults to separate in-memory stores for executions and artifacts.
+HTTP requires a dedicated volume for each store you want to keep. A client
+can [save artifacts](../how-to/wasm-server.md#keep-artifacts-across-requests)
+without retaining console logs or granting guest filesystem access.
 
 ## Where networking comes from
 
@@ -122,14 +154,15 @@ it twice. The host leaves the decision to the caller.
 ## What the builds share
 
 The native V8 and QuickJS implementations share an execution interface
-for submitting code and reading status and console pages. Each host
+for submitting code, listing runs and reading status and console pages. Each host
 controls scheduling and storage. The [native server](async-execution.md)
 can return an ID while a job runs. On Wasm the ID refers to a terminal
 result, so there is no running job to poll or resume. Both hosts use
 the same line and byte offsets for console output.
 
-The engines also share program preparation, TypeScript stripping and
-the JavaScript interface to managed tools. The Wasm build selects a
+The engines also share artifact metadata and content encoding, program
+preparation, TypeScript stripping and the JavaScript interface to
+managed tools. The Wasm build selects a
 host profile at compile time. Its tool providers own distinct names
 and implement discovery and execution. Both profiles supply local
 tools. The WASIX profile can also register the forwarding provider.

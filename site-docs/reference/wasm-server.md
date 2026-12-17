@@ -33,8 +33,11 @@ Wasmer 7.6 supports WCGI on Edge.
 | `GET /`, `GET /health` | Public | `200` with `{"status":"ok","endpoint":"/mcp"}` |
 | `POST /mcp` | One MCP JSON-RPC message | `200` with JSON-RPC result or error. Notifications receive an empty `202`. |
 | `POST /api/exec` | A `run_js` arguments object | `200` with a synchronous execution result. Includes `execution_id` when history is enabled. |
+| `GET /api/executions` | No body | `200` with an `executions` array of visible summaries. Requires volume history. |
 | `GET /api/executions/{id}` | Execution ID in the path | `200` with [execution metadata](#execution-history). Requires volume history. |
 | `GET /api/executions/{id}/output` | ID in the path and optional [pagination parameters](#execution-history) in the query string | `200` with one page of console output. Requires volume history. |
+| `GET /api/artifacts` | No body | `200` with an `artifacts` array of [stored metadata](#stored-artifacts). Requires artifact storage on a volume. |
+| `GET /api/artifacts/{key}` | Percent-encoded artifact key in the path | `200` with raw bytes, the artifact's MIME type, `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`. Requires artifact storage on a volume. |
 
 Both POST routes require `Content-Type: application/json`. All routes
 except `/` and `/health` require `Authorization: Bearer <token>`
@@ -56,6 +59,14 @@ for `run_js` and in the body of `POST /api/exec`.
 | `code` | String, required | Inline JavaScript or TypeScript. SWC strips types without type-checking. |
 | `heap_memory_max_mb` | Nonnegative integer | 32 MiB. Effective range 16–32 MiB. Values that overflow the byte conversion fail. |
 | `execution_timeout_secs` | Integer | 30 seconds. Accepts 1–300, capped at 30. |
+
+The host can [prepare each run](../how-to/wasm-server.md#prepare-each-run)
+with inline initialization and pre-run scripts. QuickJS evaluates the
+initialization module, pre-run module and submitted module in order in
+the same fresh context. Each can import modules, use top-level `await`
+and share values through `globalThis`. The same policy, deadline, heap
+and output limits cover all three. A setup exception or unhandled promise
+rejection stops the run and identifies the failed stage in `error`.
 
 ## Results and artifacts
 
@@ -81,8 +92,33 @@ the run and preserves earlier writes.
 Reusing a key replaces the entry and moves it to the end. Each entry has
 `key`, `mime_type`, `size_bytes`, `inline: true` and `encoding` (`utf-8` or
 `base64`). Image and audio blocks always use Base64. Other data travels
-as text, with Base64 for bytes that aren't valid UTF-8. Artifact
-payloads live only in the original response.
+as text, with Base64 for bytes that aren't valid UTF-8. The original
+response includes these payloads even with storage disabled.
+
+## Stored artifacts
+
+Stdio defaults to in-memory storage for the life of the process. WCGI
+defaults to storage off. [Volume storage](../how-to/wasm-server.md#keep-artifacts-across-requests)
+persists across restarts and HTTP requests. Artifact storage is independent
+of execution history. Reusing a key replaces the caller's stored value
+atomically. A later script error or history eviction leaves successful
+writes in place.
+
+Metadata contains `key`, `mime_type`, `size_bytes`, `created_at` and,
+when available, the `execution_id` of the last writer. Access uses the
+same [caller identity](#execution-history) as history and the current
+[artifact policy](#policy-inputs).
+
+| Interface | Result when storage is enabled |
+|---|---|
+| MCP `list_artifacts` with `{}` | An `artifacts` array in the first text block. Metadata only, sorted by key. |
+| MCP `get_artifact` with `{"key":"stock"}` | First block contains metadata plus `encoding`. The next block carries the payload. `image` and `audio` denote Base64 media blocks. `utf-8` and `base64` denote text blocks. |
+| JavaScript `artifact.list()` | Array of visible metadata, sorted by key. |
+| JavaScript `artifact.get(key)` | Metadata with `bytes` as a `Uint8Array`, or `null` if the key is missing. |
+
+Disabling storage removes these MCP tools and guest methods. The
+`artifact(key, mime, data)` function remains available for inline output.
+The Wasm builds accept artifact writes from scripts only.
 
 ## Execution history
 
@@ -91,14 +127,17 @@ process. WCGI defaults to history off. Both support a dedicated
 [history volume](../how-to/wasm-server.md#keep-execution-history-across-requests).
 Volume history has 64 slots across all callers, assigned in the order
 that requests reserve them. A new record can replace an older one.
-With history off, the server omits `execution_id` and the two MCP
-lookup tools. Direct calls to forwarded tools produce no local
+With history off, the server omits `execution_id` and the three MCP
+history tools. Direct calls to forwarded tools produce no local
 execution record.
 
-Both lookup tools take `execution_id` exactly as returned (a lowercase,
-hyphenated UUID v4) and return JSON in `result.content[0].text`. The
-equivalent REST routes take the same ID in the path and return the JSON
-object directly. On HTTP, `/mcp` and REST can read each other's records.
+`list_executions` takes `{}` and returns an `executions` array, newest
+first. Each visible summary has `execution_id`, `status`, `started_at`
+and `completed_at`. The two lookup tools take `execution_id` exactly as
+returned (a lowercase, hyphenated UUID v4). All three return JSON in
+`result.content[0].text`. The equivalent REST lookups take the ID in
+the path and return the JSON object directly. On HTTP, `/mcp` and
+REST can read each other's records.
 
 - `get_execution` returns `execution_id`, `status` (`completed`, `failed`
   or `timed_out`), `started_at`, `completed_at`, `error` and `artifacts`
@@ -144,7 +183,10 @@ and CLI policy flags do not apply.
 | `MCP_JS_AUDIENCE` | Required JWT `aud` value, matched against a string or array. | Unset |
 | `MCP_JS_POLICY` | Rego v1 source with entry point `data.mcp.wasi.allow`. | Host settings govern access. Managed MCP is disabled. |
 | `MCP_JS_EXECUTIONS` | `off` disables history. `volume` stores execution records on a dedicated writable mount at `/executions`. | In memory on stdio, off on WCGI. |
-| `MCP_JS_MODULES` | JSON object mapping exact import names to JavaScript ESM source, up to 256 KiB. `node:` and `run_js.js` are reserved. | Bundled modules only |
+| `MCP_JS_ARTIFACTS` | `off` disables storage. `volume` stores payloads and metadata on a dedicated writable mount at `/artifacts`. | In memory on stdio, off on WCGI. |
+| `MCP_JS_INIT_SCRIPT` | Inline JS or TS module evaluated once per fresh context, up to 256 KiB. File references such as `@file` are unsupported. | Unset |
+| `MCP_JS_PRE_RUN_SCRIPT` | Inline JS or TS module evaluated after initialization and before submitted code, up to 256 KiB. File references are unsupported. | Unset |
+| `MCP_JS_MODULES` | JSON object mapping exact import names to JavaScript ESM source, up to 256 KiB. `node:`, `init.js`, `pre_run.js` and `run_js.js` are reserved. | Bundled modules only |
 | `MCP_JS_FS` | `memory` for scratch files per call, `read` or `readwrite` for a host mount at `/data`. Mounted data is shared across callers. | Disabled |
 
 Setting **any** of the three JWT variables selects JWT authentication
@@ -207,11 +249,13 @@ The host's grants remain the upper bound. Every decision includes
 | `input.capability` | Additional fields |
 |---|---|
 | `run_js` | `code_bytes` before compilation |
+| `list_executions` | No extra fields. Each returned summary also requires `get_execution` approval for its ID. |
 | `get_execution`, `get_execution_output` | `execution_id` for the requested record. Each lookup has a separate grant. |
 | `module` | `specifier`. Remote imports also supply `referrer`, `specifier_type` (`url`, `npm` or `jsr`), `url`, `url_parsed` and `method`. |
 | `fetch` | `method`, `url`, `url_parsed`, `data_length` |
 | `filesystem` | `operation`, absolute `path` |
-| `artifact` | `operation: "write"`, `key`, `mime`, `data_length` |
+| `artifact` | `operation` is `write` (with `key`, `mime` and `data_length`), `list`, `meta` or `read` (both with `key`). Listing requires `list`. Both `list_artifacts` and `get_execution` filter metadata by `meta`. Fetching a payload requires `meta` and `read`. |
+| `entropy` | `operation` is `getRandomValues` or `randomUUID`. `out_length` gives the requested number of bytes, 16 for a UUID. |
 | `mcp_tools` | `operation` is `list_servers`, `list_tools` (with `server_name`, empty for all) or `mcp_call_tool` (with `server`, original `tool` and `arguments`). Both call paths require `mcp_call_tool` approval. |
 | `mcp_proxy` | Direct access only. `surface: "mcp"`, `server`, `caller` and matching `method` and `operation`. `tools/list` checks the source first, then each original `name`. `tools/call` checks the original `name` and `arguments`. |
 
@@ -226,12 +270,33 @@ Both builds support top-level await, promises, console output, timers,
 Web Streams, `Headers`, `Request`, `Response`, `Blob`, `File` and `FormData`.
 Exact registered module names take precedence over remote resolution.
 
-The bundled Node compatibility modules implement subsets of these APIs.
+`URLPattern` supports string and component patterns, base URLs, `ignoreCase`,
+`test()` and `exec()`. The normalized JSON input and base URL together
+can use at most 8,192 bytes per operation.
+
+`crypto.getRandomValues` accepts integer typed arrays up to 65,536 bytes.
+`crypto.randomUUID()` returns a random UUID. Both require `entropy`
+approval when a policy is configured. `crypto.subtle` supports SHA-1,
+SHA-256, SHA-384 and SHA-512 digests and HMAC with those hashes. HMAC
+supports raw key import, signing, verification and raw export of
+extractable keys. Hashing and HMAC require no entropy grant.
+
+### Node compatibility
+
+The 26 registered `node:` names implement subsets of Node APIs. The
+module policy applies to each imported dependency. For example, importing
+`node:crypto` also needs permission to import `node:buffer`.
 
 - `node:assert`, `node:assert/strict`, `node:buffer`, `node:console`, `node:diagnostics_channel`, `node:events`, `node:path`, `node:perf_hooks`
 - `node:querystring`, `node:stream`, `node:stream/web`, `node:timers`, `node:timers/promises`, `node:url`, `node:util`, `node:util/types`
 - `node:process` has an empty environment and a working directory of `/`.
 - `node:fs` and `node:fs/promises` require file access.
+- `node:crypto` supports hashing, HMAC, random bytes, UUIDs, `timingSafeEqual` and Web Crypto. Random operations use the entropy policy.
+- `node:module` exposes `builtinModules` and `isBuiltin`. It provides no `require` loader.
+- `node:os` describes the virtual WASI guest. `node:path/posix` and `node:path/win32` select the corresponding path conventions.
+- `node:string_decoder` covers UTF-8, UTF-16LE, hexadecimal, ASCII, Latin-1, Base64 and Base64URL. `node:stream/consumers` exports `blob`, `arrayBuffer`, `buffer`, `text` and `json`.
+
+### Filesystem
 
 When enabled, `fs`, `fs.promises` and `node:fs/promises` expose
 `readFile`, `writeFile`, `mkdir`, `stat` and `readdir`. The `Sync` variants
@@ -261,6 +326,8 @@ HTTPS verifies the certificate chain and server name.
 | Request and captured console output | 256 KiB each. Execution diagnostics are truncated to 4,096 bytes. |
 | Execution history | 64 runs in memory per stdio process or 64 slots per volume. Up to 2 MiB of serialized data per volume record. |
 | Inline artifacts | 16 keys and 256 KiB raw data per call. Key 1–256 bytes. MIME `type/subtype` up to 128 printable ASCII bytes without spaces. |
+| Stored artifacts | 128 distinct keys per stdio process or across all callers on a volume. At most 256 KiB each. A full store allows replacements only. |
+| Artifact operations | 128 guest operations per run, including writes. |
 | Files | 128 operations per call. 256 KiB per transfer, 1 MiB combined reads and writes, 256 names per listing. |
 | Paths | 1,024 bytes, up to 16 components below `/data`, 255 bytes per component. |
 | WASIX network | 16 exchanges per invocation shared by fetch, imports and MCP, including initialization, notifications, discovery pages, calls and cleanup. |
@@ -276,11 +343,11 @@ DNS resolution.
 
 | Surface | Signal |
 |---|---|
-| HTTP request | `400` invalid body, execution ID, pagination or protocol version, `404` unknown path, `405` wrong method, `413` oversized request, `415` wrong media type. |
-| HTTP access | `401` missing or bad bearer token, `403` Origin present or REST policy denial, `503` invalid authentication configuration, invalid REST policy or unavailable history storage. |
+| HTTP request | `400` invalid body, execution ID, artifact key, pagination or protocol version, `404` unknown path, `405` wrong method, `413` oversized request, `415` wrong media type. |
+| HTTP access | `401` missing or bad bearer token, `403` Origin present or REST policy denial, `503` invalid authentication configuration, invalid REST policy or unavailable history or artifact storage. |
 | MCP request | `-32700` invalid JSON, `-32600` invalid message, `-32601` unknown method, `-32602` unknown tool, invalid arguments or unsupported continuation. |
 | MCP execution | `-32003` execution or lookup denied, `-32001` direct call denied, `-32603` configuration, storage or transport failure. |
-| Execution lookup | `-32004` over MCP or `404` over REST for an unknown ID, an evicted record or another caller's record. |
+| Execution or artifact lookup | `-32004` over MCP or `404` over REST for an unknown ID or key, an evicted record or another caller's data. |
 | Guest JavaScript | Denied operations throw. A downstream tool result with `isError: true` throws `McpToolError` with `serverName`, `toolName` and `result`. A direct call returns the error result to the MCP client. |
 
 See the [first run tutorial](../tutorials/wasm-server.md),

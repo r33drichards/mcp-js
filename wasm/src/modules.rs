@@ -53,21 +53,47 @@ macro_rules! node {
     };
 }
 
+macro_rules! path_variant {
+    ($style:literal) => {
+        (
+            concat!("node:path/", $style),
+            concat!(
+                "import { ",
+                $style,
+                " as path } from 'node:path';\n",
+                include_str!("node_path_variant.js")
+            ),
+        )
+    };
+}
+
 const BUILTINS: &[(&str, &str)] = &[
     node!("assert", "assert"),
     ("node:assert/strict", include_str!("assert_strict.js")),
     node!("buffer", "gen/buffer"),
     node!("console", "console"),
+    node!("crypto", "crypto"),
     node!("diagnostics_channel", "diagnostics_channel"),
     node!("events", "gen/events"),
     ("node:fs", include_str!("node_fs.js")),
     ("node:fs/promises", include_str!("node_fs_promises.js")),
+    ("node:os", include_str!("node_os.js")),
     node!("path", "gen/path"),
+    path_variant!("posix"),
+    path_variant!("win32"),
     node!("perf_hooks", "perf_hooks"),
     ("node:process", include_str!("process.js")),
     node!("querystring", "gen/querystring"),
     node!("stream", "stream"),
+    (
+        "node:stream/consumers",
+        include_str!("node_stream_consumers.js"),
+    ),
     node!("stream/web", "stream_web"),
+    (
+        "node:string_decoder",
+        include_str!("node_string_decoder.js"),
+    ),
     node!("timers", "timers"),
     node!("timers/promises", "timers_promises"),
     node!("url", "url"),
@@ -83,6 +109,23 @@ pub fn install(runtime: &Runtime, policy: Policy, host: Host) -> Result<(), Stri
         loader.add_module(name, source);
     }
 
+    // Registry introspection must never import other modules on the guest's
+    // behalf or expose the operator's custom ESM names.
+    names.insert("node:module".to_owned());
+    let mut public: Vec<_> = names
+        .iter()
+        .filter_map(|name| name.strip_prefix("node:"))
+        .collect();
+    public.sort_unstable();
+    loader.add_module(
+        "node:module",
+        format!(
+            "const names = {};\n{}",
+            json!(public),
+            include_str!("node_module.js")
+        ),
+    );
+
     // The deployment can supply extra JavaScript modules. Neither the host
     // environment nor any mechanism for changing this registry reaches JS.
     if let Some(raw) = env::var_os("MCP_JS_MODULES") {
@@ -97,7 +140,7 @@ pub fn install(runtime: &Runtime, policy: Policy, host: Host) -> Result<(), Stri
             if name.is_empty()
                 || name.trim() != name
                 || name.starts_with("node:")
-                || name == "run_js.js"
+                || matches!(name.as_str(), "run_js.js" | "init.js" | "pre_run.js")
                 || name.contains('\0')
                 || source.contains('\0')
             {

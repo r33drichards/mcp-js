@@ -72,6 +72,11 @@ impl Policy {
     pub fn allow(&self, capability: &str, details: &Value) -> bool {
         self.0.allow(capability, details)
     }
+
+    /// Apply the same key visibility rule to both catalogs and execution history.
+    pub fn artifact_visible(&self, key: &str) -> bool {
+        self.allow("artifact", &json!({"operation":"meta","key":key}))
+    }
 }
 
 impl Decision for Evaluator {

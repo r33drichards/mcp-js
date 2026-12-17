@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - 'wasm/**'
+      - 'server/src/engine/artifact_service.rs'
       - 'server/src/engine/console.js'
       - 'server/src/engine/console_page.rs'
       - 'server/src/engine/execution_service.rs'

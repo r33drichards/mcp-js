@@ -6,7 +6,9 @@ use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
 
 use crate::{
-    MAX_REQUEST, auth, engine,
+    MAX_REQUEST,
+    artifact_service::{Artifact, ArtifactService},
+    auth, engine,
     execution_service::ExecutionService,
     executions::{Error, Executions},
     mcp,
@@ -25,7 +27,7 @@ pub fn serve() -> io::Result<()> {
         .read_to_end(&mut body)?;
     let path = env::var("PATH_INFO").unwrap_or_default();
     let endpoint = endpoint(&path);
-    let (status, result) = route(&body, &path, endpoint.as_deref());
+    let Response(status, result) = route(&body, &path, endpoint.as_deref());
     let mut out = io::stdout().lock();
     write!(out, "Status: {status}\r\nCache-Control: no-store\r\n")?;
     match (status, endpoint.as_deref()) {
@@ -33,14 +35,40 @@ pub fn serve() -> io::Result<()> {
         ("405 Method Not Allowed", Some(route)) => write!(out, "Allow: {}\r\n", route.method())?,
         _ => {}
     }
-    if result.is_null() {
-        write!(out, "\r\n")
-    } else {
-        write!(out, "Content-Type: application/json\r\n\r\n{result}")
+    result.send(&mut out)
+}
+
+struct Response(&'static str, Box<dyn Body>);
+
+fn respond(status: &'static str, body: impl Body + 'static) -> Response {
+    Response(status, Box::new(body))
+}
+
+trait Body {
+    fn send(&self, out: &mut dyn Write) -> io::Result<()>;
+}
+
+impl Body for Value {
+    fn send(&self, out: &mut dyn Write) -> io::Result<()> {
+        match self {
+            Value::Null => write!(out, "\r\n"),
+            _ => write!(out, "Content-Type: application/json\r\n\r\n{self}"),
+        }
     }
 }
 
-type Response = (&'static str, Value);
+impl Body for Artifact {
+    fn send(&self, out: &mut dyn Write) -> io::Result<()> {
+        // The store validates the MIME header on both write and read. Keep
+        // guest-controlled HTML and similar content off the API origin.
+        write!(
+            out,
+            "Content-Type: {}\r\nContent-Disposition: attachment\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+            self.meta.mime_type
+        )?;
+        out.write_all(&self.bytes)
+    }
+}
 
 trait Endpoint {
     fn method(&self) -> &'static str {
@@ -51,13 +79,13 @@ trait Endpoint {
         let content_type = env::var("CONTENT_TYPE").unwrap_or_default();
         let mime = content_type.split(';').next().unwrap_or_default().trim();
         if !mime.eq_ignore_ascii_case("application/json") {
-            return Err((
+            return Err(respond(
                 "415 Unsupported Media Type",
                 json!({"error":"Expected application/json"}),
             ));
         }
         if body.len() as u64 > MAX_REQUEST {
-            return Err((
+            return Err(respond(
                 "413 Content Too Large",
                 self.invalid_request("Message exceeds 256 KiB"),
             ));
@@ -76,47 +104,49 @@ trait Endpoint {
 struct Mcp;
 struct Rest;
 
-struct Lookup<'a> {
-    id: &'a str,
-    read: fn(&Executions, &str) -> Response,
-}
+struct Lookup<F>(F);
 
 fn endpoint(path: &str) -> Option<Box<dyn Endpoint + '_>> {
     match path {
         "/mcp" => Some(Box::new(Mcp)),
         "/api/exec" => Some(Box::new(Rest)),
-        _ => {
-            let tail = path.strip_prefix("/api/executions/")?;
-            let lookup = match tail.split_once('/') {
-                None => Lookup {
-                    id: tail,
-                    read: status,
-                },
-                Some((id, "output")) => Lookup { id, read: output },
-                _ => return None,
-            };
-            Some(Box::new(lookup))
-        }
+        "/api/executions" => Some(Box::new(Lookup(executions))),
+        "/api/artifacts" => Some(Box::new(Lookup(artifacts))),
+        _ => match path.strip_prefix("/api/")?.split_once('/')? {
+            ("artifacts", key) => Some(Box::new(Lookup(move |service: &Executions| {
+                artifact(service, key)
+            }))),
+            ("executions", tail) => match tail.split_once('/') {
+                None => Some(Box::new(Lookup(move |service: &Executions| {
+                    status(service, tail)
+                }))),
+                Some((id, "output")) => Some(Box::new(Lookup(move |service: &Executions| {
+                    output(service, id)
+                }))),
+                _ => None,
+            },
+            _ => None,
+        },
     }
 }
 
 fn route(body: &[u8], path: &str, endpoint: Option<&dyn Endpoint>) -> Response {
     let method = env::var("REQUEST_METHOD").unwrap_or_default();
     if method == "GET" && matches!(path, "" | "/" | "/health") {
-        return ("200 OK", json!({"status":"ok","endpoint":"/mcp"}));
+        return respond("200 OK", json!({"status":"ok","endpoint":"/mcp"}));
     }
     let Some(endpoint) = endpoint else {
-        return ("404 Not Found", json!({"error":"Not found"}));
+        return respond("404 Not Found", json!({"error":"Not found"}));
     };
     if method != endpoint.method() {
-        return ("405 Method Not Allowed", Value::Null);
+        return respond("405 Method Not Allowed", Value::Null);
     }
     if env::var_os("HTTP_ORIGIN").is_some() {
-        return ("403 Forbidden", json!({"error":"Origin not allowed"}));
+        return respond("403 Forbidden", json!({"error":"Origin not allowed"}));
     }
     let (claims, owner) = match auth::authenticate() {
         Ok(identity) => identity,
-        Err(response) => return response,
+        Err((status, value)) => return respond(status, value),
     };
     if let Err(response) = endpoint.validate(body) {
         return response;
@@ -130,33 +160,61 @@ fn route(body: &[u8], path: &str, endpoint: Option<&dyn Endpoint>) -> Response {
 fn execution_error(error: Error) -> Response {
     let status = match error {
         Error::Denied => "403 Forbidden",
-        Error::NotFound => "404 Not Found",
-        Error::InvalidId | Error::InvalidRange => "400 Bad Request",
-        Error::Policy | Error::Storage | Error::Commit => "503 Service Unavailable",
+        Error::NotFound | Error::ArtifactMissing => "404 Not Found",
+        Error::InvalidId | Error::InvalidRange | Error::InvalidKey => "400 Bad Request",
+        Error::Policy
+        | Error::Storage
+        | Error::Commit
+        | Error::ArtifactStorage
+        | Error::ArtifactFull => "503 Service Unavailable",
     };
-    (status, json!({"error": error.message()}))
+    respond(status, json!({"error": error.message()}))
 }
 
-impl Endpoint for Lookup<'_> {
+impl<F: Fn(&Executions) -> Response> Endpoint for Lookup<F> {
     fn method(&self) -> &'static str {
         "GET"
     }
 
     fn validate(&self, body: &[u8]) -> Result<(), Response> {
-        body.is_empty().then_some(()).ok_or((
+        body.is_empty().then_some(()).ok_or(respond(
             "400 Bad Request",
             self.invalid_request("Expected an empty request body"),
         ))
     }
 
     fn execute(&self, _: &[u8], service: &Executions) -> Response {
-        (self.read)(service, self.id)
+        (self.0)(service)
+    }
+}
+
+fn executions(service: &Executions) -> Response {
+    match service.execution_summaries() {
+        Ok(entries) => respond("200 OK", json!({"executions":entries})),
+        Err(error) => execution_error(error),
+    }
+}
+
+fn artifacts(service: &Executions) -> Response {
+    match service.artifact_catalog() {
+        Ok(entries) => respond("200 OK", json!({"artifacts":entries})),
+        Err(error) => execution_error(error),
+    }
+}
+
+fn artifact(service: &Executions, key: &str) -> Response {
+    let Ok(key) = percent_encoding::percent_decode_str(key).decode_utf8() else {
+        return execution_error(Error::InvalidKey);
+    };
+    match service.stored_artifact(&key) {
+        Ok(file) => respond("200 OK", file),
+        Err(error) => execution_error(error),
     }
 }
 
 fn status(service: &Executions, id: &str) -> Response {
     match service.execution_info(id) {
-        Ok(info) => ("200 OK", json!(info)),
+        Ok(info) => respond("200 OK", json!(info)),
         Err(error) => execution_error(error),
     }
 }
@@ -164,10 +222,10 @@ fn status(service: &Executions, id: &str) -> Response {
 fn output(service: &Executions, id: &str) -> Response {
     let raw = env::var("QUERY_STRING").unwrap_or_default();
     let Ok(query) = serde_urlencoded::from_str(&raw) else {
-        return ("400 Bad Request", json!({"error":"Invalid output query"}));
+        return respond("400 Bad Request", json!({"error":"Invalid output query"}));
     };
     match service.execution_output(id, query) {
-        Ok(page) => ("200 OK", json!(page)),
+        Ok(page) => respond("200 OK", json!(page)),
         Err(error) => execution_error(error),
     }
 }
@@ -179,7 +237,7 @@ impl Endpoint for Mcp {
                 .iter()
                 .any(|v| v.as_str() == version)
         {
-            return Err((
+            return Err(respond(
                 "400 Bad Request",
                 self.invalid_request("Unsupported MCP-Protocol-Version"),
             ));
@@ -194,10 +252,10 @@ impl Endpoint for Mcp {
     fn execute(&self, body: &[u8], service: &Executions) -> Response {
         match mcp::handle(body, service) {
             Some(value) if value["error"].is_object() && value["id"].is_null() => {
-                ("400 Bad Request", value)
+                respond("400 Bad Request", value)
             }
-            Some(value) => ("200 OK", value),
-            None => ("202 Accepted", Value::Null),
+            Some(value) => respond("200 OK", value),
+            None => respond("202 Accepted", Value::Null),
         }
     }
 }
@@ -207,13 +265,13 @@ impl Endpoint for Mcp {
 impl Endpoint for Rest {
     fn execute(&self, body: &[u8], service: &Executions) -> Response {
         let Ok(args) = serde_json::from_slice::<engine::RunJs>(body) else {
-            return (
+            return respond(
                 "400 Bad Request",
                 self.invalid_request("Invalid run_js arguments"),
             );
         };
         match service.run(args) {
-            Ok(run) => ("200 OK", json!(run)),
+            Ok(run) => respond("200 OK", json!(run)),
             Err(error) => execution_error(error),
         }
     }

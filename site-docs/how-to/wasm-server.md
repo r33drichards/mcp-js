@@ -94,6 +94,27 @@ Stdio trusts the launching client. Anyone who can write to that process
 can use its configured capabilities. To run a binary directly on a WASI
 host, use the [binary for your target](../reference/wasm-server.md#packages-and-commands).
 
+## Prepare each run
+
+Set `MCP_JS_INIT_SCRIPT` to define shared helpers and
+`MCP_JS_PRE_RUN_SCRIPT` to prepare values for the submitted program.
+For example, run this command from the package directory.
+
+```sh
+wasmer run \
+  --env 'MCP_JS_INIT_SCRIPT=globalThis.twice = (x: number) => 2 * x' \
+  --env 'MCP_JS_PRE_RUN_SCRIPT=globalThis.answer = twice(21)' -e stdio . <<'RPC'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"console.log(answer)"}}}
+RPC
+```
+
+Expect `"output":"42"`. Both settings accept inline JavaScript or
+TypeScript. Use `globalThis` for values the next module needs. Each
+`run_js` or `POST /api/exec` starts fresh and repeats both setup steps.
+Keep secrets out of scripts and globals. A failing setup step stops the
+run. Check [the execution result](../reference/wasm-server.md#execution-arguments)
+for errors before retrying code that can change external state.
+
 ## Read console output by execution ID
 
 Start `wasmer run -e stdio .` and leave it open. Paste this single
@@ -117,11 +138,20 @@ Expect `"status":"completed"` in the first reply. The second
 includes `"data":"tea"`, `"has_more":true` and `"next_line_offset":2`.
 To read `coffee`, repeat the last request with `id` set
 to `4` and `"line_offset":2` alongside `"line_limit":1`.
-Press **Ctrl+D** to close the server.
+
+To find an ID later, send this message before closing the process.
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_executions","arguments":{}}}
+```
+
+Look in `executions` for the run's status, timestamps and `execution_id`.
+The newest run appears first. Press **Ctrl+D** to close the server.
 
 Stdio keeps the latest 64 runs in memory by default. For sensitive
 output, set `--env MCP_JS_EXECUTIONS=off` before `-e stdio` to disable
-history. Scripts still return their inline results.
+history. Use `--env MCP_JS_ARTIFACTS=off` to turn off artifact storage
+independently. Scripts still return their inline results.
 
 ## Read a file and return an artifact
 
@@ -140,7 +170,9 @@ RPC
 ```
 
 Look for `greeting` in the first block's artifact metadata and `hello`
-in the next block. Save the content on the client to keep it.
+in the next block. This command exits after sending the reply. To
+[retain the artifact](#keep-artifacts-across-requests), use a separate
+artifact volume.
 
 For temporary files without a mount, use `MCP_JS_FS=memory` and grant
 the required operations in your policy. To persist files on Edge, mount
@@ -204,21 +236,68 @@ wasmer run --env MCP_JS_EXECUTIONS=volume \
   --volume "$history_dir:/executions" -e stdio .
 ```
 
-When using a custom policy, grant `get_execution` and
-`get_execution_output` separately from `run_js`. For example, to
-restrict both lookups to one verified JWT subject, replace any broader
-lookup grants with this rule.
+When using a custom policy, grant history access separately from `run_js`.
+To restrict history to one verified JWT subject, replace any broader
+history grants with this rule.
 
 ```rego
 allow if {
-    input.capability in {"get_execution", "get_execution_output"}
+    input.capability in {"list_executions", "get_execution", "get_execution_output"}
     input.claims.sub == "inventory-reader"
 }
 ```
 
 The server also checks [who owns the record](../reference/wasm-server.md#execution-history).
 The example requires JWT authentication. The packaged `example.rego`
-and `managed.rego` allow both lookup operations without requiring JWTs.
+and `managed.rego` allow all three history operations without requiring JWTs.
+`list_executions` includes only entries the caller can read with `get_execution`.
+
+## Keep artifacts across requests
+
+For a local persistence check, run two separate stdio processes with
+the same private artifact directory. This example uses the packaged
+policy to write a text file, list it and read it after a restart.
+
+```sh
+artifact_dir=$(mktemp -d)
+wasmer run --env MCP_JS_ARTIFACTS=volume --volume "$artifact_dir:/artifacts" \
+  --env "MCP_JS_POLICY=$(cat example.rego)" -e stdio . <<'RPC'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"artifact('stock', 'text/csv', 'tea,12')"}}}
+RPC
+wasmer run --env MCP_JS_ARTIFACTS=volume --volume "$artifact_dir:/artifacts" \
+  --env "MCP_JS_POLICY=$(cat example.rego)" -e stdio . <<'RPC'
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_artifacts","arguments":{}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_artifact","arguments":{"key":"stock"}}}
+RPC
+```
+
+Look for `stock` in the list. The final response contains metadata in
+`result.content[0].text` and `tea,12` in `result.content[1].text`.
+A later script can also use `artifact.list()` and `artifact.get("stock")`.
+Check for `null` before reading the returned `Uint8Array`.
+
+```js
+const file = artifact.get("stock")
+if (file) console.log(new TextDecoder().decode(file.bytes))
+```
+
+To enable storage on Edge, merge these settings into `app.yaml` and
+redeploy. Keep the volume separate from `/data` and `/executions`.
+
+```yaml
+env:
+  MCP_JS_ARTIFACTS: volume
+volumes:
+  - name: artifacts
+    mount: /artifacts
+```
+
+Use the same credentials to retrieve each artifact. All callers sharing
+a bearer token share a set of keys. For separate users, configure JWTs
+with unique subjects. Each caller can replace its own keys. The store
+holds 128 keys across all callers and never evicts them automatically.
+If an abrupt shutdown leaves stale `.pending` files, stop all writers
+before removing those files. See [artifact access and policy](../reference/wasm-server.md#stored-artifacts).
 
 ## Verify HTTP access
 
@@ -251,6 +330,7 @@ copy the `execution_id` from either response and replace `UUID` below.
 Use the same credentials as the original request.
 
 ```sh
+curl -fsS "$APP_URL/api/executions" -H "Authorization: Bearer $MCP_JS_TOKEN"
 execution_id=UUID
 curl -fsS "$APP_URL/api/executions/$execution_id" \
   -H "Authorization: Bearer $MCP_JS_TOKEN"
@@ -258,26 +338,44 @@ curl -fsS "$APP_URL/api/executions/$execution_id/output?line_limit=1" \
   -H "Authorization: Bearer $MCP_JS_TOKEN"
 ```
 
-Expect `"status":"completed"` and `"data":"42"`.
+Expect an execution list, `"status":"completed"` and `"data":"42"`.
 For longer logs, follow the [pagination offsets](../reference/wasm-server.md#execution-history).
+
+With [artifact storage](#keep-artifacts-across-requests) enabled, save
+a CSV from one script, list the keys and download the raw bytes.
+
+```sh
+curl -fsS "$APP_URL/api/exec" \
+  -H "Authorization: Bearer $MCP_JS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"code":"artifact(\"stock\", \"text/csv\", \"tea,12\")"}'
+curl -fsS "$APP_URL/api/artifacts" -H "Authorization: Bearer $MCP_JS_TOKEN"
+curl -fsS "$APP_URL/api/artifacts/stock" -H "Authorization: Bearer $MCP_JS_TOKEN" -o stock.csv
+cat stock.csv
+```
+
+Expect `tea,12`. This example replaces an existing `stock` artifact
+for your identity and writes `stock.csv` in the current directory.
 
 ### Test WCGI on loopback
 
 Wasmer 7.6 runs WCGI on Edge. To exercise the HTTP routes locally with
-Wasmer 7.1.0, use a disposable token and a temporary history directory.
+Wasmer 7.1.0, use a disposable token and separate temporary directories.
 
 ```sh
 export MCP_JS_TOKEN="$(openssl rand -hex 32)"
 export APP_URL=http://127.0.0.1:18998
 history_dir=$(mktemp -d)
+artifact_dir=$(mktemp -d)
 wasmer run --addr 127.0.0.1:18998 --env "MCP_JS_TOKEN=$MCP_JS_TOKEN" \
-  --env MCP_JS_EXECUTIONS=volume --volume "$history_dir:/executions" . &
+  --env MCP_JS_EXECUTIONS=volume --volume "$history_dir:/executions" \
+  --env MCP_JS_ARTIFACTS=volume --volume "$artifact_dir:/artifacts" . &
 runner=$!
 ```
 
 Once the runner is listening, run the [HTTP checks](#verify-http-access)
 in the same shell. Add `-H 'Connection: close'` to each local curl
 command if the older runner stalls between requests. Stop the runner
-with `kill "$runner"`, remove the temporary history directory when you
+with `kill "$runner"`, remove the temporary directories when you
 no longer need the records and clear the disposable values with
 `unset MCP_JS_TOKEN APP_URL`.

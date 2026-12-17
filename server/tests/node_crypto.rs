@@ -283,6 +283,34 @@ async fn webcrypto_aliases_and_bare_specifier() {
 }
 
 #[tokio::test]
+async fn webcrypto_hmac_honors_each_key_usage() {
+    expect_ok(
+        r#"
+        const { subtle } = crypto;
+        const data = new TextEncoder().encode('hello');
+        const key = usage => subtle.importKey('raw', new Uint8Array([1, 2, 3]),
+            { name: 'HMAC', hash: 'SHA-256' }, false, [usage]);
+        const signer = await key('sign');
+        const verifier = await key('verify');
+        const mac = await subtle.sign('HMAC', signer, data);
+        if (!await subtle.verify('HMAC', verifier, mac, data)) throw new Error('verify failed');
+        for (const call of [
+            () => subtle.verify('HMAC', signer, mac, data),
+            () => subtle.sign('HMAC', verifier, data),
+        ]) {
+            try {
+                await call();
+                throw new Error('accepted an unauthorized key usage');
+            } catch (error) {
+                if (error.name !== 'InvalidAccessError') throw error;
+            }
+        }
+        "#,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn uuid_v11_import_shape() {
     // The exact named imports uuid@11 links against — this failing is the
     // "Unknown node builtin module: 'crypto'" report, one layer down.

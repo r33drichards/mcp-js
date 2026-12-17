@@ -7,6 +7,7 @@ use rmcp::model::{
 use serde_json::{Value, json};
 
 use crate::{
+    artifact_service::ArtifactService,
     console_page::OutputQuery,
     engine,
     execution_service::ExecutionService,
@@ -47,12 +48,20 @@ pub trait ToolProvider {
 }
 
 fn providers(service: &Executions) -> impl Iterator<Item = &'static dyn ToolProvider> + use<> {
-    let readers: [&dyn ToolProvider; 2] = [&STATUS, &OUTPUT];
+    let readers: [&dyn ToolProvider; 3] = [&STATUS, &OUTPUT, &EXECUTIONS];
+    let artifacts: [&dyn ToolProvider; 2] = [&GetArtifact, &ARTIFACTS];
     std::iter::once(&RunJs as &dyn ToolProvider)
         .chain(
             service
                 .has_history()
                 .then_some(readers)
+                .into_iter()
+                .flatten(),
+        )
+        .chain(
+            service
+                .has_artifacts()
+                .then_some(artifacts)
                 .into_iter()
                 .flatten(),
         )
@@ -89,12 +98,95 @@ impl ToolProvider for RunJs {
 
 fn execution_error(error: Error) -> ErrorData {
     let code = match error {
-        Error::InvalidId | Error::InvalidRange => ErrorCode::INVALID_PARAMS,
+        Error::InvalidId | Error::InvalidRange | Error::InvalidKey => ErrorCode::INVALID_PARAMS,
         Error::Denied => ErrorCode(-32003),
-        Error::NotFound => ErrorCode(-32004),
-        Error::Storage | Error::Commit | Error::Policy => ErrorCode::INTERNAL_ERROR,
+        Error::NotFound | Error::ArtifactMissing => ErrorCode(-32004),
+        Error::Storage
+        | Error::Commit
+        | Error::Policy
+        | Error::ArtifactStorage
+        | Error::ArtifactFull => ErrorCode::INTERNAL_ERROR,
     };
     ErrorData::new(code, error.message(), None)
+}
+
+struct Catalog {
+    name: &'static str,
+    description: &'static str,
+    read: fn(&Executions) -> Result<Value, Error>,
+}
+
+const EXECUTIONS: Catalog = Catalog {
+    name: "list_executions",
+    description: "List your retained executions, newest first, with status and timestamps.",
+    read: |service| Ok(json!({"executions": service.execution_summaries()?})),
+};
+
+const ARTIFACTS: Catalog = Catalog {
+    name: "list_artifacts",
+    description: "List metadata for your stored artifacts, sorted by key.",
+    read: |service| Ok(json!({"artifacts": service.artifact_catalog()?})),
+};
+
+impl ToolProvider for Catalog {
+    fn accepts(&self, name: &str) -> bool {
+        name == self.name
+    }
+
+    fn list(&self, _: &Executions) -> Result<Vec<Value>, ErrorData> {
+        Ok(vec![json!({
+            "name":self.name, "description":self.description,
+            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+        })])
+    }
+
+    fn call(&self, _: &str, args: Value, service: &Executions) -> Result<Value, ErrorData> {
+        if args != json!({}) {
+            return Err(ErrorData::invalid_params("Expected no arguments", None));
+        }
+        let result = (self.read)(service).map_err(execution_error)?;
+        Ok(json!(CallToolResult::success(vec![ContentBlock::json(
+            result
+        )?])))
+    }
+}
+
+struct GetArtifact;
+
+impl ToolProvider for GetArtifact {
+    fn guest_usage(&self) -> &'static str {
+        " Stored artifacts are available through artifact.get(key) and artifact.list(), or the get_artifact and list_artifacts tools."
+    }
+
+    fn accepts(&self, name: &str) -> bool {
+        name == "get_artifact"
+    }
+
+    fn list(&self, _: &Executions) -> Result<Vec<Value>, ErrorData> {
+        Ok(vec![json!({
+            "name":"get_artifact",
+            "description":"Read a stored artifact by key. Returns metadata followed by its text, image or audio block.",
+            "inputSchema":{"type":"object", "properties":{"key":{"type":"string","minLength":1,"maxLength":256}},
+                "required":["key"],"additionalProperties":false}
+        })])
+    }
+
+    fn call(&self, _: &str, args: Value, service: &Executions) -> Result<Value, ErrorData> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            key: String,
+        }
+        let Input { key } = serde_json::from_value(args).map_err(invalid_params)?;
+        let artifact = service.stored_artifact(&key).map_err(execution_error)?;
+        let content = artifact.content();
+        let mut metadata = json!(artifact.meta);
+        metadata["encoding"] = json!(content.encoding());
+        Ok(json!(CallToolResult::success(vec![
+            ContentBlock::json(metadata)?,
+            content.block()
+        ])))
+    }
 }
 
 struct Lookup {
