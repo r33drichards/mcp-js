@@ -74,18 +74,19 @@ class SmokeTest(unittest.TestCase):
             call(7, file="disabled.js"),
             "{",
             call(8, code="while (true) {}", execution_timeout_secs=1),
+            call("newline", code=r"console.log('keep\n')"),
             call("after", code="console.log(7)"),
         ]
         lines = run_module("\n".join(messages) + "\n").splitlines()
         replies = {r["id"]: r for r in map(json.loads, lines)}
-        self.assertEqual(len(lines), 10)  # No reply to notifications/initialized.
+        self.assertEqual(len(lines), 11)  # No reply to notifications/initialized.
         self.assertEqual(replies[1]["result"]["protocolVersion"], init["protocolVersion"])
         self.assertIn("QuickJS", replies[1]["result"]["instructions"])
         self.assertIn("tools", replies[1]["result"]["capabilities"])
         self.assertIn("run_js", [t["name"] for t in replies[2]["result"]["tools"]])
-        self.assertEqual(payload(replies[3]), {"output": "answer 42\n[INFO] done\n"})
+        self.assertEqual(payload(replies[3]), {"output": "answer 42\n[INFO] done"})
         self.assertEqual(payload(replies[4])["output"].split(), ["undefined"] * 6)
-        self.assertEqual(payload(replies[5])["output"], "before\n")
+        self.assertEqual(payload(replies[5])["output"], "before")
         self.assertIn("boom", payload(replies[5])["error"])
         for reply in (replies[6], replies[7]):
             if "error" in reply:
@@ -94,7 +95,8 @@ class SmokeTest(unittest.TestCase):
                 self.assertTrue(payload(reply)["error"])
         self.assertEqual(replies[None]["error"]["code"], -32700)
         self.assertRegex(payload(replies[8])["error"].lower(), r"time(d )?out")
-        self.assertEqual(payload(replies["after"])["output"], "7\n")
+        self.assertEqual(payload(replies["newline"])["output"], "keep\n")
+        self.assertEqual(payload(replies["after"])["output"], "7")
 
     def test_limits_and_recovery(self):
         messages = [
@@ -110,7 +112,7 @@ class SmokeTest(unittest.TestCase):
         self.assertIn("256 KiB", payload(output)["error"])
         self.assertIn("out of memory", payload(memory)["error"])
         self.assertIn("execution_timeout_secs", payload(timeout)["error"])
-        self.assertEqual(payload(good)["output"], "[ 1, 2 ]\n")
+        self.assertEqual(payload(good)["output"], "[ 1, 2 ]")
 
     def test_cgi(self):
         data = call(1, code="console.log(6 * 7)")
@@ -125,7 +127,7 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(cgi(path="/mcp")[0], 405)
         status, body = cgi(data, HTTP_MCP_PROTOCOL_VERSION="2025-06-18")
         self.assertEqual(status, 200)
-        self.assertEqual(payload(json.loads(body))["output"], "42\n")
+        self.assertEqual(payload(json.loads(body))["output"], "42")
         self.assertEqual(cgi(request(None, "notifications/initialized", {})), (202, ""))
 
 

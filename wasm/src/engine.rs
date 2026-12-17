@@ -78,7 +78,12 @@ impl Console {
 pub fn run_js(args: RunJs) -> StatelessResult {
     let console = Rc::new(RefCell::new(Console::default()));
     let result = prepare(args).and_then(|program| execute(program, console.clone()));
-    let output = std::mem::take(&mut console.borrow_mut().output);
+    let mut output = std::mem::take(&mut console.borrow_mut().output);
+    // Match native line-mode reads. Drop only the final console separator,
+    // preserving newlines supplied by the guest, including trailing ones.
+    if output.ends_with('\n') {
+        output.pop();
+    }
     match result {
         Ok(()) => StatelessResult::Completed { output },
         Err(mut error) => {

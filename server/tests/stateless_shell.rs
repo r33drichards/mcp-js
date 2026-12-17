@@ -170,7 +170,7 @@ async fn stateless_typescript_output_matches_wasi() {
     let engine = Engine::from_engine(create_test_engine());
     let code = include_str!("fixtures/stateless-run.ts");
     let response = run_js(&engine, Some(code.to_owned()), None, None, None).await;
-    assert_eq!(response, serde_json::json!({"output": "answer 42\n[INFO] done\n"}));
+    assert_eq!(response, serde_json::json!({"output": "answer 42\n[INFO] done"}));
 }
 
 // ── run_js `file` parameter (server-side file-path execution) ────────────

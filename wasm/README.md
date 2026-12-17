@@ -42,7 +42,7 @@ module=target/wasm32-wasip1/release/mcp-js.wasm
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"const n: number = await Promise.resolve(21); console.log(n * 2)"}}}' | wasmer run "$module"
 ```
 
-The first text block in the reply contains `{"output":"42\n"}`. A script
+The first text block in the reply contains `{"output":"42"}`. A script
 exception adds an `error` field. An MCP client can launch the module directly
 with an absolute path in its configuration.
 
