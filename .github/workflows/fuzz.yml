@@ -396,7 +396,15 @@ jobs:
     name: Export fuzz CI metrics to Grafana
     environment: fuzz-telemetry
     needs: [build-fuzz, fuzz, cluster-fuzz]
-    if: ${{ !cancelled() && github.repository == 'r33drichards/mcp-js' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    # Branch preview is deliberately explicit, and also requires the restricted
+    # fuzz-telemetry environment to allow exactly this ref. Never use PR events.
+    if: >-
+      ${{ !cancelled() && github.repository == 'r33drichards/mcp-js' &&
+      ((github.ref == 'refs/heads/main' &&
+        (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+       (github.ref == 'refs/heads/ci/fuzz-resource-telemetry' &&
+        github.event_name == 'workflow_dispatch' &&
+        github.actor == 'r33drichards' && github.triggering_actor == 'r33drichards')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
