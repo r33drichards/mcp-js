@@ -1,5 +1,5 @@
-//! Resolve exact specifiers against in-memory ESM only. No URL, filesystem,
-//! package lookup, or access to the native server's host-backed modules.
+//! Exact bundled names have priority. Remote resolution is available
+//! only in the WASIX profile, with separate host settings and policy checks.
 use std::collections::{HashMap, HashSet};
 use std::env;
 
@@ -9,12 +9,14 @@ use serde_json::json;
 
 use crate::policy::Policy;
 
-struct BundledResolver {
+struct ModuleResolver {
     names: HashSet<String>,
     policy: Policy,
+    #[cfg(feature = "wasix")]
+    network: crate::net::Network,
 }
 
-impl Resolver for BundledResolver {
+impl Resolver for ModuleResolver {
     fn resolve<'js>(
         &mut self,
         _ctx: &Ctx<'js>,
@@ -23,6 +25,9 @@ impl Resolver for BundledResolver {
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
         if !self.names.contains(name) {
+            #[cfg(feature = "wasix")]
+            return self.network.resolve(base, name);
+            #[cfg(not(feature = "wasix"))]
             return Err(Error::new_resolving_message(
                 base,
                 name,
@@ -77,7 +82,11 @@ const BUILTINS: &[(&str, &str)] = &[
     node!("util/types", "util_types"),
 ];
 
-pub fn install(runtime: &Runtime, policy: Policy) -> Result<(), String> {
+pub fn install(
+    runtime: &Runtime,
+    policy: Policy,
+    #[cfg(feature = "wasix")] network: crate::net::Network,
+) -> Result<(), String> {
     let mut names = HashSet::new();
     let mut loader = BuiltinLoader::default();
     for &(name, source) in BUILTINS {
@@ -109,6 +118,16 @@ pub fn install(runtime: &Runtime, policy: Policy) -> Result<(), String> {
             loader.add_module(name, source);
         }
     }
-    runtime.set_loader(BundledResolver { names, policy }, loader);
+    #[cfg(feature = "wasix")]
+    let loader = (loader, network.clone());
+    runtime.set_loader(
+        ModuleResolver {
+            names,
+            policy,
+            #[cfg(feature = "wasix")]
+            network,
+        },
+        loader,
+    );
     Ok(())
 }

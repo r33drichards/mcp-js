@@ -1,0 +1,245 @@
+//! Opt-in WASIX networking. All capabilities are scoped to one invocation.
+//! Only the Rust adapter can open sockets. The guest sees fetch and ESM.
+mod http_client;
+mod socket;
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::env;
+use std::rc::Rc;
+use std::time::Instant;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rquickjs::loader::{ImportAttributes, Loader};
+use rquickjs::module::Declared;
+use rquickjs::{Ctx, Error, Exception, Function, Module, TypedArray};
+use serde_json::{Value, json};
+use ureq_proto::http::{HeaderName, HeaderValue, StatusCode};
+use url::{Origin, Url};
+
+use crate::engine::typescript::strip_typescript_types;
+use crate::policy::Policy;
+
+const MAX_URL: usize = 8192;
+const MAX_UPLOAD: usize = 256 * 1024;
+const MAX_REQUESTS: usize = 16;
+
+#[derive(Clone)]
+pub struct Network(Rc<Settings>);
+
+struct Settings {
+    fetch: HashSet<Origin>,
+    imports: HashSet<Origin>,
+    policy: Policy,
+    remaining: Cell<usize>,
+    deadline: Instant,
+}
+
+fn web_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.as_str().len() <= MAX_URL
+}
+
+fn origins(var: &str) -> Result<HashSet<Origin>, String> {
+    let invalid = || format!("{var} requires comma-separated HTTP(S) origins");
+    let value = match env::var(var) {
+        Err(env::VarError::NotPresent) => return Ok(HashSet::new()),
+        Err(_) => return Err(invalid()),
+        Ok(value) => value,
+    };
+    value
+        .split(',')
+        .map(|item| {
+            let item = item.trim();
+            let url = Url::parse(item).map_err(|_| invalid())?;
+            if !web_url(&url)
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || item.contains('*')
+            {
+                return Err(invalid());
+            }
+            Ok(url.origin())
+        })
+        .collect()
+}
+
+fn check_headers(json: &str) -> Result<Vec<(String, String)>, String> {
+    if json.len() > 16 * 1024 {
+        return Err("Request headers exceed 16 KiB".into());
+    }
+    let headers: Vec<(String, String)> =
+        serde_json::from_str(json).map_err(|_| "Invalid request headers")?;
+    for (name, value) in &headers {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "Invalid header name")?;
+        HeaderValue::from_str(value).map_err(|_| "Invalid header value")?;
+        if matches!(
+            name.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "content-length"
+                | "upgrade"
+                | "transfer-encoding"
+                | "trailer"
+                | "te"
+                | "expect"
+                | "accept-encoding"
+        ) || name.as_str().starts_with("proxy-")
+        {
+            return Err("Reserved HTTP request header".into());
+        }
+    }
+    Ok(headers)
+}
+
+fn input(url: &Url, method: &str) -> Value {
+    json!({
+        "url": url.as_str(), "method": method,
+        "url_parsed": {
+            "scheme": url.scheme(), "host": url.host_str(), "path": url.path(),
+            "port": url.port_or_known_default(), "query": url.query()
+        }
+    })
+}
+
+impl Network {
+    pub fn new(policy: Policy, deadline: Instant) -> Result<Self, String> {
+        Ok(Self(Rc::new(Settings {
+            fetch: origins("MCP_JS_FETCH")?,
+            imports: origins("MCP_JS_IMPORTS")?,
+            policy,
+            remaining: Cell::new(MAX_REQUESTS),
+            deadline,
+        })))
+    }
+
+    fn send(
+        &self,
+        url: &Url,
+        method: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<http_client::Response, String> {
+        let remaining = &self.0.remaining;
+        remaining.set(
+            remaining
+                .get()
+                .checked_sub(1)
+                .ok_or("Network request limit exceeded")?,
+        );
+        http_client::send(url, method, headers, body, self.0.deadline)
+    }
+
+    fn fetch(&self, raw: &str, method: &str, headers: &str, body: &[u8]) -> Result<String, String> {
+        let mut url = Url::parse(raw).map_err(|_| "Invalid fetch URL")?;
+        url.set_fragment(None);
+        if !web_url(&url) || !self.0.fetch.contains(&url.origin()) {
+            return Err("Fetch origin denied".into());
+        }
+        if !matches!(
+            method,
+            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+        ) || (matches!(method, "GET" | "HEAD") && !body.is_empty())
+        {
+            return Err("Unsupported HTTP method or body".into());
+        }
+        let headers = check_headers(headers)?;
+        let mut details = input(&url, method);
+        details["data_length"] = body.len().into();
+        if !self.0.policy.allow("fetch", &details) {
+            return Err("Fetch denied by policy".into());
+        }
+        let response = self.send(&url, method, &headers, body)?;
+        let status_text = StatusCode::from_u16(response.status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("");
+        Ok(json!({
+            "status": response.status, "statusText": status_text,
+            "headers": response.headers, "url":url.as_str(), "body":STANDARD.encode(response.body)
+        })
+        .to_string())
+    }
+
+    pub fn install(self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        if self.0.fetch.is_empty() {
+            return Ok(());
+        }
+        let request = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>,
+                  url: String,
+                  method: String,
+                  headers: String,
+                  bytes: TypedArray<'_, u8>| {
+                // SAFETY: Copy from the rooted view before any further JS calls.
+                let body = unsafe { bytes.as_bytes() }
+                    .filter(|b| b.len() <= MAX_UPLOAD)
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| {
+                        Exception::throw_type(&ctx, "Missing buffer or upload exceeds 256 KiB")
+                    })?;
+                self.fetch(&url, &method, &headers, &body)
+                    .map_err(|message| Exception::throw_type(&ctx, &message))
+            },
+        )?;
+        let install: Function = ctx.eval(include_str!("../fetch.js"))?;
+        install.call((request,))
+    }
+
+    pub fn resolve(&self, base: &str, name: &str) -> rquickjs::Result<String> {
+        let fail = |why| Error::new_resolving_message(base, name, why);
+        let (kind, parsed) = if let Some(rest) = name.strip_prefix("npm:") {
+            ("npm", Url::parse(&format!("https://esm.sh/{rest}")))
+        } else if let Some(rest) = name.strip_prefix("jsr:") {
+            ("jsr", Url::parse(&format!("https://esm.sh/jsr/{rest}")))
+        } else if name.starts_with('/') || name.starts_with("./") || name.starts_with("../") {
+            ("url", Url::parse(base).and_then(|url| url.join(name)))
+        } else {
+            ("url", Url::parse(name))
+        };
+        let url = parsed.map_err(|_| fail("Not a bundled module or HTTP(S) URL"))?;
+        if !web_url(&url) || !self.0.imports.contains(&url.origin()) {
+            return Err(fail("Remote module origin denied"));
+        }
+        let mut details = input(&url, "GET");
+        details["specifier"] = name.into();
+        details["specifier_type"] = kind.into();
+        details["referrer"] = base.into();
+        if !self.0.policy.allow("module", &details) {
+            return Err(fail("Remote module denied by policy"));
+        }
+        Ok(url.to_string())
+    }
+}
+
+impl Loader for Network {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
+        let fail = |message: String| Error::new_loading_message(name, message);
+        let mut url = Url::parse(name).map_err(|_| fail("Invalid module URL".into()))?;
+        url.set_fragment(None);
+        if !web_url(&url) || !self.0.imports.contains(&url.origin()) {
+            return Err(fail("Remote module origin denied".into()));
+        }
+        let response = self.send(&url, "GET", &[], &[]).map_err(fail)?;
+        if !(200..300).contains(&response.status) {
+            return Err(fail(format!("Module returned HTTP {}", response.status)));
+        }
+        let mut source = String::from_utf8(response.body)
+            .map_err(|_| fail("Expected UTF-8 module source".into()))?;
+        if url.path().ends_with(".ts") || url.path().ends_with(".mts") {
+            source = strip_typescript_types(&source).map_err(fail)?;
+        }
+        Module::declare(ctx.clone(), name, source)
+    }
+}

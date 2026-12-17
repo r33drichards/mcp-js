@@ -5,6 +5,8 @@ mod engine;
 mod files;
 mod mcp;
 mod modules;
+#[cfg(feature = "wasix")]
+mod net;
 mod policy;
 mod web;
 

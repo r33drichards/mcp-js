@@ -9,9 +9,15 @@ stateless result format.
 
 ## Get the module
 
-Download the **mcp-js-wasi** artifact from **Build WASI server**, extract it
-and enter `wasm/`. Keep the directory structure so `wasmer.toml` can find the
-binary. You can skip compilation.
+Choose an artifact from **Build WASI server**.
+
+| Package | Host | Network |
+| --- | --- | --- |
+| **mcp-js-wasi** | Standard WASI Preview 1 | No sockets |
+| **mcp-js-wasix** | Wasmer with WASIX sockets | Opt-in [fetch and remote imports](#fetch-and-remote-imports-on-wasix) |
+
+Extract the ZIP and enter `wasm/`. Each package has its own `wasmer.toml`
+and binary. You can skip compilation.
 
 To build from a checkout, install Rust with rustup, a host C toolchain and
 [WASI SDK 35](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-35).
@@ -23,10 +29,14 @@ rustup target add wasm32-wasip1
 export WASI_SDK=/absolute/path/to/wasi-sdk
 export CC_wasm32_wasip1="$WASI_SDK/bin/clang"
 export AR_wasm32_wasip1="$WASI_SDK/bin/llvm-ar"
-cargo build --locked --release --target wasm32-wasip1
+./build.sh
 ```
 
-The result is a standalone WASI Preview 1 command. It requires no JavaScript
+The script prepares `target/packages/wasi/wasm/` and
+`target/packages/wasix/wasm/`. Enter the desired package directory for
+the commands below. To build only portable WASI, run
+`cargo build --locked --release --target wasm32-wasip1` instead and stay
+in the source `wasm/` directory. Neither build requires a JavaScript
 host or V8 download. [Third-party notices](THIRD_PARTY_NOTICES.txt) cover
 the embedded engine and compatibility code.
 
@@ -37,6 +47,7 @@ try the same request that an MCP client would send.
 
 ```sh
 module=target/wasm32-wasip1/release/mcp-js.wasm
+if [ ! -f "$module" ]; then module=target/wasm32-wasip1/release/mcp-js-wasix.wasm; fi
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"const n: number = await Promise.resolve(21); console.log(n * 2)"}}}' | wasmer run "$module"
 ```
 
@@ -137,8 +148,7 @@ never fetches keys over the network.
 Use `console.log` for output. Top-level await, promises, timers,
 `structuredClone`, text encoders and decoders, `atob`, `btoa`, URL APIs,
 Web Streams, `Headers`, `Request`, `Response`, `Blob`, `File` and `FormData`
-are available. You can construct and parse messages locally. Outbound
-`fetch` is unavailable.
+are available. Outbound `fetch` requires the WASIX build and a host grant.
 
 ### Bundled modules
 
@@ -155,13 +165,80 @@ modules provide subsets of these Node APIs.
 Set `MCP_JS_MODULES` to a JSON object mapping import names to JavaScript ESM
 source, up to 256 KiB total. Use plain JavaScript for modules. TypeScript
 stripping applies to the entry script. The `node:` prefix and `run_js.js`
-are reserved. There is no automatic filesystem, npm or URL resolution.
+are reserved. Registered names take priority over remote resolution.
 Treat module contents as visible to guests.
 
 ```sh
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"import { twice } from \"math\"; console.log(twice(21))"}}}' |
   wasmer run --env 'MCP_JS_MODULES={"math":"export const twice = n => n * 2"}' "$module"
 ```
+
+### Fetch and remote imports on WASIX
+
+Both are disabled unless the operator grants an **exact origin**. An origin
+includes the scheme, host and port, e.g. `https://api.example.org`. Set
+`MCP_JS_FETCH` and `MCP_JS_IMPORTS` independently to comma-separated origins.
+Paths, credentials and wildcards are invalid. Use trusted HTTPS origins.
+Plain HTTP is available for local development. The policy and origin checks
+also apply to relative dependencies and dynamic imports.
+
+For example, run the network package with a Wasmer DNS grant and an
+application grant. From the WASIX package directory run
+
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"const r = await fetch(\"https://example.com/\"); console.log(r.status)"}}}' |
+  wasmer run --net=dns:allow=example.com:443 --env MCP_JS_FETCH=https://example.com -e stdio .
+```
+
+The host must allow outbound WASIX sockets and DNS. Use the narrowest
+network grant available. For Wasmer Edge, deploy the WASIX package and
+merge the desired settings into `app.yaml`. Confirm the deployed app's
+egress permissions and test with your own origins. The local WCGI runner
+also needs `--net` or a matching network filter.
+
+```yaml
+env:
+  MCP_JS_FETCH: "https://api.example.org"
+  MCP_JS_IMPORTS: "https://cdn.example.org"
+```
+
+```js
+import { summarize } from "https://cdn.example.org/report.js";
+const response = await fetch("https://api.example.org/data");
+if (!response.ok) throw new Error(String(response.status));
+console.log(summarize(await response.json()));
+```
+
+- `fetch` supports GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS. The
+  host buffers responses, requests identity encoding and controls framing
+  headers. Redirects reject unless `redirect: "manual"` is set, in which
+  case the original redirect response is returned. The host never follows
+  a redirect. It adds no credentials, cookies or proxy settings.
+- Imports require UTF-8 ESM with a 2xx response. Files ending in `.ts` or
+  `.mts` go through SWC. `npm:pkg@version` and `jsr:@scope/pkg@version`
+  resolve through `https://esm.sh/` and `https://esm.sh/jsr/` respectively.
+  This requires explicitly allowing `https://esm.sh`. Prefer pinned URLs
+  that serve ESM directly. Packages requiring a redirect, native addons or
+  unsupported built-ins will fail. Code runs with the caller's permissions.
+- For a private HTTPS server you can supply one additional trusted PEM CA
+  certificate as `MCP_JS_CA_CERT`. The client uses rustls with public WebPKI
+  roots and checks the certificate and server name.
+- A run has a shared budget of 16 network exchanges, 256 KiB per upload and
+  1 MiB per response. Request headers are limited to 16 KiB of serialized
+  pairs and response headers to 32 KiB. Each HTTP/1.1 exchange blocks the
+  guest. An abort signal can stop dispatch before the host call. Socket
+  operations use the remaining execution deadline. WASIX DNS has no timeout
+  argument, so configure a host deadline as well.
+
+### Calling another MCP server
+
+WASIX scripts can POST JSON-RPC to an allowed HTTP MCP endpoint with `fetch`.
+For a server returning JSON, send `initialize`, `notifications/initialized`,
+`tools/list` and `tools/call`. Handle any negotiated version, authentication
+and session headers in the client. Never put host secrets in guest source.
+This works for stateless HTTP servers with JSON responses. Use the native
+server for automatic discovery, `mcp.callTool`, managed credentials, SSE,
+stdio subprocesses and proxy sessions.
 
 ### Artifacts
 
@@ -240,10 +317,12 @@ an action. A policy cannot enable a capability that the host has disabled.
 | `input.capability` | Other input fields |
 | --- | --- |
 | `run_js` | `code_bytes` before compilation |
-| `module` | `specifier` for each import, including dependencies |
+| `module` | `specifier` for each import, including dependencies. Remote imports also include `referrer`, `specifier_type`, `url`, `url_parsed` and `method`. |
+| `fetch` | `method`, `url`, `url_parsed` and `data_length` |
 | `filesystem` | `operation` and absolute `path` |
 | `artifact` | `operation` (`write`), `key`, `mime` and `data_length` |
 
+`url_parsed` includes `scheme`, `host`, `port`, `path` and `query`.
 `input.claims` contains verified JWT claims or `{}` for stdio and shared
 tokens. A denied execution returns MCP error `-32003` or HTTP 403 on REST.
 A denied operation inside a script throws a JavaScript exception. Invalid
@@ -258,15 +337,17 @@ from the native server's per-service policies.
   of 30 seconds. Checks are cooperative. The limits do not cover compilation,
   all engine operations, host callbacks or the whole Wasm instance. Configure
   host memory, time and request limits too.
-- This command accepts MCP clients. It cannot initiate a connection to another
-  MCP server or call `mcp.callTool`. Use the native server for outbound MCP,
-  networking, remote imports, subprocesses, nested WebAssembly, V8 snapshots,
+- Use the native server for managed downstream MCP connections, subprocesses,
+  nested WebAssembly, V8 snapshots,
   durable artifact APIs, background jobs and clustering. See
   [issue #491](https://github.com/r33drichards/mcp-js/issues/491).
 
 ## Verify a checkout
 
-After building, install Wasmer 7.6, Python 3 and the OpenSSL CLI. From `wasm/` run
+After `./build.sh`, install Wasmer 7.6, Python 3.11+ and the OpenSSL CLI.
+From the source `wasm/` directory run
 `python3 -m unittest discover -s tests -p '*.py' -v`. The suite exercises the
 compiled module through stdio and WCGI variables, including signed JWTs,
 policy decisions and persistence across separate Wasmer processes.
+WASIX tests run against local HTTP and HTTPS servers. They are skipped
+if the WASIX binary is absent.

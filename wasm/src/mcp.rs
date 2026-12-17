@@ -14,8 +14,19 @@ const INSTRUCTIONS: &str = concat!(
     "Use artifact(key, mime, data) to return a string or bytes with the result. ",
     "Supports Web APIs and bundled ESM including node:buffer and node:util. ",
     "If enabled, use fs or node:fs/promises under /data. ",
-    "Host policy applies. No outbound network, remote imports or subprocesses."
+    "Host policy applies. No subprocesses."
 );
+
+fn instructions() -> String {
+    let mut text = INSTRUCTIONS.to_owned();
+    if cfg!(feature = "wasix") && std::env::var_os("MCP_JS_FETCH").is_some() {
+        text.push_str(" fetch() is available for configured origins.");
+    }
+    if cfg!(feature = "wasix") && std::env::var_os("MCP_JS_IMPORTS").is_some() {
+        text.push_str(" Remote imports are available for configured origins.");
+    }
+    text
+}
 
 type Message = JsonRpcMessage<CustomRequest, Value, CustomNotification>;
 
@@ -49,7 +60,7 @@ fn dispatch(request: CustomRequest, claims: &Value) -> Result<Value, ErrorData> 
                 "mcp-js-wasi",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(instructions())
     };
     let params = request.params.unwrap_or(Value::Null);
     match request.method.as_str() {
@@ -69,7 +80,7 @@ fn dispatch(request: CustomRequest, claims: &Value) -> Result<Value, ErrorData> 
         "tools/list" => Ok(json!({
             "tools": [{
                 "name": "run_js",
-                "description": INSTRUCTIONS,
+                "description": instructions(),
                 "inputSchema": engine::input_schema()
             }]
         })),

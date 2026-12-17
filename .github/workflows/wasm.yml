@@ -53,18 +53,19 @@ jobs:
           echo "$WASMER_DIR/bin" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: cargo clippy --locked --release --target wasm32-wasip1 -- -D warnings
-      - run: cargo build --locked --release --target wasm32-wasip1
-      - run: wasmer package build --check .
+      - run: cargo clippy --locked --release --target wasm32-wasip1 --features wasix -- -D warnings
+      - run: ./build.sh
+      - run: wasmer package build --check target/packages/wasi/wasm
+      - run: wasmer package build --check target/packages/wasix/wasm
       - name: Test compiled WASI command and WCGI routes
         run: python3 -m unittest discover -s tests -p '*.py' -v
       - uses: actions/upload-artifact@v4
         with:
           name: mcp-js-wasi
           if-no-files-found: error
-          path: |
-            wasm/README.md
-            wasm/THIRD_PARTY_NOTICES.txt
-            wasm/example.rego
-            wasm/wasmer.toml
-            wasm/target/wasm32-wasip1/release/mcp-js.wasm
-            LICENSE
+          path: wasm/target/packages/wasi/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-js-wasix
+          if-no-files-found: error
+          path: wasm/target/packages/wasix/

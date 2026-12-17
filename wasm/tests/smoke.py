@@ -9,18 +9,26 @@ from pathlib import Path
 
 
 MODULE = Path(__file__).resolve().parents[1] / "target/wasm32-wasip1/release/mcp-js.wasm"
+NETWORK_MODULE = MODULE.with_name("mcp-js-wasix.wasm")
+HAS_NETWORK = NETWORK_MODULE.is_file()
 SHARED_SCRIPT = Path(__file__).resolve().parents[2] / "server/tests/fixtures/stateless-run.ts"
 TOKEN = "dummy-token-for-local-smoke-tests-only"
 
 
-def run_module(data, *args, volumes=(), **env):
+def network(data, *args, **env):
+    return run_module(data, *args, module=NETWORK_MODULE, **env)
+
+
+def run_module(data, *args, volumes=(), module=MODULE, **env):
     command = [os.environ.get("WASMER", "wasmer"), "run"]
+    if module == NETWORK_MODULE:
+        command.append("--net")
     for volume in volumes:
         command.extend(["--volume", str(volume)])
     for key, value in env.items():
         command.extend(["--env", f"{key}={value}"])
     return subprocess.check_output(
-        [*command, MODULE, *args], input=data, encoding="utf-8", timeout=120
+        [*command, module, *args], input=data, encoding="utf-8", timeout=120
     )
 
 

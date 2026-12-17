@@ -17,7 +17,7 @@ use guest::{GuestProgram, StatelessResult};
 #[path = "../../server/src/engine/limits.rs"]
 mod limits;
 #[path = "../../server/src/engine/typescript.rs"]
-mod typescript;
+pub(crate) mod typescript;
 
 const MAX_OUTPUT: usize = 256 * 1024;
 const MAX_HEAP_MB: usize = 32;
@@ -125,6 +125,13 @@ fn prepare(args: RunJs) -> Result<GuestProgram, String> {
     GuestProgram::javascript(&args.code, limits)
 }
 
+struct Bindings {
+    policy: Policy,
+    outputs: Rc<RefCell<Artifacts>>,
+    #[cfg(feature = "wasix")]
+    network: crate::net::Network,
+}
+
 fn execute(
     program: GuestProgram,
     console: Rc<RefCell<Console>>,
@@ -134,7 +141,6 @@ fn execute(
     let start = Instant::now();
     let deadline = start + program.timeout;
 
-    // Resolve only registered in-memory modules. No default OS loader.
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(program.memory_bytes);
     runtime.set_max_stack_size(256 * 1024);
@@ -148,7 +154,20 @@ fn execute(
         count.set(count.get() + if handled { -1 } else { 1 });
     })));
 
-    modules::install(&runtime, policy.clone())?;
+    #[cfg(feature = "wasix")]
+    let network = crate::net::Network::new(policy.clone(), deadline)?;
+    modules::install(
+        &runtime,
+        policy.clone(),
+        #[cfg(feature = "wasix")]
+        network.clone(),
+    )?;
+    let bindings = Bindings {
+        policy,
+        outputs,
+        #[cfg(feature = "wasix")]
+        network,
+    };
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
     let result = context.with(|ctx| {
         evaluate(
@@ -157,8 +176,7 @@ fn execute(
             start,
             deadline,
             console.clone(),
-            policy,
-            outputs,
+            bindings,
         )
         .catch(&ctx)
         .map_err(|e| e.to_string())
@@ -182,8 +200,7 @@ fn evaluate(
     start: Instant,
     deadline: Instant,
     console: Rc<RefCell<Console>>,
-    policy: Policy,
-    outputs: Rc<RefCell<Artifacts>>,
+    bindings: Bindings,
 ) -> rquickjs::Result<()> {
     let sink = console.clone();
     let write = Function::new(ctx.clone(), move |message: String, level: i32| {
@@ -206,8 +223,10 @@ fn evaluate(
     ))?;
 
     web::install(ctx)?;
-    files::install(ctx, policy.clone())?;
-    artifacts::install(ctx, policy, outputs)?;
+    #[cfg(feature = "wasix")]
+    bindings.network.install(ctx)?;
+    files::install(ctx, bindings.policy.clone())?;
+    artifacts::install(ctx, bindings.policy, bindings.outputs)?;
 
     let module = Module::evaluate(ctx.clone(), "run_js.js", code)?;
     loop {

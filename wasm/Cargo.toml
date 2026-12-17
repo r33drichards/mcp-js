@@ -8,7 +8,14 @@ license = "AGPL-3.0-only"
 # Keep WASI builds independent of the native workspace's V8 and OS dependencies.
 [workspace]
 
+[features]
+wasix = ["dep:wasix", "dep:ureq-proto", "dep:rustls", "dep:webpki-roots"]
+
 [dependencies]
+wasix = { version = "0.13.2", optional = true }
+ureq-proto = { version = "0.7.2", default-features = false, features = ["client"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 base64 = "0.22"
 encoding_rs = "0.8"
 jsonwebtoken = { version = "9.3.1", default-features = false }
