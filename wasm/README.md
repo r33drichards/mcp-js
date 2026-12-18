@@ -117,6 +117,13 @@ curl -fsS "$APP_URL/api/exec" \
   --data '{"code":"console.log(42); artifact(\"result\", \"text/plain\", \"done\")"}'
 ```
 
+If the Edge app runs in proxy mode instead of WCGI (no CGI environment,
+stdin held open), set `MCP_JS_HTTP=1` (or pass `--http`): the WASIX build
+binds `PORT` (default 8080) with WASIX sockets and serves the same routes
+as a long-lived HTTP server, one request per connection. This is how
+`mcp-js-codex.wasmer.app` runs; a WCGI-only build deadlocks there because
+absent `CONTENT_LENGTH` previously meant reading stdin to EOF.
+
 `GET /` and `GET /health` are public. The other endpoints require bearer
 authentication, reject browser `Origin` headers and return 503 for missing
 auth configuration. Both POST routes require JSON. WCGI processes one
