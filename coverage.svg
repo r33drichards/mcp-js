@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="146" height="20"
- role="img" aria-label="Rust coverage: 82.63%">
-<title>Rust coverage: 82.63%</title>
+ role="img" aria-label="Rust coverage: 82.70%">
+<title>Rust coverage: 82.70%</title>
 <rect width="146" height="20" rx="3" fill="#16803c"/>
 <path d="M3 0H89V20H3Q0 20 0 17V3Q0 0 3 0" fill="#555"/>
 <g fill="white" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle">
-<text x="44.5" y="14">Rust coverage</text><text x="117.5" y="14">82.63%</text>
+<text x="44.5" y="14">Rust coverage</text><text x="117.5" y="14">82.70%</text>
 </g></svg>
