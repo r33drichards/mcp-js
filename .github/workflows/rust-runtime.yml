@@ -54,6 +54,9 @@ jobs:
     needs: runtime
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mcp-js-runtime-v')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 20
     defaults:
       run:
@@ -73,12 +76,13 @@ jobs:
             echo "::error::Expected tag mcp-js-runtime-v$version"
             exit 1
           fi
+      # crates.io Trusted Publishing: registered publisher is
+      # r33drichards/mcp-js, workflow rust-runtime.yml, no environment.
+      # The action exchanges the job OIDC token for a short-lived
+      # crates.io token; no stored CARGO_REGISTRY_TOKEN secret needed.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: crates-io-auth
       - name: Publish the standalone crate
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          if [[ -z "$CARGO_REGISTRY_TOKEN" ]]; then
-            echo "::error::Set CARGO_REGISTRY_TOKEN in Actions secrets and rerun this job."
-            exit 1
-          fi
-          cargo publish --locked --registry crates-io -p mcp-js-runtime
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+        run: cargo publish --locked --registry crates-io -p mcp-js-runtime
