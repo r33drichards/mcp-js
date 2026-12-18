@@ -11,7 +11,7 @@ V8, UniFFI, a Wasm SDK or a separate mcp-js process.
 Add these entries under `[dependencies]` in your project's `Cargo.toml`.
 
 ```toml
-mcp-js-runtime = "0.1.0"
+mcp-js-runtime = "0.25.0"
 serde_json = "1"
 ```
 
@@ -70,9 +70,8 @@ when a fatal engine error must leave the application running.
 
 ## Submit an execution and restore its heap
 
-Use a source checkout or an exact release candidate that includes the
-execution API. The initial `0.1.0` release predates it. Keep the default
-`network` feature enabled and use a native or thread-capable WASIX host.
+Keep the default `network` feature enabled and use a native or
+thread-capable WASIX host.
 
 Submit a script and keep its execution ID to observe progress. After the
 script finishes, use the heap ID from its record to start another run
@@ -119,11 +118,24 @@ callers separate stores or isolated namespaces.
 
 Native applications can pass `Engine::as_runtime()` from the V8 server
 to the same Rust execution code. V8 uses its configured heap store and
-its own snapshot format. Use console output on either engine. The
-`execution.yield()` helper in this example is specific to QuickJS.
+its own snapshot format. Both engines support `execution.emit(value)`,
+`execution.notify(value)` and `execution.yield()` in typed submissions.
+
+## Give one script access to application tools
+
+Set `ExecutionRequest.host` to `Some(Arc::new(your_host))` and `call_id` to
+the application's request ID. Implement `ExecutionHost` to list the tools
+this caller may use, handle guest calls such as
+`await mcp.callTool("host", "stock", {item: "tea"})` and optionally
+receive notifications between waits. Honor the deadline and cancellation
+signal in each callback's `ExecutionContext`.
+
+QuickJS requires an explicit policy and no other tool source. Native V8
+requires an authorizing `mcp_tools` policy. The supplied host is the only
+tool source for that execution. A saved heap never retains the host.
 
 ## License
 
 AGPL-3.0-only. Review the [license](https://github.com/r33drichards/mcp-js/blob/main/LICENSE)
-and [third-party notices](https://docs.rs/crate/mcp-js-runtime/0.1.0/source/THIRD_PARTY_NOTICES.txt) before distributing
+and [third-party notices](https://docs.rs/crate/mcp-js-runtime/0.25.0/source/THIRD_PARTY_NOTICES.txt) before distributing
 the application or offering a network service.

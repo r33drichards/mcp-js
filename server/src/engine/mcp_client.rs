@@ -928,7 +928,7 @@ impl McpConfig {
 #[derive(Clone)]
 pub enum McpToolProvider {
     Upstream(McpClientManager),
-    Host(Arc<super::host_tools::HostToolRun>),
+    Host(Arc<dyn super::host_tools::GuestTools>),
 }
 
 impl McpToolProvider {
@@ -1013,7 +1013,9 @@ fn op_mcp_list_tools(
             .try_borrow::<McpConfig>()
             .ok_or_else(|| JsErrorBox::generic("mcp: internal error — no MCP config available"))?;
         let manager = match &config.provider {
-            McpToolProvider::Host(host) => return Ok(host.list(&server_name)),
+            McpToolProvider::Host(host) => {
+                return host.list(&server_name).map_err(JsErrorBox::generic);
+            }
             McpToolProvider::Upstream(manager) => manager,
         };
 
@@ -1054,6 +1056,10 @@ fn op_mcp_list_servers(state: &mut OpState) -> Result<String, JsErrorBox> {
 
 // ── Extension registration ──────────────────────────────────────────────
 
+mod events;
+pub use events::ExecutionEvents;
+use events::{op_execution_emit, op_execution_notify, op_execution_yield};
+
 crate::engine::hooks::inventory::registered_extension!(
     mcp_client_ext,
     ops = [
@@ -1063,12 +1069,51 @@ crate::engine::hooks::inventory::registered_extension!(
         op_mcp_proxy,
         op_mcp_proxy_cancel,
         op_mcp_proxy_event,
+        op_execution_emit,
+        op_execution_notify,
+        op_execution_yield,
     ],
 );
 
 /// Create the MCP client extension for use in `RuntimeOptions::extensions`.
 pub fn create_extension() -> deno_core::Extension {
     mcp_client_ext::init()
+}
+
+/// Tool providers and event sinks are independent grants on a single V8
+/// extension. Restored isolates always refresh both wrappers, even on a
+/// request that has neither grant.
+pub(super) struct GuestApi<'a> {
+    pub tools: Option<&'a McpConfig>,
+    pub events: Option<Arc<dyn ExecutionEvents>>,
+}
+
+impl GuestApi<'_> {
+    fn enabled(&self) -> bool {
+        self.tools.is_some() || self.events.is_some()
+    }
+
+    pub(super) fn extension(&self) -> Option<deno_core::Extension> {
+        self.enabled().then(create_extension)
+    }
+
+    pub(super) fn attach(&self, runtime: &mut JsRuntime) {
+        let state = runtime.op_state();
+        let mut state = state.borrow_mut();
+        if let Some(tools) = self.tools {
+            state.put(tools.clone());
+        }
+        if let Some(events) = &self.events {
+            state.put(events.clone());
+        }
+    }
+
+    pub(super) fn inject_fresh(&self, runtime: &mut JsRuntime) -> Result<(), String> {
+        if self.enabled() {
+            inject_mcp(runtime)?;
+        }
+        Ok(())
+    }
 }
 
 // ── Inject mcp JS wrapper into the global scope ─────────────────────────
@@ -1092,7 +1137,7 @@ pub fn inject_mcp(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
         .execute_script("<mcp-setup>", script)
         .map_err(|e| format!("Failed to install mcp wrapper: {}", e))?;
-    Ok(())
+    events::inject(runtime)
 }
 
 /// JavaScript wrapper that provides the `globalThis.mcp` API.

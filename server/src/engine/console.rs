@@ -239,6 +239,11 @@ impl ConsoleLogState {
         self.stderr_tree.is_some()
     }
 
+    /// Includes the partial page buffered on the isolate thread.
+    pub(super) fn accepted_bytes(&self) -> u64 {
+        self.accepted_bytes.load(Ordering::Relaxed)
+    }
+
     fn flush_buffer(
         &self,
         tree: Option<&mcp_metadata_store::RuntimeTree>,

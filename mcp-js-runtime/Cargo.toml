@@ -1,6 +1,6 @@
 [package]
 name = "mcp-js-runtime"
-version = "0.1.0"
+version = "0.25.0"
 edition = "2024"
 description = "Embeddable JavaScript and TypeScript runtime with policy-controlled MCP tools"
 repository = "https://github.com/r33drichards/mcp-js"

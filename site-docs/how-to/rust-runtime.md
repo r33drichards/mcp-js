@@ -12,7 +12,7 @@ Run `cargo new inventory` to create a Rust project.
 Add these entries under `[dependencies]` in `inventory/Cargo.toml`.
 
 ```toml
-mcp-js-runtime = "0.1.0"
+mcp-js-runtime = "0.25.0"
 serde_json = "1"
 ```
 
@@ -112,19 +112,108 @@ the runtime opens no MCP connection for this example. To also expose
 [`mcp_proxy` access](../reference/wasm-server.md#policy-inputs) for
 `tools/list` and `tools/call`. Keep the `mcp_tools` invocation grant.
 
-## Restore a QuickJS heap in a new runtime
+## Supply tools for one execution
 
-Use a source checkout or pin a release candidate that includes the
-[shared execution API](../reference/uniffi-bindings.md#rust-execution-api).
-The initial `0.1.0` release predates it. For a checkout beside `inventory/`,
-replace the runtime dependency with the following entry.
+Use `ExecutionHost` when the caller's tools, approvals or notification
+destination vary by request. Both QuickJS and V8 call this Rust object
+for one submitted script. The host can keep credentials in the application
+and return just the inventory count to JavaScript.
 
-```toml
-mcp-js-runtime = { path = "../mcp-js/mcp-js-runtime" }
+Keep the default features for
+[per-execution callbacks](../reference/uniffi-bindings.md#per-execution-host-callbacks-and-events).
+Add the following code above `fn main` in the
+[inventory example](#reuse-the-applications-tools). It reuses the existing
+catalog and dispatcher and sends notifications to the application.
+
+```rust
+use mcp_js_runtime::{ExecutionContext, ExecutionHost, ExecutionRequest, ExecutionStatus};
+use std::time::Duration;
+
+impl ExecutionHost for Inventory {
+    fn list_tools(&self, ctx: &ExecutionContext) -> Result<Vec<Value>, String> {
+        if ctx.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        ToolHost::list_tools(self, ctx.deadline)
+    }
+
+    fn call_tool(&self, name: &str, args: Value, ctx: &ExecutionContext) -> Result<Value, String> {
+        if ctx.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        ToolHost::call_tool(self, name, args, ctx.deadline)
+    }
+
+    fn notify(&self, message: &str, ctx: &ExecutionContext) -> bool {
+        if ctx.is_cancelled() || Instant::now() >= ctx.deadline {
+            return false;
+        }
+        eprintln!("{} ({}) {message:?}", ctx.call_id, ctx.execution_id);
+        true
+    }
+}
 ```
 
-Keep the default features. Replace `inventory/src/main.rs` with this
-example. It gives two runtimes access to one caller's heap store.
+Keep `main` through the line that creates `config`. Replace the rest of
+`main` with the following code. QuickJS uses the same explicit policy
+as before. Leave `Config.servers` unset and construct the runtime without
+a runtime-wide `ToolHost`.
+
+```rust
+    let runtime = Runtime::quickjs(config)?;
+    let id = runtime.submit_execution(ExecutionRequest {
+        call_id: "order-42".into(),
+        host: Some(Arc::new(Inventory)),
+        code: r#"
+            execution.notify("Checking tea")
+            execution.yield()
+            const stock = await mcp.callTool("host", "stock", {item: "tea"})
+            execution.emit(stock.content[0].text)
+        "#.into(),
+        ..Default::default()
+    })?;
+    loop {
+        let result = runtime.wait_execution(&id, Duration::from_secs(5))?;
+        for event in result.output {
+            println!("{event:?}");
+        }
+        match result.status {
+            ExecutionStatus::Yielded => continue,
+            ExecutionStatus::Completed => return Ok(()),
+            status => return Err(format!("{status:?} {:?}", result.error).into()),
+        }
+    }
+}
+```
+
+Run `cargo run`. Expect a notification with `order-42` and the generated
+execution ID on stderr, then `Text("12")` on stdout. Returning `true` from
+`notify` prevents the next wait from delivering the notification again.
+
+For native V8, use `let runtime = engine.as_runtime();` with the server's
+`embedded-quickjs` feature. Keep your existing engine permissions and
+add a grant for this guest call to the
+[host policy map](../reference/uniffi-bindings.md#host-policy-construction).
+
+```json
+{
+  "mcp_tools": {
+    "pre": [{
+      "url": "inline:js:function pre(i) { return {allow: i.operation === 'mcp_call_tool' && i.server === 'host' && i.tool === 'stock' && i.arguments?.item === 'tea'} }"
+    }]
+  }
+}
+```
+
+The submission and callbacks stay the same. The supplied host is the
+only tool source for this execution. A missing tool never falls back to
+a managed MCP server. Supply the host again when restoring a heap.
+
+## Restore a QuickJS heap in a new runtime
+
+Use the same [execution API checkout](#supply-tools-for-one-execution)
+and replace `inventory/src/main.rs` with the following example.
+It gives two runtimes access to one caller's heap store.
 Each runtime has independent execution history.
 
 ```rust
@@ -173,7 +262,7 @@ grant `run_js`, `save_heap`, `restore_heap`, `get_execution` and
 ## Observe and cancel a running script
 
 Use the same `Runtime` methods with QuickJS or a native V8 engine's
-`as_runtime()` handle. Use console output for portable scripts.
+`as_runtime()` handle.
 
 1. Keep the ID returned by `submit_execution`. Call `wait_execution` on
    a blocking thread and process the new events in each observation.
@@ -184,13 +273,9 @@ Use the same `Runtime` methods with QuickJS or a native V8 engine's
    consume the terminal observation. Check `get_execution(&id)` for
    the retained result. Cancellation cannot undo dispatched I/O.
 
-For QuickJS, use `execution.emit(value)` to produce an event and
-`execution.yield()` to end the current observation. To receive
-`execution.notify(value)` between waits, implement `ExecutionHost` and
-pass it in `ExecutionRequest.host` with an explicit tool policy. Return
-`true` from `notify` after forwarding the event to your application or
-`false` to leave it in the next observation. Propagate the deadline and
-`ExecutionContext::is_cancelled()` to pending tool calls.
+Use `execution.emit(value)` to produce a text event and `execution.yield()`
+to end the current observation while the guest keeps running. For output
+that must remain available through `get_execution_output`, use `console.log`.
 
 ## Call from an asynchronous application
 
@@ -200,9 +285,10 @@ await `runtime.submit_execution_async(request)` and move subsequent
 `wait_execution` calls to a blocking thread. Give each caller
 a separate runtime to isolate [execution history and artifacts](../concepts/static-uniffi.md#what-an-embedded-runtime-keeps).
 
-The callbacks run synchronously on the QuickJS worker. Pass the supplied
-deadline through to your dispatcher, including waits for approvals and
-network responses. Never wait for another request on the same worker.
+Host callbacks run synchronously on worker threads and can overlap.
+Pass `ExecutionContext.deadline` and the cancellation signal through to
+your dispatcher. Check `ctx.is_cancelled()` during waits for approvals and
+network responses. Never wait for the execution that called you.
 Dropping the calling future cannot undo a tool call already in progress.
 Keep private diagnostics in your application. Only put caller-safe text
 in an MCP result with `isError: true`.

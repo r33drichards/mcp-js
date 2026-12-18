@@ -211,7 +211,7 @@ as `stock-client/managed.rego`. The WASIX ZIP also includes this file at
 Add these lines under `[dependencies]` in `stock-client/Cargo.toml`.
 
 ```toml
-mcp-js-runtime = "0.1.0"
+mcp-js-runtime = "0.25.0"
 serde_json = "1"
 ```
 

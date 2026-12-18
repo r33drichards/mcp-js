@@ -9,8 +9,8 @@ name: Cut Release
 # workflow_dispatch is exempt from that rule. The release workflow's own
 # release job runs on any tag ref, and Docker publication chains off its
 # completion as usual. npm publication stays gated on protected tag *pushes*
-# and is intentionally NOT triggered by this path; crates.io publication
-# (push-gated in release.yml) is likewise skipped.
+# and is intentionally NOT triggered by this path. Stable releases dispatch
+# mcp-js-runtime publication. The push-only mcp-v8-client job stays skipped.
 
 on:
   workflow_dispatch:

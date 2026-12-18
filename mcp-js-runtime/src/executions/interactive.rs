@@ -26,7 +26,7 @@ pub struct ExecutionRequest {
     pub heap: Option<String>,
     /// Request a fresh snapshot. V8 with a heap store saves automatically.
     pub snapshot: bool,
-    /// A per-execution QuickJS dispatcher. Replaces no configured server.
+    /// A tool catalog, dispatcher and notification sink for this execution.
     pub host: Option<Arc<dyn ExecutionHost>>,
     /// Opaque host correlation ID carried through nested tool calls.
     pub call_id: String,
@@ -48,10 +48,19 @@ impl ExecutionContext {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
+
+    pub(crate) fn dispatcher(&self, host: Arc<dyn ExecutionHost>) -> Arc<dyn ToolHost> {
+        Arc::new(Delegate {
+            host,
+            id: self.execution_id.clone(),
+            call_id: self.call_id.clone(),
+            cancelled: self.cancelled.clone(),
+        })
+    }
 }
 
-/// One execution's authorized tool catalog and dispatcher. As with [ToolHost], calls
-/// run on the worker thread. Enforce the deadline and observe cancellation
+/// One execution's authorized tool catalog and dispatcher. Calls run on
+/// worker threads and may be concurrent. Enforce the deadline and observe cancellation
 /// while waiting for I/O or approvals. Do not wait on the calling execution.
 pub trait ExecutionHost: Send + Sync {
     fn name(&self) -> &str {

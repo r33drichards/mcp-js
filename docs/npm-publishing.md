@@ -14,6 +14,15 @@ The repository's [`npm-publish.yml`](../.github/workflows/npm-publish.yml) is
 intentionally tag/manual-only. Manual runs on `main` validate artifacts.
 Tag pushes and tagged runs dispatched by **Cut Release** attach the tested
 SDKs to GitHub Releases. Only tag pushes can publish to npm.
+
+After a successful stable GitHub release, including one started by **Cut
+Release**, `release.yml` dispatches [Rust runtime](../.github/workflows/rust-runtime.yml).
+It verifies that the tagged commit belongs to `main` and the release is
+published, then publishes `mcp-js-runtime` to crates.io at the tag version.
+CI stages the version in a temporary checkout. The
+[runtime runbook](runtime-publishing.md) covers standalone crate tags and
+the `runtime-rc` PR label, the only trigger for runtime candidates.
+
 The two native jobs also build, verify and attach
 `mcp-js-embedded-x86_64-unknown-linux-{gnu,musl}.tar.gz` and their SHA-256
 files. Review both kits' [benchmark reports](embedded-v8-sandbox/README.md#verify-and-measure)
@@ -157,9 +166,11 @@ and executes an installed tarball.
 npm follows the repository's shared release tags. One tag creates the GitHub
 release and publishes all four npm packages at the same tag-derived version.
 
-1. Merge the intended release commit into protected `main`. The checked-in npm
-   manifest versions may remain development placeholders; CI stages the tag
-   version into both manifests and lockfiles before building.
+1. Merge the intended release commit into protected `main`. CI stages the
+   npm version in both manifests and lockfiles before building. For a stable
+   tag, choose a version also available for `mcp-js-runtime` on crates.io.
+   Update the runtime manifest and lockfiles to keep the next PR candidate
+   ahead of the stable release.
 2. Optionally run **Publish npm Packages** manually on `main` with package
    `both` and the intended version to inspect the validated artifacts. Manual
    dispatch on `main` has no publishing path.
@@ -188,7 +199,9 @@ release and publishes all four npm packages at the same tag-derived version.
    platform packages before the Node SDK and publishes the HTTP client. Each
    publish uses OIDC with provenance.
 6. Verify the GitHub release, its assets and prerelease status, and all npm
-   versions with their dist-tags and provenance.
+   versions with their dist-tags and provenance. For stable releases, check
+   the **Rust runtime** run and confirm the tag version with
+   `cargo info mcp-js-runtime@VERSION --registry crates-io`.
 
    ```sh
    gh release view vVERSION --repo r33drichards/mcp-js --json tagName,isDraft,isPrerelease,assets,url

@@ -1116,6 +1116,7 @@ pub struct ExecutionConfig<'a> {
     /// An additional module to compile after `code` evaluates, without evaluating it.
     pub compile_module: Option<(&'a str, &'a str, CompileMode)>,
     pub mcp_config: Option<&'a mcp_client::McpConfig>,
+    pub execution_events: Option<Arc<dyn mcp_client::ExecutionEvents>>,
     /// Per-mitigation sandbox hardening. Default is all-off (unhardened).
     pub hardening: console::HardeningConfig,
     /// When present, the `artifact(key, mime, bytes)` global is available and
@@ -1155,6 +1156,7 @@ impl<'a> ExecutionConfig<'a> {
             main_module_specifier: None,
             compile_module: None,
             mcp_config: None,
+            execution_events: None,
             hardening: console::HardeningConfig::default(),
             artifact_state: None,
             init_script: None,
@@ -1286,6 +1288,11 @@ impl<'a> ExecutionConfig<'a> {
         self
     }
 
+    fn with_events(mut self, events: Option<Arc<dyn mcp_client::ExecutionEvents>>) -> Self {
+        self.execution_events = events;
+        self
+    }
+
     pub fn maybe_mcp_config(mut self, config: Option<&'a mcp_client::McpConfig>) -> Self {
         self.mcp_config = config;
         self
@@ -1337,11 +1344,13 @@ pub fn execute_stateless(
         main_module_specifier,
         compile_module,
         mcp_config,
+        execution_events,
         hardening,
         artifact_state,
         init_script,
         pre_run_script,
     } = config;
+    let guest = mcp_client::GuestApi { tools: mcp_config, events: execution_events };
     let operator_scripts = OperatorScripts {
         module_namespace: "fresh".to_string(),
         init_script,
@@ -1374,9 +1383,7 @@ pub fn execute_stateless(
         if fs_config.is_some() {
             extensions.push(fs::create_extension());
         }
-        if mcp_config.is_some() {
-            extensions.push(mcp_client::create_extension());
-        }
+        extensions.extend(guest.extension());
         if artifact_state.is_some() {
             extensions.push(artifacts::create_extension());
         }
@@ -1472,10 +1479,7 @@ pub fn execute_stateless(
             runtime.op_state().borrow_mut().put(sc.clone());
         }
 
-        // Put MCP config in OpState if MCP servers are configured.
-        if let Some(mc) = mcp_config {
-            runtime.op_state().borrow_mut().put(mc.clone());
-        }
+        guest.attach(&mut runtime);
 
         // Put artifact state in OpState if an artifact store is attached.
         if let Some(ast) = &artifact_state {
@@ -1527,12 +1531,7 @@ pub fn execute_stateless(
                             return Err(e);
                         }
                     }
-                    // Inject mcp JS wrapper if MCP servers are configured.
-                    if mcp_config.is_some() {
-                        if let Err(e) = mcp_client::inject_mcp(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
+                    guest.inject_fresh(&mut runtime)?;
                     // Inject artifact() JS wrapper if an artifact store is attached.
                     if artifact_state.is_some() {
                         if let Err(e) = artifacts::inject_artifact(&mut runtime) {
@@ -1656,11 +1655,14 @@ pub fn execute_stateful(
         main_module_specifier,
         compile_module,
         mcp_config,
+        execution_events,
         hardening,
         artifact_state,
         init_script,
         pre_run_script,
     } = config;
+    let event_cancel = execution_events.as_ref().map(|events| events.cancellation());
+    let guest = mcp_client::GuestApi { tools: mcp_config, events: execution_events };
     let operator_scripts = OperatorScripts {
         module_namespace: raw_snapshot.as_deref()
             .map(|snapshot| blake3::hash(snapshot).to_hex().to_string())
@@ -1823,10 +1825,7 @@ pub fn execute_stateful(
             runtime.op_state().borrow_mut().put(sc.clone());
         }
 
-        // Put MCP config in OpState if MCP servers are configured.
-        if let Some(mc) = mcp_config {
-            runtime.op_state().borrow_mut().put(mc.clone());
-        }
+        guest.attach(&mut runtime);
 
         // Put artifact state in OpState if an artifact store is attached.
         if let Some(ast) = &artifact_state {
@@ -1898,12 +1897,7 @@ pub fn execute_stateful(
                             return Err(e);
                         }
                     }
-                    // Inject mcp JS wrapper if MCP servers are configured.
-                    if mcp_config.is_some() {
-                        if let Err(e) = mcp_client::inject_mcp(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
+                    guest.inject_fresh(&mut runtime)?;
                     // Inject artifact() JS wrapper if an artifact store is
                     // attached. Baked into the snapshot for restored runs.
                     if artifact_state.is_some() {
@@ -1971,21 +1965,25 @@ pub fn execute_stateful(
         *isolate_handle.lock().unwrap() = None;
 
         runtime.op_state().borrow_mut().try_take::<mcp_client::McpConfig>();
-        // Consume runtime to create snapshot (replaces snapshot_creator.create_blob).
+        runtime.op_state().borrow_mut().try_take::<Arc<dyn mcp_client::ExecutionEvents>>();
+        // A cancelled module may still hold a Deno native completion callback
+        // in its unresolved promise. V8 cannot serialize that callback. Deno
+        // drops this failed snapshot creator without a blob, which retains its
+        // isolate. Ordinary execution errors can still consume their creator.
+        if output_result.is_err()
+            && (runtime.v8_isolate().is_execution_terminating()
+                || event_cancel.as_ref().is_some_and(|token| token.is_cancelled()))
+        {
+            return Err(output_result.unwrap_err());
+        }
         let snapshot_data = runtime.snapshot();
         drop(input);
-
-        match output_result {
-            Ok(output) => {
-                #[cfg(feature = "v8-sandbox")]
-                let header = snapshot_profile::header(&profile, _budget.snapshot_bytes());
-                #[cfg(not(feature = "v8-sandbox"))]
-                let header = [];
-                let wrapped = wrap_snapshot(&header, &snapshot_data);
-                Ok((output, wrapped.data, wrapped.content_hash))
-            }
-            Err(e) => Err(e),
-        }
+        #[cfg(feature = "v8-sandbox")]
+        let header = snapshot_profile::header(&profile, _budget.snapshot_bytes());
+        #[cfg(not(feature = "v8-sandbox"))]
+        let header = [];
+        let wrapped = wrap_snapshot(&header, &snapshot_data);
+        output_result.map(|output| (output, wrapped.data, wrapped.content_hash))
     }));
 
     let oom = oom_flag.load(Ordering::SeqCst);
@@ -2161,7 +2159,7 @@ pub(crate) struct NativeExecution {
     pub execution_timeout_secs: Option<u64>,
     pub tags: Option<HashMap<String, String>>,
     pub mcp_headers: Option<serde_json::Value>,
-    pub host_tools: Option<Arc<host_tools::HostToolRun>>,
+    pub host_tools: Option<Arc<dyn host_tools::BindExecution>>,
 }
 
 impl<'a> RunJsRequest<'a> {
@@ -3133,7 +3131,7 @@ impl Engine {
         console_tree: mcp_metadata_store::RuntimeTree,
         host_console_writer: Option<HostConsoleWriter>,
         mcp_headers: Option<serde_json::Value>,
-        host_tools: Option<Arc<host_tools::HostToolRun>>,
+        host_tools: Option<Arc<dyn host_tools::BindExecution>>,
     ) {
         let registry = match &self.execution_registry {
             Some(r) => r.clone(),
@@ -3153,7 +3151,9 @@ impl Engine {
         };
 
         if let execution_worker::ExecutionProcess::Supervisor(worker) = &self.execution_process {
-            if host_tools.is_some() || host_console_writer.is_some() {
+            if host_tools.as_ref().is_some_and(|binding| binding.requires_local_host())
+                || host_console_writer.is_some()
+            {
                 registry.fail(
                     &id,
                     "Host-local execution bridges are unavailable in a process-isolated server worker"
@@ -3369,6 +3369,16 @@ impl Engine {
 
         let stopped = registry.cancellation(&id);
         let _cancel_on_exit = stopped.clone().drop_guard();
+        let host_tools::Bindings { tools: host_tools, events } = match host_tools
+            .map(|binding| binding.bind(&id, timeout_dur, stopped.clone()))
+            .transpose()
+        {
+            Ok(bound) => bound.unwrap_or_default(),
+            Err(error) => {
+                registry.fail(&id, error);
+                return;
+            }
+        };
         let mc = host_tools
             .clone()
             .map(mcp_client::McpToolProvider::Host)
@@ -3429,6 +3439,7 @@ impl Engine {
                             .maybe_host_console_writer(hcw)
                             .module_loader_config(&mlc)
                             .maybe_mcp_config(mc.as_ref())
+                            .with_events(events)
                             .maybe_artifact_state(ast)
                             .maybe_init_script(init.as_deref())
                             .maybe_pre_run_script(pre_run.as_deref()),
@@ -3565,6 +3576,7 @@ impl Engine {
                             .maybe_host_console_writer(host_console_writer)
                             .module_loader_config(&mlc)
                             .maybe_mcp_config(mc.as_ref())
+                            .with_events(events)
                             .maybe_artifact_state(ast)
                             .maybe_init_script(init.as_deref())
                             .maybe_pre_run_script(pre_run.as_deref()),

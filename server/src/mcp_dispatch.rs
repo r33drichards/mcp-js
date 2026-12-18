@@ -140,7 +140,7 @@ pub(crate) async fn submit_run_js(
             execution_timeout_secs: args.get("execution_timeout_secs").and_then(Value::as_u64),
             tags: map_arg(args, "tags"),
             mcp_headers: mcp_headers.cloned(),
-            host_tools,
+            host_tools: host_tools.map(|tools| tools as Arc<dyn crate::engine::host_tools::BindExecution>),
         })
         .await
 }

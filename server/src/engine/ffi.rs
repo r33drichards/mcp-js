@@ -845,46 +845,7 @@ impl Engine {
         &self,
         request: ExecutionRequest,
     ) -> Result<String, RuntimeError> {
-        let _lifecycle_guard = self.shutdown_lock.lock().await;
-        self.ensure_running()?;
-        if request.code.is_empty() && request.file.is_none() {
-            return Err(RuntimeError::InvalidConfig {
-                message: "execution requires code or a file path".to_string(),
-            });
-        }
-        if !request.code.is_empty() && request.file.is_some() {
-            return Err(RuntimeError::InvalidConfig {
-                message: "execution cannot specify both code and a file path".to_string(),
-            });
-        }
-        let heap_memory_max_mb = request
-            .heap_memory_max_mb
-            .map(usize::try_from)
-            .transpose()
-            .map_err(|_| RuntimeError::InvalidConfig {
-                message: "heap_memory_max_mb is too large for this platform".to_string(),
-            })?;
-        let mcp_headers = request.mcp_headers.map(mcp_headers_value);
-
-        let engine = self.clone();
-        self.on_runtime(async move {
-            engine
-                .submit(NativeExecution {
-                    code: request.code,
-                    file: request.file,
-                    heap: request.heap,
-                    fs: request.fs,
-                    session: request.session,
-                    heap_memory_max_mb,
-                    execution_timeout_secs: request.execution_timeout_secs,
-                    tags: request.tags,
-                    mcp_headers,
-                    host_tools: None,
-                })
-                .await
-                .map_err(operation_message)
-        })
-        .await
+        self.submit_bound_execution(request, None).await
     }
 
     pub fn get_execution(&self, execution_id: String) -> Result<ExecutionInfo, RuntimeError> {
@@ -1727,6 +1688,54 @@ impl Engine {
             .await;
 
         Ok(result)
+    }
+
+    /// All submissions share validation, lifecycle checks and scheduler setup.
+    pub(super) async fn submit_bound_execution(
+        &self,
+        request: ExecutionRequest,
+        host_tools: Option<Arc<dyn host_tools::BindExecution>>,
+    ) -> Result<String, RuntimeError> {
+        let _lifecycle_guard = self.shutdown_lock.lock().await;
+        self.ensure_running()?;
+        if request.code.is_empty() && request.file.is_none() {
+            return Err(RuntimeError::InvalidConfig {
+                message: "execution requires code or a file path".to_string(),
+            });
+        }
+        if !request.code.is_empty() && request.file.is_some() {
+            return Err(RuntimeError::InvalidConfig {
+                message: "execution cannot specify both code and a file path".to_string(),
+            });
+        }
+        let heap_memory_max_mb = request
+            .heap_memory_max_mb
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| RuntimeError::InvalidConfig {
+                message: "heap_memory_max_mb is too large for this platform".to_string(),
+            })?;
+        let mcp_headers = request.mcp_headers.map(mcp_headers_value);
+
+        let engine = self.clone();
+        self.on_runtime(async move {
+            engine
+                .submit(NativeExecution {
+                    code: request.code,
+                    file: request.file,
+                    heap: request.heap,
+                    fs: request.fs,
+                    session: request.session,
+                    heap_memory_max_mb,
+                    execution_timeout_secs: request.execution_timeout_secs,
+                    tags: request.tags,
+                    mcp_headers,
+                    host_tools,
+                })
+                .await
+                .map_err(operation_message)
+        })
+        .await
     }
 
     /// Run a future on the caller's runtime when there is one and otherwise on

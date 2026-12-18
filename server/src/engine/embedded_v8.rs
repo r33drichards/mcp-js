@@ -1,6 +1,6 @@
 //! Supply the existing engine to the same Rust and UniFFI hosts as QuickJS.
 use super::console_page::{MAX_CONSOLE_OUTPUT_PAGE_BYTES, MAX_CONSOLE_OUTPUT_PAGE_LINES};
-use super::execution_service::{ExecutionService as NativeService, Submit};
+use super::execution_service::ExecutionService as NativeService;
 use super::{EmbeddedRuntime, Engine};
 use async_trait::async_trait;
 use mcp_js_runtime::{
@@ -9,9 +9,12 @@ use mcp_js_runtime::{
     RuntimeError, ToolDefinition,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+mod callbacks;
 
 #[uniffi::export]
 impl EmbeddedRuntime {
@@ -24,7 +27,7 @@ impl EmbeddedRuntime {
 
 struct V8 {
     engine: Arc<Engine>,
-    // Only delivery positions belong to the adapter. V8 owns the scheduler,
+    // Only observation state belongs to the adapter. V8 owns the scheduler,
     // cancellation, indexed output, execution records and heap storage.
     cursors: Mutex<Option<HashMap<String, Arc<Cursor>>>>,
 }
@@ -33,11 +36,17 @@ struct V8 {
 struct Cursor {
     position: Mutex<Position>,
     changed: Condvar,
+    cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
 struct Position {
     next_byte: u64,
+    // The offset is the number of console bytes accepted before this
+    // event. A boundary (None) ends one observation without stopping V8.
+    events: VecDeque<(u64, Option<Event>)>,
+    event_count: usize,
+    event_bytes: usize,
     preempted: bool,
     consumed: bool,
 }
@@ -48,14 +57,25 @@ impl Position {
     fn drain(
         &mut self,
         page: &super::console_page::ConsoleOutputPage,
-        running: bool,
-    ) -> Vec<Event> {
+        status: ExecutionStatus,
+    ) -> (Vec<Event>, bool) {
         let mut output = Vec::new();
-        for part in page
+        let running = status == ExecutionStatus::Yielded;
+        let mut lines = page
             .data
             .split_inclusive('\n')
-            .take(MAX_CONSOLE_OUTPUT_PAGE_LINES as usize)
-        {
+            .take(MAX_CONSOLE_OUTPUT_PAGE_LINES as usize);
+        loop {
+            while let Some((_, event)) = self.events.pop_front_if(|(offset, _)| {
+                *offset <= self.next_byte || (!running && self.next_byte >= page.total_bytes)
+            }) {
+                match event {
+                    Some(event) => output.push(event),
+                    None if status == ExecutionStatus::Terminated => continue,
+                    None => return (output, true),
+                }
+            }
+            let Some(part) = lines.next() else { break };
             match part.strip_suffix('\n') {
                 Some(line) => {
                     output.push(Event::Text(line.to_owned()));
@@ -76,7 +96,7 @@ impl Position {
                 None => break,
             }
         }
-        output
+        (output, self.next_byte < page.total_bytes)
     }
 }
 
@@ -193,29 +213,28 @@ impl Backend for V8 {
         if self.cursors.lock().unwrap().is_none() {
             return Err(operation("Execution adapter is shut down"));
         }
-        if request.host.is_some() {
-            // Native HostToolRun is a text-only channel with different
-            // semantics. Never silently fall back to a managed MCP server.
-            return Err(operation(
-                "V8 requires configured MCP servers or a native HostToolRun",
-            ));
-        }
+        let cursor = Arc::new(Cursor::default());
+        let binding =
+            callbacks::Binding::new(&self.engine, request.host, request.call_id, cursor.clone())?;
         if (request.snapshot || request.heap.is_some()) && !self.engine.heap_enabled() {
             return Err(operation("V8 snapshots require EngineConfig.heap_store"));
         }
         let id = self
             .engine
-            .submit(super::ExecutionRequest {
-                code: request.code,
-                heap: request.heap,
-                heap_memory_max_mb: request.heap_memory_max_mb.map(|mb| mb as u64),
-                execution_timeout_secs: request.execution_timeout_secs,
-                file: None,
-                fs: None,
-                session: None,
-                tags: None,
-                mcp_headers: None,
-            })
+            .submit_bound_execution(
+                super::ExecutionRequest {
+                    code: request.code,
+                    heap: request.heap,
+                    heap_memory_max_mb: request.heap_memory_max_mb.map(|mb| mb as u64),
+                    execution_timeout_secs: request.execution_timeout_secs,
+                    file: None,
+                    fs: None,
+                    session: None,
+                    tags: None,
+                    mcp_headers: None,
+                },
+                Some(Arc::new(binding)),
+            )
             .await
             .map_err(operation)?;
         let mut cursors = self.cursors.lock().unwrap();
@@ -232,7 +251,7 @@ impl Backend for V8 {
         {
             open.retain(|id, _| registry.get_status(id).is_some());
         }
-        open.insert(id.clone(), Arc::default());
+        open.insert(id.clone(), cursor);
         Ok(id)
     }
 
@@ -241,6 +260,7 @@ impl Backend for V8 {
             .cancel_execution(id.to_owned())
             .map_err(operation)?;
         if let Some(cursor) = self.cursor(id) {
+            cursor.cancelled.store(true, Ordering::Release);
             cursor.changed.notify_all();
         }
         Ok(())
@@ -258,9 +278,18 @@ impl Backend for V8 {
             }
             let info = self.engine.execution_info(id).map_err(operation)?;
             match info.status.as_str() {
-                "running" | "pending" => {
+                // Cancellation is recorded before the isolate flushes its
+                // console. Keep the cursor until that final page is visible.
+                "cancelled" if self.engine.scheduled_execution_stopped(id) => {
+                    break (ExecutionStatus::Terminated, None);
+                }
+                "running" | "pending" | "cancelled" => {
                     let remaining = timeout.saturating_sub(start.elapsed());
-                    if std::mem::take(&mut position.preempted) || remaining.is_zero() {
+                    if std::mem::take(&mut position.preempted)
+                        || remaining.is_zero()
+                        || (info.status != "cancelled"
+                            && position.events.iter().any(|(_, event)| event.is_none()))
+                    {
                         break (ExecutionStatus::Yielded, None);
                     }
                     // V8 completion updates its native indexed registry. Poll
@@ -271,7 +300,6 @@ impl Backend for V8 {
                         .unwrap();
                 }
                 "completed" => break (ExecutionStatus::Completed, None),
-                "cancelled" => break (ExecutionStatus::Terminated, None),
                 _ => break (ExecutionStatus::Failed, info.error),
             }
         };
@@ -285,8 +313,8 @@ impl Backend for V8 {
             .execution_output(id, query)
             .map_err(operation)?
             .page;
-        let output = position.drain(&page, status == ExecutionStatus::Yielded);
-        if position.next_byte < page.total_bytes {
+        let (output, more) = position.drain(&page, status);
+        if more {
             status = ExecutionStatus::Yielded;
             error = None;
         }
@@ -318,6 +346,7 @@ impl Backend for V8 {
         let cursors = self.cursors.lock().unwrap().take().unwrap_or_default();
         for (id, cursor) in cursors {
             let _ = self.engine.cancel_execution(id);
+            cursor.cancelled.store(true, Ordering::Release);
             cursor.position.lock().unwrap().consumed = true;
             cursor.changed.notify_all();
         }

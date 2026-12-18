@@ -140,15 +140,14 @@ the [QuickJS-only foreign bindings](../how-to/generate-uniffi-bindings.md#genera
 
 ### Rust execution API
 
-Use the default features of `mcp-js-runtime` from a checkout or a release
-candidate that includes the execution API. Version `0.1.0` predates it.
+Use `mcp-js-runtime` 0.25.0 with its default features enabled.
 The Rust `Runtime` uses `Submit` and `ExecutionService` for typed requests
 and execution records. The generated `EmbeddedRuntime` bindings continue
 to expose the [tool interface](#embedded-tool-interface).
 
 | Rust operation | Result on success |
 | --- | --- |
-| `submit_execution(request)`, `submit_execution_async(request).await` | A new execution ID. `ExecutionRequest` accepts `code`, optional limits, `snapshot` and an optional input `heap`. |
+| `submit_execution(request)`, `submit_execution_async(request).await` | A new execution ID. `ExecutionRequest` accepts `code`, optional limits, `snapshot`, an input `heap`, an optional `host` and the caller's `call_id`. |
 | `get_execution(id)` | `ExecutionDetails` with status, timestamps, error, optional output heap ID and artifact metadata. |
 | `list_executions()` | Retained `ExecutionSummary` records. |
 | `get_execution_output(id, query)` | A console page with line and byte coordinates. Pass `OutputQuery::default()` for the first page. |
@@ -171,19 +170,51 @@ Waiting on an evicted ID returns `Unknown`.
 | Construction | `Runtime::quickjs(config)` or `Runtime::quickjs_with_storage(config, storage)` on a thread-capable host | `Engine::as_runtime()` with the server's `embedded-quickjs` feature |
 | Snapshot policy | Set `snapshot: true` or supply an input `heap` to save on success. A custom policy must grant `save_heap` and, for restore, `restore_heap`. | Configure `EngineConfig.heap_store` to save successful executions automatically. Snapshot requests fail when storage is disabled. |
 | Snapshot contents | [Data on new global properties](wasm-server.md#heap-snapshots), up to 256 KiB and 4096 graph nodes | [V8 snapshots](embedded-runtime.md) subject to engine profile and memory limits |
-| Output | Console lines and guest `execution.emit(value)`, `execution.notify(value)` and `execution.yield()` helpers for typed requests | Indexed console output |
-| Tool source | Managed MCP servers or a per-request `ExecutionHost` with an explicit policy | Configured MCP servers. Per-request `ExecutionHost` is unsupported. |
+| Console | Buffered lines | Indexed console pages |
+| Per-execution `ExecutionHost` | Requires an explicit policy, no `Config.servers` and no runtime-wide `ToolHost`. | Requires an authorizing `mcp_tools` policy. The supplied host takes precedence over configured MCP servers. |
 
 V8 makes full console pages available while the script runs and flushes
-the remainder when it finishes. A wait returns up to 1 MiB or 10,000
+the remainder on `execution.yield()` and completion. A wait returns up to 1 MiB or 10,000
 console lines. Longer lines arrive as successive UTF-8 fragments. Keep
 waiting after `Yielded` to drain the remaining output. For exact byte and
 line coordinates use `get_execution_output` with a byte offset.
 
-For a QuickJS request, `ExecutionContext` carries the execution ID, the
-caller's `call_id`, a deadline and a cancellation signal. Returning
-`true` from `ExecutionHost::notify` consumes the message immediately.
-The default `false` delivers it as `Event::Notify` in a later observation.
+#### Per-execution host callbacks and events
+
+On either engine, `ExecutionRequest.host` accepts an `Arc<dyn ExecutionHost>`
+for one typed Rust submission. The guest sees only that host's tools.
+Missing tools never fall back to managed servers. The host stays outside
+the heap, so a restore uses the new request's grants and callbacks.
+The generated UniFFI tool interface and V8's `HostToolRun` channel are
+unchanged.
+
+The V8 sandbox checks the registered operations before opening a heap.
+This build adds three event operations. To migrate a sandbox heap from
+a build without those operations, use the original build to export your
+application data, then create a new heap with this build.
+
+| Callback | Contract |
+| --- | --- |
+| `name()` | Server alias used in `mcp.callTool`. Defaults to `"host"`. |
+| `list_tools(ctx)` | Returns the caller's tool descriptors with `name` and `inputSchema`. |
+| `call_tool(name, arguments, ctx)` | Receives an authorized call with schema-checked arguments. Returns an MCP tool result as JSON, including any `structuredContent` and `isError`. |
+| `notify(message, ctx)` | Receives `execution.notify(value)` immediately, even between waits. Return `true` to consume it. The default `false` queues an `Event::Notify` for the next observation. |
+
+`ExecutionContext` contains the runtime's `execution_id`, the application's
+`call_id`, an absolute `deadline` and a shared cancellation signal.
+Callbacks must honor the deadline and check `ctx.is_cancelled()` during
+pending work. Preemption leaves that work running.
+Tool discovery and calls share a budget of 16 requests per execution.
+The runtime checks the tool's input schema before dispatch. It limits
+arguments to 256 KiB and tool results to 1 MiB. Immediate notifications
+count toward the event budget, independently of tool requests.
+
+Both engines expose `execution.emit(value)` for `Event::Text` and
+`execution.yield()` to end an observation while the guest continues.
+Only console output appears in `get_execution_output`. See
+[Supply tools for one execution](../how-to/rust-runtime.md#supply-tools-for-one-execution).
+
+#### Heap storage
 
 Both engines use the same `BlobStorage` trait, also exported as
 `server::engine::heap_storage::HeapStorage` in combined builds. For

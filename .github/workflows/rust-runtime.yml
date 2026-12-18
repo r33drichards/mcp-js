@@ -2,6 +2,11 @@ name: Rust runtime
 
 on:
   workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Exact commit of a published stable release (leave blank for checks only)
+        type: string
+        required: false
   # No paths filter here. Only adding the label requests a candidate.
   # Ordinary PRs run the read-only checks in rust-runtime-checks.yml.
   pull_request:
@@ -22,6 +27,8 @@ jobs:
        github.event.pull_request.user.login != 'dependabot[bot]' &&
        github.actor != 'dependabot[bot]')
     uses: ./.github/workflows/rust-runtime-checks.yml
+    with:
+      release_sha: ${{ inputs.release_sha || '' }}
 
   publish:
     name: Publish mcp-js-runtime to crates.io
@@ -29,18 +36,43 @@ jobs:
     if: >-
       github.repository == 'r33drichards/mcp-js' &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mcp-js-runtime-v')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.release_sha == github.sha &&
+        startsWith(github.ref, 'refs/tags/v') && needs.runtime.outputs.staged_version != '') ||
        (github.event_name == 'pull_request' && github.event.action == 'labeled' &&
-        github.event.label.name == 'runtime-rc' && needs.runtime.outputs.candidate != ''))
+        github.event.label.name == 'runtime-rc' && needs.runtime.outputs.staged_version != ''))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: read
       id-token: write
     timeout-minutes: 20
+    concurrency: runtime-publish-${{ needs.runtime.outputs.staged_version || github.ref_name }}
     defaults:
       run:
         working-directory: mcp-js-runtime
     steps:
+      - name: Verify the published release and main ancestry
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ && "$RELEASE_SHA" == "$GITHUB_SHA" ]]
+          target=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object)
+          kind=$(jq -r .type <<< "$target")
+          oid=$(jq -r .sha <<< "$target")
+          if [[ "$kind" == tag ]]; then
+            target=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$oid" --jq .object)
+            kind=$(jq -r .type <<< "$target")
+            oid=$(jq -r .sha <<< "$target")
+          fi
+          [[ "$kind" == commit && "$oid" == "$GITHUB_SHA" ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" |
+            jq -e --arg tag "$GITHUB_REF_NAME" '.tag_name == $tag and .draft == false and .prerelease == false'
+          gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" |
+            jq -e --arg sha "$GITHUB_SHA" '.merge_base_commit.sha == $sha'
       # Never execute PR scripts, build scripts or local actions in the OIDC job.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -57,13 +89,13 @@ jobs:
         with:
           toolchain: '1.100.1'
       - name: Download the tested metadata outside the checkout
-        if: github.event_name == 'pull_request'
+        if: needs.runtime.outputs.staged_version != ''
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: runtime-candidate-metadata
+          name: runtime-release-metadata
           path: ${{ runner.temp }}/runtime-metadata
-      - name: Restore only the expected candidate files
-        if: github.event_name == 'pull_request'
+      - name: Restore only the expected release files
+        if: needs.runtime.outputs.staged_version != ''
         run: |
           for file in Cargo.toml Cargo.lock README.md; do
             source_file="$RUNNER_TEMP/runtime-metadata/$file"
@@ -73,20 +105,22 @@ jobs:
       - name: Check the release identity and package digest
         id: release
         env:
-          CANDIDATE: ${{ needs.runtime.outputs.candidate }}
+          STAGED_VERSION: ${{ needs.runtime.outputs.staged_version }}
           CHECKSUM: ${{ needs.runtime.outputs.checksum }}
           PR: ${{ github.event.number }}
         run: |
           version=$(cargo +1.100.1 metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "mcp-js-runtime") | .version')
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            [[ "$version" == "$CANDIDATE" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+\.[0-9]+$ ]]
+            [[ "$version" == "$STAGED_VERSION" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+\.[0-9]+$ ]]
             [[ "$version" == *"-rc.$PR.$GITHUB_RUN_ID" ]]
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$version" == "$STAGED_VERSION" && "$GITHUB_REF_NAME" == "v$version" ]]
           elif [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "mcp-js-runtime-v$version" ]]; then
             echo "::error::Expected a stable manifest version and matching mcp-js-runtime-v$version tag"
             exit 1
           fi
-          cargo +1.100.1 package --locked --no-verify -p mcp-js-runtime ${{ github.event_name == 'pull_request' && '--allow-dirty' || '' }}
+          cargo +1.100.1 package --locked --no-verify -p mcp-js-runtime ${{ needs.runtime.outputs.staged_version && '--allow-dirty' || '' }}
           [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]]
           echo "$CHECKSUM  target/package/mcp-js-runtime-$version.crate" | sha256sum --check
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -113,7 +147,7 @@ jobs:
               exit 0
             fi
           fi
-          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             published=$(curl -fsS --retry 3 https://index.crates.io/mc/p-/mcp-js-runtime |
               jq -r --arg v "$VERSION" 'select(.vers == $v) | .cksum')
             if [[ -n "$published" ]]; then
@@ -133,6 +167,6 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
           VERSION: ${{ steps.release.outputs.version }}
         run: |
-          cargo +1.100.1 publish --locked --no-verify --registry crates-io -p mcp-js-runtime ${{ github.event_name == 'pull_request' && '--allow-dirty' || '' }}
+          cargo +1.100.1 publish --locked --no-verify --registry crates-io -p mcp-js-runtime ${{ needs.runtime.outputs.staged_version && '--allow-dirty' || '' }}
           echo "Published [mcp-js-runtime $VERSION](https://crates.io/crates/mcp-js-runtime/$VERSION)" >> "$GITHUB_STEP_SUMMARY"
           printf '`mcp-js-runtime = "=%s"`\n' "$VERSION" >> "$GITHUB_STEP_SUMMARY"

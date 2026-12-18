@@ -24,7 +24,18 @@ async fn op_timer_sleep(
 ) -> Result<(), JsErrorBox> {
     let input = serde_json::json!({"delay_ms":delay_ms});
     let request = Request::new(&state.borrow(), ops::TimerSleep, input);
-    request.run(sleep).await
+    // Interrupt the pending operation, keeping Deno's event loop alive to
+    // settle its promise before the snapshot creator can consume the isolate.
+    let stop = state
+        .borrow()
+        .try_borrow::<std::sync::Arc<dyn super::mcp_client::ExecutionEvents>>()
+        .map(|events| events.cancellation())
+        .unwrap_or_default();
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => Err(JsErrorBox::generic("Execution cancelled")),
+        result = request.run(sleep) => result,
+    }
 }
 
 async fn sleep(grant: Authorized<ops::TimerSleep>) -> Result<(), JsErrorBox> {

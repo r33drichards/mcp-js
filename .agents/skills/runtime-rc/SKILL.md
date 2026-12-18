@@ -49,5 +49,5 @@ on the PR or run `cargo package --locked -p mcp-js-runtime` in `mcp-js-runtime/`
    repeat the request for the intended head. Removing the label cannot
    undo a publication.
 
-Stable releases use a matching crate tag. See the
-[publishing runbook](../../../docs/runtime-publishing.md) for that process.
+Stable GitHub releases publish the crate automatically. The
+[publishing runbook](../../../docs/runtime-publishing.md) also covers standalone crate tags.

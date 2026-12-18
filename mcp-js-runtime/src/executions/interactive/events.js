@@ -5,6 +5,7 @@
         ? value
         : stringify(value) ?? asString(value);
     globalThis.execution = Object.freeze({
+        [Symbol.for('mcp-js.execution')]: true,
         emit: value => emit(display(value)),
         notify: value => notify(display(value)),
         yield: yieldExecution,

@@ -7,9 +7,11 @@ mod session;
 #[cfg_attr(not(target_os = "wasi"), path = "native_socket.rs")]
 mod socket;
 
-use std::cell::Cell;
+pub use managed::ExecutionTools;
+
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -38,8 +40,24 @@ struct Settings {
     fetch: HashSet<Origin>,
     imports: HashSet<Origin>,
     policy: Policy,
-    remaining: Cell<usize>,
+    budget: Arc<RequestBudget>,
     deadline: Instant,
+}
+
+/// Discovery, MCP calls and HTTP requests share the execution's budget.
+/// Release the lock before entering a transport or the host application.
+#[derive(Default)]
+struct RequestBudget(Mutex<usize>);
+
+impl RequestBudget {
+    fn reserve(&self) -> Result<(), &'static str> {
+        let mut used = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *used >= MAX_REQUESTS {
+            return Err("Network request limit exceeded");
+        }
+        *used += 1;
+        Ok(())
+    }
 }
 
 fn web_url(url: &Url) -> bool {
@@ -118,7 +136,7 @@ impl Network {
             fetch: origins("MCP_JS_FETCH", policy.settings.config.fetch.as_deref())?,
             imports: origins("MCP_JS_IMPORTS", policy.settings.config.imports.as_deref())?,
             policy,
-            remaining: Cell::new(MAX_REQUESTS),
+            budget: Arc::default(),
             deadline,
         })))
     }
@@ -141,7 +159,7 @@ impl Network {
         body: &[u8],
         deadline: Instant,
     ) -> Result<http_client::Response, String> {
-        self.reserve()?;
+        self.0.budget.reserve()?;
         http_client::send(
             url,
             method,
@@ -150,17 +168,6 @@ impl Network {
             self.0.deadline.min(deadline),
             self.0.policy.settings.config.ca_cert.as_deref(),
         )
-    }
-
-    fn reserve(&self) -> Result<(), &'static str> {
-        let remaining = &self.0.remaining;
-        remaining.set(
-            remaining
-                .get()
-                .checked_sub(1)
-                .ok_or("Network request limit exceeded")?,
-        );
-        Ok(())
     }
 
     fn fetch(&self, raw: &str, method: &str, headers: &str, body: &[u8]) -> Result<String, String> {

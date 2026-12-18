@@ -84,7 +84,7 @@ runs:
           sudo apt-get update -qq && sudo apt-get install -y strace
           bash scripts/ci/check-embedded-host.sh "$stage" "$TRIPLE"
         fi
-        cat "$stage/benchmark.md" >> "$GITHUB_STEP_SUMMARY"
+        tee -a "$GITHUB_STEP_SUMMARY" < "$stage/benchmark.md"
         tar -czf "target/mcp-js-embedded-$TRIPLE.tar.gz" -C "$stage/kit" .
     - uses: actions/upload-artifact@v4
       if: inputs.verify == 'true'

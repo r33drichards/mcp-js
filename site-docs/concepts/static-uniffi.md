@@ -71,6 +71,14 @@ call that skips JavaScript. [Grant each path](../how-to/generate-uniffi-bindings
 according to the caller's needs. A host exposing only `run_js` must still
 restrict which tools the script can call.
 
+A Rust application can [supply tools for one execution](../how-to/rust-runtime.md#supply-tools-for-one-execution)
+on either engine. For example, two requests can use the same script and
+different inventory accounts. Each request's `ExecutionHost` decides which
+tools to expose and holds the credentials for that account. The host stays
+in Rust. Restoring a heap loads guest data, and the new request determines
+which host can handle calls. Passing a different host does not erase data
+that the previous script saved in the heap.
+
 ## What static linking leaves unchanged
 
 The guest still runs in the application's process. Native QuickJS shares

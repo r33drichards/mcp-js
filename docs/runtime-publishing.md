@@ -40,12 +40,38 @@ mcp-js-runtime = "=0.1.1-rc.490.12345"
 
 ## Publish a stable version
 
+### With a GitHub release
+
+1. Choose a [shared release version](npm-publishing.md#release-checklist-after-oidc-setup)
+   that is also unused on [crates.io](https://crates.io/crates/mcp-js-runtime/versions).
+   Keep `mcp-js-runtime/Cargo.toml`, the README examples and the lockfiles
+   in the repository root, `mcp-js-runtime/` and `wasm/` up to date. The
+   manifest sets the baseline for the next `runtime-rc` patch number.
+2. Release the reviewed commit from `main`. A stable tag such as `v0.25.0`
+   publishes `mcp-js-runtime` version `0.25.0` automatically. **Cut Release**
+   also starts this process. Skip the standalone crate tag for this version.
+3. After **Release Rust Server** publishes the GitHub release, check the
+   [Rust runtime run](https://github.com/r33drichards/mcp-js/actions/workflows/rust-runtime.yml)
+   for the same tag. Confirm **Publish the verified package** succeeded
+   and check the version with `cargo info mcp-js-runtime@0.25.0 --registry crates-io`.
+   Substitute your release version.
+
+[Release Rust Server](../.github/workflows/release.yml) dispatches
+`rust-runtime.yml` on the tag with the exact commit in `release_sha`.
+The runtime workflow verifies the tag, commit ancestry on `main` and
+published stable release. It stages the tag version in CI, tests the
+package and checks its digest before requesting a publishing token.
+Manual runs without `release_sha` only run checks. Prerelease tags
+never request a crate candidate.
+
+### With a standalone crate tag
+
 1. Choose an unused stable version. Update `mcp-js-runtime/Cargo.toml`, the
    affected lockfiles and the README examples. Merge the reviewed changes.
 2. From the intended release commit, create and push an annotated tag that
-   matches the manifest exactly. For example, for version `0.1.1`, run
-   `git tag -a mcp-js-runtime-v0.1.1 -m "mcp-js-runtime 0.1.1"` followed by
-   `git push origin refs/tags/mcp-js-runtime-v0.1.1`.
+   matches the manifest exactly. For example, for version `0.25.1`, run
+   `git tag -a mcp-js-runtime-v0.25.1 -m "mcp-js-runtime 0.25.1"` followed by
+   `git push origin refs/tags/mcp-js-runtime-v0.25.1`.
 3. Check the [workflow run](https://github.com/r33drichards/mcp-js/actions/workflows/rust-runtime.yml)
    and confirm the new version on crates.io. Use a fresh version for fixes.
 

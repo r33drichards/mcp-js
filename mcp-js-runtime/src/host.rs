@@ -11,6 +11,8 @@ use rquickjs::{
 #[cfg_attr(feature = "network", path = "net/mod.rs")]
 #[cfg_attr(not(feature = "network"), path = "portable.rs")]
 mod platform;
+#[cfg(feature = "network")]
+pub use platform::ExecutionTools;
 pub use platform::Host;
 
 pub trait Profile: Clone + 'static {

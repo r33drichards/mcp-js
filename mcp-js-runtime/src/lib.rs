@@ -17,6 +17,8 @@ mod runtime;
 #[cfg(feature = "network")]
 pub use embedded::ToolHost;
 pub use embedded::{Config, QuickJs};
+#[cfg(feature = "network")]
+pub use host::ExecutionTools;
 pub use runtime::{Backend, Runtime, RuntimeError, ToolDefinition};
 mod artifacts;
 #[cfg(feature = "command")]

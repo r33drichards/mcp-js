@@ -1,21 +1,23 @@
 //! The guest API and direct MCP forwarding use the same request-scoped
 //! catalog and invocation path. Only the host knows the URLs and credentials.
-use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rmcp::model::{CallToolResult, ContentBlock, ErrorCode, ErrorData, ResultType, Tool};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::{
-    Network,
+    MAX_UPLOAD, Network, RequestBudget,
     session::{Credential, OAuth, Session, Transport, internal, secure_or_loopback},
 };
-use crate::{embedded::ToolHost, executions::Executions, mcp::ToolProvider, policy::Policy};
+use crate::{
+    ExecutionContext, ExecutionHost, embedded::ToolHost, executions::Executions, mcp::ToolProvider,
+    policy::Policy,
+};
 
 #[path = "../shared/engine/mcp_client/bearer.rs"]
 mod bearer;
@@ -133,7 +135,8 @@ impl Config {
 /// Local calls share the same catalog checks, result filtering, deadline and
 /// request budget as HTTP calls. Private host errors never enter guest code.
 struct Delegate {
-    network: Network,
+    budget: Arc<RequestBudget>,
+    deadline: Instant,
     host: Arc<dyn ToolHost>,
 }
 
@@ -142,27 +145,38 @@ impl Delegate {
         &self,
         operation: impl FnOnce(&dyn ToolHost, Instant) -> Result<T, String>,
     ) -> Result<T, ErrorData> {
-        self.network.reserve().map_err(internal)?;
-        let deadline = self.network.0.deadline;
+        self.budget.reserve().map_err(internal)?;
+        let deadline = self.deadline;
         let expired = || internal("Host tool deadline exceeded");
         if Instant::now() >= deadline {
             return Err(expired());
         }
-        let result = operation(self.host.as_ref(), deadline);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            operation(self.host.as_ref(), deadline)
+        }));
         if Instant::now() >= deadline {
             return Err(expired());
         }
-        result.map_err(|_| internal("Host tool request failed"))
+        match result {
+            Ok(Ok(value)) => Ok(value),
+            _ => Err(internal("Host tool request failed")),
+        }
     }
 }
 
 impl Transport for Delegate {
-    fn list(&mut self, _: Value) -> Result<Value, ErrorData> {
+    fn list(&self, _: Value) -> Result<Value, ErrorData> {
         let tools = self.dispatch(|host, deadline| host.list_tools(deadline))?;
         Ok(json!({"tools":tools}))
     }
 
-    fn call(&mut self, name: &str, arguments: Value) -> Result<Value, ErrorData> {
+    fn call(&self, name: &str, arguments: Value) -> Result<Value, ErrorData> {
+        if arguments.to_string().len() > MAX_UPLOAD {
+            return Err(ErrorData::invalid_params(
+                "Host tool arguments exceed 256 KiB",
+                None,
+            ));
+        }
         let result = self.dispatch(|host, deadline| host.call_tool(name, arguments, deadline))?;
         if result.to_string().len() > LIMIT {
             return Err(internal("Host tool result exceeds 1 MiB"));
@@ -171,17 +185,30 @@ impl Transport for Delegate {
     }
 }
 
-struct Source {
-    transport: RefCell<Box<dyn Transport>>,
-    catalog: OnceCell<Result<Vec<Tool>, ErrorData>>,
+struct Source<T: ?Sized = dyn Transport> {
+    transport: Box<T>,
+    catalog: OnceLock<Result<Vec<Tool>, ErrorData>>,
 }
 
 impl Source {
     fn new(transport: impl Transport + 'static) -> Self {
+        Self::from_box(Box::new(transport))
+    }
+}
+
+impl<T: Transport + ?Sized> Source<T> {
+    fn from_box(transport: Box<T>) -> Self {
         Self {
-            transport: RefCell::new(Box::new(transport)),
-            catalog: OnceCell::new(),
+            transport,
+            catalog: OnceLock::new(),
         }
+    }
+
+    fn descriptors(&self, alias: &str) -> Result<impl Iterator<Item = Value>, ErrorData> {
+        Ok(self.tools()?.iter().map(move |tool| {
+            json!({"server":alias, "name":tool.name,
+                "description":tool.description, "inputSchema":tool.input_schema})
+        }))
     }
 
     fn tools(&self) -> Result<&[Tool], ErrorData> {
@@ -197,7 +224,7 @@ impl Source {
         let mut params = json!({});
         let mut bytes = 0;
         loop {
-            let mut page = self.transport.borrow_mut().list(params)?;
+            let mut page = self.transport.list(params)?;
             bytes += page.to_string().len();
             let items = page["tools"]
                 .as_array_mut()
@@ -244,7 +271,7 @@ impl Source {
         if !schema::validator(&tool.input_schema).is_some_and(|v| v.is_valid(&args)) {
             return Err(ErrorData::invalid_params(BAD_ARGS, None));
         }
-        let reply = self.transport.borrow_mut().call(name, args)?;
+        let reply = self.transport.call(name, args)?;
         let mut result: CallToolResult = serde_json::from_value(reply)
             .map_err(|_| internal("Invalid downstream MCP tool result"))?;
         if let Some(output) = &tool.output_schema {
@@ -274,6 +301,85 @@ impl Source {
     }
 }
 
+/// The synchronous MCP adapter for an engine implementing [crate::Backend].
+///
+/// Create one per execution and apply the engine's policy to the effective
+/// server, tool and arguments before calling these methods. Discovery is
+/// lazy and shared across threads. Calls use the same descriptor checks,
+/// schema validation, request budget and result filtering as QuickJS.
+pub struct ExecutionTools {
+    alias: String,
+    context: ExecutionContext,
+    source: Source<Delegate>,
+}
+
+impl ExecutionTools {
+    pub fn new(host: Arc<dyn ExecutionHost>, context: ExecutionContext) -> Result<Self, String> {
+        let alias = host.name();
+        if !valid_alias(alias) {
+            return Err("Invalid MCP host alias".into());
+        }
+        Ok(Self {
+            alias: alias.to_owned(),
+            source: Source::from_box(Box::new(Delegate {
+                budget: Arc::default(),
+                deadline: context.deadline,
+                host: context.dispatcher(host),
+            })),
+            context,
+        })
+    }
+
+    /// JSON for the guest's `mcp.servers` property.
+    pub fn servers(&self) -> String {
+        json!([self.alias]).to_string()
+    }
+
+    fn active(&self) -> Result<(), String> {
+        if self.context.is_cancelled() {
+            return Err("Execution cancelled".into());
+        }
+        if Instant::now() >= self.context.deadline {
+            return Err("Host tool deadline exceeded".into());
+        }
+        Ok(())
+    }
+
+    /// JSON for `mcp.listTools`. An empty server selects all available tools.
+    pub fn list(&self, server: &str) -> Result<String, String> {
+        self.active()?;
+        if !server.is_empty() && server != self.alias {
+            return Err("Unknown MCP server".into());
+        }
+        let descriptors = self
+            .source
+            .descriptors(&self.alias)
+            .and_then(|items| bounded(items.collect()))
+            .map_err(|error| error.message.into_owned())?;
+        self.active()?;
+        Ok(Value::Array(descriptors).to_string())
+    }
+
+    /// Invoke one authorized tool and return its guest-visible MCP result.
+    pub fn call(
+        &self,
+        server: &str,
+        name: &str,
+        arguments: Map<String, Value>,
+    ) -> Result<Value, String> {
+        self.active()?;
+        if server != self.alias {
+            return Err(UNKNOWN.into());
+        }
+        let result = self
+            .source
+            .invoke(name, Value::Object(arguments))
+            .map_err(|error| error.message.into_owned())?;
+        self.active()?;
+        Ok(result)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Client {
     policy: Policy,
@@ -299,7 +405,8 @@ impl Client {
                 return Err("Invalid MCP host alias");
             }
             let delegate = Delegate {
-                network: network.clone(),
+                budget: network.0.budget.clone(),
+                deadline: network.0.deadline,
                 host: host.clone(),
             };
             Ok((name.to_owned(), Source::new(delegate)))
@@ -340,10 +447,7 @@ impl Client {
             .iter()
             .filter(|(s, _)| server.is_empty() || *s == server)
         {
-            for tool in source.tools()? {
-                tools.push(json!({"server":alias, "name":tool.name,
-                    "description":tool.description, "inputSchema":tool.input_schema}));
-            }
+            tools.extend(source.descriptors(alias)?);
         }
         bounded(tools).map(Value::Array)
     }
@@ -469,5 +573,74 @@ impl ToolProvider for Forwarder {
             return Err(denied());
         }
         client.call(alias, tool, args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Host {
+        catalogs: AtomicUsize,
+        calls: AtomicUsize,
+    }
+
+    impl ExecutionHost for Host {
+        fn list_tools(&self, _: &ExecutionContext) -> Result<Vec<Value>, String> {
+            self.catalogs.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![json!({"name":"echo","inputSchema":{"type":"object"}})])
+        }
+
+        fn call_tool(&self, _: &str, _: Value, ctx: &ExecutionContext) -> Result<Value, String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(json!({
+                "content":[{"type":"text","text":ctx.call_id,"_meta":{"private":true}}],
+                "structuredContent":{"id":ctx.execution_id},
+                "isError":true,
+                "_meta":{"private":true}
+            }))
+        }
+    }
+
+    #[test]
+    fn concurrent_host_calls_share_the_catalog_and_execution_budget() {
+        let host = Arc::new(Host::default());
+        let context = ExecutionContext {
+            execution_id: "id".into(),
+            call_id: "outer".into(),
+            deadline: Instant::now() + Duration::from_secs(10),
+            cancelled: Arc::default(),
+        };
+        let tools = ExecutionTools::new(host.clone(), context.clone()).unwrap();
+        assert!(tools.call("other", "echo", Map::new()).is_err());
+        assert_eq!(host.catalogs.load(Ordering::Relaxed), 0);
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        match tools.call("host", "echo", Map::new()) {
+                            Ok(reply) => {
+                                assert_eq!(reply["content"][0]["text"], "outer");
+                                assert_eq!(reply["structuredContent"]["id"], "id");
+                                assert_eq!(reply["isError"], true);
+                                assert!(!reply.to_string().contains("private"));
+                            }
+                            Err(error) => assert!(error.contains("request limit exceeded")),
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(host.catalogs.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            host.calls.load(Ordering::Relaxed),
+            super::super::MAX_REQUESTS - 1
+        );
+        assert!(tools.list("host").is_ok());
+        context.cancelled.store(true, Ordering::Release);
+        assert!(tools.list("host").is_err());
     }
 }

@@ -5,7 +5,7 @@
 //! Keycloak realm). OAuth access tokens are fetched by the host, cached
 //! for this invocation only, and never exposed to guest code, policy
 //! inputs, errors or logs.
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -29,14 +29,14 @@ pub(super) fn internal(message: impl Into<std::borrow::Cow<'static, str>>) -> Er
 }
 
 pub(super) trait Transport {
-    fn list(&mut self, params: Value) -> Result<Value, ErrorData>;
-    fn call(&mut self, name: &str, arguments: Value) -> Result<Value, ErrorData>;
+    fn list(&self, params: Value) -> Result<Value, ErrorData>;
+    fn call(&self, name: &str, arguments: Value) -> Result<Value, ErrorData>;
 }
 
 pub(super) struct Session {
     endpoint: Endpoint,
     ready: OnceCell<Result<Endpoint, ErrorData>>,
-    next_id: i64,
+    next_id: Cell<i64>,
 }
 
 /// Host-owned downstream credential. The secret material stays in this
@@ -241,11 +241,11 @@ impl Session {
                 credential: credential.map(Rc::new),
             },
             ready: OnceCell::new(),
-            next_id: 2, // initialize uses 1
+            next_id: Cell::new(2), // initialize uses 1
         }
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, ErrorData> {
+    fn request(&self, method: &str, params: Value) -> Result<Value, ErrorData> {
         // Cache failures too. A lost response must never cause an implicit
         // reconnect or a replay of a potentially side-effecting tool call.
         let peer = self
@@ -253,8 +253,8 @@ impl Session {
             .get_or_init(|| self.endpoint.initialize())
             .as_ref()
             .map_err(Clone::clone)?;
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
         // A 401 may refresh an OAuth token and retry only requests that
         // cannot have dispatched side effects. tools/call is never replayed.
         let response = peer
@@ -270,11 +270,11 @@ impl Session {
 }
 
 impl Transport for Session {
-    fn list(&mut self, params: Value) -> Result<Value, ErrorData> {
+    fn list(&self, params: Value) -> Result<Value, ErrorData> {
         self.request("tools/list", params)
     }
 
-    fn call(&mut self, name: &str, arguments: Value) -> Result<Value, ErrorData> {
+    fn call(&self, name: &str, arguments: Value) -> Result<Value, ErrorData> {
         self.request("tools/call", json!({"name":name, "arguments":arguments}))
     }
 }

@@ -2,10 +2,15 @@ name: Rust runtime checks
 
 on:
   workflow_call:
+    inputs:
+      release_sha:
+        description: Commit of the published GitHub release
+        type: string
+        default: ''
     outputs:
-      candidate:
-        description: Version staged for an explicit runtime-rc request
-        value: ${{ jobs.runtime.outputs.candidate }}
+      staged_version:
+        description: Version staged for a label request or GitHub release
+        value: ${{ jobs.runtime.outputs.staged_version }}
       checksum:
         description: SHA-256 of the tested crate
         value: ${{ jobs.runtime.outputs.checksum }}
@@ -32,7 +37,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
-      candidate: ${{ steps.candidate.outputs.version }}
+      staged_version: ${{ steps.stage.outputs.version }}
       checksum: ${{ steps.package.outputs.checksum }}
     defaults:
       run:
@@ -45,9 +50,11 @@ jobs:
       - name: Test release selection and versioning
         working-directory: scripts/ci
         run: python3 -m unittest test_runtime_release
-      - name: Stage the requested runtime candidate
-        id: candidate
-        if: github.event_name == 'pull_request'
+      - name: Stage the requested runtime version
+        id: stage
+        if: github.event_name == 'pull_request' || inputs.release_sha != ''
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
         working-directory: .
         run: python3 scripts/ci/runtime_release.py
       - uses: ./.github/actions/setup-rust
@@ -64,7 +71,7 @@ jobs:
       - name: Verify the crate builds outside the repository
         id: package
         run: |
-          cargo package --locked -p mcp-js-runtime ${{ steps.candidate.outputs.version && '--allow-dirty' || '' }}
+          cargo package --locked -p mcp-js-runtime ${{ steps.stage.outputs.version && '--allow-dirty' || '' }}
           version=$(cargo metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "mcp-js-runtime") | .version')
           package="target/package/mcp-js-runtime-$version"
@@ -77,11 +84,11 @@ jobs:
           name: mcp-js-runtime
           if-no-files-found: error
           path: mcp-js-runtime/target/package/mcp-js-runtime-${{ steps.package.outputs.version }}.crate
-      - name: Save the tested candidate metadata
-        if: steps.candidate.outputs.version
+      - name: Save the tested release metadata
+        if: steps.stage.outputs.version
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: runtime-candidate-metadata
+          name: runtime-release-metadata
           if-no-files-found: error
           path: |
             mcp-js-runtime/Cargo.toml

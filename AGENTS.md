@@ -1,12 +1,15 @@
 # Agent guidance
 
-## Release to GitHub and npm
+## Release to GitHub, npm and crates.io
 
 Follow the [npm publishing runbook](docs/npm-publishing.md) for package setup and
 release verification.
 
 1. Select the intended commit from `origin/main`. Use a fresh release tag and a
-   version that is unused on every npm package in the runbook.
+   version that is unused on every npm package in the runbook. For stable
+   releases, also check that the version is free for `mcp-js-runtime` on
+   crates.io. Keep its manifest and lockfiles current so future `runtime-rc`
+   labels use the next patch number.
 2. Verify that each npm package has a GitHub Actions trusted publisher for
    `r33drichards/mcp-js` with workflow `npm-publish.yml`, environment
    `npm-publish`, and permission to run `npm publish`.
@@ -19,6 +22,10 @@ release verification.
 5. Watch both workflows to completion. Verify the GitHub release and its
    assets, the npm versions, their provenance, and their dist-tags. Stable
    releases publish to `latest` and prereleases publish to `next`.
+6. For a stable tag, also watch **Rust runtime**. **Release Rust Server**
+   dispatches it after publishing the GitHub release. Verify the matching
+   [crate version](docs/runtime-publishing.md) on crates.io. A GitHub
+   prerelease never requests a runtime candidate.
 
 ## Pull request labels
 
