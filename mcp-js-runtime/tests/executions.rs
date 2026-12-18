@@ -280,6 +280,113 @@ fn a_live_notification_after_yield_is_delivered_without_waiting_or_replay() {
 }
 
 #[test]
+fn host_staged_writes_survive_cancelling_the_writer() {
+    // The host owns one parent's pending JSON. A successful heap snapshot
+    // cannot represent a write that needs to be visible before completion.
+    #[derive(Default)]
+    struct Draft(std::sync::Mutex<serde_json::Map<String, Value>>);
+
+    impl Draft {
+        fn script(&self, source: &str) -> ExecutionRequest {
+            // Pass JSON as a quoted string, never interpolate raw guest data
+            // into source. Each reader starts with the latest pending values.
+            let encoded = json!(serde_json::to_string(&*self.0.lock().unwrap()).unwrap());
+            request(&format!(
+                r#"
+                const data = Object.assign(Object.create(null), JSON.parse({encoded}));
+                const load = key => data[key];
+                const store = (key, value) => {{
+                    execution.notify(["write", key, value]);
+                    data[key] = value;
+                }};
+                {source}
+            "#
+            ))
+        }
+    }
+
+    struct Writer {
+        draft: Arc<Draft>,
+        pending: Echo,
+        released: mpsc::Sender<String>,
+    }
+
+    impl ExecutionHost for Writer {
+        fn list_tools(&self, ctx: &ExecutionContext) -> Result<Vec<Value>, String> {
+            self.pending.list_tools(ctx)
+        }
+
+        fn call_tool(
+            &self,
+            name: &str,
+            args: Value,
+            ctx: &ExecutionContext,
+        ) -> Result<Value, String> {
+            let result = self.pending.call_tool(name, args, ctx);
+            assert!(ctx.is_cancelled());
+            self.released.send(ctx.execution_id.clone()).unwrap();
+            result
+        }
+
+        fn notify(&self, msg: &str, ctx: &ExecutionContext) -> bool {
+            let Ok((op, key, value)) = serde_json::from_str::<(String, String, Value)>(msg) else {
+                return false;
+            };
+            if op != "write" || ctx.is_cancelled() {
+                return false;
+            }
+            self.draft.0.lock().unwrap().insert(key, value);
+            true
+        }
+    }
+
+    let runtime = runtime();
+    let draft = Arc::new(Draft::default());
+    let (tx, calls) = mpsc::channel();
+    let (released, callbacks) = mpsc::channel();
+    let writer = runtime
+        .submit_execution(ExecutionRequest {
+            host: Some(Arc::new(Writer {
+                draft: draft.clone(),
+                pending: Echo(tx),
+                released,
+            })),
+            snapshot: true,
+            ..draft.script(
+                r#"
+            store("last", {count: 42});
+            execution.yield();
+            await mcp.callTool("host", "echo", {text:"block"});
+        "#,
+            )
+        })
+        .unwrap();
+    let first = wait(&runtime, &writer);
+    assert_eq!(first.status, ExecutionStatus::Yielded);
+    assert!(first.output.is_empty());
+    let pending = calls.recv_timeout(WAIT).unwrap();
+    assert_eq!(pending.execution_id, writer);
+    let read = || {
+        let id = runtime
+            .submit_execution(draft.script("execution.emit(load('last').count)"))
+            .unwrap();
+        let reply = wait(&runtime, &id);
+        assert_eq!(reply.status, ExecutionStatus::Completed, "{reply:?}");
+        assert_eq!(reply.output, [Event::Text("42".into())]);
+    };
+    read();
+    assert_eq!(runtime.get_execution(&writer).unwrap().status, "running");
+    assert!(!pending.is_cancelled());
+    runtime.cancel_execution(&writer).unwrap();
+    assert_eq!(callbacks.recv_timeout(WAIT).unwrap(), writer);
+    assert_eq!(wait(&runtime, &writer).status, ExecutionStatus::Terminated);
+    assert_eq!(wait(&runtime, &writer).status, ExecutionStatus::Unknown);
+    assert!(runtime.get_execution(&writer).unwrap().heap.is_none());
+    read();
+    assert!(calls.try_recv().is_err());
+}
+
+#[test]
 fn preemption_and_cancellation_wake_a_concurrent_waiter() {
     let runtime = runtime();
     let input = request("execution.yield(); await new Promise(r => setTimeout(r, 20000))");
