@@ -16,16 +16,18 @@ use crate::{
 
 pub fn serve() -> io::Result<()> {
     let mut body = Vec::new();
-    // CGI servers can keep stdin open until the response is complete.
-    // For chunked uploads WCGI supplies EOF instead of a content length.
-    let length = env::var("CONTENT_LENGTH")
-        .ok()
-        .and_then(|n| n.parse::<u64>().ok())
-        .unwrap_or(MAX_REQUEST + 1);
+    // CGI servers can keep stdin open until the response is complete, so
+    // never read past CONTENT_LENGTH. Absent/invalid means no body: on
+    // Wasmer Edge proxy mode there is no CGI env at all, and reading stdin
+    // to EOF deadlocks the request.
+    let length = content_length(env::var("CONTENT_LENGTH").ok().as_deref());
     io::stdin()
         .take(length.min(MAX_REQUEST + 1))
         .read_to_end(&mut body)?;
-    let path = env::var("PATH_INFO").unwrap_or_default();
+    let path = request_path(
+        env::var("PATH_INFO").ok().as_deref(),
+        env::var("REQUEST_URI").ok().as_deref(),
+    );
     let endpoint = endpoint(&path);
     let Response(status, result) = route(&body, &path, endpoint.as_deref());
     let mut out = io::stdout().lock();
@@ -35,7 +37,8 @@ pub fn serve() -> io::Result<()> {
         ("405 Method Not Allowed", Some(route)) => write!(out, "Allow: {}\r\n", route.method())?,
         _ => {}
     }
-    result.send(&mut out)
+    result.send(&mut out)?;
+    out.flush()
 }
 
 struct Response(&'static str, Box<dyn Body>);
@@ -274,5 +277,246 @@ impl Endpoint for Rest {
             Ok(run) => respond("200 OK", json!(run)),
             Err(error) => execution_error(error),
         }
+    }
+}
+
+/// Absent or invalid CONTENT_LENGTH means an empty body (see serve()).
+fn content_length(value: Option<&str>) -> u64 {
+    value.and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// PATH_INFO wins; REQUEST_URI (query stripped) is the fallback for hosts
+/// that do not set PATH_INFO.
+fn request_path(path_info: Option<&str>, request_uri: Option<&str>) -> String {
+    match path_info.filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None => request_uri
+            .unwrap_or_default()
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+/// Proxy HTTP server mode for hosts that run the package as a long-lived
+/// server instead of WCGI (Wasmer Edge proxy mode sets no CGI env and does
+/// not close stdin, so the CGI entrypoint cannot serve there). Binds PORT
+/// via WASIX sockets and reuses the same route() as CGI, one request per
+/// connection, Connection: close.
+#[cfg(all(target_os = "wasi", feature = "network"))]
+pub fn serve_http() -> io::Result<()> {
+    use std::os::fd::FromRawFd;
+    let port: u16 = env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8080);
+    let fd = unsafe {
+        wasix::sock_open(
+            wasix::ADDRESS_FAMILY_INET4,
+            wasix::SOCK_TYPE_SOCKET_STREAM,
+            wasix::SOCK_PROTO_TCP,
+        )
+    }
+    .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
+    let addr = wasix::AddrPort {
+        tag: wasix::ADDRESS_FAMILY_INET4.raw(),
+        u: wasix::AddrPortU {
+            inet4: wasix::AddrIp4Port {
+                port,
+                addr: wasix::AddrIp4 {
+                    n0: 0,
+                    n1: 0,
+                    h0: 0,
+                    h1: 0,
+                },
+            },
+        },
+    };
+    unsafe { wasix::sock_bind(fd, &addr) }
+        .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
+    unsafe { wasix::sock_listen(fd, 128) }
+        .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
+    eprintln!("mcp-js http listening on {port}");
+    loop {
+        let (conn, _) = unsafe { wasix::sock_accept_v2(fd, 0) }
+            .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
+        let mut file = unsafe { std::fs::File::from_raw_fd(conn as _) };
+        if let Err(e) = handle_http(&mut file) {
+            eprintln!("http error: {e}");
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "wasi", feature = "network")))]
+pub fn serve_http() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "--http requires the network (WASIX) build",
+    ))
+}
+
+struct HttpRequest {
+    method: String,
+    uri: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// Parse one HTTP/1.1 request: request line, headers, Content-Length body
+/// (capped at MAX_REQUEST + 1 so route() can reject oversize). Returns
+/// None on a clean EOF before any request line.
+fn parse_http_request(reader: &mut impl io::BufRead) -> io::Result<Option<HttpRequest>> {
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(None);
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let uri = parts.next().unwrap_or_default().to_string();
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_uppercase().replace('-', "_");
+            let value = value.trim().to_string();
+            if name == "CONTENT_LENGTH" {
+                content_length = value.parse().unwrap_or(0);
+            }
+            headers.push((name, value));
+        }
+    }
+    let mut body = vec![0u8; content_length.min((MAX_REQUEST + 1) as usize)];
+    reader.read_exact(&mut body)?;
+    Ok(Some(HttpRequest {
+        method,
+        uri,
+        headers,
+        body,
+    }))
+}
+
+#[cfg(all(target_os = "wasi", feature = "network"))]
+fn handle_http(stream: &mut std::fs::File) -> io::Result<()> {
+    let mut reader = io::BufReader::new(&*stream);
+    let Some(request) = parse_http_request(&mut reader)? else {
+        return Ok(());
+    };
+    // route()/auth read CGI-style env; reset per request so headers from a
+    // previous connection cannot leak into this one.
+    for (key, _) in env::vars().collect::<Vec<_>>() {
+        if key.starts_with("HTTP_")
+            || [
+                "REQUEST_METHOD",
+                "REQUEST_URI",
+                "PATH_INFO",
+                "QUERY_STRING",
+                "CONTENT_TYPE",
+                "CONTENT_LENGTH",
+            ]
+            .contains(&key.as_str())
+        {
+            unsafe { env::remove_var(&key) };
+        }
+    }
+    for (name, value) in &request.headers {
+        match name.as_str() {
+            "CONTENT_LENGTH" => {}
+            "CONTENT_TYPE" => unsafe { env::set_var("CONTENT_TYPE", value) },
+            _ => unsafe { env::set_var(format!("HTTP_{name}"), value) },
+        }
+    }
+    let (path, query) = match request.uri.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (request.uri.clone(), String::new()),
+    };
+    unsafe {
+        env::set_var("REQUEST_METHOD", &request.method);
+        env::set_var("REQUEST_URI", &request.uri);
+        env::set_var("PATH_INFO", &path);
+        env::set_var("QUERY_STRING", &query);
+    }
+    let endpoint = endpoint(&path);
+    let Response(status, result) = route(&request.body, &path, endpoint.as_deref());
+    let mut buf: Vec<u8> = Vec::new();
+    result.send(&mut buf)?;
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
+    let (headers, payload) = match split {
+        Some((i, n)) => (&buf[..i], &buf[i + n..]),
+        None => (&buf[..], &[][..]),
+    };
+    write!(stream, "HTTP/1.1 {status}\r\n")?;
+    if !headers.is_empty() {
+        stream.write_all(headers)?;
+        write!(stream, "\r\n")?;
+    }
+    if status.starts_with("401") {
+        write!(stream, "WWW-Authenticate: Bearer\r\n")?;
+    }
+    write!(
+        stream,
+        "Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    )?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_length_absent_or_invalid_is_zero() {
+        assert_eq!(content_length(None), 0);
+        assert_eq!(content_length(Some("")), 0);
+        assert_eq!(content_length(Some("chunked")), 0);
+        assert_eq!(content_length(Some("42")), 42);
+    }
+
+    #[test]
+    fn request_path_prefers_path_info_then_request_uri() {
+        assert_eq!(request_path(Some("/mcp"), Some("/other?x=1")), "/mcp");
+        assert_eq!(request_path(Some(""), Some("/mcp?x=1")), "/mcp");
+        assert_eq!(request_path(None, Some("/api/exec")), "/api/exec");
+        assert_eq!(request_path(None, None), "");
+    }
+
+    #[test]
+    fn parse_http_request_reads_headers_and_body() {
+        let raw = b"POST /mcp?x=1 HTTP/1.1\r\nHost: example\r\nAuthorization: Bearer t\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let mut reader = io::BufReader::new(&raw[..]);
+        let request = parse_http_request(&mut reader).unwrap().unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.uri, "/mcp?x=1");
+        assert_eq!(request.body, b"{}");
+        assert!(
+            request
+                .headers
+                .contains(&("AUTHORIZATION".into(), "Bearer t".into()))
+        );
+    }
+
+    #[test]
+    fn parse_http_request_eof_and_no_body() {
+        let mut empty = io::BufReader::new(&b""[..]);
+        assert!(parse_http_request(&mut empty).unwrap().is_none());
+        let raw = b"GET /health HTTP/1.1\r\nHost: example\r\n\r\n";
+        let mut reader = io::BufReader::new(&raw[..]);
+        let request = parse_http_request(&mut reader).unwrap().unwrap();
+        assert_eq!(request.method, "GET");
+        assert!(request.body.is_empty());
     }
 }

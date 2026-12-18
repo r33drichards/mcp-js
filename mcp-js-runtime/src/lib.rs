@@ -41,6 +41,11 @@ const MAX_REQUEST: u64 = 256 * 1024;
 
 #[cfg(feature = "command")]
 pub fn serve() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--http")
+        || std::env::var_os("MCP_JS_HTTP").is_some()
+    {
+        return cgi::serve_http();
+    }
     if std::env::args().nth(1).as_deref() == Some("--cgi")
         || std::env::var_os("REQUEST_METHOD").is_some()
     {
