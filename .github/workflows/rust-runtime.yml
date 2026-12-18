@@ -47,7 +47,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           sparse-checkout-cone-mode: false
+          # Cargo reads the root ignore rules even for a nested workspace.
+          # A blobless checkout must fetch them before the digest check.
           sparse-checkout: |
+            /.gitignore
             /mcp-js-runtime/
             !**/.cargo/
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
