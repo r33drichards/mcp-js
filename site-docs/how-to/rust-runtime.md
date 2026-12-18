@@ -8,11 +8,11 @@ before distributing or hosting the application.
 
 ## Add the crate
 
-From the directory containing your `mcp-js` checkout, run `cargo new inventory`.
+Run `cargo new inventory` to create a Rust project.
 Add these entries under `[dependencies]` in `inventory/Cargo.toml`.
 
 ```toml
-mcp-js-runtime = { path = "../mcp-js/mcp-js-runtime" }
+mcp-js-runtime = "0.1.0"
 serde_json = "1"
 ```
 

@@ -5,7 +5,9 @@ edition = "2024"
 description = "Embeddable JavaScript and TypeScript runtime with policy-controlled MCP tools"
 repository = "https://github.com/r33drichards/mcp-js"
 readme = "README.md"
-include = ["src/**", "tests/**", "examples/**", "THIRD_PARTY_NOTICES.txt", "README.md"]
+keywords = ["javascript", "typescript", "quickjs", "mcp"]
+categories = ["development-tools", "web-programming"]
+include = ["src/**", "tests/**", "examples/**", "LICENSE", "THIRD_PARTY_NOTICES.txt", "README.md"]
 license = "AGPL-3.0-only"
 
 # Build the library and bindings independently of the V8 server.

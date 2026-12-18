@@ -8,13 +8,16 @@ V8, UniFFI, a Wasm SDK or a separate mcp-js process.
 
 ## Run a script
 
-Create a project beside a checkout of `mcp-js`. Add the following under
-`[dependencies]` in your project's `Cargo.toml`.
+Add these entries under `[dependencies]` in your project's `Cargo.toml`.
 
 ```toml
-mcp-js-runtime = { path = "../mcp-js/mcp-js-runtime" }
+mcp-js-runtime = "0.1.0"
 serde_json = "1"
 ```
+
+To try a local checkout instead, replace the first line with
+`mcp-js-runtime = { path = "../mcp-js/mcp-js-runtime" }` when the two
+projects are in the same parent directory.
 
 Save this as `src/main.rs` and run `cargo run`.
 
@@ -68,5 +71,5 @@ when a fatal engine error must leave the application running.
 ## License
 
 AGPL-3.0-only. Review the [license](https://github.com/r33drichards/mcp-js/blob/main/LICENSE)
-and [third-party notices](THIRD_PARTY_NOTICES.txt) before distributing
+and [third-party notices](https://docs.rs/crate/mcp-js-runtime/0.1.0/source/THIRD_PARTY_NOTICES.txt) before distributing
 the application or offering a network service.

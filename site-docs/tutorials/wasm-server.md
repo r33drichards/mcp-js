@@ -201,14 +201,17 @@ or explore [how calls and permissions work](../concepts/wasm-server.md).
 
 Run the same calculation inside your Rust process with `mcp-js-runtime`.
 You can start here with the [stock service](#2-start-the-stock-service)
-running, a Rust toolchain, a C compiler and a checkout of mcp-js containing
-`mcp-js-runtime/`. You can skip the Wasm SDK, Wasmer and UniFFI.
+running, a Rust toolchain and a C compiler. You can skip the Wasm SDK,
+Wasmer and UniFFI.
 
-In the parent directory of the `mcp-js` checkout, run `cargo new stock-client`.
+Run `cargo new stock-client`. Save the
+[example policy](https://github.com/r33drichards/mcp-js/blob/91b53642ab84dad9a8c0236a24af190c994e6605/wasm/managed.rego)
+as `stock-client/managed.rego`. The WASIX ZIP also includes this file at
+`wasm/managed.rego`.
 Add these lines under `[dependencies]` in `stock-client/Cargo.toml`.
 
 ```toml
-mcp-js-runtime = { path = "../mcp-js/mcp-js-runtime" }
+mcp-js-runtime = "0.1.0"
 serde_json = "1"
 ```
 
@@ -221,7 +224,7 @@ use serde_json::{Value, json};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Runtime::quickjs(Config {
-        policy: Some(include_str!("../../mcp-js/wasm/managed.rego").into()),
+        policy: Some(include_str!("../managed.rego").into()),
         servers: Some(json!([{
             "name": "east", "transport": "http", "url": "http://127.0.0.1:18999/mcp"
         }]).to_string()),
