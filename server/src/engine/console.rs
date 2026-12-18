@@ -641,7 +641,7 @@ pub fn inject_console_snapshot(
 /// console -> (empty object) -> Object.prototype, @@toStringTag "console",
 /// and the full method set. The inspector is depth- and length-capped so
 /// logging huge arrays/typed arrays stays O(cap), not O(n).
-const CONSOLE_JS_WRAPPER: &str = include_str!("console.js");
+const CONSOLE_JS_WRAPPER: &str = shared_js!("console.js");
 
 // ── Post-setup sandbox hardening ─────────────────────────────────────────
 

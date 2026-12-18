@@ -1,8 +1,14 @@
-//! MCP JavaScript runtime with a reusable in-process QuickJS host.
+#![doc = include_str!("../README.md")]
 mod embedded;
+mod runtime;
+#[cfg(feature = "network")]
+pub use embedded::ToolHost;
 pub use embedded::{Config, QuickJs};
+pub use runtime::{Backend, Runtime, RuntimeError, ToolDefinition};
 mod artifacts;
+#[cfg(feature = "command")]
 mod auth;
+#[cfg(feature = "command")]
 mod cgi;
 // The native host derives UniFFI bindings for these shared wire types.
 macro_rules! host_record {
@@ -10,15 +16,16 @@ macro_rules! host_record {
         $item
     };
 }
-#[path = "../../server/src/engine/artifact_service.rs"]
+#[path = "shared/engine/artifact_service.rs"]
 mod artifact_service;
 mod artifact_store;
-#[path = "../../server/src/engine/console_page.rs"]
+#[path = "shared/engine/console_page.rs"]
 mod console_page;
 mod engine;
-#[path = "../../server/src/engine/execution_service.rs"]
+#[path = "shared/engine/execution_service.rs"]
 mod execution_service;
 mod executions;
+#[cfg(feature = "command")]
 mod files;
 mod history;
 mod host;
@@ -27,10 +34,12 @@ mod modules;
 mod policy;
 mod web;
 
+#[cfg(feature = "command")]
 use std::io::{self, BufRead, Read, Write};
 
 const MAX_REQUEST: u64 = 256 * 1024;
 
+#[cfg(feature = "command")]
 pub fn serve() -> io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--cgi")
         || std::env::var_os("REQUEST_METHOD").is_some()

@@ -1,4 +1,4 @@
-//! Opt-in WASIX networking. All capabilities are scoped to one invocation.
+//! Opt-in networking and tool adapters. Capabilities are scoped to one invocation.
 //! Only the Rust adapter can open sockets. The guest sees only the configured APIs.
 mod guest;
 mod http_client;
@@ -141,13 +141,7 @@ impl Network {
         body: &[u8],
         deadline: Instant,
     ) -> Result<http_client::Response, String> {
-        let remaining = &self.0.remaining;
-        remaining.set(
-            remaining
-                .get()
-                .checked_sub(1)
-                .ok_or("Network request limit exceeded")?,
-        );
+        self.reserve()?;
         http_client::send(
             url,
             method,
@@ -156,6 +150,17 @@ impl Network {
             self.0.deadline.min(deadline),
             self.0.policy.settings.config.ca_cert.as_deref(),
         )
+    }
+
+    fn reserve(&self) -> Result<(), &'static str> {
+        let remaining = &self.0.remaining;
+        remaining.set(
+            remaining
+                .get()
+                .checked_sub(1)
+                .ok_or("Network request limit exceeded")?,
+        );
+        Ok(())
     }
 
     fn fetch(&self, raw: &str, method: &str, headers: &str, body: &[u8]) -> Result<String, String> {
@@ -223,7 +228,7 @@ impl Profile for Network {
 
     fn validate(policy: Policy) -> Result<(), String> {
         let host = Self::new(policy, Instant::now())?;
-        Self::forwarding(&host.0.policy.settings.config)
+        Self::forwarding(&host.0.policy.settings)
             .map(|_| managed::Client::new(host))
             .transpose()?;
         Ok(())
@@ -247,8 +252,9 @@ impl Profile for Network {
         text
     }
 
-    fn forwarding(config: &crate::Config) -> Option<&'static dyn ToolProvider> {
-        (config.servers.is_some() && config.policy.is_some()).then_some(&managed::Forwarder)
+    fn forwarding(settings: &crate::embedded::Settings) -> Option<&'static dyn ToolProvider> {
+        let configured = settings.config.servers.is_some() || settings.tool_host.is_some();
+        (configured && settings.config.policy.is_some()).then_some(&managed::Forwarder)
     }
 
     fn register(

@@ -33,7 +33,9 @@ use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
 use rmcp::service::RunningService;
 
+#[path = "../../../mcp-js-runtime/src/shared/engine/mcp_client/bearer.rs"]
 mod bearer;
+#[path = "../../../mcp-js-runtime/src/shared/engine/mcp_client/catalog.rs"]
 mod catalog;
 pub(crate) use catalog::{has_object_input, model_visible, unique_tools};
 mod lifecycle;
@@ -1082,7 +1084,7 @@ const MCP_JS_WRAPPER: &str = concat!(
     if (features.tools) {
         const installTools =
 "#,
-    include_str!("mcp_tools.js"),
+    shared_js!("mcp_tools.js"),
     r#";
         installTools(api,
             () => Deno.core.ops.op_mcp_list_servers(),

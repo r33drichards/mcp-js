@@ -9,16 +9,16 @@ use serde_json::{Value, json};
 use crate::artifacts::{self, Artifacts};
 use crate::host::{Host, Profile};
 use crate::policy::Policy;
-use crate::{files, modules, web};
+use crate::{modules, web};
 
-#[path = "../../server/src/engine/guest.rs"]
+#[path = "shared/engine/guest.rs"]
 mod guest;
 use guest::GuestProgram;
 pub(crate) use guest::StatelessResult;
 
-#[path = "../../server/src/engine/limits.rs"]
+#[path = "shared/engine/limits.rs"]
 mod limits;
-#[path = "../../server/src/engine/typescript.rs"]
+#[path = "shared/engine/typescript.rs"]
 pub(crate) mod typescript;
 
 const MAX_OUTPUT: usize = 256 * 1024;
@@ -274,24 +274,25 @@ fn install<'js>(
     // Keep the native wrappers' Deno binding lexical, never global.
     let install: Function = ctx.eval(concat!(
         "(function (Deno) {",
-        include_str!("../../server/src/engine/console.js"),
-        include_str!("../../server/src/engine/timers.js"),
+        include_str!("shared/engine/console.js"),
+        include_str!("shared/engine/timers.js"),
         "})"
     ))?;
     let bootstrap: Function = ctx.eval(include_str!("timers.js"))?;
     let advance: Function = bootstrap.call((write, now, install))?;
     ctx.eval::<(), _>(concat!(
-        include_str!("../../server/src/engine/web_compat/events.js"),
-        include_str!("../../server/src/engine/web_compat/structured_clone.js"),
-        include_str!("../../server/src/engine/web_compat/globals.js")
+        include_str!("shared/engine/web_compat/events.js"),
+        include_str!("shared/engine/web_compat/structured_clone.js"),
+        include_str!("shared/engine/web_compat/globals.js")
     ))?;
 
     web::install(ctx, bindings.policy.clone())?;
-    Host::forwarding(&bindings.policy.settings.config)
+    Host::forwarding(&bindings.policy.settings)
         .into_iter()
         .try_for_each(|provider| provider.install(ctx, &bindings.host))?;
     bindings.host.install(ctx)?;
-    files::install(ctx, bindings.policy.clone())?;
+    #[cfg(feature = "command")]
+    crate::files::install(ctx, bindings.policy.clone())?;
     artifacts::install(ctx, bindings.policy, bindings.outputs)?;
     Ok(advance)
 }

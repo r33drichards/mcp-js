@@ -39,8 +39,10 @@ MCP servers) are all **off by default** and unlocked only by explicit
 
 ## Documentation
 
-Rust applications can [embed QuickJS](site-docs/tutorials/wasm-server.md#embed-quickjs-in-rust)
-with `mcp-js-uniffi`. Native applications can [choose QuickJS or V8 through
+Rust applications can [embed QuickJS with `mcp-js-runtime`](mcp-js-runtime/README.md)
+and [give scripts access to tools the application already manages](site-docs/how-to/rust-runtime.md).
+[Call a stock service from Rust and TypeScript](site-docs/tutorials/wasm-server.md#embed-quickjs-in-rust)
+to try it. Other host languages can [choose QuickJS or V8 through
 UniFFI](site-docs/reference/uniffi-bindings.md#embedded-tool-interface).
 Both engines support [calling downstream MCP tools](site-docs/how-to/generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp)
 from JavaScript or directly from the host.

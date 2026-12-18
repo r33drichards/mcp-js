@@ -2,7 +2,7 @@
 """Generate self-contained ESM builds of Node.js core modules.
 
 Takes a directory containing Node's lib/ sources (fetched at a pinned tag)
-and emits one ESM file per module into server/src/engine/node_compat/gen/.
+and emits one ESM file per module into mcp-js-runtime/src/shared/engine/node_compat/gen/.
 The Node sources run VERBATIM inside a CJS-style wrapper; the `primordials`
 identifiers they reference are provided by a generated runtime shim
 (uncurried prototype methods etc.), and `require('internal/...')` resolves
@@ -21,7 +21,7 @@ import pathlib
 
 SRC = pathlib.Path(sys.argv[1])
 REPO = pathlib.Path(__file__).resolve().parents[2]
-OUT = REPO / "server/src/engine/node_compat/gen"
+OUT = REPO / "mcp-js-runtime/src/shared/engine/node_compat/gen"
 OUT.mkdir(parents=True, exist_ok=True)
 VERSION = (SRC / "VERSION").read_text().strip()
 

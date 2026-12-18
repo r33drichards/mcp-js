@@ -26,7 +26,7 @@ pub trait Profile: Clone + 'static {
     fn instructions(_config: &crate::Config) -> String {
         String::new()
     }
-    fn forwarding(_config: &crate::Config) -> Option<&'static dyn ToolProvider> {
+    fn forwarding(_settings: &crate::embedded::Settings) -> Option<&'static dyn ToolProvider> {
         None
     }
     fn install(self, _ctx: &Ctx<'_>) -> rquickjs::Result<()> {

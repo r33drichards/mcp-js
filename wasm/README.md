@@ -9,8 +9,9 @@ WASI builds share execution and artifact interfaces, console pagination,
 program preparation, SWC type stripping, execution limits and the
 console and timer wrappers.
 
-To embed QuickJS in a Rust application, import `mcp-js-uniffi` from
-`wasm/uniffi` in a source checkout. The ZIPs contain standalone commands. See the
+For Rust applications, use the `mcp-js-runtime` crate in the top-level
+`mcp-js-runtime/` directory of a source checkout. It builds natively
+without a Wasm SDK. The ZIPs contain standalone commands. See the
 [Rust tutorial](https://r33drichards.github.io/mcp-js/tutorials/wasm-server/#embed-quickjs-in-rust)
 and [native UniFFI interface](https://r33drichards.github.io/mcp-js/reference/uniffi-bindings/#embedded-tool-interface).
 
@@ -49,8 +50,9 @@ The script prepares `target/packages/wasi/wasm/` and
 the commands below. To build only portable WASI, run
 `cargo build --locked --release --target wasm32-wasip1` instead and stay
 in the source `wasm/` directory. Neither build requires a JavaScript
-host or V8 download. [Third-party notices](THIRD_PARTY_NOTICES.txt) cover
-the embedded engine and compatibility code.
+host or V8 download. [Third-party notices](../mcp-js-runtime/THIRD_PARTY_NOTICES.txt)
+cover the embedded engine and compatibility code. The release ZIPs include
+`THIRD_PARTY_NOTICES.txt` alongside this README.
 
 ## Run locally
 

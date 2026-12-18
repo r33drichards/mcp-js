@@ -8,6 +8,7 @@ on:
     # cannot change the outcome. Every main-target PR runs the required check.
     paths:
       - 'server/**'
+      - 'mcp-js-runtime/**'
       - 'vendor/rmcp/**'
       - 'policies/mcp_proxy.rego'
       - 'policies/service.rego'

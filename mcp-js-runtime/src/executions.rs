@@ -1,6 +1,8 @@
 //! QuickJS always settles before replying. Only a host with a history
 //! backend issues IDs. No guest code or heap is kept with an execution.
-use std::{env, rc::Rc};
+#[cfg(feature = "command")]
+use std::env;
+use std::rc::Rc;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -16,7 +18,7 @@ use crate::engine::{self, RunJs, StatelessResult};
 use crate::execution_service::{
     ExecutionDetails, ExecutionOutput, ExecutionService, ExecutionSummary, Submit,
 };
-use crate::history::{History, Memory, Reservation, Volume};
+use crate::history::{History, Memory, Reservation};
 use crate::policy::{self, Policy};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -120,6 +122,7 @@ impl Executions {
         Ok(Policy::load(&self.claims, self.settings.clone())?)
     }
 
+    #[cfg(feature = "command")]
     pub fn stdio() -> Result<Self, Error> {
         Self::open(
             "stdio",
@@ -130,10 +133,12 @@ impl Executions {
         )
     }
 
+    #[cfg(feature = "command")]
     pub fn http(claims: Value, owner: [u8; 32]) -> Result<Self, Error> {
         Self::open("http", claims, owner, None, None)
     }
 
+    #[cfg(feature = "command")]
     fn open(
         transport: &'static str,
         claims: Value,
@@ -144,7 +149,7 @@ impl Executions {
         let history: Option<Box<dyn History>> = match env::var("MCP_JS_EXECUTIONS").as_deref() {
             Err(env::VarError::NotPresent) => default_history,
             Ok("off") => None,
-            Ok("volume") => Some(Box::new(Volume::open()?)),
+            Ok("volume") => Some(Box::new(crate::history::Volume::open()?)),
             _ => return Err(Error::Storage),
         };
         let artifacts: Option<Rc<dyn Store>> = match env::var("MCP_JS_ARTIFACTS").as_deref() {
@@ -197,7 +202,7 @@ impl Executions {
     pub fn run(&self, input: RunJs) -> Result<Receipt, Error> {
         // Both WASI transports are synchronous. The shared submission
         // interface also supports native futures that schedule work on Tokio.
-        futures_executor::block_on(self.submit(input))
+        futures::executor::block_on(self.submit(input))
     }
 }
 

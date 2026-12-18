@@ -72,4 +72,4 @@ pub fn inject_timers(runtime: &mut JsRuntime) -> Result<(), String> {
 /// - extra arguments are passed to the handler;
 /// - nested timers deeper than 5 levels clamp to a 4ms minimum;
 /// - `clearTimeout` and `clearInterval` share one ID space.
-const TIMERS_JS_WRAPPER: &str = include_str!("timers.js");
+const TIMERS_JS_WRAPPER: &str = shared_js!("timers.js");

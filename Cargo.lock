@@ -3761,16 +3761,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
-name = "mcp-js"
+name = "mcp-js-runtime"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "encoding_rs",
- "futures-executor",
+ "futures",
  "jiff 1.1.1",
  "jsonschema",
- "jsonwebtoken",
- "libc",
  "percent-encoding",
  "regorus",
  "ring",
@@ -3779,10 +3778,8 @@ dependencies = [
  "rustls 0.23.46",
  "serde",
  "serde_json",
- "serde_urlencoded",
- "sha2 0.11.0",
- "subtle",
  "swc_core",
+ "thiserror 2.0.18",
  "tracing",
  "ureq-proto 0.7.2",
  "url",
@@ -5824,7 +5821,7 @@ dependencies = [
  "jsonschema",
  "jsonwebtoken",
  "libc",
- "mcp-js",
+ "mcp-js-runtime",
  "mcp-metadata-store",
  "merve",
  "mime_guess",

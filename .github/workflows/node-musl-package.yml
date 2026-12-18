@@ -7,7 +7,7 @@ on:
       - "node/**"
       - "server/**"
       - "mcp-v8-uniffi-python/**"
-      - "wasm/**"
+      - "mcp-js-runtime/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "LICENSE"

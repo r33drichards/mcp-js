@@ -21,7 +21,8 @@ pub(super) fn internal(message: impl Into<std::borrow::Cow<'static, str>>) -> Er
 }
 
 pub(super) trait Transport {
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, ErrorData>;
+    fn list(&mut self, params: Value) -> Result<Value, ErrorData>;
+    fn call(&mut self, name: &str, arguments: Value) -> Result<Value, ErrorData>;
 }
 
 pub(super) struct Session {
@@ -54,9 +55,7 @@ impl Session {
             next_id: 2, // initialize uses 1
         }
     }
-}
 
-impl Transport for Session {
     fn request(&mut self, method: &str, params: Value) -> Result<Value, ErrorData> {
         // Cache failures too. A lost response must never cause an implicit
         // reconnect or a replay of a potentially side-effecting tool call.
@@ -76,12 +75,22 @@ impl Transport for Session {
     }
 }
 
+impl Transport for Session {
+    fn list(&mut self, params: Value) -> Result<Value, ErrorData> {
+        self.request("tools/list", params)
+    }
+
+    fn call(&mut self, name: &str, arguments: Value) -> Result<Value, ErrorData> {
+        self.request("tools/call", json!({"name":name, "arguments":arguments}))
+    }
+}
+
 impl Endpoint {
     fn initialize(&self) -> Result<Self, ErrorData> {
         let version = ProtocolVersion::LATEST_WITH_INITIALIZE;
         let params = InitializeRequestParams::new(
             Default::default(),
-            Implementation::new("mcp-js-wasix", env!("CARGO_PKG_VERSION")),
+            Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
         )
         .with_protocol_version(version.clone());
         let response = self

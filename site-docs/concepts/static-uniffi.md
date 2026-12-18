@@ -9,9 +9,15 @@ those pieces come from the same release.
 The Rust `server` crate describes its exported types and operations with
 UniFFI metadata. The `mcp-v8-uniffi` crate packages that metadata and the
 implementation into `libmcp_v8_uniffi.a`. The archive contains the engines
-linked by that build. A Rust application that only needs QuickJS can use
-the [`mcp-js-uniffi` crate directly](../tutorials/wasm-server.md#embed-quickjs-in-rust).
-Rust calls the exported methods directly and needs no generated wrapper.
+linked by that build.
+
+A Rust application can [embed QuickJS with `mcp-js-runtime`](../tutorials/wasm-server.md#embed-quickjs-in-rust).
+It passes JSON values directly to the runtime. The `mcp-js-uniffi`
+adapter makes the same operations available to foreign languages by
+converting between those values and JSON strings. The runtime's
+`Backend` trait lets the combined bindings route calls to either
+QuickJS or a configured V8 engine. The application selects its engine
+once when it constructs the runtime.
 
 The generator reads the metadata to produce a Swift wrapper, a C header
 and a module map. When Swift calls `Engine.callTool`, the wrapper converts
@@ -51,7 +57,8 @@ different callers use the bindings.
 In QuickJS, each `run_js` starts a fresh context. Its variables and
 downstream sessions end with that invocation. Execution history and
 artifact bytes belong to the engine and remain available across calls
-through the same handle. Give unrelated callers separate engines. For
+through the same handle. Cloned Rust handles also share this state.
+Give unrelated callers separate engines. For
 example, sharing the stock service's URL need not mean sharing its
 credential, console history or results.
 

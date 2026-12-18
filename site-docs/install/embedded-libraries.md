@@ -11,7 +11,7 @@ to shut it down. You can start with a calculation without running a server.
 | Node.js 22+ | `@wholelottahoopla/mcp-js-node` | [Call a Node.js search function from JavaScript](../tutorials/node-package.md) |
 | Python 3.10+ | The release kit's `python/` package, imported as `mcp_js` | [Calculate a total and handle an error](../tutorials/python-sdk.md) |
 | Native application using V8 or QuickJS | `libmcp_v8_uniffi.a` and a matching generated wrapper | [Link a Swift application on Linux](../tutorials/static-uniffi.md) |
-| Rust application using QuickJS | `mcp-js-uniffi` crate in the checkout's `wasm/uniffi/` directory | [Query a stock service from Rust](../tutorials/wasm-server.md#embed-quickjs-in-rust) |
+| Rust application using QuickJS | `mcp-js-runtime` crate from the checkout's `mcp-js-runtime/` directory, Rust toolchain and C compiler | [Query a stock service from Rust](../tutorials/wasm-server.md#embed-quickjs-in-rust) |
 
 The prebuilt native libraries target **Linux x86-64**. Select the libc of the
 process that loads the library. A container can use musl even when its host
@@ -33,7 +33,7 @@ V8 Sandbox enabled. Native QuickJS runs without that sandbox. Review the
 | Node.js | [First app](../tutorials/node-package.md) | [Register host tools](../how-to/native-javascript-sdk.md) | [Host and guest event loops](../concepts/node-sdk.md) | [Node.js API](../reference/node-sdk.md) |
 | Python | [First script](../tutorials/python-sdk.md) | [Configure output and handle failures](../how-to/python-sdk.md) | [Engine lifetime and results](../concepts/python-sdk.md) | [Python API](../reference/python-sdk.md) |
 | Static UniFFI | [First executable](../tutorials/static-uniffi.md) | [Generate bindings](../how-to/generate-uniffi-bindings.md) | [How linking works](../concepts/static-uniffi.md) | [Artifacts and API](../reference/uniffi-bindings.md) |
-| Embedded QuickJS | [Rust application](../tutorials/wasm-server.md#embed-quickjs-in-rust) | [Connect MCP tools](../how-to/generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp) | [Engine lifetimes](../concepts/static-uniffi.md#what-an-embedded-runtime-keeps) | [Rust and UniFFI APIs](../reference/uniffi-bindings.md#embedded-tool-interface) |
+| Rust | [Query stock with QuickJS](../tutorials/wasm-server.md#embed-quickjs-in-rust) | [Use host tools](../how-to/rust-runtime.md) | [Engine lifetimes](../concepts/static-uniffi.md#what-an-embedded-runtime-keeps) | [Rust API](../reference/uniffi-bindings.md#quickjs-in-a-rust-host) |
 
 ## Before deploying
 

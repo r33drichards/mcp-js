@@ -67,6 +67,7 @@ nav:
       - Metadata backends: how-to/metadata-backends.md
       - Embed the Node.js SDK: how-to/native-javascript-sdk.md
       - Embed the Python SDK: how-to/python-sdk.md
+      - Embed JavaScript in a Rust application: how-to/rust-runtime.md
       - Generate native UniFFI bindings: how-to/generate-uniffi-bindings.md
       - Measure and upgrade an embedded runtime: how-to/embedded-runtime.md
       - Development and performance validation: how-to/development-validation.md

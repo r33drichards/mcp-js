@@ -15,12 +15,12 @@ use deno_core::JsRuntime;
 
 /// (script name, source) pairs, in dependency order.
 const WEB_COMPAT_FILES: &[(&str, &str)] = &[
-    ("<web-compat-events>", include_str!("web_compat/events.js")),
+    ("<web-compat-events>", shared_js!("web_compat/events.js")),
     (
         "<web-compat-structured-clone>",
-        include_str!("web_compat/structured_clone.js"),
+        shared_js!("web_compat/structured_clone.js"),
     ),
-    ("<web-compat-globals>", include_str!("web_compat/globals.js")),
+    ("<web-compat-globals>", shared_js!("web_compat/globals.js")),
 ];
 
 fn user_agent_prelude() -> String {
@@ -38,15 +38,15 @@ fn extras_sources() -> Vec<(&'static str, String)> {
     vec![
         (
             "<web-compat-streams>",
-            include_str!("web_compat/vendor/web-streams-polyfill.js").to_string(),
+            shared_js!("web_compat/vendor/web-streams-polyfill.js").to_string(),
         ),
         (
             "<web-compat-urlpattern>",
-            include_str!("web_compat/urlpattern.js").to_string(),
+            shared_js!("web_compat/urlpattern.js").to_string(),
         ),
         (
             "<web-compat-streams-extra>",
-            include_str!("web_compat/streams_extra.js").to_string(),
+            shared_js!("web_compat/streams_extra.js").to_string(),
         ),
         (
             "<web-compat-compression>",
@@ -54,7 +54,7 @@ fn extras_sources() -> Vec<(&'static str, String)> {
         ),
         (
             "<web-compat-fetch-classes>",
-            include_str!("web_compat/fetch_classes.js").to_string(),
+            shared_js!("web_compat/fetch_classes.js").to_string(),
         ),
         (
             "<web-compat-wasm-streaming>",

@@ -9,7 +9,7 @@ package() {
     dir="target/packages/$1"
     mkdir -p "$dir/wasm/$release"
     cp ../LICENSE "$dir/"
-    cp README.md THIRD_PARTY_NOTICES.txt example.rego managed.rego "$dir/wasm/"
+    cp README.md ../mcp-js-runtime/THIRD_PARTY_NOTICES.txt example.rego managed.rego "$dir/wasm/"
     sed "s/mcp-js\.wasm/$2/" wasmer.toml > "$dir/wasm/wasmer.toml"
     cp "$release/$2" "$dir/wasm/$release/"
 }

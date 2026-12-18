@@ -23,6 +23,7 @@ edited by hand:
 - [Runtime limits and overhead](embedded-runtime.md) covers supported builds, memory budgets, measured latency and fatal errors.
 - [Node.js SDK](node-sdk.md) lists engine methods and host-tool limits.
 - [Python SDK](python-sdk.md) lists constructor arguments, results and exceptions.
+- [Rust runtime](uniffi-bindings.md#quickjs-in-a-rust-host) lists the native crate's constructors, tool descriptors and call results.
 - [Static UniFFI library](uniffi-bindings.md) lists native artifacts, generated wrappers and the [QuickJS and V8 tool interface](uniffi-bindings.md#embedded-tool-interface).
 
 For feature-level explanations and behaviour, see the

@@ -8,7 +8,7 @@ on:
       - "LICENSE"
       - "server/**"
       - "mcp-v8-uniffi-python/**"
-      - "wasm/**"
+      - "mcp-js-runtime/**"
       - ".github/actions/build-embedded-library/**"
       - "Cargo.toml"
       - "Cargo.lock"

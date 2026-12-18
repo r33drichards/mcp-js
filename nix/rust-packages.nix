@@ -11,9 +11,10 @@ let
       ../Cargo.lock
       ../server
       ../vendor/rmcp
-      ../wasm/Cargo.toml
-      ../wasm/src
-      ../wasm/uniffi
+      ../mcp-js-runtime/Cargo.toml
+      ../mcp-js-runtime/README.md
+      ../mcp-js-runtime/src
+      ../mcp-js-runtime/uniffi
       ../policies/mcp_proxy.rego
       ../mcp-v8-client
       ../mcp-v8-uniffi

@@ -1,14 +1,42 @@
 //! Synchronous QuickJS host for applications that already own a transport.
 //! One instance owns one caller's history. Build it on the thread that uses it.
 use serde_json::Value;
-use std::{env, rc::Rc};
+#[cfg(feature = "command")]
+use std::env;
+use std::rc::Rc;
+#[cfg(feature = "network")]
+use std::{sync::Arc, time::Instant};
 
+#[cfg(feature = "command")]
+use crate::executions::Error;
 use crate::{
     MAX_REQUEST,
-    executions::{Error, Executions},
+    executions::Executions,
     host::{Host, Profile},
     mcp,
 };
+
+/// A trusted application's existing tool catalog and dispatcher.
+///
+/// Expose only authorized tools and enforce the caller's permissions on
+/// every invocation. Both methods run synchronously on the interpreter's
+/// thread. Respect the supplied deadline, including when waiting for an
+/// asynchronous host. An in-flight host operation cannot be forcibly stopped.
+/// Error strings are private to the host. Return an MCP result with
+/// `isError: true` to give a script an intentional, public diagnostic.
+#[cfg(feature = "network")]
+pub trait ToolHost: Send + Sync {
+    /// A stable server alias for policy, `mcp.servers` and direct forwarding.
+    fn name(&self) -> &str {
+        "host"
+    }
+
+    /// Return MCP tool descriptors, each with a name and object input schema.
+    fn list_tools(&self, deadline: Instant) -> Result<Vec<Value>, String>;
+
+    /// Invoke an authorized tool and return an MCP CallToolResult object.
+    fn call_tool(&self, name: &str, arguments: Value, deadline: Instant) -> Result<Value, String>;
+}
 
 /// Operator settings. No environment, preopened directories or credentials
 /// are inherited by an embedded engine. Keep secrets out of debug output.
@@ -33,10 +61,26 @@ pub(crate) struct Settings {
     pub config: Config,
     #[cfg(feature = "network")]
     pub transport: &'static str,
+    #[cfg(feature = "network")]
+    pub tool_host: Option<Arc<dyn ToolHost>>,
+    #[cfg(feature = "command")]
     pub filesystem: Option<String>,
 }
 
 impl Settings {
+    fn embedded(config: Config) -> Self {
+        Self {
+            config,
+            #[cfg(feature = "network")]
+            transport: "embedded",
+            #[cfg(feature = "network")]
+            tool_host: None,
+            #[cfg(feature = "command")]
+            filesystem: None,
+        }
+    }
+
+    #[cfg(feature = "command")]
     pub fn command(_transport: &'static str) -> Result<Rc<Self>, Error> {
         let read = |key| {
             env::var_os(key)
@@ -56,6 +100,8 @@ impl Settings {
             },
             #[cfg(feature = "network")]
             transport: _transport,
+            #[cfg(feature = "network")]
+            tool_host: None,
             filesystem: read("MCP_JS_FS")?,
         }))
     }
@@ -74,12 +120,24 @@ impl QuickJs {
         if config.servers.is_some() && config.policy.is_none() {
             return Err("Managed MCP servers require an explicit policy".into());
         }
-        let service = Executions::embedded(Rc::new(Settings {
-            config,
-            #[cfg(feature = "network")]
-            transport: "embedded",
-            filesystem: None,
-        }));
+        Self::open(Settings::embedded(config))
+    }
+
+    /// Reuse an application's tool dispatcher without opening an MCP connection.
+    /// Requires an explicit policy. Omit `servers` when providing a host.
+    #[cfg(feature = "network")]
+    pub fn with_tools(config: Config, host: Arc<dyn ToolHost>) -> Result<Self, String> {
+        if config.servers.is_some() || config.policy.is_none() {
+            return Err("Host tools require an explicit policy and no HTTP MCP servers".into());
+        }
+        Self::open(Settings {
+            tool_host: Some(host),
+            ..Settings::embedded(config)
+        })
+    }
+
+    fn open(settings: Settings) -> Result<Self, String> {
+        let service = Executions::embedded(Rc::new(settings));
         let policy = service.policy().map_err(|e| e.message())?;
         Host::validate(policy)?;
         Ok(Self { service })

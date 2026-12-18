@@ -199,16 +199,16 @@ or explore [how calls and permissions work](../concepts/wasm-server.md).
 
 ## Embed QuickJS in Rust
 
-Now run the same calculation inside a Rust program. You can start here
-with just the [stock service](#2-start-the-stock-service) running, a Rust
-toolchain, a C compiler and a checkout of mcp-js containing `wasm/uniffi/`.
-The release ZIPs only supply the commands.
+Run the same calculation inside your Rust process with `mcp-js-runtime`.
+You can start here with the [stock service](#2-start-the-stock-service)
+running, a Rust toolchain, a C compiler and a checkout of mcp-js containing
+`mcp-js-runtime/`. You can skip the Wasm SDK, Wasmer and UniFFI.
 
 In the parent directory of the `mcp-js` checkout, run `cargo new stock-client`.
 Add these lines under `[dependencies]` in `stock-client/Cargo.toml`.
 
 ```toml
-mcp-js-uniffi = { path = "../mcp-js/wasm/uniffi" }
+mcp-js-runtime = { path = "../mcp-js/mcp-js-runtime" }
 serde_json = "1"
 ```
 
@@ -216,21 +216,20 @@ Replace `stock-client/src/main.rs` with this program. The host registers
 `east` and gives the engine the same policy used in the Wasmer example.
 
 ```rust
-use mcp_js_uniffi::{EmbeddedRuntime, QuickJsConfig};
+use mcp_js_runtime::{Config, Runtime};
 use serde_json::{Value, json};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = EmbeddedRuntime::quickjs(QuickJsConfig {
+    let engine = Runtime::quickjs(Config {
         policy: Some(include_str!("../../mcp-js/wasm/managed.rego").into()),
         servers: Some(json!([{
             "name": "east", "transport": "http", "url": "http://127.0.0.1:18999/mcp"
         }]).to_string()),
-        ..QuickJsConfig::default()
+        ..Config::default()
     })?;
     assert!(engine.list_tools()?.iter().any(|tool| tool.name == "east__search"));
     let call = |name: &str, args: Value| -> Result<String, Box<dyn std::error::Error>> {
-        let raw = engine.call_tool(name.into(), args.to_string())?;
-        let reply: Value = serde_json::from_str(&raw)?;
+        let reply = engine.call_tool(name, args)?;
         let text = reply["content"][0]["text"].as_str().ok_or("missing result")?;
         if reply["isError"] == true {
             return Err(text.into());
@@ -263,5 +262,7 @@ the embedded engine ran TypeScript and returned its console output in the
 first MCP text block. Only the stock service runs in a separate process.
 Press **Ctrl+C** in its terminal when finished.
 
-See the [Rust and UniFFI reference](../reference/uniffi-bindings.md#embedded-tool-interface)
-to integrate the same tool calls into another host.
+If your application already manages tools, [let scripts call them through
+Rust callbacks](../how-to/rust-runtime.md#reuse-the-applications-tools).
+See the [Rust interface](../reference/uniffi-bindings.md#quickjs-in-a-rust-host)
+for types and configuration.

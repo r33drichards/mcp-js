@@ -3,6 +3,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rmcp::model::{CallToolResult, ContentBlock, ErrorCode, ErrorData, ResultType, Tool};
@@ -14,13 +15,13 @@ use super::{
     Network,
     session::{Session, Transport, internal},
 };
-use crate::{executions::Executions, mcp::ToolProvider, policy::Policy};
+use crate::{embedded::ToolHost, executions::Executions, mcp::ToolProvider, policy::Policy};
 
-#[path = "../../../server/src/engine/mcp_client/bearer.rs"]
+#[path = "../shared/engine/mcp_client/bearer.rs"]
 mod bearer;
-#[path = "../../../server/src/engine/mcp_client/catalog.rs"]
+#[path = "../shared/engine/mcp_client/catalog.rs"]
 mod catalog;
-#[path = "../../../server/src/mcp_proxy/tools/schema.rs"]
+#[path = "../shared/mcp_proxy/tools/schema.rs"]
 mod schema;
 
 const CONFIG: &str = "Invalid MCP_JS_SERVERS configuration";
@@ -29,6 +30,14 @@ const UNKNOWN: &str = "Unknown or unavailable MCP tool";
 const INVALID: &str = "Invalid downstream MCP tool catalog";
 const BAD_ARGS: &str = "Invalid MCP tool arguments";
 const LIMIT: usize = 1024 * 1024;
+
+fn valid_alias(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && name.len() <= 125
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,17 +49,23 @@ struct Config {
 }
 
 impl Config {
+    fn parse(raw: &str) -> Result<Vec<Self>, &'static str> {
+        if raw.len() > 64 * 1024 {
+            return Err(CONFIG);
+        }
+        let servers: Vec<Self> = serde_json::from_str(raw).map_err(|_| CONFIG)?;
+        if servers.is_empty() || servers.len() > 16 {
+            return Err(CONFIG);
+        }
+        Ok(servers)
+    }
+
     fn connect(self, network: Network) -> Result<(String, Source), &'static str> {
         let url = Url::parse(&self.url).map_err(|_| CONFIG)?;
         if self.transport != "http"
             || !super::web_url(&url)
             || url.fragment().is_some()
-            || !self.name.starts_with(|c: char| c.is_ascii_lowercase())
-            || !self
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            || self.name.len() > 125
+            || !valid_alias(&self.name)
         {
             return Err(CONFIG);
         }
@@ -62,6 +77,47 @@ impl Config {
             headers.push(("authorization".into(), format!("Bearer {token}")));
         }
         Ok((self.name, Source::new(Session::new(network, url, headers))))
+    }
+}
+
+/// Local calls share the same catalog checks, result filtering, deadline and
+/// request budget as HTTP calls. Private host errors never enter guest code.
+struct Delegate {
+    network: Network,
+    host: Arc<dyn ToolHost>,
+}
+
+impl Delegate {
+    fn dispatch<T>(
+        &self,
+        operation: impl FnOnce(&dyn ToolHost, Instant) -> Result<T, String>,
+    ) -> Result<T, ErrorData> {
+        self.network.reserve().map_err(internal)?;
+        let deadline = self.network.0.deadline;
+        let expired = || internal("Host tool deadline exceeded");
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        let result = operation(self.host.as_ref(), deadline);
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        result.map_err(|_| internal("Host tool request failed"))
+    }
+}
+
+impl Transport for Delegate {
+    fn list(&mut self, _: Value) -> Result<Value, ErrorData> {
+        let tools = self.dispatch(|host, deadline| host.list_tools(deadline))?;
+        Ok(json!({"tools":tools}))
+    }
+
+    fn call(&mut self, name: &str, arguments: Value) -> Result<Value, ErrorData> {
+        let result = self.dispatch(|host, deadline| host.call_tool(name, arguments, deadline))?;
+        if result.to_string().len() > LIMIT {
+            return Err(internal("Host tool result exceeds 1 MiB"));
+        }
+        Ok(result)
     }
 }
 
@@ -91,7 +147,7 @@ impl Source {
         let mut params = json!({});
         let mut bytes = 0;
         loop {
-            let mut page = self.transport.borrow_mut().request("tools/list", params)?;
+            let mut page = self.transport.borrow_mut().list(params)?;
             bytes += page.to_string().len();
             let items = page["tools"]
                 .as_array_mut()
@@ -138,10 +194,7 @@ impl Source {
         if !schema::validator(&tool.input_schema).is_some_and(|v| v.is_valid(&args)) {
             return Err(ErrorData::invalid_params(BAD_ARGS, None));
         }
-        let reply = self
-            .transport
-            .borrow_mut()
-            .request("tools/call", json!({"name":name, "arguments":args}))?;
+        let reply = self.transport.borrow_mut().call(name, args)?;
         let mut result: CallToolResult = serde_json::from_value(reply)
             .map_err(|_| internal("Invalid downstream MCP tool result"))?;
         if let Some(output) = &tool.output_schema {
@@ -179,24 +232,31 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) fn new(network: Network) -> Result<Self, &'static str> {
-        let config = network
-            .0
-            .policy
-            .settings
+        let settings = &network.0.policy.settings;
+        let servers = settings
             .config
             .servers
             .as_deref()
-            .ok_or(CONFIG)?;
-        if config.len() > 64 * 1024 {
-            return Err(CONFIG);
-        }
-        let servers: Vec<Config> = serde_json::from_str(config).map_err(|_| CONFIG)?;
-        if servers.is_empty() || servers.len() > 16 {
-            return Err(CONFIG);
-        }
+            .map(Config::parse)
+            .transpose()?
+            .unwrap_or_default();
+        let downstream = servers
+            .into_iter()
+            .map(|server| server.connect(network.clone()));
+        let local = settings.tool_host.iter().map(|host| {
+            let name = host.name();
+            if !valid_alias(name) {
+                return Err("Invalid MCP host alias");
+            }
+            let delegate = Delegate {
+                network: network.clone(),
+                host: host.clone(),
+            };
+            Ok((name.to_owned(), Source::new(delegate)))
+        });
         let mut sources = BTreeMap::new();
-        for server in servers {
-            let (name, source) = server.connect(network.clone())?;
+        for entry in downstream.chain(local) {
+            let (name, source) = entry?;
             if sources.insert(name, source).is_some() {
                 return Err(CONFIG);
             }

@@ -2,7 +2,7 @@
 
 Use this guide to generate language wrappers for `Engine` and
 `EmbeddedRuntime` from a local checkout. Rust applications can
-[import the QuickJS UniFFI crate directly](../tutorials/wasm-server.md#embed-quickjs-in-rust).
+[use `mcp-js-runtime` directly](../tutorials/wasm-server.md#embed-quickjs-in-rust).
 For a complete executable, follow
 [Link a Swift app with the static UniFFI library](../tutorials/static-uniffi.md).
 To run JavaScript from Python, start with the
@@ -27,13 +27,13 @@ generate bindings in its own workspace. From the repository root run
 
 ```bash
 (
-  cd wasm
+  cd mcp-js-runtime
   cargo rustc --locked --release -p mcp-js-uniffi --crate-type cdylib
   uniffi-bindgen generate --language python --no-format \
     --out-dir target/quickjs-python target/release/libmcp_js_uniffi.so
   cp target/release/libmcp_js_uniffi.so target/quickjs-python/
 )
-PYTHONPATH="$PWD/wasm/target/quickjs-python" python3 - <<'PY'
+PYTHONPATH="$PWD/mcp-js-runtime/target/quickjs-python" python3 - <<'PY'
 import json
 import mcp_js_uniffi as js
 

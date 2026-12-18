@@ -43,11 +43,7 @@ macro_rules! node {
     ($name:literal, $file:literal) => {
         (
             concat!("node:", $name),
-            include_str!(concat!(
-                "../../server/src/engine/node_compat/",
-                $file,
-                ".js"
-            )),
+            include_str!(concat!("shared/engine/node_compat/", $file, ".js")),
         )
     };
 }

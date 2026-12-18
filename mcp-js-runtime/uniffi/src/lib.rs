@@ -1,4 +1,4 @@
-//! UniFFI entry point for hosts that do not link V8, including WASIX Codex.
+//! UniFFI bindings for the standalone Rust runtime.
 uniffi::setup_scaffolding!();
 mod runtime;
 pub use runtime::{EmbeddedError, EmbeddedRuntime, QuickJsConfig};

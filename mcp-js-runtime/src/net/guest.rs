@@ -27,7 +27,7 @@ fn arguments(ctx: &Ctx<'_>, raw: &str) -> Result<Value> {
 }
 
 pub(super) fn install(ctx: &Ctx<'_>, client: Client) -> Result<()> {
-    let install: Function = ctx.eval(include_str!("../../../server/src/engine/mcp_tools.js"))?;
+    let install: Function = ctx.eval(include_str!("../shared/engine/mcp_tools.js"))?;
     let api = Object::new(ctx.clone())?;
     let servers = client.clone();
     let tools = client.clone();

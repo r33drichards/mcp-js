@@ -4,6 +4,17 @@ mod snapshot_profile;
 mod embedded_v8_sandbox;
 use allocator::create_params_with_heap_limit;
 
+// Keep guest shims shared with the standalone Rust runtime.
+macro_rules! shared_js {
+    ($path:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../mcp-js-runtime/src/shared/engine/",
+            $path
+        ))
+    };
+}
+
 pub mod artifacts;
 pub mod compression;
 pub mod console;
@@ -14,18 +25,21 @@ macro_rules! host_record {
         $item
     };
 }
+#[path = "../../../mcp-js-runtime/src/shared/engine/artifact_service.rs"]
 pub(crate) mod artifact_service;
+#[path = "../../../mcp-js-runtime/src/shared/engine/console_page.rs"]
 pub(crate) mod console_page;
 pub mod crypto;
 pub mod encoding;
 pub mod execution;
+#[path = "../../../mcp-js-runtime/src/shared/engine/execution_service.rs"]
 pub(crate) mod execution_service;
 pub mod execution_worker;
 pub mod fetch;
 pub mod fetch_auth;
 pub mod ffi;
 #[cfg(feature = "embedded-quickjs")]
-#[path = "../../../wasm/uniffi/src/runtime.rs"]
+#[path = "../../../mcp-js-runtime/uniffi/src/runtime.rs"]
 mod embedded_runtime;
 #[cfg(feature = "embedded-quickjs")]
 mod embedded_v8;
@@ -41,12 +55,14 @@ pub mod fs_merge;
 pub mod fs_mount;
 pub mod fs_store;
 pub mod fs_tree;
+#[path = "../../../mcp-js-runtime/src/shared/engine/guest.rs"]
 pub(crate) mod guest;
 pub mod heap_storage;
 pub mod heap_tags;
 pub(crate) mod host_fs;
 pub mod hooks;
 pub mod http2;
+#[path = "../../../mcp-js-runtime/src/shared/engine/limits.rs"]
 mod limits;
 pub mod mcp_client;
 pub mod host_tools;
@@ -60,6 +76,7 @@ pub mod run_js_file;
 pub mod session_log;
 pub mod subprocess;
 pub mod timers;
+#[path = "../../../mcp-js-runtime/src/shared/engine/typescript.rs"]
 mod typescript;
 pub mod url_support;
 pub mod urlpattern_support;

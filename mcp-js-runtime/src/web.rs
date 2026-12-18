@@ -18,14 +18,14 @@ pub fn install(ctx: &Ctx<'_>, policy: Policy) -> Result<()> {
     let install: Function = ctx.eval(concat!(
         "(function (ops, parse, reparse, normalize, newDecoder, encode64, decode64) {\n",
         include_str!("web.js"),
-        include_str!("../../server/src/engine/web_compat/encoding.js"),
-        include_str!("../../server/src/engine/web_compat/url.js"),
-        include_str!("../../server/src/engine/web_compat/urlpattern.js"),
-        include_str!("../../server/src/engine/web_compat/crypto.js"),
-        include_str!("../../server/src/engine/web_compat/vendor/web-streams-polyfill.js"),
+        include_str!("shared/engine/web_compat/encoding.js"),
+        include_str!("shared/engine/web_compat/url.js"),
+        include_str!("shared/engine/web_compat/urlpattern.js"),
+        include_str!("shared/engine/web_compat/crypto.js"),
+        include_str!("shared/engine/web_compat/vendor/web-streams-polyfill.js"),
         "\n;",
-        include_str!("../../server/src/engine/web_compat/streams_extra.js"),
-        include_str!("../../server/src/engine/web_compat/fetch_classes.js"),
+        include_str!("shared/engine/web_compat/streams_extra.js"),
+        include_str!("shared/engine/web_compat/fetch_classes.js"),
         "\n})"
     ))?;
     install.call((

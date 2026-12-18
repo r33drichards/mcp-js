@@ -13,6 +13,7 @@ use std::{collections::HashSet, sync::Arc};
 
 const METHOD: &str = "tools/call";
 
+#[path = "../../../mcp-js-runtime/src/shared/mcp_proxy/tools/schema.rs"]
 mod schema;
 pub(super) use schema::NoExternal;
 use schema::validator;

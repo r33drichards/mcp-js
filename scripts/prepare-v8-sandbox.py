@@ -214,7 +214,7 @@ def check_bundle(bundle, target):
 def link_workspace_sources(stage, manifest):
     members = tomllib.loads(manifest)["workspace"]["members"]
     # The server also uses the local rmcp SDK and embeds the proxy policy in tests.
-    for name in {Path(member).parts[0] for member in members} | {"vendor", "policies", "wasm"}:
+    for name in {Path(member).parts[0] for member in members} | {"vendor", "policies", "mcp-js-runtime"}:
         (stage / name).symlink_to(ROOT / name, target_is_directory=True)
 
 
@@ -330,7 +330,7 @@ def main():
     expected = expected_lock(pins)
     OUTPUT.mkdir(exist_ok=True)
     inputs = [MANIFEST, Path(__file__), ROOT / "Cargo.lock", ROOT / "Cargo.toml",
-              ROOT / "vendor/rmcp/Cargo.toml", ROOT / "wasm/Cargo.toml"]
+              ROOT / "vendor/rmcp/Cargo.toml", ROOT / "mcp-js-runtime/Cargo.toml"]
     inputs += [ROOT / path / "Cargo.toml" for path in
                tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]]
     inputs += sorted((ROOT / "patches").glob("*/*.patch"))

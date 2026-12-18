@@ -34,7 +34,7 @@ iri-string
 jsonschema
 jsonwebtoken
 libc
-mcp-js
+mcp-js-runtime
 mcp-metadata-store
 mime_guess
 nono

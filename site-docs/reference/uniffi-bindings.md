@@ -96,20 +96,47 @@ use empty claims and `caller.transport` of `embedded` for direct calls.
 
 ### QuickJS in a Rust host
 
-The standalone `mcp-js-uniffi` crate in `wasm/uniffi/` supplies QuickJS
-[without a V8 dependency](../how-to/generate-uniffi-bindings.md#generate-quickjs-bindings-without-v8).
-Import `mcp_js_uniffi::{EmbeddedRuntime, QuickJsConfig}`
-directly in Rust. `EmbeddedRuntime::quickjs(config)` returns
-`Result<Arc<EmbeddedRuntime>, EmbeddedError>`. A successful `list_tools()`
-returns `Vec<ToolDefinition>`. `call_tool` accepts two `String` arguments
-and returns `Result<String, EmbeddedError>`. Use the async methods in
-an async host. Dropping the last handle closes the worker queue.
+Import `mcp_js_runtime::{Config, Runtime}` from the `mcp-js-runtime` crate.
+The native Rust API works without a generated binding or a Wasm SDK.
+The [stock service tutorial](../tutorials/wasm-server.md#embed-quickjs-in-rust)
+shows a complete Cargo project.
 
-Networking is built in by default. A managed server requires an explicit
-registration and policy. General guest `fetch` and remote imports stay
-disabled. On `wasm32-wasmer-wasi`, enable the `generate-bindings` feature
-for the target's QuickJS C bindings. The [Rust example](../tutorials/wasm-server.md#embed-quickjs-in-rust)
-uses the default features on a native host.
+| Rust API | Contract |
+| --- | --- |
+| `Runtime::quickjs(config)` | Creates an isolated QuickJS runtime with a worker, history and artifacts. |
+| `Runtime::with_tools(config, host)` | Accepts `Arc<dyn ToolHost>` for discovery and invocation through an existing host. Requires a policy and `config.servers == None`. |
+| `Runtime::new(backend)` | Uses the supplied implementation of `Backend` for discovery and calls. |
+| `list_tools()`, `list_tools_async().await` | Return a `Vec<ToolDefinition>` on success. Each descriptor carries `name`, optional `description` and `input_schema` as a JSON value. |
+| `call_tool(name, arguments)`, `call_tool_async(name, arguments).await` | Take a `&str` and a `serde_json::Value` object. The successful value is a complete MCP tool result. Check `isError` and, for `run_js`, parse the JSON in the first text block and check `error`. |
+
+`RuntimeError::Configuration` indicates invalid startup settings.
+`RuntimeError::Operation` covers dispatch failures, including a full
+worker queue. Cloning a `Runtime` shares the same backend and history.
+Construct a new runtime to isolate a caller.
+
+The `ToolHost` trait supplies tools to QuickJS. Its `name()` method
+defaults to `"host"`. `list_tools(deadline)` returns a vector of
+MCP descriptors, each with `name` and `inputSchema`. The runtime
+validates arguments against that schema before calling
+`call_tool(name, arguments, deadline)`. Both callbacks receive an
+absolute `std::time::Instant`. The host must enforce it during I/O.
+
+`Config` fields are optional strings. The defaults enable local execution,
+history and artifacts. `policy`, `servers`, `init_script` and `pre_run_script`
+have the same meanings as in `QuickJsConfig`. `modules` takes a JSON object
+mapping names to ESM source. `fetch` and `imports` take separate
+comma-separated origin lists. `ca_cert` supplies a trusted PEM certificate.
+Use only operator-controlled values.
+
+The default `network` Cargo feature includes the HTTP client and
+[host tool callbacks](../how-to/rust-runtime.md#reuse-the-applications-tools).
+Supplying a tool source requires a Rego policy. Neither tool source grants
+general network access to the guest. The `command` feature supports the
+standalone executable. The `generate-bindings` feature generates QuickJS C
+bindings for targets that require them.
+
+The separate `mcp-js-uniffi` adapter in `mcp-js-runtime/uniffi/` provides
+the [QuickJS-only foreign bindings](../how-to/generate-uniffi-bindings.md#generate-quickjs-bindings-without-v8).
 
 ### V8 with downstream MCP
 
