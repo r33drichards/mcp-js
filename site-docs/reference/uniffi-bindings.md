@@ -138,6 +138,28 @@ bindings for targets that require them.
 The separate `mcp-js-uniffi` adapter in `mcp-js-runtime/uniffi/` provides
 the [QuickJS-only foreign bindings](../how-to/generate-uniffi-bindings.md#generate-quickjs-bindings-without-v8).
 
+### Live cells in Rust
+
+The default `network` feature exposes `mcp_js_runtime::cells`. Its
+`CellSession: Send + Sync` trait supports `start`, `wait`, `is_finished`,
+`preempt`, `terminate`, `snapshot` and `shutdown`. The QuickJS `Session`
+implementation requires threads, including on `wasm32-wasmer-wasi`.
+The current V8 adapter and UniFFI bindings expose the tool interface only.
+V8's own execution IDs, cancellation and configured heaps remain available.
+
+- Each session allows 8 workers and up to 64 unconsumed cells.
+- `wait` returns new `Text` and `Notify` events up to the next boundary.
+  The per-cell limit is 256 KiB or 4096 events, including explicit yields.
+  A terminal result is consumed once. Further waits return `Unknown`.
+- Each cell has fresh globals. The shared JSON store accepts up to 1024
+  keys and 256 KiB. Writes are visible as soon as `store` succeeds and
+  survive cancellation. Missing keys return `undefined` from `load`.
+- `Session::restore` accepts this store. Live workers, tool calls and
+  engine heaps are outside the snapshot. WASIX server snapshot IDs and
+  V8 heap IDs are specific to their respective engines.
+
+See [Observe a live session](../how-to/rust-runtime.md#observe-a-live-session).
+
 ### V8 with downstream MCP
 
 `Engine.create_with_mcp(config, servers_json)` opens the engine and

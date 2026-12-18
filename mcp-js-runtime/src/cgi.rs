@@ -120,6 +120,8 @@ fn endpoint(path: &str) -> Option<Box<dyn Endpoint + '_>> {
                 artifact(service, key)
             }))),
             ("executions", tail) => match tail.split_once('/') {
+                #[cfg(feature = "network")]
+                Some((id, "cancel")) => Some(Box::new(Cancel(id))),
                 None => Some(Box::new(Lookup(move |service: &Executions| {
                     status(service, tail)
                 }))),
@@ -162,6 +164,12 @@ fn route(body: &[u8], path: &str, endpoint: Option<&dyn Endpoint>) -> Response {
 
 fn execution_error(error: Error) -> Response {
     let status = match error {
+        #[cfg(feature = "network")]
+        Error::InvalidHeap | Error::JobUnavailable => "400 Bad Request",
+        #[cfg(feature = "network")]
+        Error::HeapMissing => "404 Not Found",
+        #[cfg(feature = "network")]
+        Error::NotActive => "409 Conflict",
         Error::Denied => "403 Forbidden",
         Error::NotFound | Error::ArtifactMissing => "404 Not Found",
         Error::InvalidId | Error::InvalidRange | Error::InvalidKey => "400 Bad Request",
@@ -263,8 +271,34 @@ impl Endpoint for Mcp {
     }
 }
 
-// WCGI responses are synchronous. Both transports use the same typed request,
-// verified claims, execution limits and guest bindings.
+#[cfg(feature = "network")]
+struct Cancel<'a>(&'a str);
+
+#[cfg(feature = "network")]
+impl Endpoint for Cancel<'_> {
+    fn validate(&self, body: &[u8]) -> Result<(), Response> {
+        if body.is_empty() || serde_json::from_slice::<Value>(body).ok() == Some(json!({})) {
+            return Ok(());
+        }
+        Err(respond(
+            "400 Bad Request",
+            self.invalid_request("Expected an empty request"),
+        ))
+    }
+
+    fn execute(&self, _: &[u8], service: &Executions) -> Response {
+        if !service.has_queue() {
+            return respond("404 Not Found", json!({"error":"Not found"}));
+        }
+        match service.cancel(self.0) {
+            Ok(value) => respond("200 OK", value),
+            Err(error) => execution_error(error),
+        }
+    }
+}
+
+// Both transports use the same typed request, verified claims, execution
+// limits and guest bindings. Only a durable enqueue returns 202.
 impl Endpoint for Rest {
     fn execute(&self, body: &[u8], service: &Executions) -> Response {
         let Ok(args) = serde_json::from_slice::<engine::RunJs>(body) else {
@@ -274,6 +308,10 @@ impl Endpoint for Rest {
             );
         };
         match service.run(args) {
+            #[cfg(feature = "network")]
+            Ok(run) if matches!(run.summary, crate::executions::Summary::Queued { .. }) => {
+                respond("202 Accepted", json!(run))
+            }
             Ok(run) => respond("200 OK", json!(run)),
             Err(error) => execution_error(error),
         }
@@ -373,6 +411,7 @@ pub fn serve_http() -> io::Result<()> {
     ))
 }
 
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 struct HttpRequest {
     method: String,
     uri: String,
@@ -383,19 +422,24 @@ struct HttpRequest {
 /// Per-connection socket receive/send deadline in proxy mode.
 #[cfg(all(target_os = "wasi", feature = "network"))]
 const HTTP_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 const MAX_HEADER_LINE: usize = 8 * 1024;
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 const MAX_HEADERS: usize = 100;
 
 /// A request that must be rejected with this HTTP status instead of routed.
 #[derive(Debug)]
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 struct HttpReject(&'static str);
 
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 fn reject(status: &'static str) -> HttpReject {
     HttpReject(status)
 }
 
 /// RFC 7230 token: valid header-name / method characters. Also excludes
 /// `=` and NUL, which `env::set_var` panics on.
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 fn is_token(value: &str) -> bool {
     !value.is_empty()
         && value.bytes().all(|b| {
@@ -422,12 +466,14 @@ fn is_token(value: &str) -> bool {
 
 /// Header values / request-line fields copied into the environment must not
 /// contain NUL or other controls (CR/LF included); HTAB is allowed.
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 fn is_env_safe(value: &str) -> bool {
     value
         .bytes()
         .all(|b| b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80)
 }
 
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 fn read_line_capped(reader: &mut impl io::BufRead, line: &mut String) -> Result<usize, HttpReject> {
     line.clear();
     let mut bytes = Vec::new();
@@ -459,6 +505,7 @@ fn read_line_capped(reader: &mut impl io::BufRead, line: &mut String) -> Result<
 /// or chunked body (capped at MAX_REQUEST + 1 so route() can reject
 /// oversize). Returns None on a clean EOF before any request line.
 /// Malformed input is rejected before anything reaches the environment.
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 fn parse_http_request(reader: &mut impl io::BufRead) -> Result<Option<HttpRequest>, HttpReject> {
     let mut request_line = String::new();
     if read_line_capped(reader, &mut request_line)? == 0 {
@@ -543,6 +590,7 @@ fn parse_http_request(reader: &mut impl io::BufRead) -> Result<Option<HttpReques
     }))
 }
 
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 fn read_chunked(reader: &mut impl io::BufRead, cap: usize) -> Result<Vec<u8>, HttpReject> {
     let mut body = Vec::new();
     loop {
@@ -584,6 +632,7 @@ fn read_chunked(reader: &mut impl io::BufRead, cap: usize) -> Result<Vec<u8>, Ht
 
 /// Split a CGI-style response buffer into headers and payload. A headerless
 /// body (Value::Null sends only the blank-line delimiter) has neither.
+#[cfg(any(test, all(target_os = "wasi", feature = "network")))]
 fn split_cgi_response(buf: &[u8]) -> (&[u8], &[u8]) {
     if buf == b"\r\n" || buf == b"\n" {
         return (&[], &[]);
@@ -713,7 +762,13 @@ mod tests {
             b"PO ST /mcp HTTP/1.1\r\n\r\n",
         ] {
             let mut reader = io::BufReader::new(raw);
-            assert!(parse_http_request(&mut reader).is_err(), "{raw:?}");
+            assert!(
+                matches!(
+                    parse_http_request(&mut reader),
+                    Err(HttpReject("400 Bad Request"))
+                ),
+                "{raw:?}"
+            );
         }
     }
 

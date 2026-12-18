@@ -112,6 +112,29 @@ the runtime opens no MCP connection for this example. To also expose
 [`mcp_proxy` access](../reference/wasm-server.md#policy-inputs) for
 `tools/list` and `tools/call`. Keep the `mcp_tools` invocation grant.
 
+## Observe a live session
+
+Use the default features of the source checkout. The initial registry
+release predates the [live cell API](../reference/uniffi-bindings.md#live-cells-in-rust).
+Use one `Arc<dyn CellSession>` per caller. Start with `Session::new(config)`.
+
+1. Pass a `CellRequest` with the script and your correlation ID to
+   `start`. Supply `None` for a local script. For tools, implement
+   `CellHost` with the same explicit grants used above and pass the host
+   with the request. Keep application-specific tool aliases in host code.
+2. Call `wait` on a blocking thread. Forward each returned event once.
+   On `Yielded`, wait again when ready. To interrupt an outstanding wait
+   without stopping the script, call `preempt` on another thread.
+3. For immediate messages between waits, forward `CellHost::notify`
+   to your application's event queue and return `true`. Returning `false`
+   leaves the message in the next observation.
+4. Call `terminate` to stop one cell. Handle its returned observation.
+   Pass the deadline and `CellContext::is_cancelled()` through to pending
+   host operations. Call `shutdown` when closing the session.
+5. Persist `snapshot()` in your own storage. Use `Session::restore(config,
+   snapshot)` to open a new session with those values. Host operations
+   and scripts are never replayed.
+
 ## Call from an asynchronous application
 
 Use `runtime.list_tools_async().await` and

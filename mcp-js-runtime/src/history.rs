@@ -1,4 +1,4 @@
-//! Completed executions only. The guest filesystem never exposes this store.
+//! Bounded execution history. The guest filesystem never exposes this store.
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
@@ -11,6 +11,8 @@ pub trait History {
     /// Reserve storage before the script can cause downstream side effects.
     fn prepare(&self) -> Result<Box<dyn Reservation + '_>, Error>;
     fn find(&self, id: &str) -> Result<Record, Error>;
+    #[cfg(all(feature = "network", feature = "command"))]
+    fn find_heap(&self, owner: &[u8; 32], heap: &str) -> Result<Record, Error>;
     fn summaries(&self, owner: &[u8; 32]) -> Result<Vec<ExecutionSummary>, Error>;
 }
 
@@ -55,9 +57,22 @@ impl History for Memory {
             .cloned()
             .ok_or(Error::NotFound)
     }
+
+    #[cfg(all(feature = "network", feature = "command"))]
+    fn find_heap(&self, owner: &[u8; 32], heap: &str) -> Result<Record, Error> {
+        self.0
+            .borrow()
+            .iter()
+            .rev()
+            .find(|row| &row.owner == owner && row.info.heap.as_deref() == Some(heap))
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
 }
 
 #[cfg(feature = "command")]
 mod volume;
+#[cfg(all(feature = "network", feature = "command"))]
+pub(crate) use volume::Watch;
 #[cfg(feature = "command")]
 pub(crate) use volume::{Volume, open_volume_file};

@@ -1,4 +1,6 @@
 #![doc = include_str!("../README.md")]
+#[cfg(feature = "network")]
+pub mod cells;
 mod embedded;
 mod runtime;
 #[cfg(feature = "network")]
@@ -41,6 +43,13 @@ const MAX_REQUEST: u64 = 256 * 1024;
 
 #[cfg(feature = "command")]
 pub fn serve() -> io::Result<()> {
+    #[cfg(feature = "network")]
+    match std::env::args().nth(1).as_deref() {
+        Some("--recover-jobs") => return executions::wasix::recover_jobs(),
+        Some("--worker") => return executions::wasix::worker(false),
+        Some("--worker-once") => return executions::wasix::worker(true),
+        _ => {}
+    }
     if std::env::args().nth(1).as_deref() == Some("--http")
         || std::env::var_os("MCP_JS_HTTP").is_some()
     {

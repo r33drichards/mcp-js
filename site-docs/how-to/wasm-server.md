@@ -2,7 +2,8 @@
 
 Choose **mcp-js-wasi** for local computation on a WASI Preview 1 host.
 Choose **mcp-js-wasix** on Wasmer for [outbound HTTP and remote
-imports](wasix-network.md) or [downstream MCP tools](wasix-mcp.md).
+imports](wasix-network.md), [downstream MCP tools](wasix-mcp.md),
+[heap snapshots](#save-and-restore-globals) or [background jobs](#run-background-jobs).
 Both packages support stdio and WCGI. WCGI lets the host handle incoming
 HTTP even when the module has no socket access.
 
@@ -110,7 +111,8 @@ RPC
 
 Expect `"output":"42"`. Both settings accept inline JavaScript or
 TypeScript. Use `globalThis` for values the next module needs. Each
-`run_js` or `POST /api/exec` starts fresh and repeats both setup steps.
+`run_js` or `POST /api/exec` repeats both setup steps by default.
+Restoring a snapshot skips initialization and still runs the pre-run script.
 Keep secrets out of scripts and globals. A failing setup step stops the
 run. Check [the execution result](../reference/wasm-server.md#execution-arguments)
 for errors before retrying code that can change external state.
@@ -251,6 +253,99 @@ The server also checks [who owns the record](../reference/wasm-server.md#executi
 The example requires JWT authentication. The packaged `example.rego`
 and `managed.rego` allow all three history operations without requiring JWTs.
 `list_executions` includes only entries the caller can read with `get_execution`.
+
+## Save and restore globals
+
+Start `wasmer run --net -e stdio .` in the WASIX package directory.
+Keep the process open and submit this message.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"globalThis.counter = 41","snapshot":true}}}
+```
+
+Copy `heap` from the JSON in `result.content[0].text`. Replace `DIGEST`
+below with that value and send the message to the same process.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_js","arguments":{"code":"console.log(++globalThis.counter)","heap":"DIGEST"}}}
+```
+
+Expect `"output":"42"` and a new `heap`. Use the new digest to continue
+from 42 or the original digest to start another branch from 41.
+With a custom policy, grant `save_heap` for the initial save and both
+`restore_heap` and `save_heap` to continue. Keep globals [serializable](../reference/wasm-server.md#heap-snapshots).
+For HTTP or across restarts, [enable volume history](#keep-execution-history-across-requests)
+and use the same caller identity.
+
+## Run background jobs
+
+Use the WASIX package on a host where the gateway and worker share
+a private writable directory with atomic file operations. Check these
+guarantees before deploying on Edge. Queued jobs store code and verified
+claims in this directory. Keep it separate from guest files.
+
+From the package's `wasm/` directory, start a stdio gateway.
+
+```sh
+mkdir -m 700 executions
+wasmer run --net --volume "$PWD/executions:/executions" \
+  --env MCP_JS_EXECUTIONS=volume --env MCP_JS_JOBS=volume \
+  target/wasm32-wasip1/release/mcp-js-wasix.wasm
+```
+
+Send a request with `wait` set to `false`. Copy the `execution_id`
+from the `queued` reply.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_js","arguments":{"wait":false,"code":"console.log('started'); await new Promise(resolve => setTimeout(resolve, 5000)); console.log('done')"}}}
+```
+
+In another terminal in the same directory, start a worker. Use
+`--worker-once` in place of `--worker` to process at most one queued
+job and exit.
+
+```sh
+wasmer run --net --volume "$PWD/executions:/executions" \
+  --env MCP_JS_EXECUTIONS=volume --env MCP_JS_JOBS=volume \
+  target/wasm32-wasip1/release/mcp-js-wasix.wasm -- --worker
+```
+
+Back in the first terminal, [poll status and read output](#read-console-output-by-execution-id)
+using the ID. You can read `started` before `done` appears. To stop a
+queued or running job, replace `UUID` with its ID and send this request.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cancel_execution","arguments":{"execution_id":"UUID"}}}
+```
+
+After `{"ok":true}`, check `get_execution` for the final status.
+Cancellation is cooperative. Grant `cancel_execution` in a custom policy.
+
+For HTTP, configure the same two volume settings and mount on the
+gateway. Match the [worker settings](../reference/wasm-server.md#background-jobs)
+and data mounts on both processes. To retrieve worker artifacts from the gateway,
+use a [shared artifact volume](#keep-artifacts-across-requests).
+Send `{"wait":false,"code":"console.log(42)"}` to `POST /api/exec`
+for a `202` reply. To cancel an active job, send `{}` to
+`POST /api/executions/{id}/cancel` with the same credentials.
+
+### Recover after a worker crash
+
+Stop **all gateways and workers** sharing the volume. Recovery treats
+every running job as abandoned. Run the following command once before
+restarting the workers.
+
+```sh
+wasmer run --net --volume "$PWD/executions:/executions" \
+  --env MCP_JS_EXECUTIONS=volume --env MCP_JS_JOBS=volume \
+  target/wasm32-wasip1/release/mcp-js-wasix.wasm -- --recover-jobs
+```
+
+Check the reported counts. Recovery marks abandoned jobs as failed,
+finishes pending cancellations and preserves queued jobs and partial logs.
+It clears recognizable interrupted updates on active records. Inspect
+remaining stale `.pending` files while all writers are stopped. Check
+external side effects before resubmitting any failed job.
 
 ## Keep artifacts across requests
 

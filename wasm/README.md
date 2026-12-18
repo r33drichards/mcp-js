@@ -1,11 +1,13 @@
 # Run mcp-js on WASI or Wasmer Edge
 
 Run JavaScript and TypeScript through MCP over stdio, authenticated HTTP
-(`POST /mcp`), or synchronous REST (`POST /api/exec`). Each `run_js` call
+(`POST /mcp`), or REST (`POST /api/exec`). Each `run_js` call
 starts a fresh QuickJS context. Stdio retains [execution history](#execution-history)
 and [artifacts](#artifacts) in memory by default. Configure separate
-volumes for persistence on HTTP or across restarts. The native V8 and
-WASI builds share execution and artifact interfaces, console pagination,
+volumes for persistence on HTTP or across restarts. WASIX also supports
+[background jobs](#background-jobs-on-wasix) and [heap snapshots](#heap-snapshots-on-wasix).
+The native V8 and WASI builds share execution and artifact interfaces,
+console pagination,
 program preparation, SWC type stripping, execution limits and the
 console and timer wrappers.
 
@@ -126,14 +128,15 @@ absent `CONTENT_LENGTH` previously meant reading stdin to EOF.
 
 `GET /` and `GET /health` are public. The other endpoints require bearer
 authentication, reject browser `Origin` headers and return 503 for missing
-auth configuration. Both POST routes require JSON. WCGI processes one
+auth configuration. All POST routes require JSON. WCGI processes one
 request per instance. MCP notifications receive an empty 202 response.
 There is no SSE stream or session ID.
 
-**REST waits for the script to finish** and returns `output` and any
-`error` or `artifacts`. The body accepts the same `code`, `heap_memory_max_mb`
-and `execution_timeout_secs` fields as `run_js`. Malformed inputs receive
-HTTP 400. Check for a script `error` even on 200. To receive an
+By default REST waits for the script to finish and returns `output` and any
+`error` or `artifacts`. The body accepts the same arguments as `run_js`,
+including `code`, `heap_memory_max_mb` and `execution_timeout_secs`.
+Malformed inputs receive HTTP 400. Check for a script `error` even on
+200. To receive an
 `execution_id` over HTTP, [enable volume history](#execution-history).
 
 ### Local HTTP test
@@ -180,8 +183,8 @@ never fetches keys over the network.
 By default, stdio retains the last 64 runs in memory for the life of the
 process. Set `MCP_JS_EXECUTIONS=off` to disable history. With history
 enabled, `run_js` and `POST /api/exec` include an `execution_id` in
-the inline result. Both builds finish the script before replying. The
-ID lets you read a saved result without rerunning code.
+the response. The ID lets you check progress or read a saved result
+without rerunning code.
 
 Use `list_executions` with `{}` to find an ID. Pass it as `execution_id`
 to the other two MCP tools.
@@ -189,7 +192,7 @@ to the other two MCP tools.
 | Tool | Result |
 |---|---|
 | `list_executions` | An `executions` array of visible runs, newest first. Each entry has `execution_id`, `status`, `started_at` and `completed_at`. |
-| `get_execution` | Final status (`completed`, `failed` or `timed_out`), timestamps, error and artifact metadata. |
+| `get_execution` | Current status, timestamps, error, artifact metadata and any saved `heap` ID. |
 | `get_execution_output` | Captured console text in `data`, line and byte offsets, totals and `has_more`. |
 
 Start with `line_offset: 1` and `line_limit: 100`, the defaults. Both
@@ -236,6 +239,72 @@ REST `404`. With a custom policy, grant each lookup separately.
 If the script finished but saving history failed, check the effects of
 any writes or downstream calls before retrying.
 
+## Background jobs on WASIX
+
+Run a gateway and a separate worker with a shared private `/executions`
+mount. The host must support atomic file operations across processes.
+Check this before deploying on Edge. From the WASIX package directory,
+start a stdio gateway.
+
+```sh
+mkdir -m 700 executions
+wasmer run --net --volume "$PWD/executions:/executions" \
+  --env MCP_JS_EXECUTIONS=volume --env MCP_JS_JOBS=volume \
+  target/wasm32-wasip1/release/mcp-js-wasix.wasm
+```
+
+In another terminal in the same directory, start a worker. Use
+`--worker-once` to take at most one queued job and exit.
+
+```sh
+wasmer run --net --volume "$PWD/executions:/executions" \
+  --env MCP_JS_EXECUTIONS=volume --env MCP_JS_JOBS=volume \
+  target/wasm32-wasip1/release/mcp-js-wasix.wasm -- --worker
+```
+
+Use the same settings, policy and mounts on both processes, including
+`/data` and `/artifacts` if configured. HTTP gateways use the same two
+volume settings. Only queued jobs retain submitted code and verified
+claims on the volume. The worker rechecks policy and JWT expiry.
+Active jobs keep their slots until they finish.
+
+Pass `{"code":"console.log(42)","wait":false}` to `run_js` or
+`POST /api/exec`. Expect `{"execution_id":"<uuid>","status":"queued"}`
+(HTTP 202 for REST). Omitting `wait` or setting it to `true` keeps the
+call synchronous. Use `get_execution` to poll and `get_execution_output`
+to read partial logs. Jobs can be `queued`, `running` or `cancelling`,
+then `completed`, `failed`, `timed_out` or `cancelled`.
+
+To stop a job, pass `{"execution_id":"<uuid>"}` to `cancel_execution`
+or send `{}` to `POST /api/executions/{id}/cancel` as the same caller.
+Grant `cancel_execution` in a custom policy. After `{"ok":true}`, poll
+for the final status. Cancellation is cooperative and cannot undo
+dispatched operations. Workers never replay a dispatched job.
+
+After a crash, stop all workers and gateways sharing the volume.
+Use the worker command with `--recover-jobs` in place of `--worker`.
+It marks all running jobs failed, completes cancellations and leaves
+queued jobs and partial logs intact. Check side effects before retrying.
+Inspect any remaining stale `.pending` files with all writers stopped.
+
+## Heap snapshots on WASIX
+
+With history enabled, pass `{"code":"globalThis.counter = 41","snapshot":true}`
+to `run_js`. Copy the `heap` value from the reply or `get_execution`.
+Replace `DIGEST` in `{"code":"console.log(++globalThis.counter)","heap":"DIGEST"}`
+and run it as the same caller. Expect `42` and a new `heap` digest.
+Each restore starts an independent branch and saves on success.
+Custom policies must grant `save_heap` to save and both `restore_heap`
+and `save_heap` to continue.
+
+Snapshots live with their execution records in stdio memory or on
+`/executions`. QuickJS saves data reachable from new `globalThis`
+properties, including aliases, cycles, `Date`, `BigInt`, `Map`, `Set` and
+typed arrays. Module locals and stacks expire. Closures, native bindings
+and accessors fail the save. Snapshots are limited to 256 KiB encoded
+and 4,096 graph nodes.
+Restoring never replays the original script.
+
 ## Initialization and pre-run scripts
 
 Use `MCP_JS_INIT_SCRIPT` to define helpers and `MCP_JS_PRE_RUN_SCRIPT`
@@ -251,8 +320,9 @@ wasmer run \
 RPC
 ```
 
-Each `run_js` or `POST /api/exec` creates a context and repeats both
-steps in that order. Use `globalThis` to share values across modules.
+Each `run_js` or `POST /api/exec` repeats both steps by default. Restoring
+a snapshot skips initialization and still runs the pre-run script.
+Use `globalThis` to share values across modules.
 Keep secrets out of scripts and globals. All three modules share policy,
 the execution deadline, heap and output budgets. A setup failure stops
 the run. Direct MCP forwarding and lookups skip the scripts.
@@ -633,7 +703,7 @@ from the native server's per-service policies.
   all engine operations, host callbacks or the whole Wasm instance. Configure
   host memory, time and request limits too.
 - Use the native server for subprocesses, nested WebAssembly, V8 snapshots,
-  artifact uploads, background jobs and clustering. See
+  artifact uploads and clustering. See
   [issue #491](https://github.com/r33drichards/mcp-js/issues/491).
 
 ## Verify a checkout

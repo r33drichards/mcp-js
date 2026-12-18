@@ -20,6 +20,9 @@ filename. See [download and verification](../how-to/wasm-server.md#download-a-pa
 |---|---|
 | `wasmer run -e stdio .` or `wasmer run <binary>` | One JSON-RPC message per line. Stdio trusts the launching client and requires no bearer token. |
 | `wasmer run -e serve .` or `wasmer run .` | Default entry point on a WCGI host. The runner supplies the HTTP request and starts one instance per request. |
+| `wasmer run --net <binary> -- --worker` | WASIX only. Polls the shared [job queue](#background-jobs) and executes jobs until stopped. Requires volume settings and a mount. |
+| `wasmer run --net <binary> -- --worker-once` | WASIX only. Processes at most one queued job and exits. Uses the same settings and mount. |
+| `wasmer run --net <binary> -- --recover-jobs` | WASIX only. [Offline recovery](../how-to/wasm-server.md#recover-after-a-worker-crash) after stopping all writers. Reports `failed`, `cancelled` and `reservations` counts. |
 | `wasmer package build --check .` | Checks the package manifest and module. |
 
 The binary selects CGI mode when its first argument is `--cgi` or
@@ -32,14 +35,15 @@ Wasmer 7.6 supports WCGI on Edge.
 |---|---|---|
 | `GET /`, `GET /health` | Public | `200` with `{"status":"ok","endpoint":"/mcp"}` |
 | `POST /mcp` | One MCP JSON-RPC message | `200` with JSON-RPC result or error. Notifications receive an empty `202`. |
-| `POST /api/exec` | A `run_js` arguments object | `200` with a synchronous execution result. Includes `execution_id` when history is enabled. |
+| `POST /api/exec` | A `run_js` arguments object | `200` with a synchronous result or `202` with a [queued job](#background-jobs) for `wait: false`. |
+| `POST /api/executions/{id}/cancel` | `{}` or empty body | `200` with `{"ok":true}` for an accepted cancellation request. Requires background jobs. |
 | `GET /api/executions` | No body | `200` with an `executions` array of visible summaries. Requires volume history. |
 | `GET /api/executions/{id}` | Execution ID in the path | `200` with [execution metadata](#execution-history). Requires volume history. |
 | `GET /api/executions/{id}/output` | ID in the path and optional [pagination parameters](#execution-history) in the query string | `200` with one page of console output. Requires volume history. |
 | `GET /api/artifacts` | No body | `200` with an `artifacts` array of [stored metadata](#stored-artifacts). Requires artifact storage on a volume. |
 | `GET /api/artifacts/{key}` | Percent-encoded artifact key in the path | `200` with raw bytes, the artifact's MIME type, `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`. Requires artifact storage on a volume. |
 
-Both POST routes require `Content-Type: application/json`. All routes
+All POST routes require `Content-Type: application/json`. All routes
 except `/` and `/health` require `Authorization: Bearer <token>`
 and reject requests carrying `Origin`.
 All HTTP responses set `Cache-Control: no-store`.
@@ -59,21 +63,25 @@ for `run_js` and in the body of `POST /api/exec`.
 | `code` | String, required | Inline JavaScript or TypeScript. SWC strips types without type-checking. |
 | `heap_memory_max_mb` | Nonnegative integer | 32 MiB. Effective range 16–32 MiB. Values that overflow the byte conversion fail. |
 | `execution_timeout_secs` | Integer | 30 seconds. Accepts 1–300, capped at 30. |
+| `wait` | Boolean | Defaults to `true`. Set to `false` to queue a [background job](#background-jobs) on WASIX. |
+| `snapshot` | Boolean | Defaults to `false`. Set to `true` to save a [heap snapshot](#heap-snapshots) on success. Requires WASIX and history. |
+| `heap` | String | Optional. Restore a snapshot by its 64-character lowercase hexadecimal SHA-256 digest and save again on success. Requires WASIX and history. |
 
 The host can [prepare each run](../how-to/wasm-server.md#prepare-each-run)
 with inline initialization and pre-run scripts. QuickJS evaluates the
 initialization module, pre-run module and submitted module in order in
-the same fresh context. Each can import modules, use top-level `await`
+the same fresh context. Restoring a snapshot skips initialization and
+still runs the pre-run module. Each can import modules, use top-level `await`
 and share values through `globalThis`. The same policy, deadline, heap
 and output limits cover all three. A setup exception or unhandled promise
 rejection stops the run and identifies the failed stage in `error`.
 
 ## Results and artifacts
 
-The execution result has `output` (captured console text), optional
+The synchronous result has `output` (captured console text), optional
 `error` (script or execution failure) and optional `artifacts` (array).
 When history is enabled, the result includes a random UUID v4 in
-`execution_id`. The call always waits for the script to finish.
+`execution_id`. Saving a snapshot adds its digest in `heap`.
 **Check the execution result for `error` even on HTTP 200 or MCP success.**
 Output collected before a failure can still be present.
 
@@ -126,7 +134,8 @@ Stdio defaults to in-memory history for the latest 64 runs in one
 process. WCGI defaults to history off. Both support a dedicated
 [history volume](../how-to/wasm-server.md#keep-execution-history-across-requests).
 Volume history has 64 slots across all callers, assigned in the order
-that requests reserve them. A new record can replace an older one.
+that requests reserve them. A new record can replace a finished run.
+Active jobs are never evicted.
 With history off, the server omits `execution_id` and the three MCP
 history tools. Direct calls to forwarded tools produce no local
 execution record.
@@ -139,9 +148,10 @@ returned (a lowercase, hyphenated UUID v4). All three return JSON in
 the path and return the JSON object directly. On HTTP, `/mcp` and
 REST can read each other's records.
 
-- `get_execution` returns `execution_id`, `status` (`completed`, `failed`
-  or `timed_out`), `started_at`, `completed_at`, `error` and `artifacts`
-  metadata. The native `result`, `heap` and `fs` fields are null.
+- `get_execution` returns `execution_id`, `status`, `started_at`,
+  `completed_at`, `error`, `artifacts` metadata and `heap` (a snapshot
+  digest or null). The `result` and `fs` fields are null. Synchronous runs
+  finish as `completed`, `failed` or `timed_out`.
 - `get_execution_output` returns `execution_id`, `status`, `data`,
   `has_more`, `start_line`, `end_line`, `next_line_offset`, `total_lines`,
   `start_byte`, `end_byte`, `next_byte_offset` and `total_bytes`.
@@ -170,6 +180,41 @@ nonempty subject. Shared tokens and JWTs without a nonempty subject
 require the same bearer token. Stdio records are separate from HTTP
 records.
 
+## Background jobs
+
+WASIX accepts `wait: false` when `MCP_JS_JOBS=volume` and
+`MCP_JS_EXECUTIONS=volume` are set. The response is
+`{"execution_id":"<uuid>","status":"queued"}`. A [separate worker](../how-to/wasm-server.md#run-background-jobs)
+must share the gateway's private `/executions` mount with atomic exclusive
+file creation and rename. Queued records contain submitted code and verified claims
+until the worker takes the job or the caller cancels it. The worker
+rechecks policy and JWT expiry before running the code.
+
+The worker compares the gateway's `MCP_JS_` settings for `POLICY`, `FS`,
+`INIT_SCRIPT`, `PRE_RUN_SCRIPT`, `MODULES`, `SERVERS`, `FETCH`,
+`IMPORTS`, `CA_CERT` and `ARTIFACTS` with its own. Any difference,
+including an unset value on one side, fails the job.
+
+Use `get_execution` to poll and `get_execution_output` for partial logs.
+Active states are `queued`, `running` and `cancelling`, with `completed_at`
+null. Terminal states are `completed`, `failed`, `timed_out` and `cancelled`.
+`cancel_execution` takes `{"execution_id":"<uuid>"}` and returns `{"ok":true}`.
+Cancellation is cooperative. An in-flight operation can finish and any
+effects persist. Workers never replay a job after dispatch.
+
+## Heap snapshots
+
+WASIX stores snapshots with their originating execution in stdio memory
+or on `/executions`. Restoring requires the same caller and a retained
+snapshot. Each restore starts an independent branch. Find the digest in
+the synchronous result or in `get_execution` after the run finishes.
+
+QuickJS saves data reachable from new own properties of `globalThis`,
+including aliases, cycles, `Date`, `BigInt`, `Map`, `Set` and typed arrays.
+Stacks and module-local bindings are outside the snapshot. Unsupported
+values such as closures, native bindings and accessors fail the save.
+Restoration loads data without rerunning the original code.
+
 ## Environment variables
 
 Settings are supplied by the host. The native server's configuration file
@@ -184,8 +229,8 @@ and CLI policy flags do not apply.
 | `MCP_JS_POLICY` | Rego v1 source with entry point `data.mcp.wasi.allow`. | Host settings govern access. Managed MCP is disabled. |
 | `MCP_JS_EXECUTIONS` | `off` disables history. `volume` stores execution records on a dedicated writable mount at `/executions`. | In memory on stdio, off on WCGI. |
 | `MCP_JS_ARTIFACTS` | `off` disables storage. `volume` stores payloads and metadata on a dedicated writable mount at `/artifacts`. | In memory on stdio, off on WCGI. |
-| `MCP_JS_INIT_SCRIPT` | Inline JS or TS module evaluated once per fresh context, up to 256 KiB. File references such as `@file` are unsupported. | Unset |
-| `MCP_JS_PRE_RUN_SCRIPT` | Inline JS or TS module evaluated after initialization and before submitted code, up to 256 KiB. File references are unsupported. | Unset |
+| `MCP_JS_INIT_SCRIPT` | Inline JS or TS module evaluated once per run unless restoring a snapshot, up to 256 KiB. File references such as `@file` are unsupported. | Unset |
+| `MCP_JS_PRE_RUN_SCRIPT` | Inline JS or TS module evaluated after initialization or restore and before submitted code, up to 256 KiB. File references are unsupported. | Unset |
 | `MCP_JS_MODULES` | JSON object mapping exact import names to JavaScript ESM source, up to 256 KiB. `node:`, `init.js`, `pre_run.js` and `run_js.js` are reserved. | Bundled modules only |
 | `MCP_JS_FS` | `memory` for scratch files per call, `read` or `readwrite` for a host mount at `/data`. Mounted data is shared across callers. | Disabled |
 
@@ -203,6 +248,7 @@ skew allowance. Key rotation requires updating the host configuration.
 | `MCP_JS_IMPORTS` | Comma-separated exact origins for remote static and dynamic imports, including dependencies. | Disabled |
 | `MCP_JS_CA_CERT` | One additional trusted PEM CA certificate for HTTPS. | Public WebPKI roots |
 | `MCP_JS_SERVERS` | JSON array of 1–16 downstream MCP servers, at most 64 KiB. Also requires `MCP_JS_POLICY`. | Disabled |
+| `MCP_JS_JOBS` | `volume` enables background jobs and cancellation. Requires `MCP_JS_EXECUTIONS=volume` and a worker. Set `off` to disable. | Off |
 
 ## Managed MCP tools
 
@@ -252,6 +298,9 @@ The host's grants remain the upper bound. Every decision includes
 | `run_js` | `code_bytes` before compilation |
 | `list_executions` | No extra fields. Each returned summary also requires `get_execution` approval for its ID. |
 | `get_execution`, `get_execution_output` | `execution_id` for the requested record. Each lookup has a separate grant. |
+| `cancel_execution` | `execution_id` of the caller's job. |
+| `save_heap` | No extra fields. Required for both `snapshot: true` and `heap`. |
+| `restore_heap` | `heap` digest to restore. |
 | `module` | `specifier`. Remote imports also supply `referrer`, `specifier_type` (`url`, `npm` or `jsr`), `url`, `url_parsed` and `method`. |
 | `fetch` | `method`, `url`, `url_parsed`, `data_length` |
 | `filesystem` | `operation`, absolute `path` |
@@ -328,6 +377,7 @@ HTTPS verifies the certificate chain and server name.
 |---|---|
 | Request and captured console output | 256 KiB each. Execution diagnostics are truncated to 4,096 bytes. |
 | Execution history | 64 runs in memory per stdio process or 64 slots per volume. Up to 2 MiB of serialized data per volume record. |
+| WASIX heap snapshot | 256 KiB encoded and 4,096 graph nodes. |
 | Inline artifacts | 16 keys and 256 KiB raw data per call. Key 1–256 bytes. MIME `type/subtype` up to 128 printable ASCII bytes without spaces. |
 | Stored artifacts | 128 distinct keys per stdio process or across all callers on a volume. At most 256 KiB each. A full store allows replacements only. |
 | Artifact operations | 128 guest operations per run, including writes. |
@@ -350,7 +400,8 @@ DNS resolution.
 | HTTP access | `401` missing or bad bearer token, `403` Origin present or REST policy denial, `503` invalid authentication configuration, invalid REST policy or unavailable history or artifact storage. |
 | MCP request | `-32700` invalid JSON, `-32600` invalid message, `-32601` unknown method, `-32602` unknown tool, invalid arguments or unsupported continuation. |
 | MCP execution | `-32003` execution or lookup denied, `-32001` direct call denied, `-32603` configuration, storage or transport failure. |
-| Execution or artifact lookup | `-32004` over MCP or `404` over REST for an unknown ID or key, an evicted record or another caller's data. |
+| Execution, snapshot or artifact lookup | `-32004` over MCP or `404` over REST for an unknown ID or key, an evicted record or another caller's data. |
+| WASIX job cancellation | `-32602` over MCP or `409` over REST if the job already finished. |
 | Guest JavaScript | Denied operations throw. A downstream tool result with `isError: true` throws `McpToolError` with `serverName`, `toolName` and `result`. A direct call returns the error result to the MCP client. |
 
 See the [first run tutorial](../tutorials/wasm-server.md),

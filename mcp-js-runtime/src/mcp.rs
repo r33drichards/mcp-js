@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use crate::{
     artifact_service::ArtifactService,
     console_page::OutputQuery,
-    engine,
     execution_service::ExecutionService,
     executions::{Error, Executions},
     host::{Host, Profile},
@@ -46,6 +45,10 @@ pub trait ToolProvider {
 }
 
 fn providers(service: &Executions) -> impl Iterator<Item = &'static dyn ToolProvider> + use<> {
+    #[cfg(all(feature = "network", feature = "command"))]
+    let cancel = service.has_queue().then_some(&CANCEL as &dyn ToolProvider);
+    #[cfg(not(all(feature = "network", feature = "command")))]
+    let cancel = None;
     let readers: [&dyn ToolProvider; 3] = [&STATUS, &OUTPUT, &EXECUTIONS];
     let artifacts: [&dyn ToolProvider; 2] = [&GetArtifact, &ARTIFACTS];
     std::iter::once(&RunJs as &dyn ToolProvider)
@@ -63,6 +66,7 @@ fn providers(service: &Executions) -> impl Iterator<Item = &'static dyn ToolProv
                 .into_iter()
                 .flatten(),
         )
+        .chain(cancel)
         .chain(Host::forwarding(&service.settings))
 }
 
@@ -77,7 +81,7 @@ impl ToolProvider for RunJs {
         Ok(vec![json!({
             "name": "run_js",
             "description": instructions(service),
-            "inputSchema": engine::input_schema()
+            "inputSchema": service.schema()
         })])
     }
 
@@ -96,6 +100,10 @@ impl ToolProvider for RunJs {
 
 fn execution_error(error: Error) -> ErrorData {
     let code = match error {
+        #[cfg(all(feature = "network", feature = "command"))]
+        Error::InvalidHeap | Error::JobUnavailable | Error::NotActive => ErrorCode::INVALID_PARAMS,
+        #[cfg(all(feature = "network", feature = "command"))]
+        Error::HeapMissing => ErrorCode(-32004),
         Error::InvalidId | Error::InvalidRange | Error::InvalidKey => ErrorCode::INVALID_PARAMS,
         Error::Denied => ErrorCode(-32003),
         Error::NotFound | Error::ArtifactMissing => ErrorCode(-32004),
@@ -198,7 +206,7 @@ struct Lookup {
 const STATUS: Lookup = Lookup {
     name: "get_execution",
     usage: " Pass the returned execution_id to get_execution for status and metadata.",
-    description: "Look up terminal status, errors, timestamps and artifact metadata by execution_id.",
+    description: "Look up status, heap, errors, timestamps and artifact metadata by execution_id.",
     parameters: &[],
     read: |service, id, args| {
         if args != json!({}) {
@@ -211,6 +219,23 @@ const STATUS: Lookup = Lookup {
             .execution_info(id)
             .map(|info| json!(info))
             .map_err(execution_error)
+    },
+};
+
+#[cfg(all(feature = "network", feature = "command"))]
+const CANCEL: Lookup = Lookup {
+    name: "cancel_execution",
+    usage: " Pass wait:false to queue work. Use cancel_execution to stop a queued or running job.",
+    description: "Cancel a queued job or request interruption of a running job by execution_id.",
+    parameters: &[],
+    read: |service, id, args| {
+        if args != json!({}) {
+            return Err(ErrorData::invalid_params(
+                "Expected only execution_id",
+                None,
+            ));
+        }
+        service.cancel(id).map_err(execution_error)
     },
 };
 

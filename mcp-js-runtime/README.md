@@ -68,6 +68,47 @@ imports or filesystem access. Use `list_tools_async().await` and
 Native execution shares the host's address space. Use process isolation
 when a fatal engine error must leave the application running.
 
+## Run live cells in Rust
+
+Use a source checkout for this API until the next crate release. Version
+`0.1.0` predates it. Enable the default `network` feature on a native or
+thread-capable WASIX host. An application can accept `Arc<dyn CellSession>`
+and choose the implementation when opening a session. The supplied
+implementation uses QuickJS.
+
+```rust
+# #[cfg(feature = "network")]
+# fn example() -> Result<(), String> {
+use mcp_js_runtime::{Config, cells::{CellRequest, CellSession, CellStatus, Event, Session}};
+use std::{sync::Arc, time::Duration};
+
+let session: Arc<dyn CellSession> = Arc::new(Session::new(Config::default())?);
+let id = session.start(CellRequest {
+    code: "store('count', 41); yield_control(); text(load('count') + 1)".into(),
+    ..Default::default()
+}, None)?;
+let wait = Duration::from_secs(5);
+assert_eq!(session.wait(&id, wait).status, CellStatus::Yielded);
+let result = session.wait(&id, wait);
+assert_eq!(result.status, CellStatus::Completed);
+assert_eq!(result.output, [Event::Text("42".into())]);
+let restored = Session::restore(Config::default(), session.snapshot())?;
+assert_eq!(restored.snapshot()["count"], 41);
+# Ok(())
+# }
+# fn main() {
+#     #[cfg(feature = "network")]
+#     example().unwrap();
+# }
+```
+
+Each cell starts with fresh globals. Only `store(key, value)` writes to the
+session's JSON store. `wait` blocks the observing thread and drains new
+events. A timeout, `preempt` or `yield_control()` leaves execution running.
+`terminate` requests cancellation and consumes the remaining observation.
+Implement `CellHost` for per-cell tools and optional live notifications.
+The application owns routing, durable storage and cancellation of host I/O.
+
 ## License
 
 AGPL-3.0-only. Review the [license](https://github.com/r33drichards/mcp-js/blob/main/LICENSE)

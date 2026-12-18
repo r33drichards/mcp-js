@@ -1,5 +1,8 @@
-//! QuickJS always settles before replying. Only a host with a history
-//! backend issues IDs. No guest code or heap is kept with an execution.
+//! One execution service for inline and queued submissions. Stored inputs
+//! and heap data are private to the host and never part of lookup results.
+#[cfg(all(feature = "network", feature = "command"))]
+pub(crate) mod wasix;
+
 #[cfg(feature = "command")]
 use std::env;
 use std::rc::Rc;
@@ -18,17 +21,60 @@ use crate::engine::{self, RunJs, StatelessResult};
 use crate::execution_service::{
     ExecutionDetails, ExecutionOutput, ExecutionService, ExecutionSummary, Submit,
 };
-use crate::history::{History, Memory, Reservation};
+use crate::history::{History, Memory};
 use crate::policy::{self, Policy};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Record {
     pub info: ExecutionDetails,
-    owner: [u8; 32],
+    pub(crate) owner: [u8; 32],
     console: String,
+    #[cfg(all(feature = "network", feature = "command"))]
+    #[serde(default)]
+    pub(crate) revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<String>,
+    #[cfg(all(feature = "network", feature = "command"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work: Option<wasix::Work>,
 }
 
 impl Record {
+    fn new(owner: [u8; 32], status: &str) -> Self {
+        Self {
+            info: ExecutionDetails {
+                execution_id: Uuid::new_v4().to_string(),
+                status: status.to_owned(),
+                result: None,
+                heap: None,
+                fs: None,
+                error: None,
+                started_at: Timestamp::now().to_string(),
+                completed_at: None,
+                artifacts: json!([]),
+            },
+            owner,
+            console: String::new(),
+            #[cfg(all(feature = "network", feature = "command"))]
+            revision: 0,
+            snapshot: None,
+            #[cfg(all(feature = "network", feature = "command"))]
+            work: None,
+        }
+    }
+
+    fn finish(&mut self, run: &mut engine::Finished) {
+        self.info.status = run.status.to_owned();
+        self.info.error = run.error.clone();
+        self.info.completed_at = Some(Timestamp::now().to_string());
+        self.info.artifacts = json!(run.artifacts.metadata());
+        self.console.clone_from(&run.output);
+        if let Some(image) = run.image.take() {
+            self.info.heap = Some(image.id);
+            self.snapshot = Some(image.encoded);
+        }
+    }
+
     pub fn summary(&self, owner: &[u8; 32]) -> Option<ExecutionSummary> {
         (&self.owner == owner).then(|| ExecutionSummary {
             id: self.info.execution_id.clone(),
@@ -40,11 +86,21 @@ impl Record {
 }
 
 #[derive(Serialize)]
-pub struct Summary {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_id: Option<String>,
-    #[serde(flatten)]
-    pub result: StatelessResult,
+#[serde(untagged)]
+pub enum Summary {
+    Inline {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        heap: Option<String>,
+        #[serde(flatten)]
+        result: StatelessResult,
+    },
+    #[cfg(all(feature = "network", feature = "command"))]
+    Queued {
+        execution_id: String,
+        status: &'static str,
+    },
 }
 
 #[derive(Serialize)]
@@ -61,6 +117,14 @@ pub enum Error {
     ArtifactFull,
     ArtifactMissing,
     InvalidKey,
+    #[cfg(all(feature = "network", feature = "command"))]
+    InvalidHeap,
+    #[cfg(all(feature = "network", feature = "command"))]
+    JobUnavailable,
+    #[cfg(all(feature = "network", feature = "command"))]
+    NotActive,
+    #[cfg(all(feature = "network", feature = "command"))]
+    HeapMissing,
     InvalidId,
     InvalidRange,
     NotFound,
@@ -91,6 +155,18 @@ impl Error {
             Self::NotFound => "Execution not found",
             Self::Denied => policy::Error::Denied.message(),
             Self::Policy => policy::Error::Config.message(),
+            #[cfg(all(feature = "network", feature = "command"))]
+            Self::InvalidHeap => {
+                "Expected a lower-case SHA-256 heap ID and enabled execution history"
+            }
+            #[cfg(all(feature = "network", feature = "command"))]
+            Self::JobUnavailable => {
+                "Background execution requires a WASIX worker and volume history"
+            }
+            #[cfg(all(feature = "network", feature = "command"))]
+            Self::NotActive => "Execution is no longer active",
+            #[cfg(all(feature = "network", feature = "command"))]
+            Self::HeapMissing => "Heap snapshot not found",
             Self::Storage => "Execution history unavailable",
             Self::Commit => {
                 "Execution finished but saving its history failed. Check side effects before retrying."
@@ -105,6 +181,8 @@ pub struct Executions {
     owner: [u8; 32],
     history: Option<Box<dyn History>>,
     artifacts: Option<Rc<dyn Store>>,
+    #[cfg(all(feature = "network", feature = "command"))]
+    queue: Option<wasix::Queue>,
 }
 
 impl Executions {
@@ -115,6 +193,8 @@ impl Executions {
             owner: [0; 32],
             history: Some(Box::new(Memory::default())),
             artifacts: Some(Rc::new(artifact_store::Memory::default())),
+            #[cfg(all(feature = "network", feature = "command"))]
+            queue: None,
         }
     }
 
@@ -164,6 +244,8 @@ impl Executions {
             owner,
             history,
             artifacts,
+            #[cfg(feature = "network")]
+            queue: wasix::Queue::configured()?,
         })
     }
 
@@ -199,49 +281,32 @@ impl Executions {
             .ok_or(Error::NotFound)
     }
 
+    pub fn schema(&self) -> Value {
+        #[cfg(all(feature = "network", feature = "command"))]
+        {
+            self.command_schema()
+        }
+        #[cfg(not(all(feature = "network", feature = "command")))]
+        {
+            engine::input_schema()
+        }
+    }
+
     pub fn run(&self, input: RunJs) -> Result<Receipt, Error> {
-        // Both WASI transports are synchronous. The shared submission
-        // interface also supports native futures that schedule work on Tokio.
         futures::executor::block_on(self.submit(input))
     }
 }
 
-struct Pending<'a> {
-    slot: Box<dyn Reservation + 'a>,
-    id: String,
-    started_at: Timestamp,
+trait Dispatch {
+    fn dispatch(
+        self: Box<Self>,
+        service: &Executions,
+        input: RunJs,
+        policy: Policy,
+    ) -> Result<Receipt, Error>;
 }
 
-impl<'a> Pending<'a> {
-    fn begin(history: &'a dyn History) -> Result<Self, Error> {
-        Ok(Self {
-            slot: history.prepare()?,
-            id: Uuid::new_v4().to_string(),
-            started_at: Timestamp::now(),
-        })
-    }
-
-    fn finish(self, owner: [u8; 32], run: &engine::Finished) -> Result<String, Error> {
-        self.slot
-            .save(Record {
-                info: ExecutionDetails {
-                    execution_id: self.id.clone(),
-                    status: run.status.to_owned(),
-                    result: None,
-                    heap: None,
-                    fs: None,
-                    error: run.error.clone(),
-                    started_at: self.started_at.to_string(),
-                    completed_at: Some(Timestamp::now().to_string()),
-                    artifacts: json!(run.artifacts.metadata()),
-                },
-                owner,
-                console: run.output.clone(),
-            })
-            .map_err(|_| Error::Commit)?;
-        Ok(self.id)
-    }
-}
+struct Immediate(Option<Box<dyn engine::Checkpoint>>);
 
 impl Submit<RunJs> for Executions {
     type Receipt = Receipt;
@@ -249,15 +314,36 @@ impl Submit<RunJs> for Executions {
 
     async fn submit(&self, input: RunJs) -> Result<Receipt, Error> {
         let policy = self.policy()?.authorize(input.code_bytes())?;
-        let pending = self.history.as_deref().map(Pending::begin).transpose()?;
-        let outputs = Artifacts::new(
-            self.artifacts.clone(),
-            pending.as_ref().map(|run| run.id.clone()),
-        );
-        let finished = engine::run_js(input, policy, outputs);
-        let execution_id = pending
-            .map(|run| run.finish(self.owner, &finished))
+        #[cfg(all(feature = "network", feature = "command"))]
+        let dispatcher = self.plan(&input, &policy)?;
+        #[cfg(not(all(feature = "network", feature = "command")))]
+        let dispatcher = Box::new(Immediate(None));
+        dispatcher.dispatch(self, input, policy)
+    }
+}
+
+impl Dispatch for Immediate {
+    fn dispatch(
+        self: Box<Self>,
+        service: &Executions,
+        input: RunJs,
+        policy: Policy,
+    ) -> Result<Receipt, Error> {
+        let slot = service
+            .history
+            .as_deref()
+            .map(History::prepare)
             .transpose()?;
+        let record = slot.as_ref().map(|_| Record::new(service.owner, "running"));
+        let execution_id = record.as_ref().map(|r| r.info.execution_id.clone());
+        let outputs = Artifacts::new(service.artifacts.clone(), execution_id.clone());
+        let mut finished = engine::run_js(input, policy, outputs, Rc::new(engine::Inline), self.0);
+        let mut heap = None;
+        if let (Some(slot), Some(mut row)) = (slot, record) {
+            row.finish(&mut finished);
+            heap.clone_from(&row.info.heap);
+            slot.save(row).map_err(|_| Error::Commit)?;
+        }
         let engine::Finished {
             mut output,
             error,
@@ -279,8 +365,9 @@ impl Submit<RunJs> for Executions {
             },
         };
         Ok(Receipt {
-            summary: Summary {
+            summary: Summary::Inline {
                 execution_id,
+                heap,
                 result,
             },
             artifacts,

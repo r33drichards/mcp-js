@@ -11,9 +11,9 @@ send JavaScript or TypeScript to a host that only runs Wasm commands.
 An MCP client can keep a stdio process open for many messages. On a WCGI
 host such as Wasmer Edge, the host starts an instance for each HTTP
 request. In both cases, `run_js` starts a fresh QuickJS context. A
-variable created by one script is gone when the next script starts.
+script starts with no variables from earlier runs by default.
 
-Each context runs the operator's optional initialization script, then
+A new run evaluates the operator's optional initialization script, then
 the optional pre-run script, then the caller's code. For example, the
 operator can define a formatting function in the first module and use it
 to prepare a report header in the second. A value assigned to `globalThis`
@@ -22,14 +22,27 @@ module. All three stages have the caller's permissions and share the
 same time, memory and output budgets. A setup script that makes a
 downstream call spends part of the request's network budget.
 
-This lets requests run on different instances without moving a heap
-between them. It also means [setup scripts](../how-to/wasm-server.md#prepare-each-run)
-run again for every new script submission, even in one stdio process.
-Direct tool forwarding and lookups skip these stages.
+[Setup scripts](../how-to/wasm-server.md#prepare-each-run) run again for
+each submission, even in one stdio process. Restoring a snapshot replaces
+the initialization step. Direct tool forwarding and lookups skip both stages.
+
+## What a heap ID keeps
+
+On WASIX, a [snapshot](../how-to/wasm-server.md#save-and-restore-globals)
+stores a graph of data rooted in new properties of `globalThis`. For
+example, two requests can start from the same saved shopping cart, add
+different items and save separate versions. Each gets its own copy of
+the cart. Loading a snapshot never reruns the code that built it, so
+restoring the cart cannot repeat an earlier purchase.
+
+QuickJS rebuilds this data in a fresh context before the pre-run script
+executes. Functions, call stacks and downstream sessions cannot travel
+with the cart. The caller can restore the saved data while the execution
+record that holds it remains in history.
 
 ## What an execution ID keeps
 
-The Wasm server waits for each script to finish, including its top-level
+By default the server waits for a script to finish, including its top-level
 `await` and active timers. Each `console.log` appends text to a buffer
 for the current call. For example, `6 * 7` alone produces no output.
 `console.log(6 * 7)` puts `"42"` in the `output` field of the `run_js`
@@ -38,13 +51,12 @@ stdio. If the script throws, the reply can contain both the output so
 far and an error.
 
 With history enabled, the server also returns an `execution_id`. It
-identifies one finished run. For example, the [inventory tutorial](../tutorials/wasm-server.md)
+identifies one run. For example, the [inventory tutorial](../tutorials/wasm-server.md)
 makes two stock lookups inside one script. Reading the total again
 through `get_execution_output` uses the saved console text, so neither
 stock lookup runs again. `list_executions` lets a caller find a recent
-ID. `get_execution` reads the final status, timing, diagnostics and
-artifact metadata. Neither the variables nor the downstream session
-survive the run.
+ID. `get_execution` reads its current status, timing, diagnostics,
+artifact metadata and any saved heap ID.
 
 By default, a stdio client can read recent runs while the process stays
 open. WCGI discards the instance after each HTTP response, so its next
@@ -52,6 +64,20 @@ request needs [a shared history volume](../how-to/wasm-server.md#keep-execution-
 to find a previous run. The host keeps records on `/executions`,
 separate from files the script can access under `/data`. The caller's
 identity and policy determine which records it can read.
+
+## How a job outlives its request
+
+With [background jobs](../how-to/wasm-server.md#run-background-jobs)
+enabled, the WASIX gateway can return an execution ID as soon as it
+queues a script. A separate worker claims that record and writes progress
+to the same volume. This lets the caller read partial logs even after
+the process that accepted the request has exited.
+
+The worker checks the caller's permissions and JWT expiry before
+execution. Cancelling a queued job prevents it from starting. A running
+script stops cooperatively, so cancelling after a purchase has reached
+the stock service cannot undo the order. The worker avoids duplicate
+side effects by never replaying a dispatched job automatically.
 
 ## What an artifact key keeps
 
@@ -68,7 +94,7 @@ The server keeps three kinds of data separately.
 
 | Mount | Access | Lifetime |
 |---|---|---|
-| `/executions` | By caller and execution ID | 64 slots shared across callers. Older runs can be evicted. |
+| `/executions` | By caller and execution or heap ID | 64 slots shared across callers. Only finished runs can be evicted. |
 | `/artifacts` | By caller and artifact key | Survives history eviction. A new write to the same key replaces its bytes. |
 | `/data` | By guest filesystem path | Shared across callers with file permissions. Concurrent scripts can change the same file. |
 
@@ -156,9 +182,9 @@ it twice. The host leaves the decision to the caller.
 The native V8 and QuickJS implementations share an execution interface
 for submitting code, listing runs and reading status and console pages. Each host
 controls scheduling and storage. The [native server](async-execution.md)
-can return an ID while a job runs. On Wasm the ID refers to a terminal
-result, so there is no running job to poll or resume. Both hosts use
-the same line and byte offsets for console output.
+and WASIX with a worker can both return an ID while a job runs.
+Portable WASI runs synchronously. All three use the same line and
+byte offsets for console output.
 
 The engines also share artifact metadata and content encoding, program
 preparation, TypeScript stripping and the JavaScript interface to
@@ -171,7 +197,7 @@ This keeps socket dependencies out of the portable binary.
 QuickJS can interrupt script execution, but compilation and a blocking
 host operation can outlast a script deadline. The host sets the outer
 resource limits. For long-lived streams, interactive MCP calls, child
-processes, heap snapshots or background jobs, use the native server.
+processes or V8 heap snapshots, use the native server.
 [Issue #491](https://github.com/r33drichards/mcp-js/issues/491) tracks
 the remaining differences.
 

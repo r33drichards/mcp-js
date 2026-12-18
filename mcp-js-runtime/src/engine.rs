@@ -49,12 +49,51 @@ pub fn input_schema() -> Value {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunJs {
     code: String,
     heap_memory_max_mb: Option<usize>,
     execution_timeout_secs: Option<u64>,
+    #[cfg(all(feature = "network", feature = "command"))]
+    pub wait: Option<bool>,
+    #[cfg(all(feature = "network", feature = "command"))]
+    #[serde(default)]
+    pub snapshot: bool,
+    #[cfg(all(feature = "network", feature = "command"))]
+    pub heap: Option<String>,
+}
+
+/// The host controls cancellation and partial output without giving a guest
+/// access to another execution or the directory backing the worker queue.
+pub trait Observer {
+    fn install<'js>(&self, _ctx: &Ctx<'js>, _deadline: Instant) -> rquickjs::Result<()> {
+        Ok(())
+    }
+
+    fn console(&self, _message: &str) {}
+
+    fn interrupted(&self, _output: &str) -> bool {
+        false
+    }
+
+    fn sleep(&self, delay: Duration) {
+        std::thread::sleep(delay);
+    }
+}
+
+pub struct Inline;
+impl Observer for Inline {}
+
+pub struct Image {
+    pub id: String,
+    pub encoded: String,
+}
+
+pub trait Checkpoint {
+    fn restoring(&self) -> bool;
+    fn install<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>>;
+    fn seal(&self, data: String) -> Result<Image, String>;
 }
 
 #[derive(Default)]
@@ -86,9 +125,11 @@ pub struct Finished {
     pub status: &'static str,
     pub error: Option<String>,
     pub artifacts: Artifacts,
+    pub image: Option<Image>,
 }
 
 enum Failure {
+    Cancelled,
     Timeout,
     Script(String),
 }
@@ -105,18 +146,32 @@ impl RunJs {
     }
 }
 
-pub fn run_js(args: RunJs, policy: Policy, artifacts: Artifacts) -> Finished {
+pub fn run_js(
+    args: RunJs,
+    policy: Policy,
+    artifacts: Artifacts,
+    observer: Rc<dyn Observer>,
+    checkpoint: Option<Box<dyn Checkpoint>>,
+) -> Finished {
     let outputs = Rc::new(RefCell::new(artifacts));
     let console = Rc::new(RefCell::new(Console::default()));
-    let result = prepare(args)
-        .map_err(Failure::Script)
-        .and_then(|program| execute(program, console.clone(), policy, outputs.clone()));
-    let (status, error) = match result {
-        Ok(()) => ("completed", None),
-        Err(Failure::Timeout) => ("timed_out", Some("Execution timed out".to_owned())),
+    let result = prepare(args).map_err(Failure::Script).and_then(|program| {
+        execute(
+            program,
+            console.clone(),
+            policy,
+            outputs.clone(),
+            observer,
+            checkpoint,
+        )
+    });
+    let (status, error, image) = match result {
+        Ok(image) => ("completed", None, image),
+        Err(Failure::Cancelled) => ("cancelled", None, None),
+        Err(Failure::Timeout) => ("timed_out", Some("Execution timed out".to_owned()), None),
         Err(Failure::Script(mut error)) => {
             error.truncate(error.floor_char_boundary(4096));
-            ("failed", Some(error))
+            ("failed", Some(error), None)
         }
     };
     Finished {
@@ -125,6 +180,7 @@ pub fn run_js(args: RunJs, policy: Policy, artifacts: Artifacts) -> Finished {
         status,
         error,
         artifacts: std::mem::take(&mut *outputs.borrow_mut()),
+        image,
     }
 }
 
@@ -181,9 +237,10 @@ impl Script {
     fn stages(
         code: String,
         config: &crate::Config,
+        restoring: bool,
     ) -> Result<impl Iterator<Item = Self> + use<>, String> {
         let init = Self::configured(
-            config.init_script.as_deref(),
+            config.init_script.as_deref().filter(|_| !restoring),
             "MCP_JS_INIT_SCRIPT",
             "init.js",
             "init script failed: ",
@@ -208,17 +265,25 @@ fn execute(
     console: Rc<RefCell<Console>>,
     policy: Policy,
     outputs: Rc<RefCell<Artifacts>>,
-) -> Result<(), Failure> {
+    observer: Rc<dyn Observer>,
+    checkpoint: Option<Box<dyn Checkpoint>>,
+) -> Result<Option<Image>, Failure> {
     let start = Instant::now();
     let deadline = start + program.timeout;
-    let stages = Script::stages(program.code, &policy.settings.config)?;
+    let stages = Script::stages(
+        program.code,
+        &policy.settings.config,
+        checkpoint.as_ref().is_some_and(|heap| heap.restoring()),
+    )?;
 
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(program.memory_bytes);
     runtime.set_max_stack_size(256 * 1024);
     let sink = console.clone();
+    let monitor = observer.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        Instant::now() >= deadline || sink.borrow().overflow
+        let console = sink.borrow();
+        Instant::now() >= deadline || console.overflow || monitor.interrupted(&console.output)
     })));
     let rejected = Rc::new(Cell::new(0_i32));
     let count = rejected.clone();
@@ -235,13 +300,37 @@ fn execute(
     };
     let context = Context::full(&runtime).map_err(|e| e.to_string())?;
     context.with(|ctx| {
-        let advance = install(&ctx, start, console.clone(), bindings)
+        let advance = install(&ctx, start, console.clone(), bindings, observer.clone())
             .catch(&ctx)
             .map_err(|e| e.to_string())?;
+        observer
+            .install(&ctx, deadline)
+            .catch(&ctx)
+            .map_err(|e| e.to_string())?;
+        let capture = checkpoint
+            .as_ref()
+            .map(|heap| heap.install(&ctx))
+            .transpose()
+            .catch(&ctx)
+            .map_err(|e| format!("Heap restore failed: {e}"))?;
         for script in stages {
+            if observer.interrupted(&console.borrow().output) {
+                return Err(Failure::Cancelled);
+            }
             let prefix = script.prefix;
-            let result = evaluate(&ctx, script, &advance, deadline, &console).catch(&ctx);
+            let result = evaluate(
+                &ctx,
+                script,
+                &advance,
+                deadline,
+                &console,
+                observer.as_ref(),
+            )
+            .catch(&ctx);
             // Check budgets between stages even when JS caught an exception.
+            if observer.interrupted(&console.borrow().output) {
+                return Err(Failure::Cancelled);
+            }
             if Instant::now() >= deadline {
                 return Err(Failure::Timeout);
             }
@@ -257,7 +346,26 @@ fn execute(
                 )));
             }
         }
-        Ok(())
+        checkpoint
+            .zip(capture)
+            .map(|(heap, save)| {
+                let data = save.call::<_, String>(()).catch(&ctx);
+                if observer.interrupted(&console.borrow().output) {
+                    return Err(Failure::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(Failure::Timeout);
+                }
+                if console.borrow().overflow {
+                    return Err(Failure::Script("Console output exceeded 256 KiB".into()));
+                }
+                let data = data.map_err(|e| format!("Heap snapshot failed: {e}"))?;
+                if rejected.get() > 0 {
+                    return Err(Failure::Script("Unhandled promise rejection".into()));
+                }
+                heap.seal(data).map_err(Failure::Script)
+            })
+            .transpose()
     })
 }
 
@@ -266,9 +374,15 @@ fn install<'js>(
     start: Instant,
     console: Rc<RefCell<Console>>,
     bindings: Bindings,
+    observer: Rc<dyn Observer>,
 ) -> rquickjs::Result<Function<'js>> {
     let write = Function::new(ctx.clone(), move |message: String, level: i32| {
-        console.borrow_mut().write(message, level);
+        let mut sink = console.borrow_mut();
+        let offset = sink.output.len();
+        sink.write(message, level);
+        if !sink.overflow {
+            observer.console(&sink.output[offset..sink.output.len() - 1]);
+        }
     })?;
     let now = Function::new(ctx.clone(), move || start.elapsed().as_millis() as f64)?;
     // Keep the native wrappers' Deno binding lexical, never global.
@@ -303,6 +417,7 @@ fn evaluate(
     advance: &Function<'_>,
     deadline: Instant,
     console: &RefCell<Console>,
+    observer: &dyn Observer,
 ) -> rquickjs::Result<()> {
     let module = Module::evaluate(ctx.clone(), script.module, script.code)?;
     loop {
@@ -315,11 +430,14 @@ fn evaluate(
             return if done { Ok(()) } else { Err(Error::WouldBlock) };
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || console.borrow().overflow {
+        if remaining.is_zero()
+            || console.borrow().overflow
+            || observer.interrupted(&console.borrow().output)
+        {
             return Ok(()); // execute reports the limit even when the guest caught an error.
         }
         if delay > 0 {
-            std::thread::sleep(Duration::from_millis(delay as u64).min(remaining));
+            observer.sleep(Duration::from_millis(delay as u64).min(remaining));
         }
     }
 }

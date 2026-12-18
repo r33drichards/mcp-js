@@ -159,3 +159,31 @@ impl QuickJs {
         mcp::call_tool(&self.service, name, arguments).map_err(|e| e.message.into_owned())
     }
 }
+
+/// An in-process cell owns a fresh guest. Only the session's explicit
+/// store and the per-cell host supplied by the embedding application cross it.
+#[cfg(feature = "network")]
+pub(crate) fn run_cell(
+    config: Config,
+    host: Option<Arc<dyn ToolHost>>,
+    input: crate::engine::RunJs,
+    observer: Rc<dyn crate::engine::Observer>,
+) -> Result<crate::engine::Finished, String> {
+    let guest = match host {
+        Some(host) => QuickJs::with_tools(config, host)?,
+        None => QuickJs::new(config)?,
+    };
+    let policy = guest
+        .service
+        .policy()
+        .map_err(|e| e.message())?
+        .authorize(input.code_bytes())
+        .map_err(|e| e.message())?;
+    Ok(crate::engine::run_js(
+        input,
+        policy,
+        Default::default(),
+        observer,
+        None,
+    ))
+}
