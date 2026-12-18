@@ -77,6 +77,31 @@ fn config(extra: &str) -> Config {
 }
 
 #[test]
+fn managed_credentials_require_https_or_loopback() {
+    let accepts = |url: &str, auth: &Value| {
+        let mut server = json!({"name":"east","transport":"http","url":url});
+        server
+            .as_object_mut()
+            .unwrap()
+            .extend(auth.as_object().unwrap().clone());
+        QuickJs::new(Config {
+            servers: Some(json!([server]).to_string()),
+            ..config("")
+        })
+        .is_ok()
+    };
+    let oauth = json!({"oauth":{
+        "issuer":"https://issuer.example", "client_id":"client", "client_secret":"test"
+    }});
+    for auth in [oauth, json!({"bearer_token":"test"})] {
+        assert!(!accepts("http://east.example/mcp", &auth));
+        assert!(accepts("https://east.example/mcp", &auth));
+        assert!(accepts("http://127.0.0.1/mcp", &auth));
+    }
+    assert!(accepts("http://east.example/mcp", &json!({})));
+}
+
+#[test]
 fn scripts_and_forwarding_reuse_the_same_dispatcher() {
     let host = Arc::new(Host::default());
     let runtime = Runtime::with_tools(config(PROXY), host.clone()).unwrap();

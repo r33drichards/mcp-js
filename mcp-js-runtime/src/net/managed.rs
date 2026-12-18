@@ -115,19 +115,13 @@ impl Config {
         {
             return Err(CONFIG);
         }
-        if self.bearer_token.is_some() && self.oauth.is_some() {
-            return Err(CONFIG);
-        }
         let credential = match (self.bearer_token, self.oauth) {
-            (Some(token), None) => {
-                if !bearer::valid_token(&token) || !bearer::valid_endpoint(&url) {
-                    return Err(CONFIG);
-                }
-                Some(Credential::Bearer(token))
-            }
-            (None, Some(oauth)) => Some(oauth.credential()?),
             (None, None) => None,
-            (Some(_), Some(_)) => unreachable!(),
+            // Both credential types deliver a bearer token to this endpoint.
+            _ if !bearer::valid_endpoint(&url) => return Err(CONFIG),
+            (Some(token), None) if bearer::valid_token(&token) => Some(Credential::Bearer(token)),
+            (None, Some(oauth)) => Some(oauth.credential()?),
+            _ => return Err(CONFIG),
         };
         Ok((
             self.name,

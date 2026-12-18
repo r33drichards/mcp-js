@@ -217,6 +217,7 @@ headers separate for each server. Managed operations require no
 | `transport` | Required literal `"http"` for Streamable HTTP. |
 | `url` | Required full HTTP or HTTPS endpoint, without embedded credentials or a fragment. |
 | `bearer_token` | Optional downstream token without the `Bearer ` prefix. Requires HTTPS or loopback HTTP. 1–8,192 printable ASCII bytes excluding spaces. Treat the entire setting as a secret. |
+| `oauth` | Optional client credentials with `issuer`, `client_id`, `client_secret` and optional `scope` and `resource`. The issuer, token endpoint and downstream `url` require HTTPS outside loopback. Omit `bearer_token` when using OAuth. |
 
 | Guest API | Return value |
 |---|---|

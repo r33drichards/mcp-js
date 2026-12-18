@@ -401,9 +401,9 @@ downstream `401` the host refreshes the token once and retries only
 requests that cannot have dispatched side effects (`initialize`,
 `tools/list`); a dispatched `tools/call` is never replayed. Token
 endpoint failures fail closed. `bearer_token` and `oauth` are mutually
-exclusive. The issuer must be HTTPS (loopback HTTP is accepted for
-local testing). Discovery and token requests count against the same
-per-invocation network budget as downstream MCP requests.
+exclusive. The issuer, token endpoint and downstream MCP server all
+require HTTPS outside loopback. Discovery and token requests count
+against the same per-invocation network budget as downstream MCP requests.
 
 For example, calling a weechat-mcp bridge on Railway that validates
 JWTs from a Keycloak `codex` realm, with mcp-js deployed on Wasmer Edge:
