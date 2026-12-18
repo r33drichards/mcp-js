@@ -3,16 +3,19 @@ name: Rust runtime
 on:
   workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'mcp-js-runtime/**'
       - '.github/workflows/rust-runtime.yml'
       - '.github/actions/setup-rust/**'
+      - 'scripts/ci/*runtime_release.py'
   push:
     branches: [main]
     tags: ['mcp-js-runtime-v*']
     paths:
       - 'mcp-js-runtime/**'
       - '.github/workflows/rust-runtime.yml'
+      - 'scripts/ci/*runtime_release.py'
 
 permissions:
   contents: read
@@ -22,11 +25,31 @@ jobs:
     name: Check and package the Rust runtime
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      candidate: ${{ steps.candidate.outputs.version }}
+      checksum: ${{ steps.package.outputs.checksum }}
     defaults:
       run:
         working-directory: mcp-js-runtime
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release selection and versioning
+        working-directory: scripts/ci
+        run: python3 -m unittest test_runtime_release
+      - name: Stage a candidate for runtime changes
+        id: candidate
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          !github.event.pull_request.draft &&
+          github.event.pull_request.user.login != 'dependabot[bot]' &&
+          github.actor != 'dependabot[bot]'
+        working-directory: .
+        run: python3 scripts/ci/runtime_release.py
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: '1.100.1'
@@ -39,50 +62,135 @@ jobs:
       - run: cargo test --locked --no-default-features
       - run: cargo test --locked -p mcp-js-runtime --features command --lib cgi::tests
       - name: Verify the crate builds outside the repository
+        id: package
         run: |
-          cargo package --locked -p mcp-js-runtime
-          cmp ../LICENSE target/package/mcp-js-runtime-*/LICENSE
-          cmp THIRD_PARTY_NOTICES.txt target/package/mcp-js-runtime-*/THIRD_PARTY_NOTICES.txt
-      - uses: actions/upload-artifact@v4
+          cargo package --locked -p mcp-js-runtime ${{ steps.candidate.outputs.version && '--allow-dirty' || '' }}
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "mcp-js-runtime") | .version')
+          package="target/package/mcp-js-runtime-$version"
+          cmp ../LICENSE "$package/LICENSE"
+          cmp THIRD_PARTY_NOTICES.txt "$package/THIRD_PARTY_NOTICES.txt"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          sha256sum "$package.crate" | awk '{print "checksum=" $1}' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mcp-js-runtime
           if-no-files-found: error
-          path: mcp-js-runtime/target/package/mcp-js-runtime-*.crate
+          path: mcp-js-runtime/target/package/mcp-js-runtime-${{ steps.package.outputs.version }}.crate
+      - name: Save the tested candidate metadata
+        if: steps.candidate.outputs.version
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: runtime-candidate-metadata
+          if-no-files-found: error
+          path: |
+            mcp-js-runtime/Cargo.toml
+            mcp-js-runtime/Cargo.lock
+            mcp-js-runtime/README.md
 
   publish:
     name: Publish mcp-js-runtime to crates.io
     needs: runtime
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mcp-js-runtime-v')
+    if: >-
+      github.repository == 'r33drichards/mcp-js' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mcp-js-runtime-v')) ||
+       (github.event_name == 'pull_request' && needs.runtime.outputs.candidate != '' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        !github.event.pull_request.draft &&
+        github.event.pull_request.user.login != 'dependabot[bot]' &&
+        github.actor != 'dependabot[bot]'))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      pull-requests: read
       id-token: write
     timeout-minutes: 20
     defaults:
       run:
         working-directory: mcp-js-runtime
     steps:
-      - uses: actions/checkout@v4
+      # Never execute PR scripts, build scripts or local actions in the OIDC job.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /mcp-js-runtime/
+            !**/.cargo/
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: '1.100.1'
-      - name: Require the release tag to match Cargo.toml
+      - name: Download the tested metadata outside the checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: runtime-candidate-metadata
+          path: ${{ runner.temp }}/runtime-metadata
+      - name: Restore only the expected candidate files
+        if: github.event_name == 'pull_request'
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 |
+          for file in Cargo.toml Cargo.lock README.md; do
+            source_file="$RUNNER_TEMP/runtime-metadata/$file"
+            [[ -f "$source_file" && ! -L "$source_file" && -f "$file" && ! -L "$file" ]]
+            cp "$source_file" "$file"
+          done
+      - name: Check the release identity and package digest
+        id: release
+        env:
+          CANDIDATE: ${{ needs.runtime.outputs.candidate }}
+          CHECKSUM: ${{ needs.runtime.outputs.checksum }}
+          PR: ${{ github.event.number }}
+        run: |
+          version=$(cargo +1.100.1 metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "mcp-js-runtime") | .version')
-          if [[ "$GITHUB_REF_NAME" != "mcp-js-runtime-v$version" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$version" == "$CANDIDATE" && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+\.[0-9]+$ ]]
+            [[ "$version" == *"-rc.$PR.$GITHUB_RUN_ID" ]]
+          elif [[ "$GITHUB_REF_NAME" != "mcp-js-runtime-v$version" ]]; then
             echo "::error::Expected tag mcp-js-runtime-v$version"
             exit 1
           fi
-      # crates.io Trusted Publishing: registered publisher is
-      # r33drichards/mcp-js, workflow rust-runtime.yml, no environment.
-      # The action exchanges the job OIDC token for a short-lived
-      # crates.io token; no stored CARGO_REGISTRY_TOKEN secret needed.
+          cargo +1.100.1 package --locked --no-verify -p mcp-js-runtime ${{ github.event_name == 'pull_request' && '--allow-dirty' || '' }}
+          [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]]
+          echo "$CHECKSUM  target/package/mcp-js-runtime-$version.crate" | sha256sum --check
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Skip superseded candidates and completed retries
+        id: pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERSION: ${{ steps.release.outputs.version }}
+          CHECKSUM: ${{ needs.runtime.outputs.checksum }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq 'select(.state == "open" and .draft == false) | .head.sha')
+            if [[ "$current" != "$HEAD_SHA" ]]; then
+              echo "PR closed, in draft or superseded. Skipping $VERSION." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            published=$(curl -fsS --retry 3 https://index.crates.io/mc/p-/mcp-js-runtime |
+              jq -r --arg v "$VERSION" 'select(.vers == $v) | .cksum')
+            if [[ -n "$published" ]]; then
+              [[ "$published" == "$CHECKSUM" ]]
+              echo "Already published mcp-js-runtime $VERSION." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+      # Registered on crates.io for r33drichards/mcp-js, rust-runtime.yml, no environment.
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.pending.outputs.publish == 'true'
         id: crates-io-auth
-      - name: Publish the standalone crate
+      - name: Publish the verified package
+        if: steps.pending.outputs.publish == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-        run: cargo publish --locked --registry crates-io -p mcp-js-runtime
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          cargo +1.100.1 publish --locked --no-verify --registry crates-io -p mcp-js-runtime ${{ github.event_name == 'pull_request' && '--allow-dirty' || '' }}
+          echo "Published [mcp-js-runtime $VERSION](https://crates.io/crates/mcp-js-runtime/$VERSION)" >> "$GITHUB_STEP_SUMMARY"
+          printf '`mcp-js-runtime = "=%s"`\n' "$VERSION" >> "$GITHUB_STEP_SUMMARY"
