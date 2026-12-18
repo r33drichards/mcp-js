@@ -509,15 +509,30 @@ mod tests {
             type = "oauth_browser"
             scope = ["read"]
             client_id = "client-id"
+
+            [[mcp_servers.auth.trusted_origins]]
+            authorization_server_origin = "https://login.example.com:443"
+            endpoint = "token"
+            origin = "https://tokens.example.com:8443"
             "#,
             &[],
         );
 
-        let mcp: Value = serde_json::from_str(cli.mcp_config.as_deref().unwrap()).unwrap();
-        assert_eq!(mcp[0]["name"], "protected-api");
-        assert_eq!(mcp[0]["auth"]["type"], "oauth_browser");
-        assert_eq!(mcp[0]["auth"]["scope"], serde_json::json!(["read"]));
-        assert_eq!(mcp[0]["auth"]["client_id"], "client-id");
+        let sources: Vec<crate::bootstrap::McpSourceConfig> =
+            serde_json::from_str(cli.mcp_config.as_deref().unwrap()).unwrap();
+        assert_eq!(sources[0].server.name, "protected-api");
+        let auth = serde_json::to_value(&sources[0].server.auth).unwrap();
+        assert_eq!(auth["type"], "oauth_browser");
+        assert_eq!(auth["scope"], serde_json::json!(["read"]));
+        assert_eq!(auth["client_id"], "client-id");
+        assert_eq!(
+            auth["trusted_origins"],
+            serde_json::json!([{
+                "authorization_server_origin": "https://login.example.com",
+                "endpoint": "token",
+                "origin": "https://tokens.example.com:8443"
+            }])
+        );
     }
 
     #[test]

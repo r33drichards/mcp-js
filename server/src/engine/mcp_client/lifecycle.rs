@@ -680,6 +680,7 @@ async fn start<H: rmcp::ClientHandler + Clone>(
                     client_id,
                     client_secret,
                     authorization_server,
+                    trusted_origins,
                     redirect_port,
                     token_cache,
                 }) = &config.auth
@@ -692,6 +693,7 @@ async fn start<H: rmcp::ClientHandler + Clone>(
                         client_id.as_deref(),
                         client_secret.as_deref(),
                         authorization_server.as_deref(),
+                        trusted_origins,
                         *redirect_port,
                         token_cache.as_deref(),
                     ))

@@ -84,6 +84,72 @@ may still remove its own unpublished temporary file. The separate
 [`oauth` chain for fetch](fetch.md#inject-oauth-client-credentials-tokens)
 controls client-credentials header injection.
 
+### OAuth endpoint origins
+
+By default, the authorization, token and dynamic registration endpoints
+must share the selected OAuth authorization server's scheme, host and
+effective port. The MCP resource itself can be on a different host.
+Discovery checks every advertised endpoint, including optional registration.
+
+Set `auth.trusted_origins` on an individual upstream to allow an exception.
+Omitting the list or setting it to `[]` keeps the same-origin default.
+This `--mcp-config` example lets a public client use a separate token
+origin when the discovered authorization server is `https://login.example.com`.
+
+```json
+[
+  {
+    "name": "calendar",
+    "transport": "http",
+    "url": "https://calendar.example.com/mcp",
+    "auth": {
+      "type": "oauth_browser",
+      "client_id": "calendar-cli",
+      "trusted_origins": [
+        {
+          "authorization_server_origin": "https://login.example.com",
+          "endpoint": "token",
+          "origin": "https://tokens.example.com"
+        }
+      ]
+    }
+  }
+]
+```
+
+For the same configuration in a TOML file passed to `--config`, use
+
+```toml
+[[mcp_servers]]
+name = "calendar"
+transport = "http"
+url = "https://calendar.example.com/mcp"
+
+[mcp_servers.auth]
+type = "oauth_browser"
+client_id = "calendar-cli"
+
+[[mcp_servers.auth.trusted_origins]]
+authorization_server_origin = "https://login.example.com"
+endpoint = "token"
+origin = "https://tokens.example.com"
+```
+
+Each entry matches one authorization server origin, one endpoint type
+(`authorization`, `token` or `registration`) and one destination origin.
+Use exact origins without wildcards, credentials, paths, queries or fragments.
+The default port and a trailing slash are optional. The example grants no
+exception for registration or for other upstreams. The service policy still
+has to approve each request, including `identity.exchange` and
+`identity.refresh`. A service hook cannot add trusted origins.
+
+The issuer must stay on the authorization server's origin. A configured
+`authorization_server` still requires that exact issuer and a same-origin
+token endpoint, including when a static client secret is used. The client
+rejects conflicting entries before connecting. Registration
+redirects must stay on the original registration origin. OAuth endpoints
+must use HTTPS except on loopback and cannot contain URL credentials.
+
 ### OAuth response limits
 
 Each upstream browser OAuth response has a **1 MiB (1,048,576 byte)** limit

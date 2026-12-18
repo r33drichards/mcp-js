@@ -43,6 +43,8 @@ pub(crate) use lifecycle::{
 
 // ── Configuration ────────────────────────────────────────────────────────
 
+pub use super::mcp_oauth::{OAuthEndpoint, OAuthOrigin, OAuthTrustedOrigin};
+
 /// Authentication configuration for HTTP-based MCP server connections.
 ///
 /// Bearer credentials require an HTTP source. For backwards compatibility,
@@ -62,6 +64,9 @@ pub enum McpServerAuth {
         client_secret: Option<String>,
         #[serde(default)]
         authorization_server: Option<String>,
+        /// Exact exceptions to the same-origin rule, scoped to this upstream.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trusted_origins: Vec<OAuthTrustedOrigin>,
         #[serde(default)]
         redirect_port: Option<u16>,
         #[serde(default)]
@@ -78,6 +83,7 @@ impl std::fmt::Debug for McpServerAuth {
                 client_id,
                 client_secret,
                 authorization_server,
+                trusted_origins,
                 redirect_port,
                 token_cache,
             } => formatter
@@ -89,6 +95,7 @@ impl std::fmt::Debug for McpServerAuth {
                     &client_secret.as_ref().map(|_| "[REDACTED]"),
                 )
                 .field("authorization_server", authorization_server)
+                .field("trusted_origins", trusted_origins)
                 .field("redirect_port", redirect_port)
                 .field("token_cache", token_cache)
                 .finish(),
@@ -166,6 +173,19 @@ impl McpServerConfig {
                 ));
             }
             return Ok(());
+        }
+
+        if let Some(McpServerAuth::OauthBrowser {
+            authorization_server: Some(pin),
+            trusted_origins,
+            ..
+        }) = &self.auth
+            && !trusted_origins.is_empty()
+        {
+            let server = url::Url::parse(pin).map_err(|_| "invalid OAuth authorization_server")?;
+            for rule in trusted_origins {
+                rule.validate_pin(&server)?;
+            }
         }
 
         if let Some(McpServerAuth::OauthBrowser {
@@ -1723,6 +1743,7 @@ mod tests {
                 client_id: None,
                 client_secret: None,
                 authorization_server: None,
+                trusted_origins: Vec::new(),
                 redirect_port: None,
                 token_cache: None,
             }),
