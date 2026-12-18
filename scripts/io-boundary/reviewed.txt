@@ -192,9 +192,9 @@ server/src/engine/subprocess.rs 2541e82a09d0106b
   tokio::process::Command::spawn x1
 server/src/engine/timers.rs b784451fee1a1ec6
   tokio::time::sleep x1
-server/src/engine/websocket.rs 94d2a02f3ae71d3c
-  tokio::net::TcpStream x4
-  tokio_tungstenite::connect_async x1
+server/src/engine/websocket.rs 834afa93e8732973
+  tokio::net::TcpStream x5
+  tokio::net::TcpStream::connect x1
 server/src/http_functions.rs 14e78649dfc526a2
   sled::open x1
   std::env::var_os x1
