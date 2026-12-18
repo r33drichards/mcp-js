@@ -110,6 +110,8 @@ jobs:
     if: always() && !cancelled() && needs.build.result != 'skipped'
     needs: [build, benchmark]
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
     steps:
       - uses: actions/download-artifact@v4
         if: needs.benchmark.result == 'success'
@@ -177,3 +179,15 @@ jobs:
               lines.push('', 'End-to-end includes snapshot loading and staging. JavaScript scan measures the recursive search itself. Wikipedia timings sum the slices that ran on separate runners.');
             }
             await core.summary.addRaw(lines.join('\n'), true).write();
+
+            const pr = context.payload.pull_request;
+            if (context.eventName === 'pull_request' &&
+                context.payload.label?.name === 'fs-benchmark' &&
+                pr?.head.repo.full_name === `${context.repo.owner}/${context.repo.repo}`) {
+              const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: pr.number,
+                body: [...lines, '', `[Workflow run](${run})`].join('\n'),
+              });
+            }
