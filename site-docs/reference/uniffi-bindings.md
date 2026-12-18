@@ -174,6 +174,12 @@ Waiting on an evicted ID returns `Unknown`.
 | Output | Console lines and guest `execution.emit(value)`, `execution.notify(value)` and `execution.yield()` helpers for typed requests | Indexed console output |
 | Tool source | Managed MCP servers or a per-request `ExecutionHost` with an explicit policy | Configured MCP servers. Per-request `ExecutionHost` is unsupported. |
 
+V8 makes full console pages available while the script runs and flushes
+the remainder when it finishes. A wait returns up to 1 MiB or 10,000
+console lines. Longer lines arrive as successive UTF-8 fragments. Keep
+waiting after `Yielded` to drain the remaining output. For exact byte and
+line coordinates use `get_execution_output` with a byte offset.
+
 For a QuickJS request, `ExecutionContext` carries the execution ID, the
 caller's `call_id`, a deadline and a cancellation signal. Returning
 `true` from `ExecutionHost::notify` consumes the message immediately.

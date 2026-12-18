@@ -1,4 +1,5 @@
 //! Supply the existing engine to the same Rust and UniFFI hosts as QuickJS.
+use super::console_page::{MAX_CONSOLE_OUTPUT_PAGE_BYTES, MAX_CONSOLE_OUTPUT_PAGE_LINES};
 use super::execution_service::{ExecutionService as NativeService, Submit};
 use super::{EmbeddedRuntime, Engine};
 use async_trait::async_trait;
@@ -36,9 +37,47 @@ struct Cursor {
 
 #[derive(Default)]
 struct Position {
-    next_line: u64,
+    next_byte: u64,
     preempted: bool,
     consumed: bool,
+}
+
+impl Position {
+    /// Keep partial lines in the indexed store. A line spanning an entire
+    /// response must make progress even when there's no separator to return.
+    fn drain(
+        &mut self,
+        page: &super::console_page::ConsoleOutputPage,
+        running: bool,
+    ) -> Vec<Event> {
+        let mut output = Vec::new();
+        for part in page
+            .data
+            .split_inclusive('\n')
+            .take(MAX_CONSOLE_OUTPUT_PAGE_LINES as usize)
+        {
+            match part.strip_suffix('\n') {
+                Some(line) => {
+                    output.push(Event::Text(line.to_owned()));
+                    self.next_byte += part.len() as u64;
+                }
+                None if !running && !page.has_more => {
+                    output.push(Event::Text(part.to_owned()));
+                    self.next_byte = page.end_byte;
+                }
+                None if output.is_empty() && page.has_more => {
+                    // Byte pagination decodes the last bytes lossily when a
+                    // page cuts a UTF-8 character. Read the tail again next
+                    // time, starting at a known complete character boundary.
+                    let end = part.floor_char_boundary(MAX_CONSOLE_OUTPUT_PAGE_BYTES as usize - 4);
+                    output.push(Event::Text(part[..end].to_owned()));
+                    self.next_byte += end as u64;
+                }
+                None => break,
+            }
+        }
+        output
+    }
 }
 
 impl Engine {
@@ -237,8 +276,8 @@ impl Backend for V8 {
             }
         };
         let query = super::console_page::OutputQuery {
-            line_offset: Some(position.next_line.max(1)),
-            line_limit: Some(super::console_page::MAX_CONSOLE_OUTPUT_PAGE_LINES),
+            byte_offset: Some(position.next_byte),
+            byte_limit: Some(MAX_CONSOLE_OUTPUT_PAGE_BYTES),
             ..Default::default()
         };
         let page = self
@@ -246,22 +285,8 @@ impl Backend for V8 {
             .execution_output(id, query)
             .map_err(operation)?
             .page;
-        // A native output page may stop in the middle of a line while
-        // V8 is still writing. Leave the fragment in the indexed store
-        // until its terminating newline or the final flush is visible.
-        let end = match status {
-            ExecutionStatus::Yielded => page.end_line.min(page.total_lines),
-            _ => page.end_line,
-        };
-        let count = (end + 1).saturating_sub(position.next_line.max(1));
-        let output = page
-            .data
-            .split('\n')
-            .take(count as usize)
-            .map(|line| Event::Text(line.to_owned()))
-            .collect();
-        position.next_line = position.next_line.max(end + 1);
-        if page.has_more {
+        let output = position.drain(&page, status == ExecutionStatus::Yielded);
+        if position.next_byte < page.total_bytes {
             status = ExecutionStatus::Yielded;
             error = None;
         }

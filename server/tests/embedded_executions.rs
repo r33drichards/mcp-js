@@ -159,6 +159,47 @@ fn quickjs_restores_from_the_native_file_backend_after_reopening_the_directory()
 }
 
 #[test]
+fn long_native_console_lines_drain_across_utf8_page_boundaries() {
+    let engine = Engine::create(config().build().unwrap()).unwrap();
+    let runtime = engine.as_runtime();
+    let count = 650_000;
+    let id = runtime
+        .submit_execution(ExecutionRequest {
+            code: format!("console.log('x' + '😀'.repeat({count})); console.log('done')"),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut text = String::new();
+    let mut fragments = 0;
+    for _ in 0..6 {
+        let chunk = runtime.wait_execution(&id, WAIT).unwrap();
+        for event in chunk.output {
+            let Event::Text(line) = event else {
+                panic!("unexpected notification")
+            };
+            assert!(!line.is_empty());
+            assert!(
+                line.len() <= server::engine::execution::MAX_CONSOLE_OUTPUT_PAGE_BYTES as usize
+            );
+            fragments += 1;
+            text.push_str(&line);
+        }
+        if chunk.status == ExecutionStatus::Completed {
+            break;
+        }
+        assert_eq!(chunk.status, ExecutionStatus::Yielded);
+    }
+    assert!(fragments >= 4);
+    assert_eq!(text.len(), count * 4 + 5);
+    assert!(text == format!("x{}done", "😀".repeat(count)));
+    assert_eq!(
+        runtime.wait_execution(&id, Duration::ZERO).unwrap().status,
+        ExecutionStatus::Unknown
+    );
+    engine.close().unwrap();
+}
+
+#[test]
 fn preempting_an_observer_leaves_native_execution_running_until_cancelled() {
     let engine = Engine::create(config().build().unwrap()).unwrap();
     let runtime = engine.as_runtime();
