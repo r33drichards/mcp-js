@@ -4,21 +4,31 @@ The [Rust runtime workflow](../.github/workflows/rust-runtime.yml) publishes
 only [mcp-js-runtime](https://crates.io/crates/mcp-js-runtime). The
 `mcp-v8-client` crate has its own release process.
 
-## Try a pull request
+## Publish a release candidate from a pull request
 
-Keep a PR in draft while iterating. Each published candidate is public and
-immutable, even if the PR closes without merging.
+**Each published candidate is public and permanent on crates.io**, even if
+the PR closes without merging. Review the exact commit before requesting one.
 
-Opening a ready PR, marking a draft ready for review or pushing an update
-can publish a candidate. The PR must come from this repository and change
-`src/**`, `build.rs`, `Cargo.toml` or `Cargo.lock` under `mcp-js-runtime/`.
-On updates, the latest push must also change one of those paths. A follow-up
-that only edits docs, integration tests or CI skips publication. Fork and
-Dependabot PRs run checks only.
+1. Choose an open PR from this repository that is ready for review. Fork and
+   Dependabot PRs are ineligible. Any changed paths qualify.
+2. With repository write access, add the label [`runtime-rc`](https://github.com/r33drichards/mcp-js/labels/runtime-rc) to request a candidate
+   for the current head commit. Opening a PR, marking it ready or pushing
+   commits never requests a candidate automatically.
+3. Leave the label in place through publication. After testing and verifying
+   the package, the publish job checks that the PR is still open and ready,
+   the head commit is unchanged and the label remains applied.
+4. Check the [Rust runtime run](https://github.com/r33drichards/mcp-js/actions/workflows/rust-runtime.yml)
+   summary and confirm the version on crates.io. To retry a
+   failed attempt with the same version, rerun that workflow run. To request
+   a new candidate, remove the label and apply it again.
 
-The workflow tests and verifies the package before publishing. It sets the
-candidate version in CI and leaves the source branch unchanged. Each version
-uses the next patch number followed by `-rc.<PR number>.<workflow run ID>`.
+The [read-only checks](../.github/workflows/rust-runtime-checks.yml) still
+run on changes to runtime or build files. They cannot publish on their own.
+The [runtime-rc agent skill](../.agents/skills/runtime-rc/SKILL.md) includes
+GitHub CLI commands for requesting, checking and retrying a release.
+
+CI leaves the branch unchanged. The candidate version uses the next patch
+number followed by `-rc.<PR number>.<workflow run ID>`.
 
 Copy the exact pin from the successful run summary into your application's
 `[dependencies]` section. This example assumes manifest version `0.1.0`,

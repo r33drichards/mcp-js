@@ -22,7 +22,9 @@ release verification.
 
 ## Pull request labels
 
-Add the relevant labels to your PR as soon as they can help reviewers.
+Add the relevant review and test labels to your PR as soon as they can help reviewers.
+
+- **`runtime-rc` publishes a public, permanent `mcp-js-runtime` release candidate to crates.io.** Use the [runtime-rc skill](.agents/skills/runtime-rc/SKILL.md) only when the user requests publication. A user with write access adds the label once to a ready, same-repository PR for its current head, regardless of changed files. Later pushes never publish automatically. Leave the label on through publication. Remove and reapply it to request another version.
 
 - Docker Compose, NixOS, SQLite and DynamoDB run automatically on PRs targeting `main` when the [suite's paths](site-docs/how-to/development-validation.md#run-integration-tests-on-a-pull-request) change. To run all four regardless of paths on a same-repository PR, add `integration-tests`. For one suite, use `integration-docker`, `integration-nixos`, `integration-sqlite` or `integration-dynamodb`. Remove and reapply a label to request another run.
 - `doc preview` or `doc-preview` requests a public Wasmer preview for a same-repository PR. Apply either label when reviewers need to see changes to the rendered docs or try a docs feature. New commits refresh the preview while either label is present, and the workflow posts the link on the PR.

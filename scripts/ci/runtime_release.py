@@ -4,33 +4,14 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import tomllib
 
 CRATE = Path("mcp-js-runtime")
-INPUTS = [str(CRATE / path) for path in ("src", "Cargo.toml", "Cargo.lock", "build.rs")]
 
 
-def changed(*revisions):
-    # Include both sides of renames into and out of the packaged sources.
-    return bool(subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", *revisions, "--", *INPUTS]
-    ))
-
-
-def relevant(event):
-    pr = event["pull_request"]
-    head = pr["head"]["sha"]
-    if not changed(f'{pr["base"]["sha"]}...{head}'):
-        return False
-    if event["action"] == "synchronize":
-        # A PR can still match GitHub's paths filter on a docs-only update.
-        before = event["before"]
-        if subprocess.run(["git", "cat-file", "-e", f"{before}^{{commit}}"]).returncode:
-            print("Previous commit unavailable after a force push. Skipping publication.")
-            return False
-        return changed(before, head)
-    return event["action"] in ("opened", "ready_for_review")
+def requested(event):
+    # A label already present on the PR is not a new request.
+    return event["action"] == "labeled" and event["label"]["name"] == "runtime-rc"
 
 
 def candidate_version(stable, number, run_id):
@@ -64,10 +45,10 @@ def stage(number, run_id):
 
 if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    if relevant(event):
+    if requested(event):
         version = stage(event["number"], os.environ["GITHUB_RUN_ID"])
         print(f"Testing mcp-js-runtime {version}")
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"version={version}", file=output)
     else:
-        print("No new runtime code or dependency changes. Skipping publication.")
+        print("No runtime-rc label request. Checking the manifest version.")
