@@ -529,6 +529,13 @@ noted otherwise:
   `${XDG_CACHE_HOME:-$HOME/.cache}/mcp-js/oauth-<server-name>.json`, with the
   system temporary directory as a final fallback.
 
+OAuth endpoints default to the authorization server's origin. Use
+[`auth.trusted_origins`](../site-docs/how-to/authentication.md#oauth-endpoint-origins)
+to configure an exact exception per upstream and endpoint type. Rust hosts
+constructing `McpServerAuth::OauthBrowser` directly should set
+`trusted_origins: Vec::new()` to keep the default. Each exception is an
+`OAuthTrustedOrigin` with two `OAuthOrigin` values and an `OAuthEndpoint`.
+
 Set `--oauth-max-response-bytes` or `MCP_V8_OAUTH_MAX_RESPONSE_BYTES` to
 limit each discovery, registration, code exchange and refresh response.
 The default is 1 MiB. The server accepts 1 through 16,777,216 bytes.

@@ -383,6 +383,7 @@ fn browser_oauth_config(server: &MockOAuthMcpServer, cache_path: &Path) -> McpSe
             client_id: None,
             client_secret: None,
             authorization_server: None,
+            trusted_origins: Vec::new(),
             redirect_port: Some(0),
             token_cache: Some(cache_path.display().to_string()),
         }),
