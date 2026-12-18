@@ -3,6 +3,7 @@
 use serde_json::Value;
 #[cfg(feature = "command")]
 use std::env;
+#[cfg(any(feature = "command", not(feature = "network")))]
 use std::rc::Rc;
 #[cfg(feature = "network")]
 use std::{sync::Arc, time::Instant};
@@ -57,6 +58,7 @@ pub struct Config {
     pub ca_cert: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Settings {
     pub config: Config,
     #[cfg(feature = "network")]
@@ -68,7 +70,7 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    fn embedded(config: Config) -> Self {
+    pub(crate) fn embedded(config: Config) -> Self {
         Self {
             config,
             #[cfg(feature = "network")]
@@ -77,6 +79,23 @@ impl Settings {
             tool_host: None,
             #[cfg(feature = "command")]
             filesystem: None,
+        }
+    }
+
+    #[cfg(feature = "network")]
+    pub(crate) fn for_host(
+        config: Config,
+        host: Option<Arc<dyn ToolHost>>,
+    ) -> Result<Self, String> {
+        match (host, config.servers.is_some(), config.policy.is_some()) {
+            (Some(_), true, _) | (Some(_), _, false) => {
+                Err("Host tools require an explicit policy and no HTTP MCP servers".into())
+            }
+            (None, true, false) => Err("Managed MCP servers require an explicit policy".into()),
+            (tool_host, _, _) => Ok(Self {
+                tool_host,
+                ..Self::embedded(config)
+            }),
         }
     }
 
@@ -111,7 +130,7 @@ impl Settings {
 /// Calls are blocking and the instance is thread-confined. Async hosts can
 /// send requests to its owner without sharing a JS heap across threads.
 pub struct QuickJs {
-    service: Executions,
+    pub(crate) service: Executions,
 }
 
 impl QuickJs {
@@ -127,17 +146,22 @@ impl QuickJs {
     /// Requires an explicit policy. Omit `servers` when providing a host.
     #[cfg(feature = "network")]
     pub fn with_tools(config: Config, host: Arc<dyn ToolHost>) -> Result<Self, String> {
-        if config.servers.is_some() || config.policy.is_none() {
-            return Err("Host tools require an explicit policy and no HTTP MCP servers".into());
-        }
-        Self::open(Settings {
-            tool_host: Some(host),
-            ..Settings::embedded(config)
-        })
+        Self::open(Settings::for_host(config, Some(host))?)
     }
 
     fn open(settings: Settings) -> Result<Self, String> {
+        #[cfg(not(feature = "network"))]
         let service = Executions::embedded(Rc::new(settings));
+        #[cfg(feature = "network")]
+        let service = crate::executions::interactive::Resources::new(
+            settings,
+            Arc::new(crate::MemoryHeapStorage::default()),
+        )
+        .service();
+        Self::from_service(service)
+    }
+
+    pub(crate) fn from_service(service: Executions) -> Result<Self, String> {
         let policy = service.policy().map_err(|e| e.message())?;
         Host::validate(policy)?;
         Ok(Self { service })
@@ -158,32 +182,4 @@ impl QuickJs {
         }
         mcp::call_tool(&self.service, name, arguments).map_err(|e| e.message.into_owned())
     }
-}
-
-/// An in-process cell owns a fresh guest. Only the session's explicit
-/// store and the per-cell host supplied by the embedding application cross it.
-#[cfg(feature = "network")]
-pub(crate) fn run_cell(
-    config: Config,
-    host: Option<Arc<dyn ToolHost>>,
-    input: crate::engine::RunJs,
-    observer: Rc<dyn crate::engine::Observer>,
-) -> Result<crate::engine::Finished, String> {
-    let guest = match host {
-        Some(host) => QuickJs::with_tools(config, host)?,
-        None => QuickJs::new(config)?,
-    };
-    let policy = guest
-        .service
-        .policy()
-        .map_err(|e| e.message())?
-        .authorize(input.code_bytes())
-        .map_err(|e| e.message())?;
-    Ok(crate::engine::run_js(
-        input,
-        policy,
-        Default::default(),
-        observer,
-        None,
-    ))
 }

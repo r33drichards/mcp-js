@@ -138,27 +138,59 @@ bindings for targets that require them.
 The separate `mcp-js-uniffi` adapter in `mcp-js-runtime/uniffi/` provides
 the [QuickJS-only foreign bindings](../how-to/generate-uniffi-bindings.md#generate-quickjs-bindings-without-v8).
 
-### Live cells in Rust
+### Rust execution API
 
-The default `network` feature exposes `mcp_js_runtime::cells`. Its
-`CellSession: Send + Sync` trait supports `start`, `wait`, `is_finished`,
-`preempt`, `terminate`, `snapshot` and `shutdown`. The QuickJS `Session`
-implementation requires threads, including on `wasm32-wasmer-wasi`.
-The current V8 adapter and UniFFI bindings expose the tool interface only.
-V8's own execution IDs, cancellation and configured heaps remain available.
+Use the default features of `mcp-js-runtime` from a checkout or a release
+candidate that includes the execution API. Version `0.1.0` predates it.
+The Rust `Runtime` uses `Submit` and `ExecutionService` for typed requests
+and execution records. The generated `EmbeddedRuntime` bindings continue
+to expose the [tool interface](#embedded-tool-interface).
 
-- Each session allows 8 workers and up to 64 unconsumed cells.
-- `wait` returns new `Text` and `Notify` events up to the next boundary.
-  The per-cell limit is 256 KiB or 4096 events, including explicit yields.
-  A terminal result is consumed once. Further waits return `Unknown`.
-- Each cell has fresh globals. The shared JSON store accepts up to 1024
-  keys and 256 KiB. Writes are visible as soon as `store` succeeds and
-  survive cancellation. Missing keys return `undefined` from `load`.
-- `Session::restore` accepts this store. Live workers, tool calls and
-  engine heaps are outside the snapshot. WASIX server snapshot IDs and
-  V8 heap IDs are specific to their respective engines.
+| Rust operation | Result on success |
+| --- | --- |
+| `submit_execution(request)`, `submit_execution_async(request).await` | A new execution ID. `ExecutionRequest` accepts `code`, optional limits, `snapshot` and an optional input `heap`. |
+| `get_execution(id)` | `ExecutionDetails` with status, timestamps, error, optional output heap ID and artifact metadata. |
+| `list_executions()` | Retained `ExecutionSummary` records. |
+| `get_execution_output(id, query)` | A console page with line and byte coordinates. Pass `OutputQuery::default()` for the first page. |
+| `wait_execution(id, timeout)` | An `Observation` containing new events, an `ExecutionStatus` and an optional error. This call blocks the observing thread. |
+| `preempt_execution(id)` | Wakes the observer and leaves the script running. |
+| `cancel_execution(id)` | Requests cancellation. The terminal observation remains available to the waiter. |
+| `shutdown_executions()` | Stops accepting typed submissions through this handle and its clones. Signals outstanding executions. |
 
-See [Observe a live session](../how-to/rust-runtime.md#observe-a-live-session).
+Wait on IDs submitted through this runtime. A timeout or preemption can
+return `Yielded`. The execution deadline still applies. A waiter receives
+`Completed`, `Failed` or `Terminated` once. Later waits return `Unknown`.
+Reading an observation leaves the execution record and its console pages
+available for the duration of the engine's retention policy.
+Embedded QuickJS retains up to 64 execution records. It evicts the oldest
+finished record first, even when its terminal observation is unread.
+Waiting on an evicted ID returns `Unknown`.
+
+| Capability | QuickJS | Native V8 |
+| --- | --- | --- |
+| Construction | `Runtime::quickjs(config)` or `Runtime::quickjs_with_storage(config, storage)` on a thread-capable host | `Engine::as_runtime()` with the server's `embedded-quickjs` feature |
+| Snapshot policy | Set `snapshot: true` or supply an input `heap` to save on success. A custom policy must grant `save_heap` and, for restore, `restore_heap`. | Configure `EngineConfig.heap_store` to save successful executions automatically. Snapshot requests fail when storage is disabled. |
+| Snapshot contents | [Data on new global properties](wasm-server.md#heap-snapshots), up to 256 KiB and 4096 graph nodes | [V8 snapshots](embedded-runtime.md) subject to engine profile and memory limits |
+| Output | Console lines and guest `execution.emit(value)`, `execution.notify(value)` and `execution.yield()` helpers for typed requests | Indexed console output |
+| Tool source | Managed MCP servers or a per-request `ExecutionHost` with an explicit policy | Configured MCP servers. Per-request `ExecutionHost` is unsupported. |
+
+For a QuickJS request, `ExecutionContext` carries the execution ID, the
+caller's `call_id`, a deadline and a cancellation signal. Returning
+`true` from `ExecutionHost::notify` consumes the message immediately.
+The default `false` delivers it as `Event::Notify` in a later observation.
+
+Both engines use the same `BlobStorage` trait, also exported as
+`server::engine::heap_storage::HeapStorage` in combined builds. For
+QuickJS, supply an `Arc<dyn BlobStorage>` that implements `put_immutable`
+and `get_bounded`. The default `MemoryHeapStorage` keeps the 64 most
+recently saved distinct snapshots. Each engine encodes its own snapshots,
+so a saved heap ID must be restored by the same engine type with access
+to the same storage namespace. Give mutually untrusted callers separate
+QuickJS storage namespaces. Embedded QuickJS treats access to the store
+as the caller boundary.
+
+See [Restore a QuickJS heap in a new runtime](../how-to/rust-runtime.md#restore-a-quickjs-heap-in-a-new-runtime)
+and [Observe and cancel a running script](../how-to/rust-runtime.md#observe-and-cancel-a-running-script).
 
 ### V8 with downstream MCP
 

@@ -2,6 +2,7 @@
 //! guest, MCP and REST readers. Execution history keeps only the inline metadata.
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use rmcp::model::ContentBlock;
@@ -21,12 +22,12 @@ const MAX_OPERATIONS: usize = 128;
 /// checks. A listing grant alone does not make every key visible.
 #[derive(Clone)]
 pub struct Access {
-    store: Rc<dyn Store>,
+    store: Arc<dyn Store>,
     policy: Policy,
 }
 
 impl Access {
-    pub fn new(store: Rc<dyn Store>, policy: Policy) -> Self {
+    pub fn new(store: Arc<dyn Store>, policy: Policy) -> Self {
         Self { store, policy }
     }
 
@@ -150,13 +151,13 @@ struct Inline {
 pub struct Artifacts {
     inline: Vec<Inline>,
     #[serde(skip)]
-    store: Option<Rc<dyn Store>>,
+    store: Option<Arc<dyn Store>>,
     #[serde(skip)]
     execution_id: Option<String>,
 }
 
 impl Artifacts {
-    pub fn new(store: Option<Rc<dyn Store>>, execution_id: Option<String>) -> Self {
+    pub fn new(store: Option<Arc<dyn Store>>, execution_id: Option<String>) -> Self {
         Self {
             inline: Vec::new(),
             store,

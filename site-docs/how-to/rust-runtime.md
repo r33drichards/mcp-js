@@ -112,33 +112,92 @@ the runtime opens no MCP connection for this example. To also expose
 [`mcp_proxy` access](../reference/wasm-server.md#policy-inputs) for
 `tools/list` and `tools/call`. Keep the `mcp_tools` invocation grant.
 
-## Observe a live session
+## Restore a QuickJS heap in a new runtime
 
-Use the default features of the source checkout. The initial registry
-release predates the [live cell API](../reference/uniffi-bindings.md#live-cells-in-rust).
-Use one `Arc<dyn CellSession>` per caller. Start with `Session::new(config)`.
+Use a source checkout or pin a release candidate that includes the
+[shared execution API](../reference/uniffi-bindings.md#rust-execution-api).
+The initial `0.1.0` release predates it. For a checkout beside `inventory/`,
+replace the runtime dependency with the following entry.
 
-1. Pass a `CellRequest` with the script and your correlation ID to
-   `start`. Supply `None` for a local script. For tools, implement
-   `CellHost` with the same explicit grants used above and pass the host
-   with the request. Keep application-specific tool aliases in host code.
-2. Call `wait` on a blocking thread. Forward each returned event once.
-   On `Yielded`, wait again when ready. To interrupt an outstanding wait
-   without stopping the script, call `preempt` on another thread.
-3. For immediate messages between waits, forward `CellHost::notify`
-   to your application's event queue and return `true`. Returning `false`
-   leaves the message in the next observation.
-4. Call `terminate` to stop one cell. Handle its returned observation.
-   Pass the deadline and `CellContext::is_cancelled()` through to pending
-   host operations. Call `shutdown` when closing the session.
-5. Persist `snapshot()` in your own storage. Use `Session::restore(config,
-   snapshot)` to open a new session with those values. Host operations
-   and scripts are never replayed.
+```toml
+mcp-js-runtime = { path = "../mcp-js/mcp-js-runtime" }
+```
+
+Keep the default features. Replace `inventory/src/main.rs` with this
+example. It gives two runtimes access to one caller's heap store.
+Each runtime has independent execution history.
+
+```rust
+use mcp_js_runtime::{
+    BlobStorage, Config, ExecutionRequest, ExecutionStatus, MemoryHeapStorage,
+    OutputQuery, Runtime,
+};
+use std::{sync::Arc, time::Duration};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let storage: Arc<dyn BlobStorage> = Arc::new(MemoryHeapStorage::default());
+    let first = Runtime::quickjs_with_storage(Config::default(), storage.clone())?;
+    let id = first.submit_execution(ExecutionRequest {
+        code: "globalThis.stock = {tea: 12}".into(),
+        snapshot: true,
+        ..Default::default()
+    })?;
+    let timeout = Duration::from_secs(5);
+    assert_eq!(first.wait_execution(&id, timeout)?.status, ExecutionStatus::Completed);
+    let heap = first.get_execution(&id)?.heap.ok_or("missing heap")?;
+    drop(first);
+
+    let second = Runtime::quickjs_with_storage(Config::default(), storage)?;
+    let next = second.submit_execution(ExecutionRequest {
+        code: "console.log(--globalThis.stock.tea)".into(),
+        heap: Some(heap),
+        ..Default::default()
+    })?;
+    assert_eq!(second.wait_execution(&next, timeout)?.status, ExecutionStatus::Completed);
+    let output = second.get_execution_output(&next, OutputQuery::default())?;
+    println!("{}", output.page.data);
+    Ok(())
+}
+```
+
+Run `cargo run`. Expect `11`. To create a different branch of the same
+inventory, submit another script with the original heap ID. Restore loads
+the saved data without repeating the first script's actions.
+
+For persistence across process restarts, supply a durable `BlobStorage`
+implementation and save the heap ID with the caller's application data.
+Give each caller a separate storage namespace. For a custom QuickJS policy,
+grant `run_js`, `save_heap`, `restore_heap`, `get_execution` and
+`get_execution_output` as needed.
+
+## Observe and cancel a running script
+
+Use the same `Runtime` methods with QuickJS or a native V8 engine's
+`as_runtime()` handle. Use console output for portable scripts.
+
+1. Keep the ID returned by `submit_execution`. Call `wait_execution` on
+   a blocking thread and process the new events in each observation.
+   On `ExecutionStatus::Yielded`, wait again when ready.
+2. To wake a wait while leaving the script running, call
+   `preempt_execution(&id)` from a clone of the runtime on another thread.
+3. To stop the script, call `cancel_execution(&id)`. Let the waiter
+   consume the terminal observation. Check `get_execution(&id)` for
+   the retained result. Cancellation cannot undo dispatched I/O.
+
+For QuickJS, use `execution.emit(value)` to produce an event and
+`execution.yield()` to end the current observation. To receive
+`execution.notify(value)` between waits, implement `ExecutionHost` and
+pass it in `ExecutionRequest.host` with an explicit tool policy. Return
+`true` from `notify` after forwarding the event to your application or
+`false` to leave it in the next observation. Propagate the deadline and
+`ExecutionContext::is_cancelled()` to pending tool calls.
 
 ## Call from an asynchronous application
 
 Use `runtime.list_tools_async().await` and
-`runtime.call_tool_async("run_js", arguments).await`. Give each caller
+`runtime.call_tool_async("run_js", arguments).await`. For a typed submission,
+await `runtime.submit_execution_async(request)` and move subsequent
+`wait_execution` calls to a blocking thread. Give each caller
 a separate runtime to isolate [execution history and artifacts](../concepts/static-uniffi.md#what-an-embedded-runtime-keeps).
 
 The callbacks run synchronously on the QuickJS worker. Pass the supplied

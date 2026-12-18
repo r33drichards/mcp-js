@@ -101,8 +101,10 @@ impl ToolProvider for RunJs {
 fn execution_error(error: Error) -> ErrorData {
     let code = match error {
         #[cfg(all(feature = "network", feature = "command"))]
-        Error::InvalidHeap | Error::JobUnavailable | Error::NotActive => ErrorCode::INVALID_PARAMS,
-        #[cfg(all(feature = "network", feature = "command"))]
+        Error::JobUnavailable | Error::NotActive => ErrorCode::INVALID_PARAMS,
+        #[cfg(feature = "network")]
+        Error::InvalidHeap => ErrorCode::INVALID_PARAMS,
+        #[cfg(feature = "network")]
         Error::HeapMissing => ErrorCode(-32004),
         Error::InvalidId | Error::InvalidRange | Error::InvalidKey => ErrorCode::INVALID_PARAMS,
         Error::Denied => ErrorCode(-32003),

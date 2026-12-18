@@ -14,7 +14,7 @@ path = "src/main.rs"
 [features]
 v8-sandbox = ["v8/v8_enable_sandbox"]
 legacy-v8 = []
-embedded-quickjs = ["dep:mcp-js-runtime"]
+embedded-quickjs = ["dep:mcp-js-runtime", "mcp-metadata-store/embedded-quickjs"]
 
 [dependencies]
 mcp-js-runtime = { path = "../mcp-js-runtime", optional = true }

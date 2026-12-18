@@ -1,7 +1,7 @@
 //! Caller-scoped artifact storage. The key namespace is independent of
 //! execution history so evicting a run never invalidates its artifacts.
-use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 pub use crate::artifact_service::{Artifact as Stored, ArtifactMeta as Meta};
 use crate::executions::Error;
@@ -9,7 +9,7 @@ use crate::executions::Error;
 pub(crate) const MAX_BYTES: usize = 256 * 1024;
 const CAPACITY: usize = 128;
 
-pub trait Store {
+pub trait Store: Send + Sync {
     fn put(&self, artifact: Stored) -> Result<(), Error>;
     fn get(&self, key: &str) -> Result<Option<Stored>, Error>;
     fn list(&self) -> Result<Vec<Meta>, Error>;
@@ -38,12 +38,12 @@ fn validate(meta: &Meta, size: u64) -> Result<(), Error> {
 
 /// A stdio process serves a single caller.
 #[derive(Default)]
-pub struct Memory(RefCell<BTreeMap<String, Stored>>);
+pub struct Memory(Mutex<BTreeMap<String, Stored>>);
 
 impl Store for Memory {
     fn put(&self, artifact: Stored) -> Result<(), Error> {
         validate(&artifact.meta, artifact.bytes.len() as u64)?;
-        let mut records = self.0.borrow_mut();
+        let mut records = self.0.lock().map_err(|_| Error::ArtifactStorage)?;
         if records.len() >= CAPACITY && !records.contains_key(&artifact.meta.key) {
             return Err(Error::ArtifactFull);
         }
@@ -52,11 +52,22 @@ impl Store for Memory {
     }
 
     fn get(&self, key: &str) -> Result<Option<Stored>, Error> {
-        Ok(self.0.borrow().get(key).cloned())
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| Error::ArtifactStorage)?
+            .get(key)
+            .cloned())
     }
 
     fn list(&self) -> Result<Vec<Meta>, Error> {
-        Ok(self.0.borrow().values().map(|a| a.meta.clone()).collect())
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| Error::ArtifactStorage)?
+            .values()
+            .map(|a| a.meta.clone())
+            .collect())
     }
 }
 

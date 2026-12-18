@@ -1,9 +1,16 @@
 //! Supply the existing engine to the same Rust and UniFFI hosts as QuickJS.
+use super::execution_service::{ExecutionService as NativeService, Submit};
 use super::{EmbeddedRuntime, Engine};
 use async_trait::async_trait;
-use mcp_js_runtime::{Backend, Runtime, RuntimeError, ToolDefinition};
+use mcp_js_runtime::{
+    Backend, ConsoleOutputPage, Event, ExecutionDetails, ExecutionOutput, ExecutionRequest,
+    ExecutionService, ExecutionStatus, ExecutionSummary, Observation, OutputQuery, Runtime,
+    RuntimeError, ToolDefinition,
+};
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[uniffi::export]
 impl EmbeddedRuntime {
@@ -14,12 +21,35 @@ impl EmbeddedRuntime {
     }
 }
 
-struct V8(Arc<Engine>);
+struct V8 {
+    engine: Arc<Engine>,
+    // Only delivery positions belong to the adapter. V8 owns the scheduler,
+    // cancellation, indexed output, execution records and heap storage.
+    cursors: Mutex<Option<HashMap<String, Arc<Cursor>>>>,
+}
+
+#[derive(Default)]
+struct Cursor {
+    position: Mutex<Position>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Position {
+    next_line: u64,
+    preempted: bool,
+    consumed: bool,
+}
 
 impl Engine {
-    /// Adapt this engine to the engine-independent Rust interface.
+    /// Adapt this engine to the engine-independent Rust interface. A configured
+    /// V8 heap store saves every successful execution, including submissions
+    /// without an explicit snapshot request.
     pub fn as_runtime(self: &Arc<Self>) -> Runtime {
-        Runtime::new(V8(self.clone()))
+        Runtime::new(V8 {
+            engine: self.clone(),
+            cursors: Mutex::new(Some(HashMap::new())),
+        })
     }
 }
 
@@ -27,17 +57,250 @@ fn operation(error: impl ToString) -> RuntimeError {
     RuntimeError::Operation(error.to_string())
 }
 
+// Native records carry local UniFFI derives. The Rust API uses the same
+// wire types without depending on the bindings generator.
+impl ExecutionService for V8 {
+    type Error = RuntimeError;
+
+    fn execution_summaries(&self) -> Result<Vec<ExecutionSummary>, RuntimeError> {
+        Ok(self
+            .engine
+            .execution_summaries()
+            .map_err(operation)?
+            .into_iter()
+            .map(|row| ExecutionSummary {
+                id: row.id,
+                status: row.status,
+                started_at: row.started_at,
+                completed_at: row.completed_at,
+            })
+            .collect())
+    }
+
+    fn execution_info(&self, id: &str) -> Result<ExecutionDetails, RuntimeError> {
+        let row = self.engine.execution_info(id).map_err(operation)?;
+        Ok(ExecutionDetails {
+            execution_id: row.execution_id,
+            status: row.status,
+            result: row.result,
+            heap: row.heap,
+            fs: row.fs,
+            error: row.error,
+            started_at: row.started_at,
+            completed_at: row.completed_at,
+            artifacts: row.artifacts,
+        })
+    }
+
+    fn execution_output(
+        &self,
+        id: &str,
+        query: OutputQuery,
+    ) -> Result<ExecutionOutput, RuntimeError> {
+        let row = self
+            .engine
+            .execution_output(
+                id,
+                super::console_page::OutputQuery {
+                    line_offset: query.line_offset,
+                    line_limit: query.line_limit,
+                    byte_offset: query.byte_offset,
+                    byte_limit: query.byte_limit,
+                },
+            )
+            .map_err(operation)?;
+        let page = row.page;
+        Ok(ExecutionOutput {
+            execution_id: row.execution_id,
+            status: row.status,
+            page: ConsoleOutputPage {
+                data: page.data,
+                start_line: page.start_line,
+                end_line: page.end_line,
+                next_line_offset: page.next_line_offset,
+                total_lines: page.total_lines,
+                start_byte: page.start_byte,
+                end_byte: page.end_byte,
+                next_byte_offset: page.next_byte_offset,
+                total_bytes: page.total_bytes,
+                has_more: page.has_more,
+            },
+        })
+    }
+}
+
+impl V8 {
+    fn cursor(&self, id: &str) -> Option<Arc<Cursor>> {
+        self.cursors.lock().unwrap().as_ref()?.get(id).cloned()
+    }
+}
+
 #[async_trait]
 impl Backend for V8 {
     fn check_blocking(&self) -> Result<(), RuntimeError> {
         match tokio::runtime::Handle::try_current() {
-            Ok(_) => Err(operation("Use the asynchronous tool methods inside Tokio")),
+            Ok(_) => Err(operation("Use the asynchronous methods inside Tokio")),
             Err(_) => Ok(()),
         }
     }
 
+    fn execution_service(
+        &self,
+    ) -> Result<&dyn ExecutionService<Error = RuntimeError>, RuntimeError> {
+        Ok(self)
+    }
+
+    async fn submit_execution(&self, request: ExecutionRequest) -> Result<String, RuntimeError> {
+        if self.cursors.lock().unwrap().is_none() {
+            return Err(operation("Execution adapter is shut down"));
+        }
+        if request.host.is_some() {
+            // Native HostToolRun is a text-only channel with different
+            // semantics. Never silently fall back to a managed MCP server.
+            return Err(operation(
+                "V8 requires configured MCP servers or a native HostToolRun",
+            ));
+        }
+        if (request.snapshot || request.heap.is_some()) && !self.engine.heap_enabled() {
+            return Err(operation("V8 snapshots require EngineConfig.heap_store"));
+        }
+        let id = self
+            .engine
+            .submit(super::ExecutionRequest {
+                code: request.code,
+                heap: request.heap,
+                heap_memory_max_mb: request.heap_memory_max_mb.map(|mb| mb as u64),
+                execution_timeout_secs: request.execution_timeout_secs,
+                file: None,
+                fs: None,
+                session: None,
+                tags: None,
+                mcp_headers: None,
+            })
+            .await
+            .map_err(operation)?;
+        let mut cursors = self.cursors.lock().unwrap();
+        let Some(open) = cursors.as_mut() else {
+            // A concurrent shutdown won while the native submit was in flight.
+            drop(cursors);
+            let _ = self.engine.cancel_execution(id);
+            return Err(operation("Execution adapter is shut down"));
+        };
+        // A host may use lookup alone and never consume observations. Drop
+        // cursors whose native records the execution registry has evicted.
+        if open.len() >= super::execution::MAX_RETAINED_EXECUTIONS
+            && let Some(registry) = &self.engine.execution_registry
+        {
+            open.retain(|id, _| registry.get_status(id).is_some());
+        }
+        open.insert(id.clone(), Arc::default());
+        Ok(id)
+    }
+
+    fn cancel_execution(&self, id: &str) -> Result<(), RuntimeError> {
+        self.engine
+            .cancel_execution(id.to_owned())
+            .map_err(operation)?;
+        if let Some(cursor) = self.cursor(id) {
+            cursor.changed.notify_all();
+        }
+        Ok(())
+    }
+
+    fn wait_execution(&self, id: &str, timeout: Duration) -> Result<Observation, RuntimeError> {
+        let Some(cursor) = self.cursor(id) else {
+            return Ok(Observation::unknown());
+        };
+        let start = Instant::now();
+        let mut position = cursor.position.lock().unwrap();
+        let (mut status, mut error) = loop {
+            if position.consumed {
+                return Ok(Observation::unknown());
+            }
+            let info = self.engine.execution_info(id).map_err(operation)?;
+            match info.status.as_str() {
+                "running" | "pending" => {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if std::mem::take(&mut position.preempted) || remaining.is_zero() {
+                        break (ExecutionStatus::Yielded, None);
+                    }
+                    // V8 completion updates its native indexed registry. Poll
+                    // it at the same cadence as Engine::await_execution.
+                    (position, _) = cursor
+                        .changed
+                        .wait_timeout(position, remaining.min(Duration::from_millis(25)))
+                        .unwrap();
+                }
+                "completed" => break (ExecutionStatus::Completed, None),
+                "cancelled" => break (ExecutionStatus::Terminated, None),
+                _ => break (ExecutionStatus::Failed, info.error),
+            }
+        };
+        let query = super::console_page::OutputQuery {
+            line_offset: Some(position.next_line.max(1)),
+            line_limit: Some(super::console_page::MAX_CONSOLE_OUTPUT_PAGE_LINES),
+            ..Default::default()
+        };
+        let page = self
+            .engine
+            .execution_output(id, query)
+            .map_err(operation)?
+            .page;
+        // A native output page may stop in the middle of a line while
+        // V8 is still writing. Leave the fragment in the indexed store
+        // until its terminating newline or the final flush is visible.
+        let end = match status {
+            ExecutionStatus::Yielded => page.end_line.min(page.total_lines),
+            _ => page.end_line,
+        };
+        let count = (end + 1).saturating_sub(position.next_line.max(1));
+        let output = page
+            .data
+            .split('\n')
+            .take(count as usize)
+            .map(|line| Event::Text(line.to_owned()))
+            .collect();
+        position.next_line = position.next_line.max(end + 1);
+        if page.has_more {
+            status = ExecutionStatus::Yielded;
+            error = None;
+        }
+        if status != ExecutionStatus::Yielded {
+            position.consumed = true;
+            if let Some(open) = self.cursors.lock().unwrap().as_mut() {
+                open.remove(id);
+            }
+            cursor.changed.notify_all();
+        }
+        Ok(Observation {
+            status,
+            output,
+            error,
+        })
+    }
+
+    fn preempt_execution(&self, id: &str) -> Result<(), RuntimeError> {
+        if let Some(cursor) = self.cursor(id) {
+            cursor.position.lock().unwrap().preempted = true;
+            cursor.changed.notify_all();
+        }
+        Ok(())
+    }
+
+    fn shutdown_executions(&self) -> Result<(), RuntimeError> {
+        // The caller may own other handles to this engine. Cancel only the
+        // submissions made through this adapter and leave the engine open.
+        let cursors = self.cursors.lock().unwrap().take().unwrap_or_default();
+        for (id, cursor) in cursors {
+            let _ = self.engine.cancel_execution(id);
+            cursor.position.lock().unwrap().consumed = true;
+            cursor.changed.notify_all();
+        }
+        Ok(())
+    }
+
     async fn list(&self) -> Result<Vec<ToolDefinition>, RuntimeError> {
-        self.0
+        self.engine
             .list_tools_async()
             .await
             .map_err(operation)?
@@ -55,7 +318,7 @@ impl Backend for V8 {
 
     async fn call(&self, name: &str, arguments: Value) -> Result<Value, RuntimeError> {
         let result = self
-            .0
+            .engine
             .invoke_mcp_tool(name.to_owned(), arguments.to_string())
             .await
             .map_err(operation)?;

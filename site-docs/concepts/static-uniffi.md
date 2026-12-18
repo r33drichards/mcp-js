@@ -13,7 +13,7 @@ linked by that build.
 
 A Rust application can [embed QuickJS with `mcp-js-runtime`](../tutorials/wasm-server.md#embed-quickjs-in-rust).
 It passes JSON values directly to the runtime. The `mcp-js-uniffi`
-adapter makes the same operations available to foreign languages by
+adapter makes the same MCP tool operations available to foreign languages by
 converting between those values and JSON strings. The runtime's
 `Backend` trait lets the combined bindings route calls to either
 QuickJS or a configured V8 engine. The application selects its engine
@@ -54,8 +54,11 @@ configured policies, stores and managed clients. The QuickJS runtime
 owns a worker so its thread-local engine stays on one thread even when
 different callers use the bindings.
 
-In QuickJS, each `run_js` starts a fresh context. Its variables and
-downstream sessions end with that invocation. Execution history and
+In QuickJS, each `run_js` starts a fresh context. Downstream sessions
+end with that invocation. A Rust host can [save and restore supported
+global data](../how-to/rust-runtime.md#restore-a-quickjs-heap-in-a-new-runtime)
+by passing a heap ID. QuickJS and V8 use the same blob storage contract
+and encode snapshots in their own formats. Execution history and
 artifact bytes belong to the engine and remain available across calls
 through the same handle. Cloned Rust handles also share this state.
 Give unrelated callers separate engines. For

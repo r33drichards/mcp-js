@@ -73,6 +73,12 @@ pub trait MetadataStore: Send + Sync {
 pub mod runtime_tree;
 pub use runtime_tree::{RuntimeStore, RuntimeTree};
 
+// In a combined host both engines must accept the very same trait object.
+// A metadata-only build uses the portable contract without compiling QuickJS.
+#[cfg(feature = "embedded-quickjs")]
+pub use mcp_js_runtime::blob;
+#[cfg(not(feature = "embedded-quickjs"))]
+#[path = "../../../mcp-js-runtime/src/shared/engine/blob.rs"]
 pub mod blob;
 
 pub mod content;

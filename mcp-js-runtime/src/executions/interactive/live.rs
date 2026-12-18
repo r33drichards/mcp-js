@@ -1,5 +1,7 @@
-use super::{CellStatus, Event, Observation, Store, lock};
-use crate::engine::Finished;
+use super::{Delegate, Event, ExecutionStatus, Observation, lock};
+use crate::engine::Observer;
+use rquickjs::{Ctx, Function};
+use std::time::Instant;
 use std::{
     collections::VecDeque,
     sync::{
@@ -20,7 +22,8 @@ struct Output {
     current: Vec<Event>,
     bytes: usize,
     events: usize,
-    status: Option<CellStatus>,
+    overflow: bool,
+    status: Option<ExecutionStatus>,
     error: Option<String>,
 }
 
@@ -32,14 +35,14 @@ impl Output {
     fn drain(&mut self) -> Observation {
         if let Some(output) = self.ready.pop_front() {
             return Observation {
-                status: CellStatus::Yielded,
+                status: ExecutionStatus::Yielded,
                 output,
                 error: None,
             };
         }
-        let status = self.status.unwrap_or(CellStatus::Yielded);
+        let status = self.status.unwrap_or(ExecutionStatus::Yielded);
         if self.status.is_some() {
-            self.status = Some(CellStatus::Unknown);
+            self.status = Some(ExecutionStatus::Unknown);
         }
         Observation {
             status,
@@ -49,18 +52,18 @@ impl Output {
     }
 }
 
-pub(super) struct Live {
+pub(crate) struct Live {
     pub(super) cancelled: Arc<AtomicBool>,
-    pub(super) store: Arc<Mutex<Store>>,
+    console: Mutex<String>,
     output: Mutex<Output>,
     changed: Condvar,
 }
 
 impl Live {
-    pub(super) fn new(store: Arc<Mutex<Store>>) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             cancelled: Arc::default(),
-            store,
+            console: Mutex::default(),
             output: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -86,16 +89,16 @@ impl Live {
 
     fn reserve(&self, bytes: usize) -> bool {
         let mut state = lock(&self.output);
-        if state.status.is_some() {
+        if state.status.is_some() || state.overflow {
             return false;
         }
         state.events += 1;
         state.bytes += bytes;
         if state.bytes > MAX_OUTPUT || state.events > MAX_EVENTS {
-            state.status = Some(CellStatus::Failed);
-            state.error = Some("Cell output exceeded 256 KiB or 4096 events".into());
+            // Publish the failure through the execution service before
+            // waking a terminal waiter. An interrupt alone means cancelled.
+            state.overflow = true;
             self.cancelled.store(true, Ordering::Release);
-            self.changed.notify_all();
             return false;
         }
         true
@@ -142,51 +145,83 @@ impl Live {
         );
     }
 
-    pub(super) fn is_finished(&self) -> bool {
-        matches!(
-            lock(&self.output).status,
-            Some(CellStatus::Completed | CellStatus::Failed)
-        )
+    pub(super) fn console_text(&self) -> String {
+        lock(&self.console).clone()
     }
 
-    pub(super) fn finish(&self, result: Result<Finished, String>) {
+    pub(super) fn check_output(&self) -> Result<(), String> {
+        match lock(&self.output).overflow {
+            true => Err("Execution output exceeded 256 KiB or 4096 events".into()),
+            false => Ok(()),
+        }
+    }
+
+    pub(super) fn finish(&self, status: &str, error: Option<String>) {
         let mut state = lock(&self.output);
         if state.status.is_some() {
             return;
         }
-        let (status, error) = match result {
-            Ok(done) => match done.status {
-                "completed" => (CellStatus::Completed, None),
-                "cancelled" => (CellStatus::Terminated, None),
-                _ => (CellStatus::Failed, done.error),
-            },
-            Err(error) => (CellStatus::Failed, Some(error)),
-        };
-        state.status = Some(status);
+        state.status = Some(match status {
+            "completed" => ExecutionStatus::Completed,
+            "cancelled" => ExecutionStatus::Terminated,
+            _ => ExecutionStatus::Failed,
+        });
         state.error = error;
         self.changed.notify_all();
     }
 
-    pub(super) fn terminate(&self) -> Observation {
+    pub(super) fn cancel(&self) {
         let mut state = lock(&self.output);
-        if state.status.is_none() {
-            self.cancelled.store(true, Ordering::Release);
-            state.status = Some(CellStatus::Terminated);
-        }
-        let mut output: Vec<Event> = state.ready.drain(..).flatten().collect();
-        output.append(&mut state.current);
-        state.current = output;
+        self.cancelled.store(true, Ordering::Release);
+        let mut events: Vec<_> = state.ready.drain(..).flatten().collect();
+        events.append(&mut state.current);
+        state.current = events;
+        state.status = Some(ExecutionStatus::Terminated);
         self.changed.notify_all();
-        state.drain()
+    }
+}
+
+pub(super) struct Monitor {
+    pub live: Arc<Live>,
+    pub delegate: Option<Arc<Delegate>>,
+}
+
+impl Observer for Monitor {
+    fn interrupted(&self, _: &str) -> bool {
+        self.live.cancelled.load(Ordering::Acquire)
     }
 
-    /// Serialize commits with termination so that a stopped cell can never
-    /// change the session after the host has received its terminal result.
-    pub(super) fn commit(&self, key: String, value: String) -> Result<(), &'static str> {
-        let state = lock(&self.output);
-        if state.status.is_some() {
-            return Err("Cell terminated");
-        }
-        lock(&self.store).insert(key, value)
+    fn sleep(&self, delay: Duration) {
+        self.live.sleep(delay);
+    }
+
+    fn console(&self, message: &str) {
+        let mut text = lock(&self.live.console);
+        text.push_str(message);
+        text.push('\n');
+        drop(text);
+        self.live.emit(Some(Event::Text(message.to_owned())));
+    }
+
+    fn install<'js>(&self, ctx: &Ctx<'js>, deadline: Instant) -> rquickjs::Result<()> {
+        let text = self.live.clone();
+        let notify = self.live.clone();
+        let delegate = self.delegate.clone();
+        let control = self.live.clone();
+        let install: Function = ctx.eval(include_str!("events.js"))?;
+        install.call((
+            Function::new(ctx.clone(), move |message: String| {
+                text.emit(Some(Event::Text(message)))
+            })?,
+            Function::new(ctx.clone(), move |message: String| {
+                notify.notify(message, |message| {
+                    delegate.as_ref().is_some_and(|host| {
+                        host.context(deadline)
+                            .is_ok_and(|ctx| host.host.notify(message, &ctx))
+                    })
+                })
+            })?,
+            Function::new(ctx.clone(), move || control.emit(None))?,
+        ))
     }
 }

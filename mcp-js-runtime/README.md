@@ -68,32 +68,41 @@ imports or filesystem access. Use `list_tools_async().await` and
 Native execution shares the host's address space. Use process isolation
 when a fatal engine error must leave the application running.
 
-## Run live cells in Rust
+## Submit an execution and restore its heap
 
-Use a source checkout for this API until the next crate release. Version
-`0.1.0` predates it. Enable the default `network` feature on a native or
-thread-capable WASIX host. An application can accept `Arc<dyn CellSession>`
-and choose the implementation when opening a session. The supplied
-implementation uses QuickJS.
+Use a source checkout or an exact release candidate that includes the
+execution API. The initial `0.1.0` release predates it. Keep the default
+`network` feature enabled and use a native or thread-capable WASIX host.
+
+Submit a script and keep its execution ID to observe progress. After the
+script finishes, use the heap ID from its record to start another run
+with the saved data.
 
 ```rust
 # #[cfg(feature = "network")]
-# fn example() -> Result<(), String> {
-use mcp_js_runtime::{Config, cells::{CellRequest, CellSession, CellStatus, Event, Session}};
-use std::{sync::Arc, time::Duration};
+# fn example() -> Result<(), Box<dyn std::error::Error>> {
+use mcp_js_runtime::{Config, Event, ExecutionRequest, ExecutionStatus, Runtime};
+use std::time::Duration;
 
-let session: Arc<dyn CellSession> = Arc::new(Session::new(Config::default())?);
-let id = session.start(CellRequest {
-    code: "store('count', 41); yield_control(); text(load('count') + 1)".into(),
+let runtime = Runtime::quickjs(Config::default())?;
+let id = runtime.submit_execution(ExecutionRequest {
+    code: "globalThis.count = 41; execution.yield()".into(),
+    snapshot: true,
     ..Default::default()
-}, None)?;
+})?;
 let wait = Duration::from_secs(5);
-assert_eq!(session.wait(&id, wait).status, CellStatus::Yielded);
-let result = session.wait(&id, wait);
-assert_eq!(result.status, CellStatus::Completed);
+assert_eq!(runtime.wait_execution(&id, wait)?.status, ExecutionStatus::Yielded);
+assert_eq!(runtime.wait_execution(&id, wait)?.status, ExecutionStatus::Completed);
+let heap = runtime.get_execution(&id)?.heap.ok_or("missing heap")?;
+
+let next = runtime.submit_execution(ExecutionRequest {
+    code: "console.log(++globalThis.count)".into(),
+    heap: Some(heap),
+    ..Default::default()
+})?;
+let result = runtime.wait_execution(&next, wait)?;
+assert_eq!(result.status, ExecutionStatus::Completed);
 assert_eq!(result.output, [Event::Text("42".into())]);
-let restored = Session::restore(Config::default(), session.snapshot())?;
-assert_eq!(restored.snapshot()["count"], 41);
 # Ok(())
 # }
 # fn main() {
@@ -102,12 +111,16 @@ assert_eq!(restored.snapshot()["count"], 41);
 # }
 ```
 
-Each cell starts with fresh globals. Only `store(key, value)` writes to the
-session's JSON store. `wait` blocks the observing thread and drains new
-events. A timeout, `preempt` or `yield_control()` leaves execution running.
-`terminate` requests cancellation and consumes the remaining observation.
-Implement `CellHost` for per-cell tools and optional live notifications.
-The application owns routing, durable storage and cancellation of host I/O.
+QuickJS saves supported data reachable from new properties of `globalThis`.
+Functions, module-local bindings and running tasks cannot be restored.
+Use `Runtime::quickjs_with_storage(config, storage)` with an
+`Arc<dyn BlobStorage>` to choose where snapshots live. Give unrelated
+callers separate stores or isolated namespaces.
+
+Native applications can pass `Engine::as_runtime()` from the V8 server
+to the same Rust execution code. V8 uses its configured heap store and
+its own snapshot format. Use console output on either engine. The
+`execution.yield()` helper in this example is specific to QuickJS.
 
 ## License
 

@@ -1,6 +1,17 @@
 #![doc = include_str!("../README.md")]
+#[path = "shared/engine/blob.rs"]
+pub mod blob;
+pub use blob::BlobStorage;
+pub use console_page::{ConsoleOutputPage, OutputQuery};
+pub use execution_service::{
+    ExecutionDetails, ExecutionOutput, ExecutionService, ExecutionSummary, Submit,
+};
 #[cfg(feature = "network")]
-pub mod cells;
+pub use executions::heap::MemoryHeapStorage;
+#[cfg(feature = "network")]
+pub use executions::interactive::{
+    Event, ExecutionContext, ExecutionHost, ExecutionRequest, ExecutionStatus, Observation,
+};
 mod embedded;
 mod runtime;
 #[cfg(feature = "network")]

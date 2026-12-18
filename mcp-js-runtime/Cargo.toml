@@ -20,7 +20,7 @@ resolver = "3"
 generate-bindings = ["rquickjs/bindgen"]
 default = ["network"]
 command = ["dep:libc", "dep:sha2", "dep:jsonwebtoken", "dep:serde_urlencoded", "dep:subtle"]
-network = ["dep:wasix", "dep:ureq-proto", "dep:rustls", "dep:webpki-roots", "dep:jsonschema"]
+network = ["dep:sha2", "dep:wasix", "dep:ureq-proto", "dep:rustls", "dep:webpki-roots", "dep:jsonschema"]
 
 [dependencies]
 ureq-proto = { version = "0.7.2", default-features = false, features = ["client"], optional = true }

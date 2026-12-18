@@ -8,9 +8,7 @@ use std::cell::Cell;
 use std::io;
 use std::time::{Duration, Instant};
 
-#[path = "heap.rs"]
-mod heap;
-use heap::Heap;
+use super::heap::Heap;
 
 pub(super) struct Queue(Volume);
 
@@ -48,15 +46,11 @@ fn config_id() -> [u8; 32] {
 impl Executions {
     pub(super) fn command_schema(&self) -> Value {
         let mut schema = engine::input_schema();
-        let properties = &mut schema["properties"];
-        if self.has_history() && self.settings.transport != "embedded" {
-            properties["snapshot"] = json!({"type":"boolean","default":false,
-                "description":"Save a snapshot of new data properties on globalThis after success. Functions cannot be saved."});
-            properties["heap"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$",
-                "description":"Restore a retained QuickJS data snapshot, skip initialization and save a new snapshot on success."});
+        if self.heaps.is_some() {
+            Heap::schema(&mut schema);
         }
         if self.queue.is_some() {
-            properties["wait"] = json!({"type":"boolean","default":true,
+            schema["properties"]["wait"] = json!({"type":"boolean","default":true,
                 "description":"Pass false to queue the script for the WASIX worker and return its execution_id immediately."});
         }
         schema
@@ -66,8 +60,12 @@ impl Executions {
         self.queue.is_some()
     }
 
-    pub(super) fn plan(&self, input: &RunJs, policy: &Policy) -> Result<Box<dyn Dispatch>, Error> {
-        let heap = Heap::load(self, input, policy)?;
+    pub(super) async fn plan(
+        &self,
+        input: &RunJs,
+        policy: &Policy,
+    ) -> Result<Box<dyn Dispatch>, Error> {
+        let heap = Heap::load(self, input, policy).await?;
         match (input.wait, &self.queue) {
             (Some(false), None) => Err(Error::JobUnavailable),
             (Some(false), Some(_)) => Ok(Box::new(Enqueue(heap))),
@@ -106,8 +104,9 @@ impl Record {
 
 struct Enqueue(Option<Heap>);
 
+#[async_trait::async_trait(?Send)]
 impl Dispatch for Enqueue {
-    fn dispatch(
+    async fn dispatch(
         self: Box<Self>,
         service: &Executions,
         input: RunJs,
@@ -201,7 +200,7 @@ impl Queue {
             let result = self.execute(id, owner, work);
             self.0.update(id, &["running", "cancelling"], |record| {
                 match result {
-                    Ok(mut run) => {
+                    Ok((service, mut run)) => {
                         // A cancellation committed before this lock wins
                         // even when the last JS instruction has just run.
                         if record.info.status == "cancelling" {
@@ -215,7 +214,9 @@ impl Queue {
                             run.error = Some(Error::Storage.message().into());
                             run.image = None;
                         }
-                        record.finish(&mut run);
+                        // This worker runs outside the submission executor.
+                        // A snapshot and its terminal row publish together.
+                        futures::executor::block_on(Heap::finish(&service, record, &mut run))?;
                     }
                     Err(_) if record.info.status == "cancelling" => record.stop("cancelled", None),
                     Err(error) => record.stop("failed", Some(error.message().into())),
@@ -227,7 +228,12 @@ impl Queue {
         Ok(false)
     }
 
-    fn execute(&self, id: &str, owner: [u8; 32], work: Work) -> Result<engine::Finished, Error> {
+    fn execute(
+        &self,
+        id: &str,
+        owner: [u8; 32],
+        work: Work,
+    ) -> Result<(Executions, engine::Finished), Error> {
         if work.config != config_id()
             || work.claims["exp"]
                 .as_u64()
@@ -250,14 +256,14 @@ impl Queue {
             cancelled: Cell::new(false),
             published: Cell::new(0),
         };
-        let outputs = Artifacts::new(service.artifacts, Some(id.to_owned()));
-        Ok(engine::run_js(
+        let run = Immediate(heap.map(Heap::boxed)).evaluate(
+            &service,
             work.input,
             policy,
-            outputs,
+            Some(id.to_owned()),
             Rc::new(observer),
-            heap.map(Heap::boxed),
-        ))
+        );
+        Ok((service, run))
     }
 }
 

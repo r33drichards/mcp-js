@@ -1,7 +1,12 @@
 //! One execution service for inline and queued submissions. Stored inputs
 //! and heap data are private to the host and never part of lookup results.
+#[cfg(feature = "network")]
+pub(crate) mod heap;
+#[cfg(feature = "network")]
+pub(crate) mod interactive;
 #[cfg(all(feature = "network", feature = "command"))]
 pub(crate) mod wasix;
+use std::sync::Arc;
 
 #[cfg(feature = "command")]
 use std::env;
@@ -13,7 +18,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::artifact_service::{Artifact, ArtifactMeta, ArtifactService};
-use crate::artifact_store::{self, Store};
+#[cfg(any(feature = "command", not(feature = "network")))]
+use crate::artifact_store;
+use crate::artifact_store::Store;
 use crate::artifacts::{Access, Artifacts};
 use crate::console_page::OutputQuery;
 use crate::embedded::Settings;
@@ -21,14 +28,19 @@ use crate::engine::{self, RunJs, StatelessResult};
 use crate::execution_service::{
     ExecutionDetails, ExecutionOutput, ExecutionService, ExecutionSummary, Submit,
 };
-use crate::history::{History, Memory};
+use crate::history::History;
+#[cfg(any(feature = "command", not(feature = "network")))]
+use crate::history::Memory;
 use crate::policy::{self, Policy};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Record {
     pub info: ExecutionDetails,
     pub(crate) owner: [u8; 32],
-    console: String,
+    pub(crate) console: String,
+    #[cfg(feature = "network")]
+    #[serde(skip)]
+    pub(crate) observer: Option<Arc<interactive::Live>>,
     #[cfg(all(feature = "network", feature = "command"))]
     #[serde(default)]
     pub(crate) revision: u64,
@@ -55,6 +67,8 @@ impl Record {
             },
             owner,
             console: String::new(),
+            #[cfg(feature = "network")]
+            observer: None,
             #[cfg(all(feature = "network", feature = "command"))]
             revision: 0,
             snapshot: None,
@@ -69,6 +83,7 @@ impl Record {
         self.info.completed_at = Some(Timestamp::now().to_string());
         self.info.artifacts = json!(run.artifacts.metadata());
         self.console.clone_from(&run.output);
+        #[cfg(not(feature = "network"))]
         if let Some(image) = run.image.take() {
             self.info.heap = Some(image.id);
             self.snapshot = Some(image.encoded);
@@ -117,13 +132,13 @@ pub enum Error {
     ArtifactFull,
     ArtifactMissing,
     InvalidKey,
-    #[cfg(all(feature = "network", feature = "command"))]
+    #[cfg(feature = "network")]
     InvalidHeap,
     #[cfg(all(feature = "network", feature = "command"))]
     JobUnavailable,
     #[cfg(all(feature = "network", feature = "command"))]
     NotActive,
-    #[cfg(all(feature = "network", feature = "command"))]
+    #[cfg(feature = "network")]
     HeapMissing,
     InvalidId,
     InvalidRange,
@@ -155,7 +170,7 @@ impl Error {
             Self::NotFound => "Execution not found",
             Self::Denied => policy::Error::Denied.message(),
             Self::Policy => policy::Error::Config.message(),
-            #[cfg(all(feature = "network", feature = "command"))]
+            #[cfg(feature = "network")]
             Self::InvalidHeap => {
                 "Expected a lower-case SHA-256 heap ID and enabled execution history"
             }
@@ -165,7 +180,7 @@ impl Error {
             }
             #[cfg(all(feature = "network", feature = "command"))]
             Self::NotActive => "Execution is no longer active",
-            #[cfg(all(feature = "network", feature = "command"))]
+            #[cfg(feature = "network")]
             Self::HeapMissing => "Heap snapshot not found",
             Self::Storage => "Execution history unavailable",
             Self::Commit => {
@@ -179,20 +194,23 @@ pub struct Executions {
     pub settings: Rc<Settings>,
     pub claims: Value,
     owner: [u8; 32],
-    history: Option<Box<dyn History>>,
-    artifacts: Option<Rc<dyn Store>>,
+    history: Option<Arc<dyn History>>,
+    #[cfg(feature = "network")]
+    heaps: Option<Arc<dyn heap::HeapStore>>,
+    artifacts: Option<Arc<dyn Store>>,
     #[cfg(all(feature = "network", feature = "command"))]
     queue: Option<wasix::Queue>,
 }
 
 impl Executions {
+    #[cfg(not(feature = "network"))]
     pub fn embedded(settings: Rc<Settings>) -> Self {
         Self {
             settings,
             claims: json!({}),
             owner: [0; 32],
-            history: Some(Box::new(Memory::default())),
-            artifacts: Some(Rc::new(artifact_store::Memory::default())),
+            history: Some(Arc::new(Memory::default())),
+            artifacts: Some(Arc::new(artifact_store::Memory::default())),
             #[cfg(all(feature = "network", feature = "command"))]
             queue: None,
         }
@@ -208,8 +226,8 @@ impl Executions {
             "stdio",
             json!({}),
             [0; 32],
-            Some(Box::new(Memory::default())),
-            Some(Rc::new(artifact_store::Memory::default())),
+            Some(Arc::new(Memory::default())),
+            Some(Arc::new(artifact_store::Memory::default())),
         )
     }
 
@@ -223,25 +241,27 @@ impl Executions {
         transport: &'static str,
         claims: Value,
         owner: [u8; 32],
-        default_history: Option<Box<dyn History>>,
-        default_artifacts: Option<Rc<dyn Store>>,
+        default_history: Option<Arc<dyn History>>,
+        default_artifacts: Option<Arc<dyn Store>>,
     ) -> Result<Self, Error> {
-        let history: Option<Box<dyn History>> = match env::var("MCP_JS_EXECUTIONS").as_deref() {
+        let history: Option<Arc<dyn History>> = match env::var("MCP_JS_EXECUTIONS").as_deref() {
             Err(env::VarError::NotPresent) => default_history,
             Ok("off") => None,
-            Ok("volume") => Some(Box::new(crate::history::Volume::open()?)),
+            Ok("volume") => Some(Arc::new(crate::history::Volume::open()?)),
             _ => return Err(Error::Storage),
         };
-        let artifacts: Option<Rc<dyn Store>> = match env::var("MCP_JS_ARTIFACTS").as_deref() {
+        let artifacts: Option<Arc<dyn Store>> = match env::var("MCP_JS_ARTIFACTS").as_deref() {
             Err(env::VarError::NotPresent) => default_artifacts,
             Ok("off") => None,
-            Ok("volume") => Some(Rc::new(artifact_store::Volume::open(owner)?)),
+            Ok("volume") => Some(Arc::new(artifact_store::Volume::open(owner)?)),
             _ => return Err(Error::ArtifactStorage),
         };
         Ok(Self {
             settings: Settings::command(transport)?,
             claims,
             owner,
+            #[cfg(feature = "network")]
+            heaps: history.clone().map(|h| heap::history_store(h, owner)),
             history,
             artifacts,
             #[cfg(feature = "network")]
@@ -286,10 +306,14 @@ impl Executions {
         {
             self.command_schema()
         }
-        #[cfg(not(all(feature = "network", feature = "command")))]
+        #[cfg(all(feature = "network", not(feature = "command")))]
         {
-            engine::input_schema()
+            let mut schema = engine::input_schema();
+            heap::Heap::schema(&mut schema);
+            schema
         }
+        #[cfg(not(feature = "network"))]
+        engine::input_schema()
     }
 
     pub fn run(&self, input: RunJs) -> Result<Receipt, Error> {
@@ -297,8 +321,9 @@ impl Executions {
     }
 }
 
+#[async_trait::async_trait(?Send)]
 trait Dispatch {
-    fn dispatch(
+    async fn dispatch(
         self: Box<Self>,
         service: &Executions,
         input: RunJs,
@@ -315,15 +340,57 @@ impl Submit<RunJs> for Executions {
     async fn submit(&self, input: RunJs) -> Result<Receipt, Error> {
         let policy = self.policy()?.authorize(input.code_bytes())?;
         #[cfg(all(feature = "network", feature = "command"))]
-        let dispatcher = self.plan(&input, &policy)?;
-        #[cfg(not(all(feature = "network", feature = "command")))]
+        let dispatcher = self.plan(&input, &policy).await?;
+        #[cfg(all(feature = "network", not(feature = "command")))]
+        let dispatcher = Box::new(Immediate(
+            heap::Heap::load(self, &input, &policy)
+                .await?
+                .map(heap::Heap::boxed),
+        ));
+        #[cfg(not(feature = "network"))]
         let dispatcher = Box::new(Immediate(None));
-        dispatcher.dispatch(self, input, policy)
+        dispatcher.dispatch(self, input, policy).await
     }
 }
 
+impl Immediate {
+    fn evaluate(
+        self,
+        service: &Executions,
+        input: RunJs,
+        policy: Policy,
+        id: Option<String>,
+        observer: Rc<dyn engine::Observer>,
+    ) -> engine::Finished {
+        let outputs = Artifacts::new(service.artifacts.clone(), id);
+        engine::run_js(input, policy, outputs, observer, self.0)
+    }
+
+    /// Inline and observed executions share the evaluator, artifact handling
+    /// and heap publication. Only the caller's scheduling policy differs.
+    async fn execute(
+        self,
+        service: &Executions,
+        input: RunJs,
+        policy: Policy,
+        row: Option<&mut Record>,
+        observer: Rc<dyn engine::Observer>,
+    ) -> Result<engine::Finished, Error> {
+        let id = row.as_deref().map(|row| row.info.execution_id.clone());
+        let mut finished = self.evaluate(service, input, policy, id, observer);
+        if let Some(row) = row {
+            #[cfg(feature = "network")]
+            heap::Heap::finish(service, row, &mut finished).await?;
+            #[cfg(not(feature = "network"))]
+            row.finish(&mut finished);
+        }
+        Ok(finished)
+    }
+}
+
+#[async_trait::async_trait(?Send)]
 impl Dispatch for Immediate {
-    fn dispatch(
+    async fn dispatch(
         self: Box<Self>,
         service: &Executions,
         input: RunJs,
@@ -334,14 +401,19 @@ impl Dispatch for Immediate {
             .as_deref()
             .map(History::prepare)
             .transpose()?;
-        let record = slot.as_ref().map(|_| Record::new(service.owner, "running"));
+        let mut record = slot.as_ref().map(|_| Record::new(service.owner, "running"));
         let execution_id = record.as_ref().map(|r| r.info.execution_id.clone());
-        let outputs = Artifacts::new(service.artifacts.clone(), execution_id.clone());
-        let mut finished = engine::run_js(input, policy, outputs, Rc::new(engine::Inline), self.0);
-        let mut heap = None;
-        if let (Some(slot), Some(mut row)) = (slot, record) {
-            row.finish(&mut finished);
-            heap.clone_from(&row.info.heap);
+        let finished = self
+            .execute(
+                service,
+                input,
+                policy,
+                record.as_mut(),
+                Rc::new(engine::Inline),
+            )
+            .await?;
+        let heap = record.as_ref().and_then(|row| row.info.heap.clone());
+        if let (Some(slot), Some(row)) = (slot, record) {
             slot.save(row).map_err(|_| Error::Commit)?;
         }
         let engine::Finished {
@@ -405,6 +477,8 @@ impl ExecutionService for Executions {
             return Err(Error::InvalidRange);
         }
         let (record, _) = self.read("get_execution_output", id)?;
+        #[cfg(feature = "network")]
+        let record = record.with_live_console();
         let page = query
             .read_text(&record.console)
             .map_err(|_| Error::Storage)?;

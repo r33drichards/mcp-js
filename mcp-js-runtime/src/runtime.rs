@@ -1,10 +1,19 @@
 //! Thread-safe runtime handles. Engine selection happens at construction.
+#[cfg(feature = "network")]
+use crate::{
+    BlobStorage, ExecutionDetails, ExecutionOutput, ExecutionRequest, ExecutionService,
+    ExecutionSummary, MemoryHeapStorage, Observation, OutputQuery, Submit, ToolHost,
+    embedded::Settings,
+    executions::interactive::{Resources, operation},
+};
 use crate::{Config, QuickJs};
 use async_trait::async_trait;
 use futures::{channel::oneshot, executor::block_on};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, mpsc};
+#[cfg(feature = "network")]
+use std::time::Duration;
 
 /// Host errors. A guest exception is part of the returned execution report.
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +46,34 @@ pub trait Backend: Send + Sync {
     fn check_blocking(&self) -> Result<(), RuntimeError> {
         Ok(())
     }
+    /// Backends that only publish MCP tools can omit typed execution support.
+    #[cfg(feature = "network")]
+    fn execution_service(
+        &self,
+    ) -> Result<&dyn ExecutionService<Error = RuntimeError>, RuntimeError> {
+        Err(failure("Execution history unavailable"))
+    }
+    #[cfg(feature = "network")]
+    async fn submit_execution(&self, _request: ExecutionRequest) -> Result<String, RuntimeError> {
+        Err(failure("Execution submission unavailable"))
+    }
+    #[cfg(feature = "network")]
+    fn wait_execution(&self, _id: &str, _timeout: Duration) -> Result<Observation, RuntimeError> {
+        Err(failure("Execution observation unavailable"))
+    }
+    #[cfg(feature = "network")]
+    fn preempt_execution(&self, _id: &str) -> Result<(), RuntimeError> {
+        Err(failure("Execution preemption unavailable"))
+    }
+    #[cfg(feature = "network")]
+    fn cancel_execution(&self, _id: &str) -> Result<(), RuntimeError> {
+        Err(failure("Execution cancellation unavailable"))
+    }
+    #[cfg(feature = "network")]
+    fn shutdown_executions(&self) -> Result<(), RuntimeError> {
+        Err(failure("Execution shutdown unavailable"))
+    }
+
     async fn list(&self) -> Result<Vec<ToolDefinition>, RuntimeError>;
     async fn call(&self, name: &str, arguments: Value) -> Result<Value, RuntimeError>;
 }
@@ -56,6 +93,9 @@ impl Runtime {
 
     /// Create one isolated QuickJS worker with explicit host settings.
     pub fn quickjs(config: Config) -> Result<Self, RuntimeError> {
+        #[cfg(feature = "network")]
+        return Self::quickjs_with_storage(config, Arc::new(MemoryHeapStorage::default()));
+        #[cfg(not(feature = "network"))]
         Worker::start(move || QuickJs::new(config)).map(Self::new)
     }
 
@@ -65,7 +105,7 @@ impl Runtime {
         config: Config,
         host: Arc<dyn crate::ToolHost>,
     ) -> Result<Self, RuntimeError> {
-        Worker::start(move || QuickJs::with_tools(config, host)).map(Self::new)
+        Self::open(config, Some(host), Arc::new(MemoryHeapStorage::default()))
     }
 
     fn wait<T>(
@@ -104,6 +144,180 @@ impl Runtime {
             return Err(failure("Tool arguments must be a JSON object"));
         }
         self.backend.call(name, arguments).await
+    }
+}
+
+#[cfg(feature = "network")]
+impl Runtime {
+    /// Supply a caller-scoped backend supporting immutable writes and bounded
+    /// reads. Clones share history. Reopening a store only shares saved heaps.
+    pub fn quickjs_with_storage(
+        config: Config,
+        storage: Arc<dyn BlobStorage>,
+    ) -> Result<Self, RuntimeError> {
+        Self::open(config, None, storage)
+    }
+
+    fn open(
+        config: Config,
+        host: Option<Arc<dyn ToolHost>>,
+        storage: Arc<dyn BlobStorage>,
+    ) -> Result<Self, RuntimeError> {
+        let settings = Settings::for_host(config, host).map_err(RuntimeError::Configuration)?;
+        let resources = Resources::new(settings, storage);
+        let shared = resources.clone();
+        let tools = Worker::start(move || QuickJs::from_service(shared.service()))?;
+        Ok(Self::new(Embedded { tools, resources }))
+    }
+
+    pub fn submit_execution(&self, request: ExecutionRequest) -> Result<String, RuntimeError> {
+        self.wait(self.submit_execution_async(request))
+    }
+
+    pub async fn submit_execution_async(
+        &self,
+        request: ExecutionRequest,
+    ) -> Result<String, RuntimeError> {
+        self.submit(request).await
+    }
+
+    pub fn list_executions(&self) -> Result<Vec<ExecutionSummary>, RuntimeError> {
+        self.execution_summaries()
+    }
+
+    pub fn get_execution(&self, id: &str) -> Result<ExecutionDetails, RuntimeError> {
+        self.execution_info(id)
+    }
+
+    pub fn get_execution_output(
+        &self,
+        id: &str,
+        query: OutputQuery,
+    ) -> Result<ExecutionOutput, RuntimeError> {
+        self.execution_output(id, query)
+    }
+
+    /// Blocking, incremental observation. Run on a blocking thread when using
+    /// an asynchronous host. A timeout leaves the execution running.
+    pub fn wait_execution(&self, id: &str, timeout: Duration) -> Result<Observation, RuntimeError> {
+        self.backend.check_blocking()?;
+        self.backend.wait_execution(id, timeout)
+    }
+
+    /// End a wait without interrupting JavaScript or pending host operations.
+    pub fn preempt_execution(&self, id: &str) -> Result<(), RuntimeError> {
+        self.backend.preempt_execution(id)
+    }
+
+    /// Request cancellation. A waiter still receives the terminal outcome.
+    pub fn cancel_execution(&self, id: &str) -> Result<(), RuntimeError> {
+        self.backend.cancel_execution(id)
+    }
+
+    pub fn shutdown_executions(&self) -> Result<(), RuntimeError> {
+        self.backend.shutdown_executions()
+    }
+}
+
+#[cfg(feature = "network")]
+impl ExecutionService for Runtime {
+    type Error = RuntimeError;
+    fn execution_summaries(&self) -> Result<Vec<ExecutionSummary>, RuntimeError> {
+        self.backend.execution_service()?.execution_summaries()
+    }
+    fn execution_info(&self, id: &str) -> Result<ExecutionDetails, RuntimeError> {
+        self.backend.execution_service()?.execution_info(id)
+    }
+    fn execution_output(
+        &self,
+        id: &str,
+        query: OutputQuery,
+    ) -> Result<ExecutionOutput, RuntimeError> {
+        self.backend
+            .execution_service()?
+            .execution_output(id, query)
+    }
+}
+
+#[cfg(feature = "network")]
+impl Submit<ExecutionRequest> for Runtime {
+    type Receipt = String;
+    type SubmitError = RuntimeError;
+    async fn submit(&self, request: ExecutionRequest) -> Result<String, RuntimeError> {
+        self.backend.submit_execution(request).await
+    }
+}
+
+#[cfg(feature = "network")]
+struct Embedded {
+    tools: Worker,
+    resources: Resources,
+}
+
+#[cfg(feature = "network")]
+impl Drop for Embedded {
+    fn drop(&mut self) {
+        self.resources.shutdown();
+    }
+}
+
+#[cfg(feature = "network")]
+impl ExecutionService for Embedded {
+    type Error = RuntimeError;
+    fn execution_summaries(&self) -> Result<Vec<ExecutionSummary>, RuntimeError> {
+        self.resources
+            .service()
+            .execution_summaries()
+            .map_err(operation)
+    }
+    fn execution_info(&self, id: &str) -> Result<ExecutionDetails, RuntimeError> {
+        self.resources
+            .service()
+            .execution_info(id)
+            .map_err(operation)
+    }
+    fn execution_output(
+        &self,
+        id: &str,
+        query: OutputQuery,
+    ) -> Result<ExecutionOutput, RuntimeError> {
+        self.resources
+            .service()
+            .execution_output(id, query)
+            .map_err(operation)
+    }
+}
+
+#[cfg(feature = "network")]
+#[async_trait]
+impl Backend for Embedded {
+    async fn list(&self) -> Result<Vec<ToolDefinition>, RuntimeError> {
+        self.tools.list().await
+    }
+    async fn call(&self, name: &str, args: Value) -> Result<Value, RuntimeError> {
+        self.tools.call(name, args).await
+    }
+    fn execution_service(
+        &self,
+    ) -> Result<&dyn ExecutionService<Error = RuntimeError>, RuntimeError> {
+        Ok(self)
+    }
+    async fn submit_execution(&self, request: ExecutionRequest) -> Result<String, RuntimeError> {
+        self.resources.start(request)
+    }
+    fn wait_execution(&self, id: &str, timeout: Duration) -> Result<Observation, RuntimeError> {
+        Ok(self.resources.wait(id, timeout))
+    }
+    fn preempt_execution(&self, id: &str) -> Result<(), RuntimeError> {
+        self.resources.preempt(id);
+        Ok(())
+    }
+    fn cancel_execution(&self, id: &str) -> Result<(), RuntimeError> {
+        self.resources.cancel(id)
+    }
+    fn shutdown_executions(&self) -> Result<(), RuntimeError> {
+        self.resources.shutdown();
+        Ok(())
     }
 }
 

@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 async-trait = "0.1"
+mcp-js-runtime = { path = "../../mcp-js-runtime", default-features = false, optional = true }
 sled = "0.34"
 rusqlite = { version = "0.37", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
@@ -20,6 +21,7 @@ tempfile = "3"
 
 [features]
 default = ["dynamodb"]
+embedded-quickjs = ["dep:mcp-js-runtime"]
 dynamodb = ["dep:aws-sdk-dynamodb"]
 testcontainers-tests = ["dynamodb", "dep:testcontainers"]
 

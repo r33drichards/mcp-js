@@ -52,15 +52,15 @@ pub fn input_schema() -> Value {
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunJs {
-    code: String,
-    heap_memory_max_mb: Option<usize>,
-    execution_timeout_secs: Option<u64>,
+    pub code: String,
+    pub heap_memory_max_mb: Option<usize>,
+    pub execution_timeout_secs: Option<u64>,
     #[cfg(all(feature = "network", feature = "command"))]
     pub wait: Option<bool>,
-    #[cfg(all(feature = "network", feature = "command"))]
+    #[cfg(feature = "network")]
     #[serde(default)]
     pub snapshot: bool,
-    #[cfg(all(feature = "network", feature = "command"))]
+    #[cfg(feature = "network")]
     pub heap: Option<String>,
 }
 
