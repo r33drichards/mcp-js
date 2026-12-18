@@ -3,6 +3,10 @@ name: Fuzz
 on:
   push:
     branches: [ main ]
+  # Label a PR to opt into fuzzing, including subsequent pushes to that PR.
+  pull_request:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened, labeled ]
   workflow_dispatch:
     inputs:
       v8_build_strategy:
@@ -19,15 +23,20 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
 concurrency:
-  group: fuzz-${{ github.ref }}${{ inputs.v8_only && format('-v8-only-{0}', inputs.v8_build_strategy) || '' }}
+  # A skipped PR event must not cancel an active fuzz run.
+  group: fuzz-${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'fuzz') && (github.event.action != 'labeled' || github.event.label.name == 'fuzz'))) && github.ref || github.run_id }}${{ inputs.v8_only && format('-v8-only-{0}', inputs.v8_build_strategy) || '' }}
   cancel-in-progress: true
 
 jobs:
+  # PR jobs run on GitHub-hosted runners, never the Railway pool.
   build-fuzz:
     name: Build V8 fuzz targets
-    if: ${{ inputs.v8_build_strategy != 'per-target' }}
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.github_hosted) && '["ubuntu-24.04"]' || '["self-hosted","railway"]') }}
+    if: ${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'fuzz') && (github.event.action != 'labeled' || github.event.label.name == 'fuzz'))) && inputs.v8_build_strategy != 'per-target' }}
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.github_hosted)) && '["ubuntu-24.04"]' || '["self-hosted","railway"]') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -251,8 +260,8 @@ jobs:
 
   cluster-fuzz:
     name: Fuzz Cluster Network
-    if: ${{ !inputs.v8_only }}
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.github_hosted) && '["ubuntu-24.04"]' || '["self-hosted","railway"]') }}
+    if: ${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'fuzz') && (github.event.action != 'labeled' || github.event.label.name == 'fuzz'))) && !inputs.v8_only }}
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.github_hosted)) && '["ubuntu-24.04"]' || '["self-hosted","railway"]') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -311,7 +320,7 @@ jobs:
 
   timing:
     name: Fuzz timing summary
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'fuzz') && (github.event.action != 'labeled' || github.event.label.name == 'fuzz'))) }}
     needs: [build-fuzz, fuzz, cluster-fuzz]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
