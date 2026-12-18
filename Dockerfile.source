@@ -10,7 +10,8 @@
 # The docker-compose.*.yml stacks build with this file.
 
 # ── Build stage ──────────────────────────────────────────────────────────────
-FROM rust:latest AS builder
+# Match the stable compiler used by the Rust runtime and WASI checks.
+FROM rust:1.100.1-trixie AS builder
 
 # Install required dependencies for V8 build
 RUN apt-get update && apt-get install -y \
@@ -24,11 +25,8 @@ WORKDIR /app
 # Copy the entire project
 COPY . .
 
-# Install nightly toolchain as required by rust-toolchain file
-RUN rustup default nightly
-
 # Build the release binary
-RUN cargo build --release -p server \
+RUN cargo build --locked --release -p server \
     && cp target/release/server /mcp-v8 \
     && /mcp-v8 --version
 
