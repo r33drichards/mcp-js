@@ -2,6 +2,8 @@ name: Filesystem grep benchmark
 
 on:
   workflow_dispatch:
+  pull_request:
+    types: [labeled]
 
 permissions:
   contents: read
@@ -10,11 +12,12 @@ env:
   S3_LATENCY: ${{ vars.FS_GREP_S3_LATENCY || '20/60' }}
 
 concurrency:
-  group: fs-grep-${{ github.ref }}
+  group: fs-grep-${{ github.event_name }}-${{ github.ref }}-${{ github.event.label.name || 'manual' }}
   cancel-in-progress: true
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || (github.event.label.name == 'fs-benchmark' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.corpus.outputs.revision }}
@@ -23,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - id: corpus
         name: Pin Wikipedia revision and plan slices
@@ -62,6 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -102,7 +107,7 @@ jobs:
           retention-days: 7
 
   report:
-    if: always() && !cancelled()
+    if: always() && !cancelled() && needs.build.result != 'skipped'
     needs: [build, benchmark]
     runs-on: ubuntu-latest
     steps:
@@ -122,7 +127,7 @@ jobs:
           script: |
             const { readFileSync } = require('node:fs');
             const assert = require('node:assert/strict');
-            const commit = context.sha.slice(0, 12);
+            const commit = (context.payload.pull_request?.head.sha ?? context.sha).slice(0, 12);
             const lines = [`### Filesystem grep benchmark for \`${commit}\``, ''];
             if (process.env.BENCHMARK_RESULT !== 'success') {
               lines.push('The full benchmark did not complete. See the workflow run for details.');
