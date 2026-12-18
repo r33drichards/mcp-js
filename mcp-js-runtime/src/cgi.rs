@@ -341,6 +341,23 @@ pub fn serve_http() -> io::Result<()> {
     loop {
         let (conn, _) = unsafe { wasix::sock_accept_v2(fd, 0) }
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
+        // Bound per-connection I/O: the accept loop is synchronous, so a
+        // stalled sender/reader must not block later requests (incl.
+        // /health) indefinitely.
+        let timeout = wasix::OptionTimestamp {
+            tag: 1,
+            u: wasix::OptionTimestampU {
+                some: HTTP_IO_TIMEOUT.as_nanos() as wasix::Timestamp,
+            },
+        };
+        for opt in [
+            wasix::SOCK_OPTION_RECV_TIMEOUT,
+            wasix::SOCK_OPTION_SEND_TIMEOUT,
+        ] {
+            if let Err(e) = unsafe { wasix::sock_set_opt_time(conn, opt, &timeout) } {
+                eprintln!("http timeout option failed: {}", e.raw());
+            }
+        }
         let mut file = unsafe { std::fs::File::from_raw_fd(conn as _) };
         if let Err(e) = handle_http(&mut file) {
             eprintln!("http error: {e}");
@@ -363,39 +380,161 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-/// Parse one HTTP/1.1 request: request line, headers, Content-Length body
-/// (capped at MAX_REQUEST + 1 so route() can reject oversize). Returns
-/// None on a clean EOF before any request line.
-fn parse_http_request(reader: &mut impl io::BufRead) -> io::Result<Option<HttpRequest>> {
+/// Per-connection socket receive/send deadline in proxy mode.
+#[cfg(all(target_os = "wasi", feature = "network"))]
+const HTTP_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_HEADER_LINE: usize = 8 * 1024;
+const MAX_HEADERS: usize = 100;
+
+/// A request that must be rejected with this HTTP status instead of routed.
+#[derive(Debug)]
+struct HttpReject(&'static str);
+
+fn reject(status: &'static str) -> HttpReject {
+    HttpReject(status)
+}
+
+/// RFC 7230 token: valid header-name / method characters. Also excludes
+/// `=` and NUL, which `env::set_var` panics on.
+fn is_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Header values / request-line fields copied into the environment must not
+/// contain NUL or other controls (CR/LF included); HTAB is allowed.
+fn is_env_safe(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80)
+}
+
+fn read_line_capped(reader: &mut impl io::BufRead, line: &mut String) -> Result<usize, HttpReject> {
+    line.clear();
+    let mut bytes = Vec::new();
+    loop {
+        let buf = reader.fill_buf().map_err(|_| reject("400 Bad Request"))?;
+        if buf.is_empty() {
+            break;
+        }
+        let end = buf
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(buf.len(), |i| i + 1);
+        let room = (MAX_HEADER_LINE + 1).saturating_sub(bytes.len());
+        bytes.extend_from_slice(&buf[..end.min(room)]);
+        reader.consume(end);
+        if bytes.len() > MAX_HEADER_LINE {
+            return Err(reject("431 Request Header Fields Too Large"));
+        }
+        if bytes.last() == Some(&b'\n') {
+            break;
+        }
+    }
+    let n = bytes.len();
+    *line = String::from_utf8(bytes).map_err(|_| reject("400 Bad Request"))?;
+    Ok(n)
+}
+
+/// Parse one HTTP/1.1 request: request line, headers, and a Content-Length
+/// or chunked body (capped at MAX_REQUEST + 1 so route() can reject
+/// oversize). Returns None on a clean EOF before any request line.
+/// Malformed input is rejected before anything reaches the environment.
+fn parse_http_request(reader: &mut impl io::BufRead) -> Result<Option<HttpRequest>, HttpReject> {
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
+    if read_line_capped(reader, &mut request_line)? == 0 {
         return Ok(None);
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
     let uri = parts.next().unwrap_or_default().to_string();
+    let version = parts.next().unwrap_or_default();
+    if !is_token(&method)
+        || uri.is_empty()
+        || !is_env_safe(&uri)
+        || !version.starts_with("HTTP/")
+        || parts.next().is_some()
+    {
+        return Err(reject("400 Bad Request"));
+    }
     let mut headers = Vec::new();
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        if read_line_capped(reader, &mut line)? == 0 {
             break;
         }
         let line = line.trim_end();
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim().to_ascii_uppercase().replace('-', "_");
-            let value = value.trim().to_string();
-            if name == "CONTENT_LENGTH" {
-                content_length = value.parse().unwrap_or(0);
-            }
-            headers.push((name, value));
+        if headers.len() >= MAX_HEADERS {
+            return Err(reject("431 Request Header Fields Too Large"));
         }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(reject("400 Bad Request"));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if !is_token(name) || !is_env_safe(value) {
+            return Err(reject("400 Bad Request"));
+        }
+        let name = name.to_ascii_uppercase().replace('-', "_");
+        match name.as_str() {
+            "CONTENT_LENGTH" => {
+                content_length = Some(value.parse().map_err(|_| reject("400 Bad Request"))?);
+            }
+            "TRANSFER_ENCODING" => {
+                let codings: Vec<String> = value
+                    .split(',')
+                    .map(|c| c.trim().to_ascii_lowercase())
+                    .collect();
+                if codings.last().map(String::as_str) == Some("chunked")
+                    && codings[..codings.len() - 1].iter().all(|c| c == "identity")
+                {
+                    chunked = true;
+                } else {
+                    return Err(reject("501 Not Implemented"));
+                }
+            }
+            _ => {}
+        }
+        headers.push((name, value.to_string()));
     }
-    let mut body = vec![0u8; content_length.min((MAX_REQUEST + 1) as usize)];
-    reader.read_exact(&mut body)?;
+    let cap = (MAX_REQUEST + 1) as usize;
+    let body = if chunked {
+        if content_length.is_some() {
+            // Both framings present: ambiguous, reject (smuggling guard).
+            return Err(reject("400 Bad Request"));
+        }
+        read_chunked(reader, cap)?
+    } else {
+        let mut body = vec![0u8; content_length.unwrap_or(0).min(cap)];
+        reader
+            .read_exact(&mut body)
+            .map_err(|_| reject("400 Bad Request"))?;
+        body
+    };
     Ok(Some(HttpRequest {
         method,
         uri,
@@ -404,11 +543,75 @@ fn parse_http_request(reader: &mut impl io::BufRead) -> io::Result<Option<HttpRe
     }))
 }
 
+fn read_chunked(reader: &mut impl io::BufRead, cap: usize) -> Result<Vec<u8>, HttpReject> {
+    let mut body = Vec::new();
+    loop {
+        let mut line = String::new();
+        if read_line_capped(reader, &mut line)? == 0 {
+            return Err(reject("400 Bad Request"));
+        }
+        let size = line.trim().split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size, 16).map_err(|_| reject("400 Bad Request"))?;
+        if size == 0 {
+            // Trailer headers until the blank line.
+            loop {
+                let mut trailer = String::new();
+                if read_line_capped(reader, &mut trailer)? == 0 || trailer.trim().is_empty() {
+                    break;
+                }
+            }
+            return Ok(body);
+        }
+        let take = size.min(cap.saturating_sub(body.len()));
+        let mut chunk = vec![0u8; take];
+        reader
+            .read_exact(&mut chunk)
+            .map_err(|_| reject("400 Bad Request"))?;
+        body.extend_from_slice(&chunk);
+        if take < size {
+            // Oversize: route() rejects on length; stop reading here.
+            return Ok(body);
+        }
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|_| reject("400 Bad Request"))?;
+        if &crlf != b"\r\n" {
+            return Err(reject("400 Bad Request"));
+        }
+    }
+}
+
+/// Split a CGI-style response buffer into headers and payload. A headerless
+/// body (Value::Null sends only the blank-line delimiter) has neither.
+fn split_cgi_response(buf: &[u8]) -> (&[u8], &[u8]) {
+    if buf == b"\r\n" || buf == b"\n" {
+        return (&[], &[]);
+    }
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
+    match split {
+        Some((i, n)) => (&buf[..i], &buf[i + n..]),
+        None => (buf, &[]),
+    }
+}
+
 #[cfg(all(target_os = "wasi", feature = "network"))]
 fn handle_http(stream: &mut std::fs::File) -> io::Result<()> {
     let mut reader = io::BufReader::new(&*stream);
-    let Some(request) = parse_http_request(&mut reader)? else {
-        return Ok(());
+    let request = match parse_http_request(&mut reader) {
+        Ok(Some(request)) => request,
+        Ok(None) => return Ok(()),
+        Err(HttpReject(status)) => {
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            return stream.flush();
+        }
     };
     // route()/auth read CGI-style env; reset per request so headers from a
     // previous connection cannot leak into this one.
@@ -448,15 +651,7 @@ fn handle_http(stream: &mut std::fs::File) -> io::Result<()> {
     let Response(status, result) = route(&request.body, &path, endpoint.as_deref());
     let mut buf: Vec<u8> = Vec::new();
     result.send(&mut buf)?;
-    let split = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| (i, 4))
-        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)));
-    let (headers, payload) = match split {
-        Some((i, n)) => (&buf[..i], &buf[i + n..]),
-        None => (&buf[..], &[][..]),
-    };
+    let (headers, payload) = split_cgi_response(&buf);
     write!(stream, "HTTP/1.1 {status}\r\n")?;
     if !headers.is_empty() {
         stream.write_all(headers)?;
@@ -507,6 +702,48 @@ mod tests {
                 .headers
                 .contains(&("AUTHORIZATION".into(), "Bearer t".into()))
         );
+    }
+
+    #[test]
+    fn parse_http_request_rejects_env_unsafe_fields() {
+        for raw in [
+            &b"POST /mcp HTTP/1.1\r\nBad=Name: x\r\nContent-Length: 0\r\n\r\n"[..],
+            b"POST /mcp HTTP/1.1\r\nX-Test: a\x00b\r\nContent-Length: 0\r\n\r\n",
+            b"POST /mcp HTTP/1.1\r\nNoColonHere\r\n\r\n",
+            b"PO ST /mcp HTTP/1.1\r\n\r\n",
+        ] {
+            let mut reader = io::BufReader::new(raw);
+            assert!(parse_http_request(&mut reader).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_http_request_decodes_chunked_body() {
+        let raw = b"POST /mcp HTTP/1.1\r\nHost: example\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n3;ext=1\r\nabc\r\n0\r\nX-Trailer: t\r\n\r\n";
+        let mut reader = io::BufReader::new(&raw[..]);
+        let request = parse_http_request(&mut reader).unwrap().unwrap();
+        assert_eq!(request.body, b"{}abc");
+    }
+
+    #[test]
+    fn parse_http_request_rejects_unsupported_or_ambiguous_framing() {
+        for raw in [
+            &b"POST /mcp HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"[..],
+            b"POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            b"POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        ] {
+            let mut reader = io::BufReader::new(raw);
+            assert!(parse_http_request(&mut reader).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn split_cgi_response_headerless_and_normal() {
+        assert_eq!(split_cgi_response(b"\r\n"), (&[][..], &[][..]));
+        assert_eq!(split_cgi_response(b"\n"), (&[][..], &[][..]));
+        let (headers, payload) = split_cgi_response(b"Content-Type: application/json\r\n\r\n{}");
+        assert_eq!(headers, b"Content-Type: application/json");
+        assert_eq!(payload, b"{}");
     }
 
     #[test]
