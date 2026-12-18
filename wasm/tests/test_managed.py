@@ -59,17 +59,46 @@ def direct(q, name="east__search"):
                                      "_meta": {"private": "caller-only"}})
 
 
+CLIENT_SECRET = "fixture-client-secret-12345678"
+
+
 class _Peer(_Handler):
     def do_DELETE(self):
         self.server.closed.append(self.headers.get("Mcp-Session-Id"))
         self._reply(204)
 
+    def do_GET(self):
+        if self.path == "/realms/codex/.well-known/openid-configuration":
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            return self._reply(200, json.dumps({
+                "issuer": base + "/realms/codex",
+                "token_endpoint": base + "/realms/codex/protocol/openid-connect/token",
+            }).encode(), "application/json")
+        return self._reply(404)
+
     def do_POST(self):
+        if self.path == "/realms/codex/protocol/openid-connect/token":
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            self.server.oauth_requests.append((body.decode(), self.headers))
+            if getattr(self.server, "oauth_fail", False):
+                return self._reply(400, b'{"error":"invalid_client","detail":"private"}',
+                                   "application/json")
+            n = len(self.server.oauth_requests)
+            return self._reply(200, json.dumps({
+                "access_token": f"oauth-token-{n}", "token_type": "Bearer",
+                "expires_in": getattr(self.server, "oauth_expires", 3600),
+            }).encode(), "application/json")
         if self.path != "/mcp":
             return self._reply(404)
         msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((msg, self.headers))
         if self.headers.get("Authorization") == "Bearer expired":
+            return self._reply(401, b"private authentication error")
+        if (getattr(self.server, "oauth_reject_first", False)
+                and self.headers.get("Authorization") == "Bearer oauth-token-1"):
+            return self._reply(401, b"private authentication error")
+        if (msg["method"] == "tools/call"
+                and msg["params"]["arguments"].get("q") == "unauthorized"):
             return self._reply(401, b"private authentication error")
         respond = {
             "initialize": self.initialize,
@@ -123,6 +152,7 @@ class ManagedTest(JwtFixture, unittest.TestCase):
         self.addCleanup(self.peer.server_close)
         self.peer.requests = []
         self.peer.closed = []
+        self.peer.oauth_requests = []
         self.peer.pages = {None: {"tools": [], "nextCursor": "second"}, "second": {"tools": [SEARCH]}}
         thread = Thread(target=self.peer.serve_forever, args=(0.05,), daemon=True)
         thread.start()
@@ -138,6 +168,8 @@ class ManagedTest(JwtFixture, unittest.TestCase):
         raw = runner("\n".join(messages) + "\n", **env)
         self.assertNotIn(BEARER, raw)
         self.assertNotIn(SESSION, raw)
+        self.assertNotIn(CLIENT_SECRET, raw)
+        self.assertNotIn("oauth-token-", raw)
         return [json.loads(line) for line in raw.splitlines()]
 
     def calls(self):
@@ -327,6 +359,73 @@ class ManagedTest(JwtFixture, unittest.TestCase):
         self.assertIn("error", payload(slow))
         self.assertEqual(run_payload(after), {"output": "42"})
         self.assertEqual(len(self.calls()), 1)
+
+    def oauth_servers(self, **oauth):
+        base = f"http://127.0.0.1:{self.peer.server_port}"
+        config = {"issuer": base + "/realms/codex", "client_id": "mcp-js-service",
+                  "client_secret": CLIENT_SECRET, **oauth}
+        return json.dumps([{"name": "east", "transport": "http", "oauth": config,
+                            "url": base + "/mcp"}])
+
+    def test_oauth_client_credentials_cached_per_invocation(self):
+        self.servers = self.oauth_servers(scope="openid", resource="weechat-mcp")
+        guest, = self.send(call(1, code="""
+            for (let i = 0; i < 2; ++i) {
+                const r = await mcp.callTool("east", "search", {q: String(i)});
+                console.log(r.content[0].text);
+            }
+        """), policy=BASE + GUEST + CALL)
+        self.assertEqual(run_payload(guest), {"output": "42\n42"})
+        self.assertEqual(len(self.peer.oauth_requests), 1)
+        form, headers = self.peer.oauth_requests[0]
+        self.assertIn("grant_type=client_credentials", form)
+        self.assertIn("scope=openid", form)
+        self.assertIn("resource=weechat-mcp", form)
+        import base64
+        self.assertEqual(headers["Authorization"], "Basic " + base64.b64encode(
+            f"mcp-js-service:{CLIENT_SECRET}".encode()).decode())
+        for _, req_headers in self.peer.requests:
+            self.assertEqual(req_headers.get_all("Authorization"),
+                             ["Bearer oauth-token-1"])
+
+    def test_oauth_401_refreshes_before_dispatch_only(self):
+        self.peer.oauth_reject_first = True
+        self.servers = self.oauth_servers()
+        reply, = self.send(direct("hello"))
+        self.assertEqual(reply["result"]["structuredContent"], {"answer": 42})
+        self.assertEqual(len(self.peer.oauth_requests), 2)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_oauth_tool_call_401_is_never_replayed(self):
+        self.servers = self.oauth_servers()
+        reply, = self.send(direct("unauthorized"))
+        self.assertIn("401", reply["error"]["message"])
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len(self.peer.oauth_requests), 1)
+
+    def test_oauth_failures_fail_closed_without_leaking_secret(self):
+        self.peer.oauth_fail = True
+        self.servers = self.oauth_servers()
+        listing, reply = self.send(LIST, direct("hello"))
+        self.assertEqual([t["name"] for t in listing["result"]["tools"]], STDIO_TOOLS)
+        self.assertIn("OAuth", reply["error"]["message"])
+        self.assertNotIn("invalid_client", str(reply))
+        self.assertFalse(self.calls())
+
+    def test_oauth_and_bearer_are_mutually_exclusive(self):
+        server, = json.loads(self.oauth_servers())
+        self.servers = json.dumps([dict(server, bearer_token=BEARER)])
+        reply, = self.send(direct("hello"))
+        self.assertIn("error", reply)
+        self.assertFalse(self.peer.requests)
+        self.assertFalse(self.peer.oauth_requests)
+
+    def test_oauth_short_lived_token_is_refetched(self):
+        self.peer.oauth_expires = 1
+        self.servers = self.oauth_servers()
+        reply, = self.send(direct("hello"))
+        self.assertEqual(reply["result"]["structuredContent"], {"answer": 42})
+        self.assertGreater(len(self.peer.oauth_requests), 1)
 
     def test_portable_ignores_managed_servers(self):
         guest, listing, proxy = self.send(call(1, code="console.log(typeof mcp)"),

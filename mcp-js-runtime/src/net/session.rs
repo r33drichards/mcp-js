@@ -1,7 +1,15 @@
 //! One lazy Streamable HTTP session per configured source and invocation.
 //! The host owns negotiation, credentials, request IDs and session headers.
-use std::cell::OnceCell;
+//! A source credential is either a static bearer token or an OAuth
+//! client-credentials grant against a configured issuer (for example a
+//! Keycloak realm). OAuth access tokens are fetched by the host, cached
+//! for this invocation only, and never exposed to guest code, policy
+//! inputs, errors or logs.
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
 
 use rmcp::model::{
     CustomNotification, CustomRequest, ErrorCode, ErrorData, Implementation,
@@ -31,25 +39,206 @@ pub(super) struct Session {
     next_id: i64,
 }
 
+/// Host-owned downstream credential. The secret material stays in this
+/// type; only the resulting Authorization header leaves it.
+pub(super) enum Credential {
+    Bearer(String),
+    OAuth(Rc<OAuth>),
+}
+
+pub(super) struct OAuth {
+    issuer: Url,
+    client_id: String,
+    client_secret: String,
+    scope: Option<String>,
+    resource: Option<String>,
+    token_endpoint: OnceCell<Result<Url, String>>,
+    cached: RefCell<Option<(String, Instant)>>,
+}
+
+const OAUTH_FAILED: &str = "Downstream MCP OAuth token request failed";
+
+impl OAuth {
+    pub(super) fn new(
+        issuer: Url,
+        client_id: String,
+        client_secret: String,
+        scope: Option<String>,
+        resource: Option<String>,
+    ) -> Self {
+        Self {
+            issuer,
+            client_id,
+            client_secret,
+            scope,
+            resource,
+            token_endpoint: OnceCell::new(),
+            cached: RefCell::new(None),
+        }
+    }
+
+    fn discover(&self, network: &Network) -> Result<Url, String> {
+        let mut url = self.issuer.clone();
+        url.path_segments_mut()
+            .map_err(|_| OAUTH_FAILED.to_owned())?
+            .extend([".well-known", "openid-configuration"]);
+        let response = network
+            .send(
+                &url,
+                "GET",
+                &[("accept".into(), "application/json".into())],
+                &[],
+            )
+            .map_err(|_| OAUTH_FAILED.to_owned())?;
+        if response.status != 200 {
+            return Err(OAUTH_FAILED.into());
+        }
+        let doc: Value =
+            serde_json::from_slice(&response.body).map_err(|_| OAUTH_FAILED.to_owned())?;
+        let issuer = doc["issuer"].as_str().ok_or(OAUTH_FAILED)?;
+        if issuer.trim_end_matches('/') != self.issuer.as_str().trim_end_matches('/') {
+            return Err(OAUTH_FAILED.into());
+        }
+        let endpoint = Url::parse(doc["token_endpoint"].as_str().ok_or(OAUTH_FAILED)?)
+            .map_err(|_| OAUTH_FAILED.to_owned())?;
+        if !super::web_url(&endpoint)
+            || endpoint.fragment().is_some()
+            || !secure_or_loopback(&endpoint)
+        {
+            return Err(OAUTH_FAILED.into());
+        }
+        Ok(endpoint)
+    }
+
+    fn fetch(&self, network: &Network) -> Result<String, String> {
+        let endpoint = self
+            .token_endpoint
+            .get_or_init(|| self.discover(network))
+            .clone()?;
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("grant_type", "client_credentials");
+        if let Some(scope) = &self.scope {
+            form.append_pair("scope", scope);
+        }
+        if let Some(resource) = &self.resource {
+            form.append_pair("resource", resource);
+        }
+        // RFC 6749 Appendix B: form-encode each half before Basic auth.
+        let basic = STANDARD.encode(format!(
+            "{}:{}",
+            url::form_urlencoded::byte_serialize(self.client_id.as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(self.client_secret.as_bytes()).collect::<String>()
+        ));
+        let headers = vec![
+            ("accept".into(), "application/json".into()),
+            (
+                "content-type".into(),
+                "application/x-www-form-urlencoded".into(),
+            ),
+            ("authorization".into(), format!("Basic {basic}")),
+        ];
+        let response = network
+            .send(&endpoint, "POST", &headers, form.finish().as_bytes())
+            .map_err(|_| OAUTH_FAILED.to_owned())?;
+        if response.status != 200 {
+            return Err(OAUTH_FAILED.into());
+        }
+        let doc: Value =
+            serde_json::from_slice(&response.body).map_err(|_| OAUTH_FAILED.to_owned())?;
+        let token = doc["access_token"].as_str().ok_or(OAUTH_FAILED)?;
+        if token.is_empty()
+            || token.len() > 8192
+            || !token.bytes().all(|b| b.is_ascii_graphic())
+            || !doc["token_type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case("bearer"))
+        {
+            return Err(OAUTH_FAILED.into());
+        }
+        let lifetime = doc["expires_in"].as_u64().unwrap_or(300).min(86_400);
+        // Refresh ahead of expiry; very short-lived tokens are used once.
+        let usable = lifetime.saturating_sub(30);
+        *self.cached.borrow_mut() = (usable > 0).then(|| {
+            (
+                token.to_owned(),
+                Instant::now() + Duration::from_secs(usable),
+            )
+        });
+        Ok(token.to_owned())
+    }
+
+    fn token(&self, network: &Network) -> Result<String, String> {
+        if let Some((token, until)) = &*self.cached.borrow()
+            && Instant::now() < *until
+        {
+            return Ok(token.clone());
+        }
+        self.fetch(network)
+    }
+
+    fn refresh(&self, network: &Network) -> Result<String, String> {
+        *self.cached.borrow_mut() = None;
+        self.fetch(network)
+    }
+
+    fn cached_token(&self) -> Option<String> {
+        self.cached
+            .borrow()
+            .as_ref()
+            .map(|(token, _)| token.clone())
+    }
+}
+
+pub(super) fn secure_or_loopback(url: &Url) -> bool {
+    url.scheme() == "https" || matches!(url.host_str(), Some("127.0.0.1" | "::1" | "localhost"))
+}
+
+impl Credential {
+    fn authorization(&self, network: &Network) -> Result<String, String> {
+        match self {
+            Self::Bearer(token) => Ok(format!("Bearer {token}")),
+            Self::OAuth(oauth) => Ok(format!("Bearer {}", oauth.token(network)?)),
+        }
+    }
+
+    fn refresh_authorization(&self, network: &Network) -> Result<Option<String>, String> {
+        match self {
+            Self::Bearer(_) => Ok(None),
+            Self::OAuth(oauth) => Ok(Some(format!("Bearer {}", oauth.refresh(network)?))),
+        }
+    }
+
+    fn cached_authorization(&self) -> Option<String> {
+        match self {
+            Self::Bearer(token) => Some(format!("Bearer {token}")),
+            Self::OAuth(oauth) => oauth.cached_token().map(|t| format!("Bearer {t}")),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Endpoint {
     network: Network,
     url: Url,
     headers: Vec<(String, String)>,
+    credential: Option<Rc<Credential>>,
 }
 
 impl Session {
-    pub(super) fn new(network: Network, url: Url, mut headers: Vec<(String, String)>) -> Self {
-        headers.push((
-            "accept".into(),
-            "application/json, text/event-stream".into(),
-        ));
-        headers.push(("content-type".into(), "application/json".into()));
+    pub(super) fn new(network: Network, url: Url, credential: Option<Credential>) -> Self {
+        let headers = vec![
+            (
+                "accept".into(),
+                "application/json, text/event-stream".into(),
+            ),
+            ("content-type".into(), "application/json".into()),
+        ];
         Self {
             endpoint: Endpoint {
                 network,
                 url,
                 headers,
+                credential: credential.map(Rc::new),
             },
             ready: OnceCell::new(),
             next_id: 2, // initialize uses 1
@@ -66,10 +255,15 @@ impl Session {
             .map_err(Clone::clone)?;
         let id = self.next_id;
         self.next_id += 1;
+        // A 401 may refresh an OAuth token and retry only requests that
+        // cannot have dispatched side effects. tools/call is never replayed.
         let response = peer
-            .post(json!({
-                "jsonrpc": "2.0", "id": id, "method": method, "params": params
-            }))
+            .post(
+                json!({
+                    "jsonrpc": "2.0", "id": id, "method": method, "params": params
+                }),
+                method != "tools/call",
+            )
             .map_err(internal)?;
         result(&response, id)
     }
@@ -94,9 +288,12 @@ impl Endpoint {
         )
         .with_protocol_version(version.clone());
         let response = self
-            .post(json!({
-                "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params
-            }))
+            .post(
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params
+                }),
+                true,
+            )
             .map_err(internal)?;
         let info: InitializeResult =
             serde_json::from_value(result(&response, 1)?).map_err(|_| internal(INVALID))?;
@@ -118,7 +315,10 @@ impl Endpoint {
             return Err(internal("Downstream MCP server does not advertise tools"));
         }
         let ack = peer
-            .post(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .post(
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                true,
+            )
             .map_err(internal)?;
         if !ack.body.is_empty() {
             return Err(internal(
@@ -128,19 +328,42 @@ impl Endpoint {
         Ok(peer)
     }
 
-    fn post(&self, message: Value) -> Result<Response, String> {
-        let body = serde_json::to_vec(&message).map_err(|_| "Invalid MCP request")?;
-        if body.len() > MAX_UPLOAD {
-            return Err("MCP request exceeds 256 KiB".into());
+    fn headers(&self, authorization: Option<String>) -> Vec<(String, String)> {
+        let mut headers = self.headers.clone();
+        if let Some(value) = authorization {
+            headers.push(("authorization".into(), value));
         }
-        let response = self
-            .network
-            .send(&self.url, "POST", &self.headers, &body)
+        headers
+    }
+
+    fn send(&self, body: &[u8], authorization: Option<String>) -> Result<Response, String> {
+        self.network
+            .send(&self.url, "POST", &self.headers(authorization), body)
             .map_err(|error| match error.as_str() {
                 "Network request limit exceeded" | "HTTP response exceeds 1 MiB" => error,
                 _ => "Downstream MCP transport failed. Outcome unknown. Request was not retried."
                     .into(),
-            })?;
+            })
+    }
+
+    fn post(&self, message: Value, retryable: bool) -> Result<Response, String> {
+        let body = serde_json::to_vec(&message).map_err(|_| "Invalid MCP request")?;
+        if body.len() > MAX_UPLOAD {
+            return Err("MCP request exceeds 256 KiB".into());
+        }
+        let authorization = self
+            .credential
+            .as_ref()
+            .map(|c| c.authorization(&self.network))
+            .transpose()?;
+        let mut response = self.send(&body, authorization)?;
+        if response.status == 401
+            && retryable
+            && let Some(credential) = &self.credential
+            && let Some(fresh) = credential.refresh_authorization(&self.network)?
+        {
+            response = self.send(&body, Some(fresh))?;
+        }
         if !(200..300).contains(&response.status) {
             return Err(format!("Downstream MCP HTTP {}", response.status));
         }
@@ -154,9 +377,18 @@ impl Drop for Endpoint {
         // may decline DELETE, and cleanup cannot change a completed result.
         if self.headers.iter().any(|(name, _)| name == SESSION_ID) {
             let deadline = Instant::now() + Duration::from_millis(250);
-            let _ = self
-                .network
-                .send_before(&self.url, "DELETE", &self.headers, &[], deadline);
+            // Cleanup never fetches a fresh OAuth token.
+            let authorization = self
+                .credential
+                .as_ref()
+                .and_then(|c| c.cached_authorization());
+            let _ = self.network.send_before(
+                &self.url,
+                "DELETE",
+                &self.headers(authorization),
+                &[],
+                deadline,
+            );
         }
     }
 }

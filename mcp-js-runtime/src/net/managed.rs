@@ -13,7 +13,7 @@ use url::Url;
 
 use super::{
     Network,
-    session::{Session, Transport, internal},
+    session::{Credential, OAuth, Session, Transport, internal, secure_or_loopback},
 };
 use crate::{embedded::ToolHost, executions::Executions, mcp::ToolProvider, policy::Policy};
 
@@ -46,6 +46,52 @@ struct Config {
     transport: String,
     url: String,
     bearer_token: Option<String>,
+    oauth: Option<OAuthConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OAuthConfig {
+    issuer: String,
+    client_id: String,
+    client_secret: String,
+    scope: Option<String>,
+    resource: Option<String>,
+}
+
+fn credential_text(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len() <= max && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+impl OAuthConfig {
+    fn credential(self) -> Result<Credential, &'static str> {
+        let issuer = Url::parse(&self.issuer).map_err(|_| CONFIG)?;
+        if !super::web_url(&issuer)
+            || !secure_or_loopback(&issuer)
+            || issuer.query().is_some()
+            || issuer.fragment().is_some()
+            || !credential_text(&self.client_id, 256)
+            || !credential_text(&self.client_secret, 8192)
+            || self.scope.as_deref().is_some_and(|s| {
+                s.is_empty()
+                    || s.len() > 1024
+                    || !s.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            })
+            || self
+                .resource
+                .as_deref()
+                .is_some_and(|r| !credential_text(r, 2048))
+        {
+            return Err(CONFIG);
+        }
+        Ok(Credential::OAuth(Rc::new(OAuth::new(
+            issuer,
+            self.client_id,
+            self.client_secret,
+            self.scope,
+            self.resource,
+        ))))
+    }
 }
 
 impl Config {
@@ -69,14 +115,24 @@ impl Config {
         {
             return Err(CONFIG);
         }
-        let mut headers = Vec::new();
-        if let Some(token) = self.bearer_token {
-            if !bearer::valid_token(&token) || !bearer::valid_endpoint(&url) {
-                return Err(CONFIG);
-            }
-            headers.push(("authorization".into(), format!("Bearer {token}")));
+        if self.bearer_token.is_some() && self.oauth.is_some() {
+            return Err(CONFIG);
         }
-        Ok((self.name, Source::new(Session::new(network, url, headers))))
+        let credential = match (self.bearer_token, self.oauth) {
+            (Some(token), None) => {
+                if !bearer::valid_token(&token) || !bearer::valid_endpoint(&url) {
+                    return Err(CONFIG);
+                }
+                Some(Credential::Bearer(token))
+            }
+            (None, Some(oauth)) => Some(oauth.credential()?),
+            (None, None) => None,
+            (Some(_), Some(_)) => unreachable!(),
+        };
+        Ok((
+            self.name,
+            Source::new(Session::new(network, url, credential)),
+        ))
     }
 }
 
