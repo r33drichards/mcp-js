@@ -6,12 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       v8_build_strategy:
-        description: V8 fuzz build strategy (same runner class for both modes)
+        description: V8 fuzz build strategy
         type: choice
         options: [shared, per-target]
         default: shared
       github_hosted:
-        description: Run this comparison on standard GitHub-hosted Ubuntu (otherwise Railway)
+        description: Also use GitHub-hosted Ubuntu for the shared V8 build and cluster fuzz jobs
         type: boolean
         default: true
       v8_only:
@@ -153,7 +153,7 @@ jobs:
     name: Fuzz V8 Unsafe Code
     needs: build-fuzz
     if: ${{ !cancelled() && (needs.build-fuzz.result == 'success' || (needs.build-fuzz.result == 'skipped' && inputs.v8_build_strategy == 'per-target')) }}
-    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.github_hosted) && '["ubuntu-24.04"]' || '["self-hosted","railway"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.v8_only && 60 || 30 }}
 
     strategy:
