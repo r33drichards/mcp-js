@@ -2740,6 +2740,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+dependencies = [
+ "allocator-api2",
+ "equivalent",
+ "foldhash 0.2.0",
+]
+
+[[package]]
 name = "hashlink"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3750,6 +3761,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
+name = "mcp-js-runtime"
+version = "0.25.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "encoding_rs",
+ "futures",
+ "jiff 1.1.1",
+ "jsonschema",
+ "percent-encoding",
+ "regorus",
+ "ring",
+ "rmcp 3.14.0",
+ "rquickjs",
+ "rustls 0.23.46",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "swc_core",
+ "thiserror 2.0.18",
+ "tracing",
+ "ureq-proto 0.7.2",
+ "url",
+ "urlpattern",
+ "uuid",
+ "wasix",
+ "webpki-roots 1.0.7",
+]
+
+[[package]]
 name = "mcp-metadata-store"
 version = "0.1.0"
 dependencies = [
@@ -3757,6 +3798,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-dynamodb",
  "hex",
+ "mcp-js-runtime",
  "rusqlite",
  "serde",
  "sha2 0.10.9",
@@ -4943,6 +4985,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "relative-path"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efd67dfe9799ae99114bb9b722150079d2b907a178d66492f4402df6b84f4d68"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5149,6 +5200,35 @@ dependencies = [
  "quote",
  "serde_json",
  "syn 3.0.3",
+]
+
+[[package]]
+name = "rquickjs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
+dependencies = [
+ "rquickjs-core",
+]
+
+[[package]]
+name = "rquickjs-core"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
+dependencies = [
+ "hashbrown 0.17.2",
+ "relative-path",
+ "rquickjs-sys",
+]
+
+[[package]]
+name = "rquickjs-sys"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -5743,6 +5823,7 @@ dependencies = [
  "jsonschema",
  "jsonwebtoken",
  "libc",
+ "mcp-js-runtime",
  "mcp-metadata-store",
  "merve",
  "mime_guess",
@@ -7817,7 +7898,7 @@ dependencies = [
  "percent-encoding",
  "rustls 0.23.46",
  "rustls-pki-types",
- "ureq-proto",
+ "ureq-proto 0.6.5",
  "utf8-zero",
 ]
 
@@ -7826,6 +7907,18 @@ name = "ureq-proto"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841583fc36089d7d59419568ae157f43a5a03a2e5a81ba87c77d1596ef46e922"
+dependencies = [
+ "base64 0.23.1",
+ "http 1.4.0",
+ "httparse",
+ "log",
+]
+
+[[package]]
+name = "ureq-proto"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab9375d563e483ef4fa1268fbd7c0fefc0e39598920872e1e7eff4f05210b57"
 dependencies = [
  "base64 0.23.1",
  "http 1.4.0",
@@ -8041,6 +8134,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5428f8bf88ea5ddc08faddef2ac4a67e390b88186c703ce6dbd955e1c145aca5"
 dependencies = [
  "wit-bindgen 0.51.0",
+]
+
+[[package]]
+name = "wasix"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae86f02046da16a333a9129d31451423e1657737ecdafed4193838a5f54c5cfe"
+dependencies = [
+ "wasi",
 ]
 
 [[package]]

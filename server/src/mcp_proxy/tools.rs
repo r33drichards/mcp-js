@@ -13,41 +13,14 @@ use std::{collections::HashSet, sync::Arc};
 
 const METHOD: &str = "tools/call";
 
+#[path = "../../../mcp-js-runtime/src/shared/mcp_proxy/tools/schema.rs"]
+mod schema;
+pub(super) use schema::NoExternal;
+use schema::validator;
+
 fn qualified(alias: &str, name: &str, prefixes: &[&str]) -> Option<String> {
-    if name.is_empty()
-        || alias.len() + 2 + name.len() > 128
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-    {
-        return None;
-    }
-    let qualified = format!("{alias}__{name}");
-    if prefixes.iter().any(|prefix| qualified.starts_with(prefix))
-        || crate::http_functions::is_management_tool(&qualified)
-    {
-        return None;
-    }
-    Some(qualified)
-}
-
-// A schema from a remote source must not resolve a URL or open a local file.
-// Keep this restriction even if another crate enables the default features.
-pub(super) struct NoExternal;
-impl jsonschema::Retrieve for NoExternal {
-    fn retrieve(
-        &self,
-        _: &jsonschema::Uri<String>,
-    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        Err("External schema references disabled".into())
-    }
-}
-
-fn validator(schema: &JsonObject) -> Option<jsonschema::Validator> {
-    jsonschema::options()
-        .with_retriever(NoExternal)
-        .build(&Value::Object(schema.clone()))
-        .ok()
+    schema::qualified_name(alias, name, prefixes)
+        .filter(|name| !crate::http_functions::is_management_tool(name))
 }
 
 pub(super) fn valid_tool(tool: &Tool) -> Option<()> {
@@ -126,7 +99,7 @@ pub(crate) async fn list(
     runtime: &Engine,
     context: &RequestContext<RoleServer>,
 ) -> Result<ListToolsResult, ErrorData> {
-    let mut tools = runtime.mcp_tools();
+    let tools = runtime.mcp_tools();
     let Some(manager) = runtime.mcp_client_manager().filter(|m| {
         runtime.mcp_tools_hooks.is_some()
             && m.proxy()
@@ -136,6 +109,15 @@ pub(crate) async fn list(
         return Ok(ListToolsResult::with_all_items(tools));
     };
     let router = Router::native(&manager, context);
+    list_routed(runtime, &router, tools).await
+}
+
+pub(crate) async fn list_routed(
+    runtime: &Engine,
+    router: &Router<'_>,
+    mut tools: Vec<Tool>,
+) -> Result<ListToolsResult, ErrorData> {
+    let manager = router.manager;
     router
         .run(async {
             let mut names: HashSet<_> = tools.iter().map(|t| t.name.clone()).collect();
@@ -155,7 +137,7 @@ pub(crate) async fn list(
                     {
                         continue;
                     }
-                    if let Some(mut exposed) = publish(runtime, &manager, alias, tool)
+                    if let Some(mut exposed) = publish(runtime, manager, alias, tool)
                         && names.insert(exposed.name.clone())
                     {
                         if let Some(metadata) = ui.remove(tool.name.as_ref()) {
@@ -308,7 +290,7 @@ pub(crate) async fn call(
     Some(invoke(runtime, &router, alias, name, request).await)
 }
 
-pub(super) async fn invoke(
+pub(crate) async fn invoke(
     runtime: &Engine,
     router: &Router<'_>,
     alias: &str,

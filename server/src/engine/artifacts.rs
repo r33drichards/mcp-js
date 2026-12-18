@@ -22,8 +22,6 @@ use super::hooks::{
     inventory as ops,
     io::{Authorized, Request},
 };
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use deno_core::{JsRuntime, OpState, op2};
 use deno_error::JsErrorBox;
 use serde::Serialize;
@@ -49,95 +47,7 @@ pub const MAX_MIME_BYTES: usize = 128;
 
 // ── Types ────────────────────────────────────────────────────────────────
 
-/// Artifact metadata (everything except the payload bytes).
-#[derive(Debug, Clone, Serialize, serde::Deserialize, uniffi::Record)]
-pub struct ArtifactMeta {
-    pub key: String,
-    pub mime_type: String,
-    pub size_bytes: u64,
-    pub created_at: String,
-    /// Execution that (last) wrote this artifact, when known.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_id: Option<String>,
-}
-
-/// A stored artifact: metadata plus payload bytes.
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
-pub struct Artifact {
-    pub meta: ArtifactMeta,
-    pub bytes: Vec<u8>,
-}
-
-/// Transport-agnostic rendering of an artifact payload, keyed off the stored
-/// mime type. Artifacts are generic containers — any mime type, any bytes —
-/// and the MCP handlers map each variant to the closest MCP-spec content
-/// block: `Image` → `ImageContent`, `Audio` → `AudioContent` (both base64
-/// data + mimeType per the spec), everything else → `TextContent`.
-#[derive(Debug, Clone)]
-pub enum ArtifactContent {
-    /// `image/*` artifact → MCP `ImageContent` (base64 data + mime type).
-    Image {
-        data_base64: String,
-        mime_type: String,
-    },
-    /// `audio/*` artifact → MCP `AudioContent` (base64 data + mime type).
-    Audio {
-        data_base64: String,
-        mime_type: String,
-    },
-    /// UTF-8 payload of any other mime type → MCP `TextContent` (raw text).
-    Text(String),
-    /// Any other binary payload → MCP `TextContent` carrying base64.
-    Base64(String),
-}
-
-impl ArtifactContent {
-    /// Label for JSON metadata so callers know what they're getting.
-    pub fn encoding(&self) -> &'static str {
-        match self {
-            ArtifactContent::Image { .. } => "image",
-            ArtifactContent::Audio { .. } => "audio",
-            ArtifactContent::Text(_) => "utf-8",
-            ArtifactContent::Base64(_) => "base64",
-        }
-    }
-}
-
-impl Artifact {
-    /// Render the payload for an MCP tool result.
-    pub fn content(&self) -> ArtifactContent {
-        if self.meta.mime_type.starts_with("image/") {
-            ArtifactContent::Image {
-                data_base64: BASE64.encode(&self.bytes),
-                mime_type: self.meta.mime_type.clone(),
-            }
-        } else if self.meta.mime_type.starts_with("audio/") {
-            ArtifactContent::Audio {
-                data_base64: BASE64.encode(&self.bytes),
-                mime_type: self.meta.mime_type.clone(),
-            }
-        } else {
-            match std::str::from_utf8(&self.bytes) {
-                Ok(s) => ArtifactContent::Text(s.to_string()),
-                Err(_) => ArtifactContent::Base64(BASE64.encode(&self.bytes)),
-            }
-        }
-    }
-
-    /// How `content()` will encode the payload, computed without rendering
-    /// (no base64 allocation — `content()` can be up to 16 MiB of encoding).
-    pub fn encoding(&self) -> &'static str {
-        if self.meta.mime_type.starts_with("image/") {
-            "image"
-        } else if self.meta.mime_type.starts_with("audio/") {
-            "audio"
-        } else if std::str::from_utf8(&self.bytes).is_ok() {
-            "utf-8"
-        } else {
-            "base64"
-        }
-    }
-}
+pub use super::artifact_service::{Artifact, ArtifactContent, ArtifactMeta};
 
 // ── Store ────────────────────────────────────────────────────────────────
 

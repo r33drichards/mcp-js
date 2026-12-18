@@ -280,6 +280,7 @@ register_io! {
             op_urlpattern_parse,
             op_urlpattern_process_match_input,
         ],
+        execution: [op_execution_emit, op_execution_notify, op_execution_yield],
         next: [op_hook_next],
         filesystem: [
             op_fs_append_file,

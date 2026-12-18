@@ -7,6 +7,7 @@ on:
     # either run the five VM jobs on PRs and on pushes to main.
     paths:
       - 'server/**'
+      - 'mcp-js-runtime/**'
       - 'tests/nixos/cluster.nix'
       - 'tests/nixos/load-balancing.nix'
       - 'tests/nixos/fetch-opa.nix'

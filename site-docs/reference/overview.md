@@ -14,6 +14,7 @@ edited by hand:
 
 ## Platform
 
+- [WASI and WASIX server](wasm-server.md) covers packages, HTTP routes, environment variables, managed tools, policy inputs and limits.
 - [Release upgrade notes](release-upgrade.md) — selectors, format compatibility, SDK targets, and experimental boundaries.
 - [Skills over MCP](skills.md) — source configuration, methods, manifests, policy inputs, authoring tools and limits.
 
@@ -22,7 +23,8 @@ edited by hand:
 - [Runtime limits and overhead](embedded-runtime.md) covers supported builds, memory budgets, measured latency and fatal errors.
 - [Node.js SDK](node-sdk.md) lists engine methods and host-tool limits.
 - [Python SDK](python-sdk.md) lists constructor arguments, results and exceptions.
-- [Static UniFFI library](uniffi-bindings.md) lists native artifacts, generated wrappers and Swift signatures.
+- [Rust runtime](uniffi-bindings.md#quickjs-in-a-rust-host) lists the native crate's constructors, tool descriptors and call results.
+- [Static UniFFI library](uniffi-bindings.md) lists native artifacts, generated wrappers and the [QuickJS and V8 tool interface](uniffi-bindings.md#embedded-tool-interface).
 
 For feature-level explanations and behaviour, see the
 [Concepts](../concepts/overview.md) section; for task recipes, see the

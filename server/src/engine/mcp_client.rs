@@ -33,6 +33,11 @@ use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
 use rmcp::service::RunningService;
 
+#[path = "../../../mcp-js-runtime/src/shared/engine/mcp_client/bearer.rs"]
+mod bearer;
+#[path = "../../../mcp-js-runtime/src/shared/engine/mcp_client/catalog.rs"]
+mod catalog;
+pub(crate) use catalog::{has_object_input, model_visible, unique_tools};
 mod lifecycle;
 #[cfg(test)]
 use lifecycle::CheckedTransport;
@@ -54,6 +59,13 @@ pub use super::mcp_oauth::{OAuthEndpoint, OAuthOrigin, OAuthTrustedOrigin};
 pub enum McpServerAuth {
     /// Read a raw token from the host environment on each HTTP connection.
     Bearer { bearer_env: String },
+    /// Per-source secret supplied by an embedding host. Never accept this
+    /// internal variant via the CLI or expose the token in source metadata.
+    #[serde(skip_deserializing)]
+    EmbeddedBearer {
+        #[serde(skip_serializing)]
+        token: String,
+    },
     /// Interactive browser OAuth 2.1 authorization-code flow configuration.
     OauthBrowser {
         #[serde(default)]
@@ -78,6 +90,7 @@ impl std::fmt::Debug for McpServerAuth {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Bearer { .. } => formatter.write_str("Bearer { .. }"),
+            Self::EmbeddedBearer { .. } => formatter.write_str("Bearer([REDACTED])"),
             Self::OauthBrowser {
                 scope,
                 client_id,
@@ -135,44 +148,27 @@ pub struct McpServerConfig {
 impl McpServerConfig {
     /// Check credential references and destinations before opening a transport.
     pub fn validate_for_connection(&self) -> Result<(), String> {
-        if self.auth.is_none() {
-            return Ok(());
-        }
-
-        if let Some(McpServerAuth::Bearer { bearer_env }) = &self.auth {
-            let McpServerTransport::Http { url } = &self.transport else {
-                return Err(format!(
-                    "MCP server '{}': bearer auth requires HTTP transport",
-                    self.name
-                ));
-            };
-            let mut bytes = bearer_env.bytes();
-            if !matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
-                || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                return Err(format!(
-                    "MCP server '{}': invalid bearer_env variable name",
-                    self.name
-                ));
+        match &self.auth {
+            None => return Ok(()),
+            Some(McpServerAuth::EmbeddedBearer { token }) => {
+                if !bearer::valid_token(token) {
+                    return Err("Invalid MCP HTTP bearer credential".into());
+                }
+                return self.validate_bearer_endpoint();
             }
-            let endpoint = url::Url::parse(url).map_err(|_| "invalid upstream URL")?;
-            let loopback = match endpoint.host() {
-                Some(url::Host::Domain("localhost")) => true,
-                Some(url::Host::Ipv4(address)) => address.is_loopback(),
-                Some(url::Host::Ipv6(address)) => address.is_loopback(),
-                _ => false,
-            };
-            if (endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && loopback))
-                || !endpoint.username().is_empty()
-                || endpoint.password().is_some()
-                || endpoint.fragment().is_some()
-            {
-                return Err(format!(
-                    "MCP server '{}': bearer auth requires HTTPS or loopback HTTP without URL credentials or fragments",
-                    self.name
-                ));
+            Some(McpServerAuth::Bearer { bearer_env }) => {
+                let mut bytes = bearer_env.bytes();
+                if !matches!(bytes.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+                    || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return Err(format!(
+                        "MCP server '{}': invalid bearer_env variable name",
+                        self.name
+                    ));
+                }
+                return self.validate_bearer_endpoint();
             }
-            return Ok(());
+            Some(McpServerAuth::OauthBrowser { .. }) => {}
         }
 
         if let Some(McpServerAuth::OauthBrowser {
@@ -220,6 +216,23 @@ impl McpServerConfig {
                 self.name
             )),
         }
+    }
+
+    fn validate_bearer_endpoint(&self) -> Result<(), String> {
+        let McpServerTransport::Http { url } = &self.transport else {
+            return Err(format!(
+                "MCP server '{}': bearer auth requires HTTP transport",
+                self.name
+            ));
+        };
+        let endpoint = url::Url::parse(url).map_err(|_| "invalid upstream URL")?;
+        if !bearer::valid_endpoint(&endpoint) {
+            return Err(format!(
+                "MCP server '{}': bearer auth requires HTTPS or loopback HTTP without URL credentials or fragments",
+                self.name
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -689,38 +702,6 @@ impl McpClientManager {
 
 const STUB_SEPARATOR: &str = "__";
 
-/// MCP clients validate these fields on the entire tools/list response.
-/// Stubs only mirror the schema, so avoid compiling a validator on each read.
-pub(crate) fn has_object_input(tool: &Tool) -> bool {
-    let schema = &tool.input_schema;
-    schema.get("type").is_some_and(|ty| ty == "object")
-        && schema.get("properties").is_none_or(|props| {
-            props
-                .as_object()
-                .is_some_and(|map| map.values().all(serde_json::Value::is_object))
-        })
-        && schema.get("required").is_none_or(|required| {
-            required
-                .as_array()
-                .is_some_and(|names| names.iter().all(serde_json::Value::is_string))
-        })
-}
-
-/// Count all names in this source before filtering. An app-only or malformed
-/// descriptor sharing the name still makes the target ambiguous.
-pub(crate) fn unique_tools(tools: &[Tool]) -> impl Iterator<Item = &Tool> {
-    let mut unique = HashMap::with_capacity(tools.len());
-    for tool in tools {
-        unique
-            .entry(tool.name.as_ref())
-            .and_modify(|only| *only = false)
-            .or_insert(true);
-    }
-    tools
-        .iter()
-        .filter(move |tool| !tool.name.is_empty() && unique[tool.name.as_ref()])
-}
-
 pub(crate) fn stub_candidates(tools: &[Tool]) -> impl Iterator<Item = &Tool> {
     unique_tools(tools).filter(|tool| model_visible(tool) && has_object_input(tool))
 }
@@ -947,7 +928,7 @@ impl McpConfig {
 #[derive(Clone)]
 pub enum McpToolProvider {
     Upstream(McpClientManager),
-    Host(Arc<super::host_tools::HostToolRun>),
+    Host(Arc<dyn super::host_tools::GuestTools>),
 }
 
 impl McpToolProvider {
@@ -972,23 +953,6 @@ impl McpToolProvider {
 
 mod dispatch;
 pub(crate) use dispatch::AuthorizedCall;
-
-/// Only model-visible tools belong in the shared model and guest catalog.
-/// A tool without visibility metadata defaults to both model and app.
-pub(crate) fn model_visible(tool: &Tool) -> bool {
-    let Some(meta) = &tool.meta else { return true };
-    let Some(ui) = meta.get("ui") else {
-        return true;
-    };
-    let Some(ui) = ui.as_object() else {
-        return false;
-    };
-    ui.get("visibility").is_none_or(|visibility| {
-        visibility
-            .as_array()
-            .is_some_and(|items| items.iter().any(|v| v == "model"))
-    })
-}
 
 /// Async op: call an MCP tool. Spawned on a separate tokio task to avoid
 /// RefCell re-entrancy issues (same pattern as op_fetch).
@@ -1049,7 +1013,9 @@ fn op_mcp_list_tools(
             .try_borrow::<McpConfig>()
             .ok_or_else(|| JsErrorBox::generic("mcp: internal error — no MCP config available"))?;
         let manager = match &config.provider {
-            McpToolProvider::Host(host) => return Ok(host.list(&server_name)),
+            McpToolProvider::Host(host) => {
+                return host.list(&server_name).map_err(JsErrorBox::generic);
+            }
             McpToolProvider::Upstream(manager) => manager,
         };
 
@@ -1090,6 +1056,10 @@ fn op_mcp_list_servers(state: &mut OpState) -> Result<String, JsErrorBox> {
 
 // ── Extension registration ──────────────────────────────────────────────
 
+mod events;
+pub use events::ExecutionEvents;
+use events::{op_execution_emit, op_execution_notify, op_execution_yield};
+
 crate::engine::hooks::inventory::registered_extension!(
     mcp_client_ext,
     ops = [
@@ -1099,12 +1069,51 @@ crate::engine::hooks::inventory::registered_extension!(
         op_mcp_proxy,
         op_mcp_proxy_cancel,
         op_mcp_proxy_event,
+        op_execution_emit,
+        op_execution_notify,
+        op_execution_yield,
     ],
 );
 
 /// Create the MCP client extension for use in `RuntimeOptions::extensions`.
 pub fn create_extension() -> deno_core::Extension {
     mcp_client_ext::init()
+}
+
+/// Tool providers and event sinks are independent grants on a single V8
+/// extension. Restored isolates always refresh both wrappers, even on a
+/// request that has neither grant.
+pub(super) struct GuestApi<'a> {
+    pub tools: Option<&'a McpConfig>,
+    pub events: Option<Arc<dyn ExecutionEvents>>,
+}
+
+impl GuestApi<'_> {
+    fn enabled(&self) -> bool {
+        self.tools.is_some() || self.events.is_some()
+    }
+
+    pub(super) fn extension(&self) -> Option<deno_core::Extension> {
+        self.enabled().then(create_extension)
+    }
+
+    pub(super) fn attach(&self, runtime: &mut JsRuntime) {
+        let state = runtime.op_state();
+        let mut state = state.borrow_mut();
+        if let Some(tools) = self.tools {
+            state.put(tools.clone());
+        }
+        if let Some(events) = &self.events {
+            state.put(events.clone());
+        }
+    }
+
+    pub(super) fn inject_fresh(&self, runtime: &mut JsRuntime) -> Result<(), String> {
+        if self.enabled() {
+            inject_mcp(runtime)?;
+        }
+        Ok(())
+    }
 }
 
 // ── Inject mcp JS wrapper into the global scope ─────────────────────────
@@ -1128,81 +1137,25 @@ pub fn inject_mcp(runtime: &mut JsRuntime) -> Result<(), String> {
     runtime
         .execute_script("<mcp-setup>", script)
         .map_err(|e| format!("Failed to install mcp wrapper: {}", e))?;
-    Ok(())
+    events::inject(runtime)
 }
 
 /// JavaScript wrapper that provides the `globalThis.mcp` API.
-const MCP_JS_WRAPPER: &str = r#"
+const MCP_JS_WRAPPER: &str = concat!(
+    r#"
 (function(features) {
     const api = { [Symbol.for('mcp-js.wrapper')]: true };
     globalThis.mcp = api;
-    /**
-     * Error thrown when an MCP tool returns an error result.
-     * The original result (with content and isError) is available on the `result` property.
-     */
-    class McpToolError extends Error {
-        constructor(serverName, toolName, result) {
-            var text = (result.content && result.content.length > 0 && result.content[0].text)
-                ? result.content[0].text
-                : 'Tool returned an error';
-            super('mcp.callTool ' + serverName + '.' + toolName + ' failed: ' + text);
-            this.name = 'McpToolError';
-            this.result = result;
-            this.serverName = serverName;
-            this.toolName = toolName;
-        }
-    }
-    if (features.tools) globalThis.McpToolError = McpToolError;
-
-    const tools = {
-        /**
-         * Call a tool on a connected MCP server.
-         * Throws McpToolError if the tool returns an error result (isError: true).
-         * @param {string} serverName - Name of the MCP server
-         * @param {string} toolName - Name of the tool to call
-         * @param {object} [args] - Arguments to pass to the tool
-         * @returns {Promise<{content: Array, isError: boolean}>}
-         * @throws {McpToolError} When the tool returns isError: true
-         */
-        callTool: async function(serverName, toolName, args, options) {
-            if (typeof serverName !== 'string') throw new TypeError('mcp.callTool: serverName must be a string');
-            if (typeof toolName !== 'string') throw new TypeError('mcp.callTool: toolName must be a string');
-            let result;
-            if (options !== undefined) {
-                result = await request("tools/call", serverName,
-                    {name: toolName, arguments: args ?? {}}, options);
-            } else {
-                const argsJson = args ? JSON.stringify(args) : '';
-                result = JSON.parse(await Deno.core.ops.op_mcp_call_tool(serverName, toolName, argsJson));
-            }
-            if (result.isError) {
-                throw new McpToolError(serverName, toolName, result);
-            }
-            return result;
-        },
-
-        /**
-         * List available tools, optionally filtered by server name.
-         * Each tool has: server, name, description, inputSchema.
-         * @param {string} [serverName] - If provided, list only tools for this server
-         * @returns {Array<{server: string, name: string, description: string|null, inputSchema: object}>}
-         */
-        listTools: function(serverName) {
-            var raw = Deno.core.ops.op_mcp_list_tools(serverName || '');
-            return JSON.parse(raw);
-        },
-
-        /**
-         * Get the list of connected MCP server names.
-         * @returns {string[]}
-         */
-        get servers() {
-            var raw = Deno.core.ops.op_mcp_list_servers();
-            return JSON.parse(raw);
-        },
-    };
     if (features.tools) {
-        Object.defineProperties(api, Object.getOwnPropertyDescriptors(tools));
+        const installTools =
+"#,
+    shared_js!("mcp_tools.js"),
+    r#";
+        installTools(api,
+            () => Deno.core.ops.op_mcp_list_servers(),
+            server => Deno.core.ops.op_mcp_list_tools(server),
+            (server, tool, args) => Deno.core.ops.op_mcp_call_tool(server, tool, args),
+            request);
     }
 
     class McpProxyError extends Error {
@@ -1319,7 +1272,8 @@ const MCP_JS_WRAPPER: &str = r#"
             request('completion/complete', server, {ref, argument, context}, options);
     }
 })
-"#;
+"#
+);
 
 // ── Tests ───────────────────────────────────────────────────────────────
 

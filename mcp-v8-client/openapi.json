@@ -501,7 +501,7 @@
           {
             "name": "line_offset",
             "in": "query",
-            "description": "Return output starting at this line number (0-indexed).",
+            "description": "Return output starting at this line number (1-indexed).",
             "required": false,
             "schema": {
               "type": "integer",
@@ -1671,7 +1671,7 @@
           "end_line": {
             "type": "integer",
             "format": "int64",
-            "description": "Last line number in this page (exclusive).",
+            "description": "Last included line in line mode, or the line at the end byte offset in byte mode.",
             "minimum": 0
           },
           "execution_id": {
@@ -1702,7 +1702,7 @@
           "start_line": {
             "type": "integer",
             "format": "int64",
-            "description": "First line number in this page (0-indexed).",
+            "description": "First line number in this page (1-indexed).",
             "minimum": 0
           },
           "status": {
@@ -1917,7 +1917,7 @@
           "line_offset": {
             "type": "integer",
             "format": "int64",
-            "description": "Return output starting at this line number (0-indexed).",
+            "description": "Return output starting at this line number (1-indexed).",
             "nullable": true,
             "minimum": 0
           }

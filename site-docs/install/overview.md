@@ -1,7 +1,28 @@
 # Install
 
 `mcp-v8` ships as a single server binary (`mcp-v8`) plus an optional CLI client
-(`mcp-v8-cli`). Pick whichever installation method fits your environment.
+(`mcp-v8-cli`). The [WebAssembly server](#webassembly-server) packages
+mcp-js with QuickJS for a WASI host or Wasmer Edge.
+
+## WebAssembly server
+
+Choose **mcp-js-wasi** for a portable command without outbound networking.
+Choose **mcp-js-wasix** for outbound connections on Wasmer. Both support
+MCP over stdio and authenticated HTTP on a WCGI host.
+
+| Documentation | Start here |
+|---|---|
+| Tutorial | [Call a stock service from a Python MCP client and TypeScript](../tutorials/wasm-server.md) |
+| How-to | [Download, build or deploy the server](../how-to/wasm-server.md) |
+| How-to | [Prepare each run with operator scripts](../how-to/wasm-server.md#prepare-each-run) |
+| How-to | [List executions and read console output](../how-to/wasm-server.md#read-console-output-by-execution-id) or [retain history across requests](../how-to/wasm-server.md#keep-execution-history-across-requests) |
+| How-to | [Store and retrieve artifacts across requests](../how-to/wasm-server.md#keep-artifacts-across-requests) |
+| How-to | [Connect and forward downstream MCP tools](../how-to/wasix-mcp.md) |
+| How-to | [Enable fetch and remote imports](../how-to/wasix-network.md) |
+| Explanation | [Understand request lifetime, permissions and downstream sessions](../concepts/wasm-server.md) |
+| Reference | [Look up WASI and WASIX settings, APIs, policy inputs and limits](../reference/wasm-server.md) |
+
+The installation methods below apply to the native V8 server.
 
 ## Nix (recommended)
 

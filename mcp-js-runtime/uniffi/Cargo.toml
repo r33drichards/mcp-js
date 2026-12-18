@@ -1,0 +1,18 @@
+[package]
+name = "mcp-js-uniffi"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+generate-bindings = ["mcp-js-runtime/generate-bindings"]
+
+[dependencies]
+mcp-js-runtime = { path = ".." }
+uniffi = { version = "=0.32.0", default-features = false }
+thiserror = "2"
+serde_json = "1"
+
+[dev-dependencies]
+futures = "0.3"

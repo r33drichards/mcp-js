@@ -7,6 +7,7 @@ on:
       - "patches/**"
       - "Cargo.*"
       - "server/Cargo.toml"
+      - "mcp-js-runtime/**"
       - "vendor/rmcp/**"
       - "policies/mcp_proxy.rego"
       - "server/build.rs"
@@ -21,6 +22,8 @@ on:
       - "nix/musl-sdk-shell.nix"
       - "node/scripts/package-musl.sh"
       - "server/src/engine/**"
+      - "server/tests/embedded_executions.rs"
+      - "server/metadata-store/src/lib.rs"
       - "server/examples/v8_sandbox_bench.rs"
       - "mcp-v8-uniffi*/**"
       - "node/tests/consumer.mjs"
@@ -39,6 +42,7 @@ on:
       - "patches/**"
       - "Cargo.lock"
       - "server/Cargo.toml"
+      - "mcp-js-runtime/**"
       - "vendor/rmcp/Cargo.toml"
       - "server/build.rs"
       - ".github/actions/build-embedded-library/**"
@@ -131,6 +135,6 @@ jobs:
           nix develop --command bash -euc '
             cd .v8-bundle
             cargo test --locked --release -p server --features v8-sandbox --lib -- --test-threads=1
-            cargo test --locked --release -p server --features v8-sandbox \
-              --test wasm --test wasm_stub_e2e -- --test-threads=1
+            cargo test --locked --release -p server --features v8-sandbox,embedded-quickjs \
+              --test wasm --test wasm_stub_e2e --test embedded_executions -- --test-threads=1
           '

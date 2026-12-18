@@ -1,0 +1,25 @@
+[package]
+entrypoint = "serve"
+description = "JavaScript and TypeScript execution over MCP or REST"
+license = "AGPL-3.0-only"
+
+[[module]]
+name = "mcp-js"
+source = "target/wasm32-wasip1/release/mcp-js.wasm"
+abi = "wasi"
+
+[[command]]
+name = "serve"
+module = "mcp-js"
+runner = "https://webc.org/runner/wcgi"
+
+[command.annotations.wcgi]
+dialect = "rfc-3875"
+
+[command.annotations.wasi]
+main-args = ["--cgi"]
+
+[[command]]
+name = "stdio"
+module = "mcp-js"
+runner = "wasi"

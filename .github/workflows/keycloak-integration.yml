@@ -38,7 +38,8 @@ jobs:
   keycloak-integration:
     name: Keycloak Session Integration
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # A cold release build can take 14 minutes before Keycloak even starts.
+    timeout-minutes: 25
 
     steps:
       - name: Checkout code

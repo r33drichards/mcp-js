@@ -3,9 +3,23 @@
 Choose a version from [GitHub Releases](https://github.com/r33drichards/mcp-js/releases)
 and inspect its assets. Replace every `VERSION` below with the same version
 without the leading `v`, retaining a prerelease suffix such as `-rc.5`.
-These commands install the exact release tarball, not an npm-registry version.
-Only use a release that contains the requested asset; asset publication can
-finish separately from creation of the release record.
+Choose a release that lists the requested files under **Assets**.
+Uploads can finish after the release appears. The npm commands below
+install tarballs directly from the chosen release.
+
+## WebAssembly server
+
+Download the ZIP and its checksum from the same release. No GitHub
+sign-in is required.
+
+| Target | Archive | Checksum |
+|---|---|---|
+| WASI Preview 1, offline | `mcp-js-wasi.zip` | `mcp-js-wasi.zip.sha256` |
+| Wasmer with outbound sockets | `mcp-js-wasix.zip` | `mcp-js-wasix.zip.sha256` |
+
+[Verify and unpack the server](../how-to/wasm-server.md#download-a-package)
+in an empty directory. Use WASIX for the
+[downstream MCP tutorial](../tutorials/wasm-server.md).
 
 ## Native JavaScript engine SDK
 

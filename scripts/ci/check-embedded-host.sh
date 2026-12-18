@@ -22,6 +22,7 @@ export PYTHONPATH="$stage/kit/python"
 export PYTHONDONTWRITEBYTECODE=1
 bash "$root/scripts/check-no-subprocess.sh" python3 "$root/scripts/python-uniffi-library-smoke.py" --package
 python3 -m unittest discover -s "$root/python/tests"
+PYTHONPATH="$stage/sandbox" python3 "$root/scripts/ci/check-embedded-runtimes.py"
 
 # Loading two different V8 builds into a single process is unsupported.
 for writer in legacy sandbox; do

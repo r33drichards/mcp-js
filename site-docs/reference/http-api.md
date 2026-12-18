@@ -528,7 +528,7 @@ Supports both line-based (`line_offset` / `line_limit`) and byte-based
 |Name|In|Type|Required|Description|
 |---|---|---|---|---|
 |id|path|string|true|Execution ID|
-|line_offset|query|integer(int64)|false|Return output starting at this line number (0-indexed).|
+|line_offset|query|integer(int64)|false|Return output starting at this line number (1-indexed).|
 |line_limit|query|integer(int64)|false|Maximum number of lines to return.|
 |byte_offset|query|integer(int64)|false|Return output starting at this byte offset.|
 |byte_limit|query|integer(int64)|false|Maximum number of bytes to return.|
@@ -1686,13 +1686,13 @@ A page of console output from an execution.
 |---|---|---|---|---|
 |data|string|true|none|Text content for the requested window.|
 |end_byte|integer(int64)|true|none|Last byte offset in this page (exclusive).|
-|end_line|integer(int64)|true|none|Last line number in this page (exclusive).|
+|end_line|integer(int64)|true|none|Last included line in line mode, or the line at the end byte offset in byte mode.|
 |execution_id|string|true|none|none|
 |has_more|boolean|true|none|Whether more output is available beyond this page.|
 |next_byte_offset|integer(int64)|true|none|Byte offset to use for the next page (pass as `byte_offset`).|
 |next_line_offset|integer(int64)|true|none|Line offset to use for the next page (pass as `line_offset`).|
 |start_byte|integer(int64)|true|none|First byte offset in this page.|
-|start_line|integer(int64)|true|none|First line number in this page (0-indexed).|
+|start_line|integer(int64)|true|none|First line number in this page (1-indexed).|
 |status|string|true|none|Execution status at the time of this query.|
 |total_bytes|integer(int64)|true|none|Total bytes written so far.|
 |total_lines|integer(int64)|true|none|Total lines written so far.|
@@ -1909,7 +1909,7 @@ Optional pagination query parameters for console output.
 |byte_limit|integer(int64)¦null|false|none|Maximum number of bytes to return.|
 |byte_offset|integer(int64)¦null|false|none|Return output starting at this byte offset.|
 |line_limit|integer(int64)¦null|false|none|Maximum number of lines to return.|
-|line_offset|integer(int64)¦null|false|none|Return output starting at this line number (0-indexed).|
+|line_offset|integer(int64)¦null|false|none|Return output starting at this line number (1-indexed).|
 
 <h2 id="tocS_SessionDirListing">SessionDirListing</h2>
 <!-- backwards compatibility -->

@@ -15,21 +15,47 @@ SUITES = {
 
 
 def read_lcov(path, root):
-    # Use LLVM's own LF/LH totals so the percentages agree with its HTML.
     files = {}
+    details = {}
     entry = {}
+    found, covered = set(), set()
     for line in path.read_text().splitlines():
         key, _, value = line.partition(":")
         if key in ("SF", "LF", "LH"):
+            if key in entry:
+                raise ValueError(f"Duplicate {key} in {path}")
             entry[key] = value
+        elif key == "DA":
+            number, hits = map(int, value.split(",", 2)[:2])
+            if number < 1 or hits < 0:
+                raise ValueError(f"Invalid line coverage in {path}")
+            found.add(number)
+            if hits:
+                covered.add(number)
         elif key == "end_of_record":
+            if not entry.get("SF") or "LH" not in entry or "LF" not in entry:
+                raise ValueError(f"Incomplete coverage record in {path}")
             name = str(Path(entry["SF"]).resolve().relative_to(root))
             hit, total = int(entry["LH"]), int(entry["LF"])
-            if name in files or not 0 <= hit <= total:
-                raise ValueError(f"Invalid or duplicate coverage for {name}")
+            if not 0 <= hit <= total:
+                raise ValueError(f"Invalid coverage for {name}")
+            # Use LLVM's LF/LH totals for ordinary files. Rust #[path] imports
+            # can produce multiple records for one file. Only complete DA
+            # records allow a lossless union of their executable and hit lines.
+            if name in files:
+                old_found, old_covered = details[name]
+                if (len(old_covered), len(old_found)) != files[name] or (
+                    len(covered), len(found)
+                ) != (hit, total):
+                    raise ValueError(f"Incomplete line coverage for shared source {name}")
+                found.update(old_found)
+                covered.update(old_covered)
+                hit, total = len(covered), len(found)
             files[name] = (hit, total)
+            details[name] = (found, covered)
             entry = {}
-    if entry or not any(total for _, total in files.values()):
+            found, covered = set(), set()
+    if entry or found or not any(total for _, total in files.values()):
         raise ValueError(f"Incomplete or empty report: {path}")
     return files
 

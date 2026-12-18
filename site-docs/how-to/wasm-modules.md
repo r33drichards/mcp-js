@@ -1,5 +1,9 @@
 # WebAssembly modules — how-to
 
+This page covers loading modules into the native V8 server. To run
+the server on a Wasm host, see [Run the WebAssembly server locally
+or on Wasmer Edge](wasm-server.md).
+
 Each file load needs its own `wasm` approval. The following example grants
 one file on a local server. Install the [service policy](policies.md#start-a-local-server)
 and adjust the exact name and path for each module in the recipes below.

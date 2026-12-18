@@ -25,14 +25,19 @@ mod common;
 struct HttpServer {
     child: Option<tokio::process::Child>,
     base_url: String,
+    _session_dir: tempfile::TempDir,
 }
 
 impl HttpServer {
     /// Start the server in stateless mode on a random port with the REST API.
     async fn start() -> Result<Self, Box<dyn std::error::Error>> {
         let port = find_available_port();
+        // Each parallel server needs its own console store and maintenance lock.
+        let session_dir = tempfile::tempdir()?;
 
         let child = Command::new(env!("CARGO_BIN_EXE_server"))
+            .arg("--session-db-path")
+            .arg(session_dir.path())
             .arg("--policies-json")
             .arg(approval::cli())
             .args(&["--http-port", &port.to_string()])
@@ -57,6 +62,7 @@ impl HttpServer {
                 return Ok(HttpServer {
                     child: Some(child),
                     base_url,
+                    _session_dir: session_dir,
                 });
             }
             sleep(Duration::from_millis(100)).await;
@@ -431,7 +437,7 @@ async fn test_console_log_with_return_value() -> Result<(), Box<dyn std::error::
 
     let id = submit_code(&client, &server.base_url, code).await;
     let result = timeout(Duration::from_secs(10), poll_until_done(&client, &server.base_url, &id)).await?;
-    assert_eq!(result["status"], "completed");
+    assert_eq!(result["status"], "completed", "{result}");
     assert_eq!(result["result"], "");
 
     let output = get_output(&client, &server.base_url, &id, "").await;

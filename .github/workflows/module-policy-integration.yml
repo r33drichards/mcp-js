@@ -9,6 +9,7 @@ on:
       - policies/**
       - tests/module-policy-integration.sh
       - server/src/**
+      - mcp-js-runtime/src/shared/**
 
 jobs:
   integration-test:

@@ -110,13 +110,33 @@ def main() -> int:
 
     checks = [
         ("/", ["mcp-v8", "Install", "Releases", "https://github.com/r33drichards/mcp-js/releases"]),
-        ("/install/overview/", ["Install"]),
+        ("/install/overview/", ["Install", "mcp-js-wasix", "WebAssembly server"]),
         ("/install/embedded-libraries/", ["mcp-js-node", "mcp_js", "libmcp_v8_uniffi.a", "Explanation"]),
         ("/tutorials/node-package/", ["wiki_search", "v8SandboxEnabled"]),
         ("/tutorials/python-sdk/", ["v8_sandbox_enabled", "Total: 42"]),
+        (
+            "/tutorials/wasm-server/",
+            ["mcp-js-wasix.zip.sha256", "east__search", "Tea 12", "mcp.callTool", "list_executions", "get_execution_output", "completed 42"],
+        ),
+        (
+            "/how-to/wasm-server/",
+            ["wasmer deploy", "MCP_JS_TOKEN", "/api/exec", "MCP_JS_EXECUTIONS", "MCP_JS_ARTIFACTS",
+             "get_artifact", "list_artifacts", "MCP_JS_INIT_SCRIPT", "MCP_JS_PRE_RUN_SCRIPT"],
+        ),
+        ("/how-to/wasix-mcp/", ["MCP_JS_SERVERS", "mcp_proxy", "input.arguments.q"]),
+        ("/how-to/wasix-network/", ["MCP_JS_IMPORTS", "Remote module origin denied"]),
+        ("/concepts/wasm-server/", ["QuickJS", "16 exchanges", "notifications/initialized", "What an artifact key keeps"]),
+        (
+            "/reference/wasm-server/",
+            ["MCP_JS_JWKS", "mcp_call_tool", "McpToolError", "/api/executions/", "/api/artifacts/",
+             "artifact.get(key)", "URLPattern", "crypto.subtle", "node:stream/consumers"],
+        ),
         ("/tutorials/static-uniffi/", ["serverFFI.modulemap", "swiftc", "libmcp_v8_uniffi.a"]),
         ("/reference/embedded-runtime/", ["1 MiB transfer", "glibc", "musl", "ArrayBuffer", "Peak RSS"]),
-        ("/install/github-release-packages/", ["npm install", "linux-x64-musl.tar.gz", "mcp-js-client"]),
+        (
+            "/install/github-release-packages/",
+            ["mcp-js-wasi.zip.sha256", "mcp-js-wasix.zip.sha256", "npm install", "linux-x64-musl.tar.gz", "mcp-js-client"],
+        ),
         (
             "/tutorials/first-skill/",
             [

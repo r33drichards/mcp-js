@@ -22,6 +22,7 @@ of copying Rust-owned buffers into V8 across all three libraries.
 
 ## Explanations by feature
 
+- [How the WebAssembly server works](wasm-server.md) explains QuickJS execution, access grants and downstream MCP sessions.
 - [Running JavaScript & TypeScript](js-execution.md) — the V8/`deno_core` execution model.
 - [Stateful sessions & heap snapshots](sessions-and-heaps.md) — content-addressed state persistence.
 - [Heap storage backends](storage-backends.md) — durability and sharing trade-offs.

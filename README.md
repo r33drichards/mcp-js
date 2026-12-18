@@ -39,6 +39,14 @@ MCP servers) are all **off by default** and unlocked only by explicit
 
 ## Documentation
 
+Rust applications can [embed QuickJS with `mcp-js-runtime`](mcp-js-runtime/README.md)
+and [give scripts access to tools the application already manages](site-docs/how-to/rust-runtime.md).
+[Call a stock service from Rust and TypeScript](site-docs/tutorials/wasm-server.md#embed-quickjs-in-rust)
+to try it. Other host languages can [choose QuickJS or V8 through
+UniFFI](site-docs/reference/uniffi-bindings.md#embedded-tool-interface).
+Both engines support [calling downstream MCP tools](site-docs/how-to/generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp)
+from JavaScript or directly from the host.
+
 Embedding in Python, Node.js or a native host on Linux x86-64? The
 [embedded build and upgrade guide](docs/embedded-v8-sandbox/README.md)
 covers the glibc and musl sandbox packages and recovery of existing heaps.
@@ -90,6 +98,19 @@ Prefer a hosted server? [Deploy on Railway](./RAILWAY.md) — the repo's
 `railway.json` configures the build, healthcheck, and restart policy, and
 [RAILWAY.md](./RAILWAY.md) walks through the volume, variables, mandatory
 public-listener authentication, and one-click template setup.
+
+For Wasmer Edge or a local WASI runtime, look for `mcp-js-wasi.zip` or
+`mcp-js-wasix.zip` and its checksum on [GitHub Releases](https://github.com/r33drichards/mcp-js/releases).
+See the [WebAssembly server documentation](./site-docs/install/overview.md#webassembly-server) or the
+[guide bundled with each package](./wasm/README.md). Try the
+[local Wasmer tutorial](./site-docs/tutorials/wasm-server.md) to call a
+stock service from Python and TypeScript. Both builds can
+[list executions and read console output](./site-docs/reference/wasm-server.md#execution-history),
+[store and retrieve artifacts](./site-docs/how-to/wasm-server.md#keep-artifacts-across-requests)
+and [run initialization and pre-run scripts](./site-docs/how-to/wasm-server.md#prepare-each-run).
+WASIX adds opt-in
+[fetch and remote imports](./site-docs/how-to/wasix-network.md) and
+[managed MCP tools and forwarding](./site-docs/how-to/wasix-mcp.md).
 
 ### Connect an MCP client
 

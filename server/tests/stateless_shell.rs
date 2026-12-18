@@ -163,6 +163,16 @@ async fn test_stateless_shell_top_level_await_async_chain() {
     assert!(output.contains("30"), "Output should contain '30', got: {}", output);
 }
 
+/// The WASI smoke test runs this same script through the compiled module.
+#[tokio::test]
+async fn stateless_typescript_output_matches_wasi() {
+    ensure_v8();
+    let engine = Engine::from_engine(create_test_engine());
+    let code = include_str!("fixtures/stateless-run.ts");
+    let response = run_js(&engine, Some(code.to_owned()), None, None, None).await;
+    assert_eq!(response, serde_json::json!({"output": "answer 42\n[INFO] done"}));
+}
+
 // ── run_js `file` parameter (server-side file-path execution) ────────────
 
 #[tokio::test]

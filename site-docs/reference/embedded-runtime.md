@@ -1,7 +1,8 @@
 # Embedded runtime limits and overhead
 
-The Node.js SDK, Python SDK and static UniFFI library run V8 **in the host
-process**. The default Linux x86-64 builds require a full V8 Sandbox
+The measurements on this page cover V8 **in the host process**. For QuickJS,
+see the [embedded tool interface](uniffi-bindings.md#embedded-tool-interface).
+The default Linux x86-64 V8 builds require a full V8 Sandbox
 reservation on both glibc and musl. Check the actual library in use,
 especially when upgrading an older installation.
 

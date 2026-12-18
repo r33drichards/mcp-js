@@ -1,0 +1,69 @@
+name: Build WASI server
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'wasm/**'
+      - 'mcp-js-runtime/**'
+      - 'server/tests/fixtures/stateless-run.ts'
+      - '.github/workflows/wasm.yml'
+      - '.github/workflows/release.yml'
+      - 'scripts/assemble-rust-release.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      WASI_SDK: ${{ github.workspace }}/.wasi-sdk
+      CC_wasm32_wasip1: ${{ github.workspace }}/.wasi-sdk/bin/clang
+      AR_wasm32_wasip1: ${{ github.workspace }}/.wasi-sdk/bin/llvm-ar
+      WASMER_DIR: ${{ github.workspace }}/.wasmer
+    defaults:
+      run:
+        working-directory: wasm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: '1.100.1'
+          shared-key: wasm32-wasip1
+          workspaces: wasm -> target
+          components: rustfmt, clippy
+      - name: Install WASI SDK and Wasmer CLI
+        run: |
+          rustup target add wasm32-wasip1
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/wasi-sdk-35.0-x86_64-linux.tar.gz -o wasi-sdk.tar.gz
+          curl -fsSL --retry 3 https://github.com/wasmerio/wasmer/releases/download/v7.6.0/wasmer-linux-amd64.tar.gz -o wasmer.tar.gz
+          echo '92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72  wasi-sdk.tar.gz' | sha256sum --check
+          echo '82f7efcd2af16a79498d2edde4ea1b6588440c88e7ec82560feea92f6fd5c417  wasmer.tar.gz' | sha256sum --check
+          mkdir -p "$WASI_SDK" "$WASMER_DIR"
+          tar -xzf wasi-sdk.tar.gz --strip-components=1 -C "$WASI_SDK"
+          tar -xzf wasmer.tar.gz -C "$WASMER_DIR" bin/wasmer
+          echo "$WASMER_DIR/bin" >> "$GITHUB_PATH"
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --release --target wasm32-wasip1 -- -D warnings
+      - run: cargo clippy --locked --release --target wasm32-wasip1 --features wasix -- -D warnings
+      - run: ./build.sh
+      - run: wasmer package build --check target/packages/wasi/wasm
+      - run: wasmer package build --check target/packages/wasix/wasm
+      - name: Test compiled WASI command and WCGI routes
+        run: python3 -m unittest discover -s tests -p '*.py' -v
+      - name: Verify release ZIPs and checksums
+        run: bash test-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-js-wasi
+          if-no-files-found: error
+          path: wasm/target/packages/wasi/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-js-wasix
+          if-no-files-found: error
+          path: wasm/target/packages/wasix/

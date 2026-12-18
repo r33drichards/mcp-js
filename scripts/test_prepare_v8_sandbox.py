@@ -35,7 +35,7 @@ class PrepareSandboxTests(unittest.TestCase):
 
     def test_prepared_workspace_includes_proxy_inputs(self):
         prepare.link_workspace_sources(self.root, (prepare.ROOT / "Cargo.toml").read_text())
-        for path in ("server/Cargo.toml", "vendor/rmcp/Cargo.toml", "policies/mcp_proxy.rego"):
+        for path in ("server/Cargo.toml", "mcp-js-runtime/Cargo.toml", "vendor/rmcp/Cargo.toml", "policies/mcp_proxy.rego"):
             self.assertTrue((self.root / path).samefile(prepare.ROOT / path))
 
     def test_corrupt_cached_download_is_rejected(self):

@@ -9,11 +9,16 @@ end-to-end, build-something-real walkthroughs, see the
 
 - [Embed the Node.js SDK](native-javascript-sdk.md) and register a host tool.
 - [Embed the Python SDK](python-sdk.md) and handle errors and permissions.
+- [Embed JavaScript in Rust](rust-runtime.md) and reuse the application's existing tools.
 - [Generate native UniFFI bindings](generate-uniffi-bindings.md) and verify a static link.
+- [Connect an embedded runtime to MCP](generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp) with QuickJS or V8.
 - [Measure and upgrade an embedded runtime](embedded-runtime.md) and recover saved state.
 
 ## Guides by feature
 
+- [Run the WebAssembly server locally or on Wasmer Edge](wasm-server.md).
+- [Connect and forward downstream MCP tools on WASIX](wasix-mcp.md).
+- [Enable fetch and remote imports on WASIX](wasix-network.md).
 - [Running JavaScript & TypeScript](js-execution.md) — run TS, capture output, set per-call limits.
 - [Stateful sessions & heap snapshots](sessions-and-heaps.md) — resume heaps, tag and query snapshots, name sessions.
 - [Heap storage backends](storage-backends.md) — use local FS, S3, S3 + cache, or stateless.

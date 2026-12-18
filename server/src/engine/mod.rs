@@ -4,16 +4,47 @@ mod snapshot_profile;
 mod embedded_v8_sandbox;
 use allocator::create_params_with_heap_limit;
 
+// Keep guest shims shared with the standalone Rust runtime.
+macro_rules! shared_js {
+    ($path:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../mcp-js-runtime/src/shared/engine/",
+            $path
+        ))
+    };
+}
+
 pub mod artifacts;
 pub mod compression;
 pub mod console;
+// Derive UniFFI records for the native host only.
+macro_rules! host_record {
+    ($item:item) => {
+        #[derive(uniffi::Record)]
+        $item
+    };
+}
+#[path = "../../../mcp-js-runtime/src/shared/engine/artifact_service.rs"]
+pub(crate) mod artifact_service;
+#[path = "../../../mcp-js-runtime/src/shared/engine/console_page.rs"]
+pub(crate) mod console_page;
 pub mod crypto;
 pub mod encoding;
 pub mod execution;
+#[path = "../../../mcp-js-runtime/src/shared/engine/execution_service.rs"]
+pub(crate) mod execution_service;
 pub mod execution_worker;
 pub mod fetch;
 pub mod fetch_auth;
 pub mod ffi;
+#[cfg(feature = "embedded-quickjs")]
+#[path = "../../../mcp-js-runtime/uniffi/src/runtime.rs"]
+mod embedded_runtime;
+#[cfg(feature = "embedded-quickjs")]
+mod embedded_v8;
+#[cfg(feature = "embedded-quickjs")]
+pub use embedded_runtime::{EmbeddedError, EmbeddedRuntime, QuickJsConfig};
 pub mod ffi_config;
 pub mod fs;
 pub mod fs_chunker;
@@ -24,15 +55,20 @@ pub mod fs_merge;
 pub mod fs_mount;
 pub mod fs_store;
 pub mod fs_tree;
+#[path = "../../../mcp-js-runtime/src/shared/engine/guest.rs"]
+pub(crate) mod guest;
 pub mod heap_storage;
 pub mod heap_tags;
 pub(crate) mod host_fs;
 pub mod hooks;
 pub mod http2;
+#[path = "../../../mcp-js-runtime/src/shared/engine/limits.rs"]
+mod limits;
 pub mod mcp_client;
 pub mod host_tools;
 pub mod mcp_oauth;
 pub mod module_loader;
+mod native_executions;
 mod native_io;
 pub mod node_compat;
 pub mod opa;
@@ -40,6 +76,8 @@ pub mod run_js_file;
 pub mod session_log;
 pub mod subprocess;
 pub mod timers;
+#[path = "../../../mcp-js-runtime/src/shared/engine/typescript.rs"]
+mod typescript;
 pub mod url_support;
 pub mod urlpattern_support;
 pub mod wasm_stub;
@@ -48,6 +86,13 @@ pub mod net_tcp;
 pub mod websocket;
 
 pub use console::HardeningConfig;
+use execution_service::Submit;
+use guest::GuestProgram;
+use limits::{BYTES_PER_MEGABYTE, normalize_execution_limits};
+#[cfg(test)]
+use limits::MAX_EXECUTION_TIMEOUT_SECS;
+pub use limits::{DEFAULT_EXECUTION_TIMEOUT_SECS, MIN_HEAP_MEMORY_MB};
+pub use typescript::strip_typescript_types;
 
 use deno_core::v8;
 use deno_core::{
@@ -61,15 +106,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-
-use swc_core::common::{
-    GLOBALS, Globals, Mark, SourceMap, comments::SingleThreadedComments, sync::Lrc,
-};
-use swc_core::ecma::codegen::{Emitter, text_writer::JsWriter};
-use swc_core::ecma::parser::{Parser, StringInput, Syntax, TsSyntax, lexer::Lexer};
-use swc_core::ecma::transforms::base::{fixer::fixer, hygiene::hygiene, resolver};
-use swc_core::ecma::transforms::typescript::strip;
-use swc_core::ecma::visit::swc_ecma_ast::Pass;
 
 use tokio::sync::Semaphore;
 
@@ -97,48 +133,9 @@ use crate::engine::fs_merge::Prefer;
 use crate::mcp::{ToolCatalog, built_in_tool_catalog};
 use crate::mcp_proxy::JS_CALLER;
 
-pub const DEFAULT_EXECUTION_TIMEOUT_SECS: u64 = 30;
 /// Default maximum native memory (bytes) a WASM module may declare when no
 /// per-module limit is set. 16 MiB.
 pub const DEFAULT_WASM_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// Minimum heap memory in MB. deno_core runs bootstrap JavaScript during
-/// JsRuntime creation (before our near-heap-limit callback is installed),
-/// and the web-compat layer (streams polyfill, fetch classes, URL,
-/// encoding, node: modules) adds to that baseline. The heap must be large
-/// enough for this bootstrap to complete — smaller values cause
-/// `FatalProcessOutOfMemory` → `abort()` or spurious OOM errors before
-/// user code runs.
-pub const MIN_HEAP_MEMORY_MB: usize = 16;
-const MAX_EXECUTION_TIMEOUT_SECS: u64 = 300;
-const BYTES_PER_MEGABYTE: usize = 1024 * 1024;
-
-fn normalize_execution_limits(
-    heap_memory_max_bytes: usize,
-    execution_timeout_secs: u64,
-    requested_heap_memory_max_mb: Option<usize>,
-    requested_execution_timeout_secs: Option<u64>,
-) -> Result<(usize, u64), String> {
-    let heap_ceiling_bytes =
-        heap_memory_max_bytes.max(MIN_HEAP_MEMORY_MB * BYTES_PER_MEGABYTE);
-    let max_bytes = match requested_heap_memory_max_mb {
-        Some(mb) => mb
-            .max(MIN_HEAP_MEMORY_MB)
-            .checked_mul(BYTES_PER_MEGABYTE)
-            .ok_or_else(|| "heap_memory_max_mb is too large for this platform".to_string())?
-            .min(heap_ceiling_bytes),
-        None => heap_ceiling_bytes,
-    };
-    let timeout = match requested_execution_timeout_secs {
-        Some(secs) if !(1..=MAX_EXECUTION_TIMEOUT_SECS).contains(&secs) => {
-            return Err(format!(
-                "execution_timeout_secs must be between 1 and {MAX_EXECUTION_TIMEOUT_SECS}"
-            ));
-        }
-        Some(secs) => secs.min(execution_timeout_secs),
-        None => execution_timeout_secs,
-    };
-    Ok((max_bytes, timeout))
-}
 
 // ── V8 initialization ───────────────────────────────────────────────────
 
@@ -419,13 +416,6 @@ fn classify_termination_error(
     }
 }
 
-// ── TypeScript type stripping ────────────────────────────────────────────
-//
-// Uses SWC to strip TypeScript type annotations from the input code,
-// producing plain JavaScript that V8 can execute. This is type *removal*
-// only — no type checking is performed. Plain JavaScript passes through
-// unchanged.
-
 /// Parse a 64-char lowercase/uppercase hex string into a 32-byte CA id.
 /// Returns `None` for anything that is not exactly a 32-byte hex blob (e.g. a
 /// human-readable label name).
@@ -629,73 +619,6 @@ pub fn ca_to_hex(id: &[u8; 32]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-
-pub fn strip_typescript_types(code: &str) -> Result<String, String> {
-    let cm: Lrc<SourceMap> = Default::default();
-
-    let fm = cm.new_source_file(swc_core::common::FileName::Anon.into(), code.to_string());
-
-    let comments = SingleThreadedComments::default();
-
-    let lexer = Lexer::new(
-        // JSX/TSX is intentionally disabled: the pipeline only strips TypeScript
-        // types and does not transform JSX, so accepting JSX would emit code that
-        // V8 rejects at runtime. Disabling tsx also re-enables `<T>value` type
-        // assertions, which are ambiguous with JSX when tsx is on.
-        Syntax::Typescript(TsSyntax {
-            tsx: false,
-            ..Default::default()
-        }),
-        Default::default(),
-        StringInput::from(&*fm),
-        Some(&comments),
-    );
-
-    let mut parser = Parser::new_from(lexer);
-
-    let mut program = parser
-        .parse_program()
-        .map_err(|e| format!("TypeScript parse error: {:?}", e))?;
-
-    // Report non-fatal parse errors but don't fail on them
-    for e in parser.take_errors() {
-        tracing::warn!("TypeScript parse warning: {:?}", e);
-    }
-
-    let globals = Globals::default();
-    GLOBALS.set(&globals, || {
-        let unresolved_mark = Mark::new();
-        let top_level_mark = Mark::new();
-
-        // Conduct identifier scope analysis
-        resolver(unresolved_mark, top_level_mark, true).process(&mut program);
-
-        // Remove typescript types
-        strip(unresolved_mark, top_level_mark).process(&mut program);
-
-        // Fix up any identifiers with the same name, but different contexts
-        hygiene().process(&mut program);
-
-        // Ensure that we have enough parenthesis
-        fixer(Some(&comments)).process(&mut program);
-
-        let mut buf = vec![];
-        {
-            let mut emitter = Emitter {
-                cfg: swc_core::ecma::codegen::Config::default(),
-                cm: cm.clone(),
-                comments: Some(&comments),
-                wr: JsWriter::new(cm.clone(), "\n", &mut buf, None),
-            };
-
-            emitter
-                .emit_program(&program)
-                .map_err(|e| format!("Failed to emit JavaScript: {:?}", e))?;
-        }
-
-        String::from_utf8(buf).map_err(|e| format!("Non-UTF8 output: {}", e))
-    })
 }
 
 /// Size of a single WASM memory page in bytes (64 KiB per the spec).
@@ -1193,6 +1116,7 @@ pub struct ExecutionConfig<'a> {
     /// An additional module to compile after `code` evaluates, without evaluating it.
     pub compile_module: Option<(&'a str, &'a str, CompileMode)>,
     pub mcp_config: Option<&'a mcp_client::McpConfig>,
+    pub execution_events: Option<Arc<dyn mcp_client::ExecutionEvents>>,
     /// Per-mitigation sandbox hardening. Default is all-off (unhardened).
     pub hardening: console::HardeningConfig,
     /// When present, the `artifact(key, mime, bytes)` global is available and
@@ -1232,6 +1156,7 @@ impl<'a> ExecutionConfig<'a> {
             main_module_specifier: None,
             compile_module: None,
             mcp_config: None,
+            execution_events: None,
             hardening: console::HardeningConfig::default(),
             artifact_state: None,
             init_script: None,
@@ -1363,6 +1288,11 @@ impl<'a> ExecutionConfig<'a> {
         self
     }
 
+    fn with_events(mut self, events: Option<Arc<dyn mcp_client::ExecutionEvents>>) -> Self {
+        self.execution_events = events;
+        self
+    }
+
     pub fn maybe_mcp_config(mut self, config: Option<&'a mcp_client::McpConfig>) -> Self {
         self.mcp_config = config;
         self
@@ -1414,11 +1344,13 @@ pub fn execute_stateless(
         main_module_specifier,
         compile_module,
         mcp_config,
+        execution_events,
         hardening,
         artifact_state,
         init_script,
         pre_run_script,
     } = config;
+    let guest = mcp_client::GuestApi { tools: mcp_config, events: execution_events };
     let operator_scripts = OperatorScripts {
         module_namespace: "fresh".to_string(),
         init_script,
@@ -1451,9 +1383,7 @@ pub fn execute_stateless(
         if fs_config.is_some() {
             extensions.push(fs::create_extension());
         }
-        if mcp_config.is_some() {
-            extensions.push(mcp_client::create_extension());
-        }
+        extensions.extend(guest.extension());
         if artifact_state.is_some() {
             extensions.push(artifacts::create_extension());
         }
@@ -1549,10 +1479,7 @@ pub fn execute_stateless(
             runtime.op_state().borrow_mut().put(sc.clone());
         }
 
-        // Put MCP config in OpState if MCP servers are configured.
-        if let Some(mc) = mcp_config {
-            runtime.op_state().borrow_mut().put(mc.clone());
-        }
+        guest.attach(&mut runtime);
 
         // Put artifact state in OpState if an artifact store is attached.
         if let Some(ast) = &artifact_state {
@@ -1604,12 +1531,7 @@ pub fn execute_stateless(
                             return Err(e);
                         }
                     }
-                    // Inject mcp JS wrapper if MCP servers are configured.
-                    if mcp_config.is_some() {
-                        if let Err(e) = mcp_client::inject_mcp(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
+                    guest.inject_fresh(&mut runtime)?;
                     // Inject artifact() JS wrapper if an artifact store is attached.
                     if artifact_state.is_some() {
                         if let Err(e) = artifacts::inject_artifact(&mut runtime) {
@@ -1733,11 +1655,14 @@ pub fn execute_stateful(
         main_module_specifier,
         compile_module,
         mcp_config,
+        execution_events,
         hardening,
         artifact_state,
         init_script,
         pre_run_script,
     } = config;
+    let event_cancel = execution_events.as_ref().map(|events| events.cancellation());
+    let guest = mcp_client::GuestApi { tools: mcp_config, events: execution_events };
     let operator_scripts = OperatorScripts {
         module_namespace: raw_snapshot.as_deref()
             .map(|snapshot| blake3::hash(snapshot).to_hex().to_string())
@@ -1900,10 +1825,7 @@ pub fn execute_stateful(
             runtime.op_state().borrow_mut().put(sc.clone());
         }
 
-        // Put MCP config in OpState if MCP servers are configured.
-        if let Some(mc) = mcp_config {
-            runtime.op_state().borrow_mut().put(mc.clone());
-        }
+        guest.attach(&mut runtime);
 
         // Put artifact state in OpState if an artifact store is attached.
         if let Some(ast) = &artifact_state {
@@ -1975,12 +1897,7 @@ pub fn execute_stateful(
                             return Err(e);
                         }
                     }
-                    // Inject mcp JS wrapper if MCP servers are configured.
-                    if mcp_config.is_some() {
-                        if let Err(e) = mcp_client::inject_mcp(&mut runtime) {
-                            return Err(e);
-                        }
-                    }
+                    guest.inject_fresh(&mut runtime)?;
                     // Inject artifact() JS wrapper if an artifact store is
                     // attached. Baked into the snapshot for restored runs.
                     if artifact_state.is_some() {
@@ -2048,21 +1965,25 @@ pub fn execute_stateful(
         *isolate_handle.lock().unwrap() = None;
 
         runtime.op_state().borrow_mut().try_take::<mcp_client::McpConfig>();
-        // Consume runtime to create snapshot (replaces snapshot_creator.create_blob).
+        runtime.op_state().borrow_mut().try_take::<Arc<dyn mcp_client::ExecutionEvents>>();
+        // A cancelled module may still hold a Deno native completion callback
+        // in its unresolved promise. V8 cannot serialize that callback. Deno
+        // drops this failed snapshot creator without a blob, which retains its
+        // isolate. Ordinary execution errors can still consume their creator.
+        if output_result.is_err()
+            && (runtime.v8_isolate().is_execution_terminating()
+                || event_cancel.as_ref().is_some_and(|token| token.is_cancelled()))
+        {
+            return Err(output_result.unwrap_err());
+        }
         let snapshot_data = runtime.snapshot();
         drop(input);
-
-        match output_result {
-            Ok(output) => {
-                #[cfg(feature = "v8-sandbox")]
-                let header = snapshot_profile::header(&profile, _budget.snapshot_bytes());
-                #[cfg(not(feature = "v8-sandbox"))]
-                let header = [];
-                let wrapped = wrap_snapshot(&header, &snapshot_data);
-                Ok((output, wrapped.data, wrapped.content_hash))
-            }
-            Err(e) => Err(e),
-        }
+        #[cfg(feature = "v8-sandbox")]
+        let header = snapshot_profile::header(&profile, _budget.snapshot_bytes());
+        #[cfg(not(feature = "v8-sandbox"))]
+        let header = [];
+        let wrapped = wrap_snapshot(&header, &snapshot_data);
+        output_result.map(|output| (output, wrapped.data, wrapped.content_hash))
     }));
 
     let oom = oom_flag.load(Ordering::SeqCst);
@@ -2218,108 +2139,97 @@ pub struct Engine {
 /// defaults to `None`.
 pub struct RunJsRequest<'a> {
     engine: &'a Engine,
-    code: String,
+    request: NativeExecution,
+}
+
+/// Scheduler input shared by the native builder, MCP and the FFI adapter.
+/// Live host tools and verified request headers stay within the native host.
+#[derive(Default)]
+pub(crate) struct NativeExecution {
+    pub code: String,
     /// Optional path to a file on the server's filesystem whose contents are
     /// executed instead of `code`. Policy-gated (see `run_js_file_policy`).
-    file: Option<String>,
-    heap: Option<String>,
+    pub file: Option<String>,
+    pub heap: Option<String>,
     /// Optional fs snapshot handle (label name or 64-hex CA id). Independent of
     /// `heap` — the two are never coupled.
-    fs: Option<String>,
-    session: Option<String>,
-    heap_memory_max_mb: Option<usize>,
-    execution_timeout_secs: Option<u64>,
-    tags: Option<HashMap<String, String>>,
-    mcp_headers: Option<serde_json::Value>,
-    host_tools: Option<Arc<host_tools::HostToolRun>>,
+    pub fs: Option<String>,
+    pub session: Option<String>,
+    pub heap_memory_max_mb: Option<usize>,
+    pub execution_timeout_secs: Option<u64>,
+    pub tags: Option<HashMap<String, String>>,
+    pub mcp_headers: Option<serde_json::Value>,
+    pub host_tools: Option<Arc<dyn host_tools::BindExecution>>,
 }
 
 impl<'a> RunJsRequest<'a> {
     /// Read the code from a file on the server's filesystem instead of an
     /// inline `code` string. Subject to the engine's `run_js_file` policy.
     pub fn file(mut self, file: impl Into<String>) -> Self {
-        self.file = Some(file.into());
+        self.request.file = Some(file.into());
         self
     }
 
     /// Set the file path from an `Option`, leaving it unset when `None`.
     pub fn maybe_file(mut self, file: Option<String>) -> Self {
-        self.file = file;
+        self.request.file = file;
         self
     }
 
     pub fn heap(mut self, heap: impl Into<String>) -> Self {
-        self.heap = Some(heap.into());
+        self.request.heap = Some(heap.into());
         self
     }
 
     /// Mount an fs snapshot (label name or 64-hex CA id) for this execution.
     pub fn fs(mut self, fs: impl Into<String>) -> Self {
-        self.fs = Some(fs.into());
+        self.request.fs = Some(fs.into());
         self
     }
 
     /// Set the fs handle from an `Option`, leaving it unset when `None`.
     pub fn maybe_fs(mut self, fs: Option<String>) -> Self {
-        self.fs = fs;
+        self.request.fs = fs;
         self
     }
 
     pub fn session(mut self, session: impl Into<String>) -> Self {
-        self.session = Some(session.into());
+        self.request.session = Some(session.into());
         self
     }
 
     pub fn maybe_session(mut self, session: Option<String>) -> Self {
-        self.session = session;
+        self.request.session = session;
         self
     }
 
     pub fn heap_memory_max_mb(mut self, mb: usize) -> Self {
-        self.heap_memory_max_mb = Some(mb);
+        self.request.heap_memory_max_mb = Some(mb);
         self
     }
 
     pub fn execution_timeout_secs(mut self, secs: u64) -> Self {
-        self.execution_timeout_secs = Some(secs);
+        self.request.execution_timeout_secs = Some(secs);
         self
     }
 
     pub fn tags(mut self, tags: HashMap<String, String>) -> Self {
-        self.tags = Some(tags);
+        self.request.tags = Some(tags);
         self
     }
 
     pub fn mcp_headers(mut self, headers: serde_json::Value) -> Self {
-        self.mcp_headers = Some(headers);
+        self.request.mcp_headers = Some(headers);
         self
     }
 
     pub fn maybe_mcp_headers(mut self, headers: Option<serde_json::Value>) -> Self {
-        self.mcp_headers = headers;
-        self
-    }
-
-    pub(crate) fn maybe_host_tools(mut self, tools: Option<Arc<host_tools::HostToolRun>>) -> Self {
-        self.host_tools = tools;
+        self.request.mcp_headers = headers;
         self
     }
 
     pub async fn execute(self) -> Result<ExecutionId, String> {
-        self.engine
-            .run_js_inner(
-                self.code,
-                self.file,
-                self.heap,
-                self.fs,
-                self.session,
-                self.heap_memory_max_mb,
-                self.execution_timeout_secs,
-                self.tags,
-                self.mcp_headers,
-                self.host_tools,
-            )
-            .await
+        self.engine.submit(self.request).await
     }
 }
 
@@ -2959,39 +2869,31 @@ impl Engine {
     pub fn run_js(&self, code: impl Into<String>) -> RunJsRequest<'_> {
         RunJsRequest {
             engine: self,
-            code: code.into(),
-            file: None,
-            heap: None,
-            fs: None,
-            session: None,
-            heap_memory_max_mb: None,
-            execution_timeout_secs: None,
-            tags: None,
-            mcp_headers: None,
-            host_tools: None,
+            request: NativeExecution {
+                code: code.into(),
+                ..Default::default()
+            },
         }
     }
 
-    /// Internal: actually submit the run_js request.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_js_inner(
-        &self,
-        code: String,
-        file: Option<String>,
-        heap: Option<String>,
-        fs: Option<String>,
-        session: Option<String>,
-        heap_memory_max_mb: Option<usize>,
-        execution_timeout_secs: Option<u64>,
-        tags: Option<HashMap<String, String>>,
-        mcp_headers: Option<serde_json::Value>,
-        host_tools: Option<Arc<host_tools::HostToolRun>>,
-    ) -> Result<ExecutionId, String> {
+    async fn run_js_inner(&self, request: NativeExecution) -> Result<ExecutionId, String> {
+        let NativeExecution {
+            code,
+            file,
+            heap,
+            fs,
+            session,
+            heap_memory_max_mb,
+            execution_timeout_secs,
+            tags,
+            mcp_headers,
+            host_tools,
+        } = request;
         if let Some(key) = heap.as_deref().filter(|key| !key.is_empty()) {
             // Validate caller input before resolving source files or touching storage.
             parse_heap_snapshot_key(key)?;
         }
-        let (heap_memory_max_bytes, execution_timeout_secs) = normalize_execution_limits(
+        let limits = normalize_execution_limits(
             self.heap_memory_max_bytes,
             self.execution_timeout_secs,
             heap_memory_max_mb,
@@ -3015,8 +2917,7 @@ impl Engine {
             None => code,
         };
 
-        // Strip TypeScript types before V8 execution (no-op for plain JS)
-        let code = strip_typescript_types(&code)?;
+        let program = GuestProgram::javascript(&code, limits)?;
 
         // Resolve which heap snapshot to restore. An explicit `heap` always
         // wins. Otherwise, when a `session` is given, fall back to that
@@ -3097,7 +2998,7 @@ impl Engine {
                     // backend operation. In particular, absolute and parent
                     // paths never reach a filesystem-backed store.
                     parse_heap_snapshot_key(h)?;
-                    let max_bytes = snapshot_read_limit(heap_memory_max_bytes)?;
+                    let max_bytes = snapshot_read_limit(program.memory_bytes)?;
                     let data = self
                         .io_hooks
                         .runtime(
@@ -3152,12 +3053,10 @@ impl Engine {
             let run = engine.execute_in_background(
                 id_bg,
                 activity,
-                code,
+                program,
                 heap,
                 fs,
                 session,
-                heap_memory_max_bytes,
-                execution_timeout_secs,
                 tags,
                 raw_snapshot,
                 console_tree,
@@ -3223,27 +3122,24 @@ impl Engine {
         &self,
         id: ExecutionId,
         activity: Arc<ExecutionActivity>,
-        code: String,
+        program: GuestProgram,
         heap: Option<String>,
         fs: Option<String>,
         session: Option<String>,
-        heap_memory_max_bytes: usize,
-        execution_timeout_secs: u64,
         tags: Option<HashMap<String, String>>,
         raw_snapshot: Option<Vec<u8>>,
         console_tree: mcp_metadata_store::RuntimeTree,
         host_console_writer: Option<HostConsoleWriter>,
         mcp_headers: Option<serde_json::Value>,
-        host_tools: Option<Arc<host_tools::HostToolRun>>,
+        host_tools: Option<Arc<dyn host_tools::BindExecution>>,
     ) {
         let registry = match &self.execution_registry {
             Some(r) => r.clone(),
             None => return,
         };
 
-        let max_bytes = heap_memory_max_bytes;
-        let timeout = execution_timeout_secs;
-        let timeout_dur = Duration::from_secs(timeout);
+        let GuestProgram { code, memory_bytes: max_bytes, timeout: timeout_dur } = program;
+        let timeout = timeout_dur.as_secs();
 
         // Bound concurrent V8 executions to avoid OS thread exhaustion.
         let permit = match self.v8_semaphore.acquire().await {
@@ -3255,7 +3151,9 @@ impl Engine {
         };
 
         if let execution_worker::ExecutionProcess::Supervisor(worker) = &self.execution_process {
-            if host_tools.is_some() || host_console_writer.is_some() {
+            if host_tools.as_ref().is_some_and(|binding| binding.requires_local_host())
+                || host_console_writer.is_some()
+            {
                 registry.fail(
                     &id,
                     "Host-local execution bridges are unavailable in a process-isolated server worker"
@@ -3471,6 +3369,16 @@ impl Engine {
 
         let stopped = registry.cancellation(&id);
         let _cancel_on_exit = stopped.clone().drop_guard();
+        let host_tools::Bindings { tools: host_tools, events } = match host_tools
+            .map(|binding| binding.bind(&id, timeout_dur, stopped.clone()))
+            .transpose()
+        {
+            Ok(bound) => bound.unwrap_or_default(),
+            Err(error) => {
+                registry.fail(&id, error);
+                return;
+            }
+        };
         let mc = host_tools
             .clone()
             .map(mcp_client::McpToolProvider::Host)
@@ -3531,6 +3439,7 @@ impl Engine {
                             .maybe_host_console_writer(hcw)
                             .module_loader_config(&mlc)
                             .maybe_mcp_config(mc.as_ref())
+                            .with_events(events)
                             .maybe_artifact_state(ast)
                             .maybe_init_script(init.as_deref())
                             .maybe_pre_run_script(pre_run.as_deref()),
@@ -3667,6 +3576,7 @@ impl Engine {
                             .maybe_host_console_writer(host_console_writer)
                             .module_loader_config(&mlc)
                             .maybe_mcp_config(mc.as_ref())
+                            .with_events(events)
                             .maybe_artifact_state(ast)
                             .maybe_init_script(init.as_deref())
                             .maybe_pre_run_script(pre_run.as_deref()),

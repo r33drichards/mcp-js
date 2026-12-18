@@ -69,6 +69,19 @@ if (command === 'curl') {
 }
 if (command === 'git' && args[0] === 'rev-parse') process.stdout.write(process.env.TAG_SHA + '\n');
 if (command === 'git' && args[0] === 'merge-base' && process.env.NOT_ON_MAIN === 'true') process.exit(1);
+if (command === 'gh' && args[0] === 'api') {
+  const endpoint = args[1];
+  const data = endpoint.includes('/compare/')
+    ? {merge_base_commit: {sha: process.env.NOT_ON_MAIN ? 'different' : process.env.GITHUB_SHA}}
+    : endpoint.includes('/git/ref/tags/')
+      ? {type: 'tag', sha: 'c'.repeat(40)}
+      : endpoint.includes('/git/tags/')
+        ? {type: 'commit', sha: process.env.TAG_MOVED ? 'different' : process.env.GITHUB_SHA}
+        : release(process.env.GITHUB_REF_NAME, false, {
+            prerelease: Boolean(process.env.IS_RC), draft: Boolean(process.env.IS_DRAFT),
+          });
+  process.stdout.write(JSON.stringify(data));
+}
 `;
     for (const command of ['gh', 'git', 'curl', 'cargo']) {
       writeFileSync(join(dir, command), stub);
@@ -297,6 +310,34 @@ for (const TAG of ['', 'v1.2.3-01', 'v1.2.3\ninjected=true']) {
     assert.deepEqual(result.calls, []);
   });
 }
+
+test('the binary release dispatches the trusted runtime publisher on stable tags only', () => {
+  const dispatch = GITHUB_REF_NAME => runStep('release.yml', 'Dispatch stable Rust runtime publication', { GITHUB_REF_NAME });
+  assert.deepEqual(dispatch('v0.25.0').calls, [{command: 'gh', args: [
+    'workflow', 'run', 'rust-runtime.yml', '--repo', 'example/mcp-js',
+    '--ref', 'v0.25.0', '-f', `release_sha=${workflowSha}`,
+  ]}]);
+  for (const tag of ['main', 'v0.25.0-rc.1', 'v0.25.0+build', 'v0.25.0\nextra']) {
+    assert.deepEqual(dispatch(tag).calls, []);
+  }
+  assert.match(workflow('release.yml'), /needs: release\n    if: .*needs\.release\.outputs\.prerelease == 'false'/);
+});
+
+test('the runtime requires a published stable release at the exact main commit', () => {
+  const verify = values => runStep('rust-runtime.yml', 'Verify the published release and main ancestry', {
+    GITHUB_REF_NAME: 'v0.25.0', GITHUB_REF: 'refs/tags/v0.25.0', RELEASE_SHA: workflowSha, ...values,
+  });
+  const good = verify({});
+  assert.equal(good.status, 0, good.stderr);
+  assert.deepEqual(good.calls.map(call => call.args[1]), [
+    'repos/example/mcp-js/git/ref/tags/v0.25.0', 'repos/example/mcp-js/git/tags/' + 'c'.repeat(40),
+    'repos/example/mcp-js/releases/tags/v0.25.0', `repos/example/mcp-js/compare/${workflowSha}...main`,
+  ]);
+  for (const values of [{NOT_ON_MAIN:'true'}, {TAG_MOVED:'true'}, {IS_RC:'true'}, {IS_DRAFT:'true'}, {RELEASE_SHA:sha},
+    {GITHUB_REF:'refs/heads/v0.25.0'}, {GITHUB_REF:'refs/tags/v0.25.0-rc.1'}]) {
+    assert.notEqual(verify(values).status, 0);
+  }
+});
 
 test('all publishing consumers are wired to the tested policy', () => {
   const docker = workflow('docker-publish.yml');

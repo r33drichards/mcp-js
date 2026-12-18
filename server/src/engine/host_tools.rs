@@ -11,6 +11,42 @@ use tokio_util::sync::CancellationToken;
 use super::mcp_client::{self, ToolInfo};
 use super::{RuntimeError, ToolDefinition};
 
+/// Bind host capabilities after the scheduler assigns the real execution ID
+/// and starts its deadline. Neither the host nor its context enters a heap.
+pub(crate) trait BindExecution: Send + Sync {
+    /// Process-isolated workers can run plain scripts without local grants.
+    fn requires_local_host(&self) -> bool {
+        true
+    }
+
+    fn bind(
+        self: Arc<Self>,
+        id: &str,
+        timeout: std::time::Duration,
+        stopped: CancellationToken,
+    ) -> Result<Bindings, String>;
+}
+
+#[derive(Default)]
+pub(crate) struct Bindings {
+    pub tools: Option<Arc<dyn GuestTools>>,
+    pub events: Option<Arc<dyn mcp_client::ExecutionEvents>>,
+}
+
+/// Exclusive guest tool source behind the native MCP pre/post hooks.
+#[async_trait::async_trait]
+pub trait GuestTools: Send + Sync {
+    fn list(&self, server: &str) -> Result<String, String>;
+    fn servers(&self) -> String;
+    async fn call(
+        &self,
+        server: &str,
+        name: &str,
+        arguments: serde_json::Map<String, Value>,
+    ) -> Result<Value, String>;
+    fn stop_calls(&self);
+}
+
 const MAX_CALLS: u32 = 32;
 const DEFAULT_MAX_PAYLOAD_BYTES: u32 = 256 * 1024;
 
@@ -134,20 +170,41 @@ impl HostToolRun {
     pub(super) async fn cancelled(&self) {
         self.closed.cancelled().await;
     }
+}
 
-    pub(super) fn list(&self, server: &str) -> String {
-        if server.is_empty() || server == self.server {
+impl BindExecution for HostToolRun {
+    fn bind(
+        self: Arc<Self>,
+        _: &str,
+        _: std::time::Duration,
+        _: CancellationToken,
+    ) -> Result<Bindings, String> {
+        Ok(Bindings {
+            tools: Some(self),
+            events: None,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl GuestTools for HostToolRun {
+    fn stop_calls(&self) {
+        HostToolRun::stop_calls(self)
+    }
+
+    fn list(&self, server: &str) -> Result<String, String> {
+        Ok(if server.is_empty() || server == self.server {
             self.catalog.clone()
         } else {
             "[]".into()
-        }
+        })
     }
 
-    pub(super) fn servers(&self) -> String {
+    fn servers(&self) -> String {
         json!([self.server]).to_string()
     }
 
-    pub(super) async fn call(
+    async fn call(
         &self,
         server: &str,
         name: &str,

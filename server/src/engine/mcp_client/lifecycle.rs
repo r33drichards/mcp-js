@@ -673,31 +673,36 @@ async fn start<H: rmcp::ClientHandler + Clone>(
                 // without a new approval. Recovery belongs to ServerConn.
                 let mut http = StreamableHttpClientTransportConfig::with_uri(url.clone())
                     .reinit_on_expired_session(false);
-                if let Some(McpServerAuth::Bearer { bearer_env }) = &config.auth {
-                    http = http.auth_header(bearer_token(io, &config.name, &origin, bearer_env)?);
-                } else if let Some(McpServerAuth::OauthBrowser {
-                    scope,
-                    client_id,
-                    client_secret,
-                    authorization_server,
-                    trusted_origins,
-                    redirect_port,
-                    token_cache,
-                }) = &config.auth
-                {
-                    let token = Box::pin(mcp_oauth::resolve_browser_oauth(
-                        io,
-                        &config.name,
-                        url,
-                        scope.as_deref(),
-                        client_id.as_deref(),
-                        client_secret.as_deref(),
-                        authorization_server.as_deref(),
-                        trusted_origins,
-                        *redirect_port,
-                        token_cache.as_deref(),
-                    ))
-                    .await?;
+                if let Some(auth) = &config.auth {
+                    let token = match auth {
+                        McpServerAuth::Bearer { bearer_env } => {
+                            bearer_token(io, &config.name, &origin, bearer_env)?
+                        }
+                        McpServerAuth::EmbeddedBearer { token } => token.clone(),
+                        McpServerAuth::OauthBrowser {
+                            scope,
+                            client_id,
+                            client_secret,
+                            authorization_server,
+                            trusted_origins,
+                            redirect_port,
+                            token_cache,
+                        } => {
+                            Box::pin(mcp_oauth::resolve_browser_oauth(
+                                io,
+                                &config.name,
+                                url,
+                                scope.as_deref(),
+                                client_id.as_deref(),
+                                client_secret.as_deref(),
+                                authorization_server.as_deref(),
+                                trusted_origins,
+                                *redirect_port,
+                                token_cache.as_deref(),
+                            ))
+                            .await?
+                        }
+                    };
                     http = http.auth_header(token);
                 }
                 let result = if mode.http_extensions {

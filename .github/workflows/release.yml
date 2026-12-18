@@ -18,6 +18,9 @@ env:
   GLIBC_FLOOR_SERVER: "2.27"
 
 jobs:
+  build-wasm:
+    uses: ./.github/workflows/wasm.yml
+
   # ── Pass 1: CLI binary builds (mcp-v8-cli) ────────────────────────────────
   # Pure HTTP client generated from openapi.json via progenitor.
   # Uses reqwest + rustls-tls — no V8, no OpenSSL dependency.
@@ -253,7 +256,7 @@ jobs:
 
   # Build and verify the same bundle for a dry run and a real tag.
   assemble:
-    needs: [build-cli, build-server]
+    needs: [build-cli, build-server, build-wasm]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -312,6 +315,8 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [assemble, docker-smoke]
+    outputs:
+      prerelease: ${{ steps.policy.outputs.prerelease }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -341,3 +346,23 @@ jobs:
           make_latest: ${{ steps.policy.outputs.make_latest }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Releases created with GITHUB_TOKEN do not trigger release events.
+  # Dispatch the workflow registered with crates.io, keeping OIDC out of this job.
+  publish-runtime:
+    needs: release
+    if: github.repository == 'r33drichards/mcp-js' && needs.release.outputs.prerelease == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch stable Rust runtime publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Cargo ignores build metadata when resolving versions. Only
+          # canonical stable tags get a distinct registry release.
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+          gh workflow run rust-runtime.yml --repo "$GITHUB_REPOSITORY" \
+            --ref "$GITHUB_REF_NAME" -f release_sha="$GITHUB_SHA"

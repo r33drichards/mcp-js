@@ -14,15 +14,32 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 use super::artifacts::ArtifactMeta;
+use super::console_page::ConsoleChunk;
+pub use super::console_page::{
+    ConsoleOutputPage, MAX_CONSOLE_OUTPUT_PAGE_BYTES, MAX_CONSOLE_OUTPUT_PAGE_LINES, OutputQuery,
+};
+
+impl ConsoleChunk for mcp_metadata_store::runtime_tree::RuntimePage {
+    fn length(&self) -> u64 {
+        self.length
+    }
+
+    fn newlines(&self) -> u64 {
+        self.newlines
+    }
+
+    fn ends_with_newline(&self) -> bool {
+        self.ends_with_newline
+    }
+
+    fn bytes(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        self.read().map(std::borrow::Cow::Owned)
+    }
+}
 
 // ── Types ────────────────────────────────────────────────────────────────
 
 pub type ExecutionId = String;
-
-/// Maximum bytes assembled into one console-output response.
-pub const MAX_CONSOLE_OUTPUT_PAGE_BYTES: u64 = 1024 * 1024;
-/// Maximum logical lines selected by one console-output response.
-pub const MAX_CONSOLE_OUTPUT_PAGE_LINES: u64 = 10_000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,35 +83,7 @@ pub struct ExecutionRecord {
     pub artifacts: Vec<ArtifactMeta>,
 }
 
-/// Summary returned by `list()`.
-#[derive(Debug, Clone, Serialize, uniffi::Record)]
-pub struct ExecutionSummary {
-    #[serde(rename = "execution_id")]
-    pub id: ExecutionId,
-    pub status: String,
-    pub started_at: String,
-    pub completed_at: Option<String>,
-}
-
-/// A page of console output, including both line and byte coordinates.
-#[derive(Debug, Clone, Serialize, uniffi::Record)]
-pub struct ConsoleOutputPage {
-    pub data: String,
-
-    // Line coordinates
-    pub start_line: u64,
-    pub end_line: u64,
-    pub next_line_offset: u64,
-    pub total_lines: u64,
-
-    // Byte coordinates
-    pub start_byte: u64,
-    pub end_byte: u64,
-    pub next_byte_offset: u64,
-    pub total_bytes: u64,
-
-    pub has_more: bool,
-}
+pub use super::execution_service::ExecutionSummary;
 
 // ── ExecutionRegistry ────────────────────────────────────────────────────
 
@@ -748,192 +737,19 @@ impl ExecutionRegistry {
         byte_limit: Option<u64>,
     ) -> Result<ConsoleOutputPage, String> {
         self.policy.check("console.read", serde_json::json!({"id":id}))?;
-        let byte_limit = byte_limit.unwrap_or(4096).min(MAX_CONSOLE_OUTPUT_PAGE_BYTES);
-        let limit = line_limit.unwrap_or(100).min(MAX_CONSOLE_OUTPUT_PAGE_LINES);
         let tree_name = format!("ex:{}", id);
         let tree = self
             .tree(&tree_name)
             .map_err(|e| format!("Failed to open console tree: {}", e))?;
 
         let pages = tree.console_page_scan()?;
-        let mut total_bytes = 0u64;
-        let mut total_lines = 0u64;
-        let mut unterminated = false;
-        for page in pages.iter() {
-            let page = page?;
-            total_bytes = total_bytes.checked_add(page.length).ok_or("console length overflow")?;
-            total_lines = total_lines.checked_add(page.newlines).ok_or("console line count overflow")?;
-            if page.length > 0 {
-                unterminated = !page.ends_with_newline;
-            }
+        OutputQuery {
+            line_offset,
+            line_limit,
+            byte_offset,
+            byte_limit,
         }
-        if let Some(byte_offset) = byte_offset {
-            let start = byte_offset.min(total_bytes);
-            let end = start.saturating_add(byte_limit).min(total_bytes);
-            let mut offset = 0u64;
-            let mut previous_lines = 0u64;
-            let mut start_line = total_lines.checked_add(1).ok_or("console line count overflow")?;
-            let mut end_line = start_line;
-            let mut output = Vec::new();
-            let mut found = false;
-            for page in pages.iter() {
-                let page = page?;
-                let page_end = offset + page.length;
-                if page_end <= start {
-                    previous_lines += page.newlines;
-                    offset = page_end;
-                    continue;
-                }
-                if offset >= end && (found || start != end) {
-                    break;
-                }
-                let bytes = page.read()?;
-                let left = start.saturating_sub(offset).min(page.length) as usize;
-                let right = end.saturating_sub(offset).min(page.length) as usize;
-                if !found {
-                    start_line = previous_lines
-                        + bytes[..left].iter().filter(|&&b| b == b'\n').count() as u64
-                        + 1;
-                    found = true;
-                }
-                end_line = previous_lines
-                    + bytes[..right].iter().filter(|&&b| b == b'\n').count() as u64
-                    + 1;
-                output.extend_from_slice(&bytes[left..right]);
-                previous_lines += page.newlines;
-                offset = page_end;
-                if page_end >= end {
-                    break;
-                }
-            }
-            return Ok(ConsoleOutputPage {
-                data: String::from_utf8_lossy(&output).into_owned(),
-                start_line,
-                end_line,
-                next_line_offset: end_line,
-                total_lines,
-                start_byte: start,
-                end_byte: end,
-                next_byte_offset: end,
-                total_bytes,
-                has_more: end < total_bytes,
-            });
-        }
-        let line_offset = line_offset.unwrap_or(1);
-        let skip = line_offset.saturating_sub(1);
-        let logical_lines = total_lines.checked_add(u64::from(unterminated)).ok_or("console line count overflow")?;
-        if skip >= logical_lines {
-            return Ok(ConsoleOutputPage {
-                data: String::new(),
-                start_line: 0,
-                end_line: 0,
-                next_line_offset: 1,
-                total_lines,
-                start_byte: total_bytes,
-                end_byte: total_bytes,
-                next_byte_offset: total_bytes,
-                total_bytes,
-                has_more: false,
-            });
-        }
-        let mut remaining = skip;
-        let mut offset = 0u64;
-        let mut start_byte = None;
-        let mut end_byte = 0u64;
-        let mut output = Vec::new();
-        let mut selected_lines = 0u64;
-        let mut response_full = false;
-        for page in pages.iter() {
-            let page = page?;
-            if start_byte.is_none()
-                && (remaining > page.newlines
-                    || (remaining > 0 && remaining == page.newlines && page.ends_with_newline))
-            {
-                remaining -= page.newlines;
-                offset += page.length;
-                continue;
-            }
-            let bytes = page.read()?;
-            let mut local = 0;
-            if start_byte.is_none() {
-                while remaining > 0 {
-                    let next = bytes[local..]
-                        .iter()
-                        .position(|&b| b == b'\n')
-                        .ok_or("invalid console newline index")?;
-                    local += next + 1;
-                    remaining -= 1;
-                }
-                start_byte = Some(offset + local as u64);
-                end_byte = offset + local as u64;
-            }
-            if limit == 0 {
-                break;
-            }
-            while local < bytes.len() {
-                if output.len() == MAX_CONSOLE_OUTPUT_PAGE_BYTES as usize {
-                    response_full = true;
-                    break;
-                }
-                let byte = bytes[local];
-                output.push(byte);
-                local += 1;
-                end_byte = offset + local as u64;
-                if byte == b'\n' {
-                    selected_lines += 1;
-                    if selected_lines == limit {
-                        break;
-                    }
-                }
-            }
-            if selected_lines == limit {
-                break;
-            }
-            if response_full
-                || (output.len() == MAX_CONSOLE_OUTPUT_PAGE_BYTES as usize
-                    && end_byte < total_bytes)
-            {
-                response_full = true;
-                break;
-            }
-            offset += page.length;
-        }
-        if response_full && output.last() != Some(&b'\n') {
-            let Some(last_newline) = output.iter().rposition(|&byte| byte == b'\n') else {
-                return Err(format!(
-                    "console line exceeds the {} byte response limit; use byte_offset pagination",
-                    MAX_CONSOLE_OUTPUT_PAGE_BYTES
-                ));
-            };
-            output.truncate(last_newline + 1);
-            end_byte = start_byte.unwrap_or(total_bytes) + output.len() as u64;
-            selected_lines = output.iter().filter(|&&byte| byte == b'\n').count() as u64;
-        }
-        if !output.is_empty() && output.last() != Some(&b'\n') {
-            selected_lines += 1;
-        }
-        if output.last() == Some(&b'\n') {
-            output.pop();
-        }
-        let start_line = if selected_lines == 0 { 0 } else { line_offset };
-        let end_line = if selected_lines == 0 {
-            0
-        } else {
-            start_line + selected_lines - 1
-        };
-        let start_byte = start_byte.unwrap_or(total_bytes);
-        Ok(ConsoleOutputPage {
-            data: String::from_utf8_lossy(&output).into_owned(),
-            start_line,
-            end_line,
-            next_line_offset: if selected_lines == 0 { 1 } else { end_line + 1 },
-            total_lines,
-            start_byte,
-            end_byte,
-            next_byte_offset: end_byte,
-            total_bytes,
-            has_more: skip + selected_lines < logical_lines,
-        })
+        .read(|| pages.iter())
     }
 }
 
@@ -958,7 +774,49 @@ mod service_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::ExecutionRegistry;
+    use super::{ExecutionRegistry, OutputQuery};
+
+    #[test]
+    fn console_pages_match_buffered_output_across_blob_boundaries() {
+        let registry = ExecutionRegistry::in_memory().unwrap();
+        registry.register("paged").unwrap();
+        let raw = "A\nβ\n\nlast\n";
+        // Split the UTF-8 character between the first two storage pages.
+        for (index, chunk) in raw.as_bytes().chunks(3).enumerate() {
+            registry
+                .write_console_page("paged", index as u64, chunk)
+                .unwrap();
+        }
+
+        let read = |line_offset, line_limit, byte_offset, byte_limit| {
+            let query = OutputQuery {
+                line_offset,
+                line_limit,
+                byte_offset,
+                byte_limit,
+            };
+            let stored = registry
+                .get_console_output("paged", line_offset, line_limit, byte_offset, byte_limit)
+                .unwrap();
+            assert_eq!(stored, query.read_text(raw).unwrap(), "{query:?}");
+            stored
+        };
+        let line = read(Some(2), Some(2), None, None);
+        assert_eq!(line.data, "β\n");
+        assert_eq!((line.next_line_offset, line.next_byte_offset), (4, 6));
+        assert_eq!((line.total_lines, line.total_bytes), (4, 11));
+        assert!(line.has_more);
+        assert_eq!(read(Some(4), None, None, None).data, "last");
+        let bytes = read(Some(1), Some(1), Some(2), Some(3));
+        assert_eq!(bytes.data, "β\n");
+        assert_eq!(
+            (bytes.start_line, bytes.end_line, bytes.next_byte_offset),
+            (2, 3, 5)
+        );
+        assert_eq!(read(None, None, Some(5), None).data, "\nlast\n");
+        assert!(!read(None, None, Some(u64::MAX), None).has_more);
+        assert!(!read(Some(u64::MAX), None, None, None).has_more);
+    }
 
     #[test]
     fn cancel_all_only_cancels_running_executions() {

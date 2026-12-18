@@ -82,7 +82,7 @@ def main():
         workspace = Path(directory)
         for name in ("Cargo.toml", "Cargo.lock"):
             shutil.copyfile(root / name, workspace / name)
-        for name in ("server", "vendor/rmcp", "mcp-v8-client", "mcp-v8-uniffi", "mcp-v8-uniffi-python"):
+        for name in ("server", "mcp-js-runtime", "vendor/rmcp", "mcp-v8-client", "mcp-v8-uniffi", "mcp-v8-uniffi-python"):
             shutil.copytree(root / name, workspace / name, ignore=shutil.ignore_patterns("target"))
         original = (root / SOURCE).read_text()
         # Isolate failures so type errors cannot suppress ownership or privacy checks.

@@ -18,8 +18,12 @@ Start with the [local service policy](how-to/policies.md#start-a-local-server).
 The CLI needs authority for its own transport and storage. Grant guest
 operations separately, including console output. To run JavaScript inside
 your own application, start with the [embedded libraries](install/embedded-libraries.md)
-for Node.js, Python and static UniFFI. Embedded applications can run pure
-computation without a policy.
+for Node.js, Python, Rust and UniFFI. You can [embed QuickJS in Rust](how-to/rust-runtime.md)
+or [connect either embedded engine to downstream MCP tools](how-to/generate-uniffi-bindings.md#connect-an-embedded-runtime-to-mcp).
+
+To run **the server itself as WebAssembly**, [choose a WASI or WASIX
+package](install/overview.md#webassembly-server). Both run scripts with
+QuickJS. The WASIX package can also connect to downstream MCP servers.
 
 <figure class="docs-video" markdown="span">
   <video controls preload="none" playsinline
@@ -46,6 +50,9 @@ computation without a policy.
 
 ## New capabilities to evaluate
 
+- [Call a downstream MCP tool with Wasmer](tutorials/wasm-server.md) from
+  a Python client and a TypeScript program, then [deploy the server on
+  Wasmer Edge](how-to/wasm-server.md#deploy-to-wasmer-edge).
 - [Read and verify an MCP skill](tutorials/first-skill.md), then
   [serve your own catalog](how-to/skills.md) from a directory or filesystem snapshot.
 - [Schedule work](tutorials/first-schedule.md) with cron/timezones, cancellation,

@@ -14,8 +14,10 @@ path = "src/main.rs"
 [features]
 v8-sandbox = ["v8/v8_enable_sandbox"]
 legacy-v8 = []
+embedded-quickjs = ["dep:mcp-js-runtime", "mcp-metadata-store/embedded-quickjs"]
 
 [dependencies]
+mcp-js-runtime = { path = "../mcp-js-runtime", optional = true }
 # The prepared workspace patches the same v8 version used by deno_core.
 v8 = { version = "=152.2.0", default-features = false, optional = true }
 hex = "0.4"

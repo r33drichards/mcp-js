@@ -16,10 +16,14 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::engine::{Engine, FsSnapshotPolicyContext};
+use crate::engine::{Engine, FsSnapshotPolicyContext, NativeExecution};
 use crate::engine::artifacts::{
     ArtifactContent, ArtifactMeta, DEFAULT_UPLOAD_TTL_SECS, MAX_ARTIFACT_BYTES,
 };
+use crate::engine::console_page::OutputQuery;
+use crate::engine::artifact_service::ArtifactService;
+use crate::engine::execution_service::{ExecutionService, Submit};
+use crate::engine::guest::StatelessResult;
 use crate::engine::heap_tags::HeapTagEntry;
 use crate::engine::host_tools::HostToolRun;
 
@@ -125,26 +129,20 @@ pub(crate) async fn submit_run_js(
     args: &Value,
     host_tools: Option<Arc<HostToolRun>>,
 ) -> Result<String, String> {
-    let mut req = runtime.run_js(string_arg(args, "code").unwrap_or_default());
-    req = req.maybe_file(string_arg(args, "file"));
-    if let Some(h) = string_arg(args, "heap") {
-        req = req.heap(h);
-    }
-    req = req.maybe_fs(string_arg(args, "fs"));
-    if let Some(s) = session_id {
-        req = req.session(s.to_string());
-    }
-    if let Some(mb) = heap_memory_max_mb_arg(args)? {
-        req = req.heap_memory_max_mb(mb);
-    }
-    if let Some(secs) = args.get("execution_timeout_secs").and_then(Value::as_u64) {
-        req = req.execution_timeout_secs(secs);
-    }
-    if let Some(tags) = map_arg(args, "tags") {
-        req = req.tags(tags);
-    }
-    req = req.maybe_mcp_headers(mcp_headers.cloned());
-    req.maybe_host_tools(host_tools).execute().await
+    runtime
+        .submit(NativeExecution {
+            code: string_arg(args, "code").unwrap_or_default(),
+            file: string_arg(args, "file"),
+            heap: string_arg(args, "heap"),
+            fs: string_arg(args, "fs"),
+            session: session_id.map(str::to_owned),
+            heap_memory_max_mb: heap_memory_max_mb_arg(args)?,
+            execution_timeout_secs: args.get("execution_timeout_secs").and_then(Value::as_u64),
+            tags: map_arg(args, "tags"),
+            mcp_headers: mcp_headers.cloned(),
+            host_tools: host_tools.map(|tools| tools as Arc<dyn crate::engine::host_tools::BindExecution>),
+        })
+        .await
 }
 
 pub async fn run_js(
@@ -300,10 +298,11 @@ pub async fn run_js_blocking(
         .unwrap_or_default();
 
     let (contents, artifacts_json) = render_inline_artifacts(runtime, &artifact_metas);
-    let mut json = match status.as_str() {
-        "completed" => json!({ "output": output }),
-        _ => json!({ "output": output, "error": error_msg }),
+    let result = match status.as_str() {
+        "completed" => StatelessResult::Completed { output },
+        _ => StatelessResult::Failed { output, error: error_msg },
     };
+    let mut json = json!(result);
     if !artifacts_json.is_empty() {
         json["artifacts"] = Value::Array(artifacts_json);
     }
@@ -315,18 +314,8 @@ pub async fn run_js_blocking(
 
 fn get_execution(runtime: &Engine, args: &Value) -> Value {
     let id = string_arg(args, "execution_id").unwrap_or_default();
-    let mut response = match runtime.get_execution(id) {
-        Ok(info) => json!({
-            "execution_id": info.id,
-            "status": info.status,
-            "result": info.result,
-            "heap": info.heap,
-            "fs": info.fs,
-            "error": info.error,
-            "started_at": info.started_at,
-            "completed_at": info.completed_at,
-            "artifacts": info.artifacts,
-        }),
+    let mut response = match runtime.execution_info(&id) {
+        Ok(info) => json!(info),
         Err(e) => return json!({ "error": e.message() }),
     };
     if runtime.is_execution_worker() {
@@ -342,7 +331,7 @@ fn get_execution(runtime: &Engine, args: &Value) -> Value {
 /// block (ImageContent for image/*, AudioContent for audio/*, text otherwise).
 pub fn get_artifact(runtime: &Engine, args: &Value) -> ToolResponse {
     let key = string_arg(args, "key").unwrap_or_default();
-    match runtime.get_artifact(&key) {
+    match runtime.stored_artifact(&key) {
         Ok(artifact) => {
             // Render once — content() base64-encodes media payloads.
             let content = artifact.content();
@@ -404,7 +393,7 @@ pub fn get_artifact_upload_url(runtime: &Engine, args: &Value) -> Value {
 
 /// List metadata for all stored artifacts.
 pub fn list_artifacts(runtime: &Engine) -> Value {
-    match runtime.list_artifacts() {
+    match runtime.artifact_catalog() {
         Ok(artifacts) => json!({ "artifacts": artifacts }),
         Err(e) => json!({ "error": e }),
     }
@@ -417,30 +406,14 @@ fn get_execution_output(runtime: &Engine, args: &Value) -> Value {
     let worker_stopped = runtime
         .is_execution_worker()
         .then(|| runtime.scheduled_execution_stopped(&id));
-    let line_offset = args.get("line_offset").and_then(Value::as_u64);
-    let line_limit = args.get("line_limit").and_then(Value::as_u64);
-    let byte_offset = args.get("byte_offset").and_then(Value::as_u64);
-    let byte_limit = args.get("byte_limit").and_then(Value::as_u64);
-    let status = runtime
-        .get_execution(id.clone())
-        .map(|info| info.status)
-        .unwrap_or_else(|_| "unknown".to_string());
-    let mut response = match runtime.get_execution_output(id.clone(), line_offset, line_limit, byte_offset, byte_limit)
-    {
-        Ok(page) => json!({
-            "execution_id": id,
-            "data": page.data,
-            "start_line": page.start_line,
-            "end_line": page.end_line,
-            "next_line_offset": page.next_line_offset,
-            "total_lines": page.total_lines,
-            "start_byte": page.start_byte,
-            "end_byte": page.end_byte,
-            "next_byte_offset": page.next_byte_offset,
-            "total_bytes": page.total_bytes,
-            "has_more": page.has_more,
-            "status": status,
-        }),
+    let query = OutputQuery {
+        line_offset: args.get("line_offset").and_then(Value::as_u64),
+        line_limit: args.get("line_limit").and_then(Value::as_u64),
+        byte_offset: args.get("byte_offset").and_then(Value::as_u64),
+        byte_limit: args.get("byte_limit").and_then(Value::as_u64),
+    };
+    let mut response = match runtime.execution_output(&id, query) {
+        Ok(output) => json!(output),
         Err(e) => json!({ "error": e.message() }),
     };
     if let Some(stopped) = worker_stopped {
@@ -458,7 +431,7 @@ fn cancel_execution(runtime: &Engine, args: &Value) -> Value {
 }
 
 fn list_executions(runtime: &Engine) -> Value {
-    match runtime.list_executions() {
+    match runtime.execution_summaries() {
         Ok(executions) => json!({ "executions": executions }),
         Err(e) => json!({ "error": e.message() }),
     }

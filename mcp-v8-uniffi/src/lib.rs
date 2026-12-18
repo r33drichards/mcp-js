@@ -23,3 +23,5 @@ pub use server::engine::{
     RuntimeCapabilities, RuntimeError, RuntimeLifecycleState, RuntimeMode, RuntimeShutdownResult,
     ToolCallRequest, ToolDefinition,
 };
+
+pub use server::engine::{EmbeddedError, EmbeddedRuntime, QuickJsConfig};
