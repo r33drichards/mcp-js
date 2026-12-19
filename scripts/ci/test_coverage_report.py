@@ -19,13 +19,21 @@ class CoverageReportTest(unittest.TestCase):
 
     def record(self, suite, filename, hit, lines):
         path = self.out / "lcov" / f"{suite}.lcov"
-        path.write_text(f"SF:{Path.cwd() / filename}\nLF:{lines}\nLH:{hit}\nend_of_record\n")
+        da = "".join(
+            f"DA:{n},{1 if n <= hit else 0}\n" for n in range(1, lines + 1)
+        )
+        path.write_text(
+            f"SF:{Path.cwd() / filename}\n{da}LF:{lines}\nLH:{hit}\nend_of_record\n"
+        )
         return path
 
     def test_weighted_coverage_and_links(self):
         self.record("workspace", "server/src/lib.rs", 5, 10)
         self.record("scheduler-core", "scheduler-core/src/core.rs", 1, 1)
         self.record("scheduler-runner", "scheduler-runner/src/main.rs", 3, 3)
+        # DST suites recompile production sources; identical hits union
+        # into the All total instead of double-counting.
+        self.record("cluster-tests", "server/src/lib.rs", 5, 10)
         with contextlib.redirect_stdout(io.StringIO()):
             generate(self.out, "abcd1234")
         summary = self.out / "summary"
@@ -40,10 +48,31 @@ class CoverageReportTest(unittest.TestCase):
         for suite in SUITES:
             self.assertIn(f'href="{suite}/index.html"', html)
 
-    def test_disallow_double_counting(self):
+    def test_dst_hits_union_across_suites_without_double_counting(self):
+        # Workspace covers lines 1-2, cluster DST covers 2-3 of the same
+        # file: All must be 3/3, not 4 covered of 6.
+        self.record("workspace", "server/src/cluster.rs", 2, 3)
+        path = self.out / "lcov" / "cluster-tests.lcov"
+        path.write_text(
+            f"SF:{Path.cwd() / 'server/src/cluster.rs'}\n"
+            "DA:1,0\nDA:2,1\nDA:3,1\nLF:3\nLH:2\nend_of_record\n"
+        )
+        self.record("scheduler-core", "scheduler-core/src/core.rs", 1, 1)
+        self.record("scheduler-runner", "scheduler-runner/src/main.rs", 1, 1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            generate(self.out, "abcd1234")
+        data = json.loads((self.out / "summary" / "coverage.json").read_text())
+        self.assertEqual(data["total"], {"lines": 5, "covered": 5, "percent": 100.0})
+        self.assertEqual(data["suites"]["cluster-tests"]["covered"], 2)
+
+    def test_reject_incomplete_shared_source_across_suites(self):
         for suite in SUITES:
-            self.record(suite, "scheduler-core/src/core.rs", 1, 1)
-        with self.assertRaisesRegex(ValueError, "Overlapping"):
+            path = self.out / "lcov" / f"{suite}.lcov"
+            # LF/LH without complete DA records cannot union losslessly.
+            path.write_text(
+                f"SF:{Path.cwd() / 'server/src/cluster.rs'}\nLF:3\nLH:1\nend_of_record\n"
+            )
+        with self.assertRaisesRegex(ValueError, "Incomplete line coverage"):
             generate(self.out, "abcd1234")
 
     def test_shared_rust_source_merges_hits_by_line_within_one_suite(self):
