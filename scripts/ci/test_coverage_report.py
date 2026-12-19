@@ -34,7 +34,6 @@ class CoverageReportTest(unittest.TestCase):
         # DST suites recompile production sources; identical hits union
         # into the All total instead of double-counting.
         self.record("cluster-tests", "server/src/lib.rs", 5, 10)
-        self.record("engine-cluster-tests", "scheduler-runner/src/main.rs", 3, 3)
         with contextlib.redirect_stdout(io.StringIO()):
             generate(self.out, "abcd1234")
         summary = self.out / "summary"
@@ -60,11 +59,10 @@ class CoverageReportTest(unittest.TestCase):
         )
         self.record("scheduler-core", "scheduler-core/src/core.rs", 1, 1)
         self.record("scheduler-runner", "scheduler-runner/src/main.rs", 1, 1)
-        self.record("engine-cluster-tests", "server/engine-cluster-tests/src/lib.rs", 1, 1)
         with contextlib.redirect_stdout(io.StringIO()):
             generate(self.out, "abcd1234")
         data = json.loads((self.out / "summary" / "coverage.json").read_text())
-        self.assertEqual(data["total"], {"lines": 6, "covered": 6, "percent": 100.0})
+        self.assertEqual(data["total"], {"lines": 5, "covered": 5, "percent": 100.0})
         self.assertEqual(data["suites"]["cluster-tests"]["covered"], 2)
 
     def test_reject_incomplete_shared_source_across_suites(self):
