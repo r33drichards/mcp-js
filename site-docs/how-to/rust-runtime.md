@@ -191,8 +191,15 @@ execution ID on stderr, then `Text("12")` on stdout. Returning `true` from
 `notify` prevents the next wait from delivering the notification again.
 
 For native V8, use `let runtime = engine.as_runtime();` with the server's
-`embedded-quickjs` feature. Keep your existing engine permissions and
-add a grant for this guest call to the
+`embedded-quickjs` feature. For a long-lived host that saves heaps, run
+`python3 scripts/prepare-v8-sandbox.py` from the repository root and build
+inside `.v8-sandbox` with both `v8-sandbox` and `embedded-quickjs`. This
+build releases the isolate when a stateful execution fails, times out or
+is cancelled. Only successful executions publish a heap. The standalone
+and legacy builds use unpatched dependencies that can retain an isolate
+after cancellation.
+
+Keep your existing engine permissions and add a grant for this guest call to the
 [host policy map](../reference/uniffi-bindings.md#host-policy-construction).
 
 ```json
