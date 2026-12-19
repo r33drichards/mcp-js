@@ -15,6 +15,10 @@
       {
         "file": "0003-reject-oversized-sparse-fill.patch",
         "sha256": "10271792cde721c60155b55a62ab0c8c64ce15b68217066af620326051c53e69"
+      },
+      {
+        "file": "0004-discard-snapshot.patch",
+        "sha256": "87ee74aac8c94646c46939a62cd64253b39dc35622e3c580dc4e0e3b87a1616f"
       }
     ]
   },
@@ -27,6 +31,10 @@
       {
         "file": "0001-fallible-buffers.patch",
         "sha256": "f5b71bda2833faf62bf21c0ac4f2e3c8e0290ddaafad7ebfb6ea9ceab3879250"
+      },
+      {
+        "file": "0002-discard-snapshot.patch",
+        "sha256": "bc64dafeac2098e67e95e454ea963836dccb9ebe56cdc01d7aa5e1d38b985bab"
       }
     ]
   },

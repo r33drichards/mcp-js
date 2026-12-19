@@ -1,0 +1,32 @@
+--- a/src/isolate.rs
++++ b/src/isolate.rs
+@@ -2900,6 +2900,29 @@
+ }
+ 
+ impl OwnedIsolate {
++  /// Dispose a snapshot creator without serializing any guest context.
++  ///
++  /// # Panics
++  /// Panics unless this is the current isolate and owns a snapshot creator.
++  pub fn discard_snapshot(mut self) {
++    // As in create_blob, the creator owns the entered isolate. Keep the
++    // annex and creation parameters alive through V8's teardown callbacks.
++    unsafe {
++      assert!(std::ptr::eq(
++        self.cxx_isolate.as_ptr(),
++        v8__Isolate__GetCurrent()
++      ));
++      let creator = self.get_annex_mut().maybe_snapshot_creator.take().unwrap();
++      let (annex, _allocations) = self.prepare_annex_for_dispose();
++      Isolate::run_remaining_guaranteed_finalizers(annex);
++      Platform::notify_isolate_shutdown(&get_current_platform(), &self);
++      std::mem::forget(self);
++      // SnapshotCreator::~SnapshotCreator exits and deletes the isolate.
++      drop(creator);
++      Isolate::finish_annex_dispose(annex);
++    }
++  }
++
+   /// Creates a snapshot data blob.
+   /// This must not be called from within a handle scope.
+   ///

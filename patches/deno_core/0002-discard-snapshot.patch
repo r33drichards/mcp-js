@@ -1,0 +1,144 @@
+--- a/core/runtime/jsruntime.rs
++++ b/core/runtime/jsruntime.rs
+@@ -215,11 +215,9 @@
+       ManuallyDrop::drop(&mut self.state.0);
+ 
+       if self.will_snapshot {
+-        // Create the snapshot and just drop it.
+-        #[allow(clippy::print_stderr)]
+-        {
+-          eprintln!("WARNING: v8::OwnedIsolate for snapshot was leaked");
+-        }
++        // A failed execution can still have native promise callbacks.
++        // Dispose the creator without asking V8 to serialize them.
++        ManuallyDrop::take(&mut self.v8_isolate).discard_snapshot();
+       } else {
+         ManuallyDrop::drop(&mut self.v8_isolate);
+       }
+--- a/core/modules/map.rs
++++ b/core/modules/map.rs
+@@ -78,7 +78,6 @@
+ type CodeCacheReadyFuture = dyn Future<Output = ()>;
+ 
+ struct ModEvaluate {
+-  module_map: Rc<ModuleMap>,
+   sender: Option<oneshot::Sender<Result<(), Box<JsError>>>>,
+   module: Option<v8::Global<v8::Module>>,
+   notify: Vec<v8::Global<v8::Function>>,
+@@ -151,7 +150,7 @@
+   pending_dyn_mod_evaluations_pending: Cell<bool>,
+   pending_tla_waiters:
+     RefCell<HashMap<ModuleId, Vec<v8::Global<v8::PromiseResolver>>>>,
+-  pending_mod_evaluation: Cell<bool>,
++  evaluations: RefCell<HashMap<ModuleId, ModEvaluate>>,
+   code_cache_ready_futs:
+     RefCell<FuturesUnordered<Pin<Box<CodeCacheReadyFuture>>>>,
+   pending_code_cache_ready: Cell<bool>,
+@@ -168,6 +167,7 @@
+   /// There is a circular Rc reference between the module map and the futures,
+   /// so when destroying the module map we need to clear the pending futures.
+   pub(crate) fn destroy(&self) {
++    self.evaluations.borrow_mut().clear();
+     self.dynamic_import_map.borrow_mut().clear();
+     self.preparing_dynamic_imports.borrow_mut().clear();
+     self.pending_dynamic_imports.borrow_mut().clear();
+@@ -238,7 +238,7 @@
+       pending_dyn_mod_evaluations: Default::default(),
+       pending_dyn_mod_evaluations_pending: Default::default(),
+       pending_tla_waiters: Default::default(),
+-      pending_mod_evaluation: Default::default(),
++      evaluations: Default::default(),
+       code_cache_ready_futs: Default::default(),
+       pending_code_cache_ready: Default::default(),
+       module_waker: Default::default(),
+@@ -1308,7 +1308,7 @@
+   }
+ 
+   pub(crate) fn has_pending_module_evaluation(&self) -> bool {
+-    self.pending_mod_evaluation.get()
++    !self.evaluations.borrow().is_empty()
+   }
+   pub(crate) fn has_pending_dyn_module_evaluation(&self) -> bool {
+     self.pending_dyn_mod_evaluations_pending.get()
+@@ -1358,8 +1358,6 @@
+       }
+       return Either::Right(receiver);
+     };
+-
+-    self.pending_mod_evaluation.set(true);
+ 
+     // Update status after evaluating.
+     status = module.get_status();
+@@ -1389,29 +1387,36 @@
+         (vec![], None)
+       };
+ 
+-      // Create a ModEvaluate instance and stash it in an external
+-      let evaluation = v8::External::new(
+-        tc_scope,
+-        Box::into_raw(Box::new(ModEvaluate {
+-          module_map: self.clone(),
++      // The realm owns the sender and globals even when the promise never
++      // settles. Only pass the module ID through V8, not a leaked Box.
++      self.evaluations.borrow_mut().insert(
++        id,
++        ModEvaluate {
+           sender: Some(sender),
+           notify,
+           module,
+-        })) as _,
++        },
+       );
+-
+-      fn get_sender(arg: v8::Local<v8::Value>) -> ModEvaluate {
+-        let sender = v8::Local::<v8::External>::try_from(arg).unwrap();
+-        *unsafe { Box::from_raw(sender.value() as _) }
++      let evaluation =
++        v8::Integer::new_from_unsigned(tc_scope, id.try_into().unwrap());
++
++      fn get_sender(
++        scope: &mut v8::PinScope,
++        arg: v8::Local<v8::Value>,
++      ) -> ModEvaluate {
++        let id =
++          v8::Local::<v8::Integer>::try_from(arg).unwrap().value() as ModuleId;
++        let map = JsRealm::module_map_from(scope);
++        let sender = map.evaluations.borrow_mut().remove(&id).unwrap();
++        map.module_waker.wake();
++        sender
+       }
+ 
+       let on_fulfilled = Function::builder(
+         |scope: &mut v8::PinScope<'_, '_>,
+          args: v8::FunctionCallbackArguments<'_>,
+          _rv: v8::ReturnValue| {
+-          let mut sender = get_sender(args.data());
+-          sender.module_map.pending_mod_evaluation.set(false);
+-          sender.module_map.module_waker.wake();
++          let mut sender = get_sender(scope, args.data());
+           sender.notify(scope);
+         },
+       )
+@@ -1422,9 +1427,7 @@
+         |scope: &mut v8::PinScope<'_, '_>,
+          args: v8::FunctionCallbackArguments<'_>,
+          _rv: v8::ReturnValue| {
+-          let mut sender = get_sender(args.data());
+-          sender.module_map.pending_mod_evaluation.set(false);
+-          sender.module_map.module_waker.wake();
++          let mut sender = get_sender(scope, args.data());
+           _ = sender.sender.take().unwrap().send(Ok(()));
+           scope.throw_exception(args.get(0));
+         },
+@@ -1447,10 +1450,7 @@
+         // In these cases we still need to report something back, so synthesize the result from the
+         // promise.
+ 
+-        // Unset pending mod evaluation as the handlers will never run. See debug_assert below.
+-        self.pending_mod_evaluation.set(false);
+-
+-        let mut sender = get_sender(evaluation.into());
++        let mut sender = self.evaluations.borrow_mut().remove(&id).unwrap();
+         match promise.state() {
+           PromiseState::Fulfilled => {
+             if let Some(exception) = tc_scope.exception() {

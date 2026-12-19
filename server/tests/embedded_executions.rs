@@ -278,7 +278,8 @@ fn v8_cancels_a_sleeping_stateful_submission_without_persisting_a_heap() {
     let runtime = engine.as_runtime();
     let id = runtime
         .submit_execution(ExecutionRequest {
-            code: "execution.yield(); await new Promise(resolve => setTimeout(resolve, 7000))".into(),
+            code: "execution.yield(); await new Promise(resolve => setTimeout(resolve, 7000))"
+                .into(),
             snapshot: true,
             ..Default::default()
         })
@@ -291,6 +292,109 @@ fn v8_cancels_a_sleeping_stateful_submission_without_persisting_a_heap() {
     let done = runtime.wait_execution(&id, Duration::from_secs(2)).unwrap();
     assert_eq!(done.status, ExecutionStatus::Terminated);
     assert!(runtime.get_execution(&id).unwrap().heap.is_none());
+    engine.close().unwrap();
+}
+
+// RssAnon includes native V8 heaps and backing stores. Run this test alone
+// in a child so unrelated tests cannot change either sample.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(
+    not(feature = "v8-sandbox"),
+    ignore = "requires patched snapshot creators"
+)]
+fn v8_reclaims_interrupted_snapshot_creators() {
+    const CHILD: &str = "MCP_JS_SNAPSHOT_MEMORY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "v8_reclaims_interrupted_snapshot_creators",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        return;
+    }
+
+    fn anonymous_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("RssAnon:"))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    let engine = Engine::create(
+        config()
+            .heap_store(
+                BlobStoreBuilder::new()
+                    .backend(StoreBackend::Directory)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let runtime = engine.as_runtime();
+    let heap = completed_heap(&runtime, &submit(&runtime, "globalThis.seed = 42", None));
+    let interrupt = |timeout: bool, restored: bool| {
+        let id = runtime
+            .submit_execution(ExecutionRequest {
+                code: "globalThis.buffer = new Uint8Array(4 * 1024 * 1024).fill(1);
+                   execution.yield(); await new Promise(resolve => setTimeout(resolve, 30000))"
+                    .into(),
+                snapshot: true,
+                heap: restored.then(|| heap.clone()),
+                execution_timeout_secs: timeout.then_some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            runtime.wait_execution(&id, WAIT).unwrap().status,
+            ExecutionStatus::Yielded
+        );
+        if !timeout {
+            runtime.cancel_execution(&id).unwrap();
+        }
+        let done = runtime.wait_execution(&id, Duration::from_secs(4)).unwrap();
+        let info = runtime.get_execution(&id).unwrap();
+        if timeout {
+            assert_eq!(done.status, ExecutionStatus::Failed, "{done:?}");
+            assert_eq!(info.status, "timed_out");
+        } else {
+            assert_eq!(done.status, ExecutionStatus::Terminated, "{done:?}");
+        }
+        assert!(info.heap.is_none());
+    };
+    for i in 0..6 {
+        interrupt(false, i % 2 == 0);
+    }
+    let before = anonymous_kib();
+    // A retained isolate per run would pin at least 96 MiB of touched
+    // buffers alone. Allow room for allocator caches and execution records.
+    for i in 0..24 {
+        interrupt(i == 8 || i == 17, i % 2 == 0);
+    }
+    let after = anonymous_kib();
+    eprintln!("anonymous RSS before and after 24 interruptions: {before} and {after} KiB");
+    assert!(
+        after <= before + 32 * 1024,
+        "anonymous RSS grew from {before} to {after} KiB"
+    );
+    completed_heap(
+        &runtime,
+        &submit(&runtime, "if (seed !== 42) throw Error()", Some(heap)),
+    );
     engine.close().unwrap();
 }
 

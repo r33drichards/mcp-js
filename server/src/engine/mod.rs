@@ -1966,16 +1966,23 @@ pub fn execute_stateful(
 
         runtime.op_state().borrow_mut().try_take::<mcp_client::McpConfig>();
         runtime.op_state().borrow_mut().try_take::<Arc<dyn mcp_client::ExecutionEvents>>();
-        // A cancelled module may still hold a Deno native completion callback
-        // in its unresolved promise. V8 cannot serialize that callback. Deno
-        // drops this failed snapshot creator without a blob, which retains its
-        // isolate. Ordinary execution errors can still consume their creator.
-        if output_result.is_err()
-            && (runtime.v8_isolate().is_execution_terminating()
-                || event_cancel.as_ref().is_some_and(|token| token.is_cancelled()))
+        // Never serialize a stopped module. Its unresolved promise can still
+        // contain native callbacks even if the guest caught an op rejection.
+        if runtime.v8_isolate().is_execution_terminating()
+            || event_cancel.as_ref().is_some_and(|token| token.is_cancelled())
         {
-            return Err(output_result.unwrap_err());
+            return Err(output_result.err().unwrap_or_else(|| "Execution cancelled".into()));
         }
+        let output = match output_result {
+            Ok(output) => output,
+            Err(error) => {
+                // Only the patched embedded runtime can discard the creator
+                // on drop. Upstream must consume it on ordinary errors.
+                #[cfg(not(feature = "v8-sandbox"))]
+                drop(runtime.snapshot());
+                return Err(error);
+            }
+        };
         let snapshot_data = runtime.snapshot();
         drop(input);
         #[cfg(feature = "v8-sandbox")]
@@ -1983,7 +1990,7 @@ pub fn execute_stateful(
         #[cfg(not(feature = "v8-sandbox"))]
         let header = [];
         let wrapped = wrap_snapshot(&header, &snapshot_data);
-        output_result.map(|output| (output, wrapped.data, wrapped.content_hash))
+        Ok((output, wrapped.data, wrapped.content_hash))
     }));
 
     let oom = oom_flag.load(Ordering::SeqCst);
