@@ -13,7 +13,10 @@ mkdir -p "$stage"/{lcov,html,summary}
 # The V8-linked integration test binaries are large. Coverage uses LLVM's
 # instrumentation maps, so it doesn't require debug symbols or incremental builds.
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
-for workspace in workspace scheduler-core scheduler-runner; do
+# DST suites (cluster-tests, engine-cluster-tests) run in-process under
+# turmoil, so their hits on production sources are real llvm-cov data;
+# coverage_report.py unions them per line with the owning suites.
+for workspace in workspace scheduler-core scheduler-runner cluster-tests engine-cluster-tests; do
     (
         ignore='(^|/)(vendor|fixtures|generated|target)/'
         packages=(--workspace)
@@ -26,11 +29,23 @@ for workspace in workspace scheduler-core scheduler-runner; do
             # cli_e2e otherwise looks for a separate, uninstrumented release build.
             export SERVER_BIN="$root/target/llvm-cov-target/debug/server"
         else
-            cd "$workspace"
+            case $workspace in
+                cluster-tests) cd server/cluster-tests ;;
+                engine-cluster-tests) cd server/engine-cluster-tests ;;
+                *) cd "$workspace" ;;
+            esac
             # Runner compiles three server modules by path and uses core.
             # Count shared sources in their owning suites, and omit replay tests.
             if [[ $workspace == scheduler-runner ]]; then
                 ignore+='|/(scheduler-core|server/src)/|/(model|admission)_replay[.]rs$'
+            elif [[ $workspace == cluster-tests ]]; then
+                # Test-only module, already ignored in the workspace suite.
+                ignore+='|/server/src/cluster_regressions[.]rs$'
+            elif [[ $workspace == engine-cluster-tests ]]; then
+                # --workspace would pull fuzz/ (libfuzzer-sys, V8 binaries).
+                # The patched sled fork is vendored code, not measured.
+                packages=(-p engine-cluster-tests)
+                ignore+='|/experiments/sled-fs/sled/'
             fi
         fi
         export CARGO_LLVM_COV_TARGET_DIR="$PWD/target/llvm-cov-target"
@@ -38,7 +53,7 @@ for workspace in workspace scheduler-core scheduler-runner; do
         # native archive it writes outside OUT_DIR. Force Cargo to rerun that
         # script on an incomplete restore. Cargo layouts differ by version.
         debug="$CARGO_LLVM_COV_TARGET_DIR/debug"
-        if [[ $workspace == workspace && -d $debug &&
+        if [[ ($workspace == workspace || $workspace == engine-cluster-tests) && -d $debug &&
               ! -s $debug/gn_out/obj/librusty_v8.a &&
               ! -s $debug/build/gn_out/obj/librusty_v8.a ]]; then
             cargo clean --locked --target-dir "$CARGO_LLVM_COV_TARGET_DIR" -p v8

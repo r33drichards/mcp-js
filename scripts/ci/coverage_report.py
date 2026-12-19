@@ -11,10 +11,15 @@ SUITES = {
     "workspace": "Main workspace",
     "scheduler-core": "Scheduler core",
     "scheduler-runner": "Scheduler runner",
+    # Deterministic simulation (turmoil) suites. They compile production
+    # sources by path, so their files overlap the suites above; generate()
+    # unions hits per line instead of double-counting or discarding them.
+    "cluster-tests": "Cluster DST (turmoil)",
+    "engine-cluster-tests": "Engine cluster DST (scenario harness)",
 }
 
 
-def read_lcov(path, root):
+def read_lcov_details(path, root):
     files = {}
     details = {}
     entry = {}
@@ -57,7 +62,11 @@ def read_lcov(path, root):
             found, covered = set(), set()
     if entry or found or not any(total for _, total in files.values()):
         raise ValueError(f"Incomplete or empty report: {path}")
-    return files
+    return files, details
+
+
+def read_lcov(path, root):
+    return read_lcov_details(path, root)[0]
 
 
 def totals(files):
@@ -81,13 +90,34 @@ def badge(percent):
 
 
 def generate(out, sha):
-    files, suites = {}, {}
+    files, details, suites = {}, {}, {}
     for key in SUITES:
-        suite = read_lcov(out / "lcov" / f"{key}.lcov", Path.cwd())
-        if files.keys() & suite.keys():
-            raise ValueError(f"Overlapping source files in {key}")
-        files.update(suite)
+        suite, suite_details = read_lcov_details(
+            out / "lcov" / f"{key}.lcov", Path.cwd()
+        )
         suites[key] = totals(suite)
+        for name, (hit, total) in suite.items():
+            if name not in files:
+                files[name] = (hit, total)
+                details[name] = suite_details[name]
+                continue
+            # DST suites recompile production sources by path. Union the
+            # per-line hits so simulation coverage credits the owning file
+            # once; suite rows above stay per-suite and are not additive.
+            # Only complete DA records allow a lossless union.
+            found, covered = suite_details[name]
+            old_found, old_covered = details[name]
+            if (len(old_covered), len(old_found)) != files[name] or (
+                len(covered),
+                len(found),
+            ) != (hit, total):
+                raise ValueError(
+                    f"Incomplete line coverage for shared source {name}"
+                )
+            found = found | old_found
+            covered = covered | old_covered
+            details[name] = (found, covered)
+            files[name] = (len(covered), len(found))
 
     total = totals(files)
     summary = out / "summary"
@@ -118,6 +148,14 @@ def generate(out, sha):
     hit, count = total["covered"], total["lines"]
     percent = f'{total["percent"]:.2f}%'
     md.append(f"| **All** | {hit:,} / {count:,} | {count-hit:,} | **{percent}** |")
+    md.extend(
+        [
+            "",
+            "DST suites recompile production sources by path; the All row "
+            "unions per-line hits across suites, so suite rows overlap and "
+            "are not additive.",
+        ]
+    )
     md.extend(["", "## Files with the most uncovered lines", "",
                "| File | Missed | Coverage |", "| --- | ---: | ---: |"])
     gaps = sorted((n-h, name, h, n) for name, (h, n) in files.items() if n > h)

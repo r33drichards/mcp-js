@@ -30,13 +30,21 @@ Open `target/coverage/html/index.html` in a browser or read
 ## What the percentage means
 
 The script runs the default-feature Rust tests in the root Cargo workspace
-(including the server, metadata store, CLI/client and UniFFI crates) and in
-`scheduler-core` and `scheduler-runner`. Each suite runs once with LLVM
-instrumentation. The CLI tests use the instrumented server. The runner imports
-scheduler core and three server modules by path. Their lines are measured in
-their respective workspaces to avoid counting them twice.
+(including the server, metadata store, CLI/client and UniFFI crates), in
+`scheduler-core` and `scheduler-runner`, and in the deterministic simulation
+(DST) suites `server/cluster-tests` (turmoil cluster tests) and
+`server/engine-cluster-tests` (scenario harness, default features). Each
+suite runs once with LLVM instrumentation. The CLI tests use the instrumented
+server. The runner imports scheduler core and three server modules by path.
+Their lines are measured in their respective workspaces to avoid counting
+them twice. The DST suites compile production sources by path and run them
+in-process under simulation, so their hits are real coverage: the report
+unions per-line hits across suites for shared files, and suite rows overlap
+rather than adding up. The patched sled fork under `experiments/sled-fs` is
+vendored code and excluded; the sled-fs proof suite itself stays in its
+path-filtered workflow.
 
-The badge uses the sum of covered lines divided by the sum of measured lines.
+The badge uses covered lines divided by measured lines after that union.
 The report excludes vendored and generated sources, fixtures and the test paths
 excluded by cargo-llvm-cov. It can include inline test code. Separate Docker,
 NixOS, JavaScript and Python suites and ignored tests do not contribute.
