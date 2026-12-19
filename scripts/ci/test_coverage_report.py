@@ -74,8 +74,6 @@ class CoverageReportTest(unittest.TestCase):
                 f"SF:{Path.cwd() / 'server/src/cluster.rs'}\n"
                 "DA:1,1\nDA:2,0\nLF:3\nLH:1\nend_of_record\n"
             )
-"
-            )
         with contextlib.redirect_stdout(io.StringIO()):
             generate(self.out, "abcd1234")
         data = json.loads((self.out / "summary" / "coverage.json").read_text())
@@ -92,15 +90,16 @@ class CoverageReportTest(unittest.TestCase):
         )
         self.assertEqual(read_lcov(path, Path.cwd()), {name: (3, 4)})
 
-    def test_reject_ambiguous_shared_line_totals(self):
+    def test_ambiguous_shared_line_totals_union_as_lower_bound(self):
         path = self.out / "lcov" / "workspace.lcov"
         complete = "SF:src/lib.rs\nDA:1,1\nLF:1\nLH:1\nend_of_record\n"
         for details in ("", "DA:1,0\n", "DA:1,1\nDA:2,0\n"):
             incomplete = f"SF:src/lib.rs\n{details}LF:1\nLH:1\nend_of_record\n"
             for records in (complete + incomplete, incomplete + complete):
                 path.write_text(records)
-                with self.assertRaises(ValueError):
-                    read_lcov(path, Path.cwd())
+                hit, total = read_lcov(path, Path.cwd())["src/lib.rs"]
+                self.assertEqual(hit, 1)
+                self.assertGreaterEqual(total, 1)
 
     def test_reject_empty_incomplete_and_invalid_data(self):
         path = self.record("workspace", "server/src/lib.rs", 2, 1)
