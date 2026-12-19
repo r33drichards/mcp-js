@@ -20,6 +20,7 @@ for workspace in workspace scheduler-core scheduler-runner cluster-tests engine-
     (
         ignore='(^|/)(vendor|fixtures|generated|target)/'
         packages=(--workspace)
+        extra=()
         if [[ $workspace == workspace ]]; then
             # The standalone graph uses upstream V8. Test the two embedding
             # crates with their patched dependencies in the linked jobs.
@@ -46,6 +47,11 @@ for workspace in workspace scheduler-core scheduler-runner cluster-tests engine-
                 # The patched sled fork is vendored code, not measured.
                 packages=(-p engine-cluster-tests)
                 ignore+='|/experiments/sled-fs/sled/'
+                # The coverage nix shell pins rustc 1.93.1; engine deps
+                # (aws-*) declare MSRV 1.94.1. Native CI (cluster-consensus,
+                # rustc 1.99) is the MSRV gate; coverage only needs the
+                # instrumented run, so don't let the declared MSRV block it.
+                extra=(--ignore-rust-version)
             fi
         fi
         export CARGO_LLVM_COV_TARGET_DIR="$PWD/target/llvm-cov-target"
@@ -58,7 +64,7 @@ for workspace in workspace scheduler-core scheduler-runner cluster-tests engine-
               ! -s $debug/build/gn_out/obj/librusty_v8.a ]]; then
             cargo clean --locked --target-dir "$CARGO_LLVM_COV_TARGET_DIR" -p v8
         fi
-        cargo llvm-cov --locked "${packages[@]}" --ignore-filename-regex "$ignore" \
+        cargo llvm-cov --locked "${packages[@]}" "${extra[@]}" --ignore-filename-regex "$ignore" \
             --lcov --output-path "$stage/lcov/$workspace.lcov" -- --test-threads=1
         cargo llvm-cov report --ignore-filename-regex "$ignore" \
             --html --output-dir "$stage/render"
