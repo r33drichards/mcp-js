@@ -28,3 +28,4 @@ mcp-js-scheduler-core = { path = "../scheduler-core" }
 chrono = { version = "0.4", features = ["serde"] }
 [dev-dependencies]
 tempfile = "3"
+turmoil = "=0.7.2"

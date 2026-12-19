@@ -13,7 +13,13 @@ mkdir -p "$stage"/{lcov,html,summary}
 # The V8-linked integration test binaries are large. Coverage uses LLVM's
 # instrumentation maps, so it doesn't require debug symbols or incremental builds.
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
-for workspace in workspace scheduler-core scheduler-runner; do
+# DST suite cluster-tests runs in-process under turmoil, so its hits on
+# production sources are real llvm-cov data; coverage_report.py unions
+# them per line with the owning suites. engine-cluster-tests is excluded:
+# its aws-* deps declare MSRV 1.94.1 and the coverage nix shell pins
+# rustc 1.93.1 (cargo-llvm-cov cannot ignore rust-version here); it runs
+# in cluster-consensus CI on native rustc instead.
+for workspace in workspace scheduler-core scheduler-runner cluster-tests; do
     (
         ignore='(^|/)(vendor|fixtures|generated|target)/'
         packages=(--workspace)
@@ -26,11 +32,17 @@ for workspace in workspace scheduler-core scheduler-runner; do
             # cli_e2e otherwise looks for a separate, uninstrumented release build.
             export SERVER_BIN="$root/target/llvm-cov-target/debug/server"
         else
-            cd "$workspace"
+            case $workspace in
+                cluster-tests) cd server/cluster-tests ;;
+                *) cd "$workspace" ;;
+            esac
             # Runner compiles three server modules by path and uses core.
             # Count shared sources in their owning suites, and omit replay tests.
             if [[ $workspace == scheduler-runner ]]; then
                 ignore+='|/(scheduler-core|server/src)/|/(model|admission)_replay[.]rs$'
+            elif [[ $workspace == cluster-tests ]]; then
+                # Test-only module, already ignored in the workspace suite.
+                ignore+='|/server/src/cluster_regressions[.]rs$'
             fi
         fi
         export CARGO_LLVM_COV_TARGET_DIR="$PWD/target/llvm-cov-target"

@@ -737,3 +737,64 @@ fn remote_config_limits_and_origin_validation() {
         );
     }
 }
+
+/// Regression (Codex review on #513): a denied `scheduler_read` must return
+/// without polling the deferred body future — the gate runs before the
+/// body is buffered or waited on, on both cancel and submit paths.
+#[tokio::test]
+async fn denied_scheduler_read_never_polls_response_body() {
+    use mcp_js_scheduler_runner::{RemoteResponse, RemoteTransport};
+    use std::{future::Future, pin::Pin, sync::atomic::AtomicBool, task::Poll};
+
+    struct UnreadBodyTransport {
+        polled: Arc<AtomicBool>,
+        status: u16,
+    }
+    impl RemoteTransport for UnreadBodyTransport {
+        fn request<'a>(
+            &'a self,
+            _method: &'a str,
+            _url: String,
+            _token: String,
+            _body: Option<serde_json::Value>,
+        ) -> Pin<Box<dyn Future<Output = Result<RemoteResponse, String>> + Send + 'a>> {
+            let polled = self.polled.clone();
+            let status = self.status;
+            Box::pin(async move {
+                Ok(RemoteResponse {
+                    status,
+                    body: Box::pin(std::future::poll_fn(move |_| {
+                        polled.store(true, Ordering::SeqCst);
+                        Poll::Ready(Ok(Vec::new()))
+                    })),
+                })
+            })
+        }
+    }
+
+    for (status, cancel) in [(200, true), (202, false)] {
+        let polled = Arc::new(AtomicBool::new(false));
+        let executor = RemoteExecutor::new_with_transport(
+            config("http://127.0.0.1:4000".into()),
+            io_denying("scheduler_read"),
+            Arc::new(UnreadBodyTransport {
+                polled: polled.clone(),
+                status,
+            }),
+        )
+        .unwrap();
+        let result = if cancel {
+            executor.cancel(invocation()).await
+        } else {
+            executor.execute_authorized(invocation()).await
+        };
+        assert!(
+            matches!(&result, Outcome::Unknown(message) if message.contains("scheduler_read")),
+            "cancel={cancel}: {result:?}"
+        );
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "cancel={cancel}: body polled despite denied scheduler_read"
+        );
+    }
+}
