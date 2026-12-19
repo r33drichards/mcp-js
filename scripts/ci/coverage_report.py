@@ -44,17 +44,17 @@ def read_lcov_details(path, root):
             if not 0 <= hit <= total:
                 raise ValueError(f"Invalid coverage for {name}")
             # Use LLVM's LF/LH totals for ordinary files. Rust #[path] imports
-            # can produce multiple records for one file. Only complete DA
-            # records allow a lossless union of their executable and hit lines.
+            # can produce multiple records for one file, and DA records can
+            # be incomplete (LF exceeds the DA lines present, e.g. generic
+            # instantiations). Union what DA proves and take LF/LH maxima:
+            # a sound lower bound, never an overstatement.
             if name in files:
                 old_found, old_covered = details[name]
-                if (len(old_covered), len(old_found)) != files[name] or (
-                    len(covered), len(found)
-                ) != (hit, total):
-                    raise ValueError(f"Incomplete line coverage for shared source {name}")
+                old_hit, old_total = files[name]
                 found.update(old_found)
                 covered.update(old_covered)
-                hit, total = len(covered), len(found)
+                total = max(total, old_total, len(found))
+                hit = min(total, max(hit, old_hit, len(covered)))
             files[name] = (hit, total)
             details[name] = (found, covered)
             entry = {}
@@ -103,20 +103,18 @@ def generate(out, sha):
             # DST suites recompile production sources by path. Union the
             # per-line hits so simulation coverage credits the owning file
             # once; suite rows above stay per-suite and are not additive.
-            # Only complete DA records allow a lossless union.
+            # DA records can be incomplete (server/src/cluster.rs in CI:
+            # LF exceeds DA lines), so union DA-proven hits and take LF/LH
+            # maxima — a sound lower bound, never an overstatement.
             found, covered = suite_details[name]
             old_found, old_covered = details[name]
-            if (len(old_covered), len(old_found)) != files[name] or (
-                len(covered),
-                len(found),
-            ) != (hit, total):
-                raise ValueError(
-                    f"Incomplete line coverage for shared source {name}"
-                )
+            old_hit, old_total = files[name]
             found = found | old_found
             covered = covered | old_covered
             details[name] = (found, covered)
-            files[name] = (len(covered), len(found))
+            total = max(total, old_total, len(found))
+            hit = min(total, max(hit, old_hit, len(covered)))
+            files[name] = (hit, total)
 
     total = totals(files)
     summary = out / "summary"

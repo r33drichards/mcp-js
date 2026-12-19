@@ -65,15 +65,25 @@ class CoverageReportTest(unittest.TestCase):
         self.assertEqual(data["total"], {"lines": 5, "covered": 5, "percent": 100.0})
         self.assertEqual(data["suites"]["cluster-tests"]["covered"], 2)
 
-    def test_reject_incomplete_shared_source_across_suites(self):
+    def test_incomplete_da_unions_as_lower_bound_across_suites(self):
+        # CI cluster.rs: LF exceeds DA lines in a suite. Union must not
+        # crash or overstate: total = max LF, covered = max LH/DA union.
         for suite in SUITES:
             path = self.out / "lcov" / f"{suite}.lcov"
-            # LF/LH without complete DA records cannot union losslessly.
             path.write_text(
-                f"SF:{Path.cwd() / 'server/src/cluster.rs'}\nLF:3\nLH:1\nend_of_record\n"
+                f"SF:{Path.cwd() / 'server/src/cluster.rs'}
+"
+                "DA:1,1
+DA:2,0
+LF:3
+LH:1
+end_of_record
+"
             )
-        with self.assertRaisesRegex(ValueError, "Incomplete line coverage"):
+        with contextlib.redirect_stdout(io.StringIO()):
             generate(self.out, "abcd1234")
+        data = json.loads((self.out / "summary" / "coverage.json").read_text())
+        self.assertEqual(data["total"], {"lines": 3, "covered": 1, "percent": 33.33})
 
     def test_shared_rust_source_merges_hits_by_line_within_one_suite(self):
         name = "mcp-js-runtime/src/shared/engine/blob.rs"
