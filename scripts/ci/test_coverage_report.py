@@ -71,13 +71,9 @@ class CoverageReportTest(unittest.TestCase):
         for suite in SUITES:
             path = self.out / "lcov" / f"{suite}.lcov"
             path.write_text(
-                f"SF:{Path.cwd() / 'server/src/cluster.rs'}
-"
-                "DA:1,1
-DA:2,0
-LF:3
-LH:1
-end_of_record
+                f"SF:{Path.cwd() / 'server/src/cluster.rs'}\n"
+                "DA:1,1\nDA:2,0\nLF:3\nLH:1\nend_of_record\n"
+            )
 "
             )
         with contextlib.redirect_stdout(io.StringIO()):
