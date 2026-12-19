@@ -11,7 +11,24 @@ on:
       - '.github/actions/**'
       - 'server/engine-cluster-tests/**'
       - '.github/workflows/cluster-consensus.yml'
-  pull_request: *main_consensus_changes
+  pull_request:
+    branches: [main, 'coverage-loop/**']
+    paths:
+      - 'server/src/cluster*'
+      - 'server/src/raft_metadata.rs'
+      - 'server/metadata-store/**'
+      - 'server/tests/cluster*'
+      - 'server/cluster-tests/**'
+      - '.github/actions/**'
+      - 'server/engine-cluster-tests/**'
+      - '.github/workflows/cluster-consensus.yml'
+      # DST-in-coverage wiring and the remote-cancellation DST suite:
+      # cluster DST must run on PRs that change how it is measured/run.
+      - 'scripts/coverage.sh'
+      - 'scripts/ci/coverage_report.py'
+      - '.github/workflows/coverage.yml'
+      - 'scheduler-runner/src/remote.rs'
+      - 'scheduler-runner/tests/remote_dst.rs'
 jobs:
   consensus:
     runs-on: ubuntu-latest

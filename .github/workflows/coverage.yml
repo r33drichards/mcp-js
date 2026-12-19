@@ -2,7 +2,9 @@ name: Rust coverage
 
 on:
   pull_request:
-    branches: [main]
+    # Stacked coverage-loop PRs (base is another coverage-loop branch,
+    # not main) must measure DST/coverage before the stack retargets.
+    branches: [main, 'coverage-loop/**']
   # Deploy Docs calls this on main so Pages receives both outputs from one run.
   workflow_call:
     outputs:

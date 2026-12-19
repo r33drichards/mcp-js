@@ -6,12 +6,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
+/// Deferred response-body read. The executor polls this only after the
+/// `scheduler_read` policy gate passes, so a denied read never buffers
+/// (or waits for) the worker's body.
+pub type RemoteBody = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>>;
+
 /// One HTTP exchange with the worker, as seen by [`RemoteExecutor`].
 /// `Err` means the request or its response was lost in transport; the
-/// executor treats that as ambiguous, never as confirmation.
+/// executor treats that as ambiguous, never as confirmation. The body
+/// is deferred: transports must not consume it before returning.
 pub struct RemoteResponse {
     pub status: u16,
-    pub body: Vec<u8>,
+    pub body: RemoteBody,
+}
+
+impl RemoteResponse {
+    /// Response whose body is already in hand (simulation transports that
+    /// read headers and body as one simulated exchange may still defer
+    /// the actual read; this is for bodies with no read left to gate).
+    pub fn buffered(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            body: Box::pin(async move { Ok(body) }),
+        }
+    }
 }
 
 /// Transport seam for worker HTTP. Production uses reqwest; deterministic
@@ -53,10 +71,17 @@ impl RemoteTransport for ReqwestTransport {
             };
             let response = request.send().await.map_err(|e| e.to_string())?;
             let status = response.status().as_u16();
-            let body = response.bytes().await.map_err(|e| e.to_string())?;
+            // Defer the body read: the executor's scheduler_read gate
+            // runs before this future is polled.
             Ok(RemoteResponse {
                 status,
-                body: body.to_vec(),
+                body: Box::pin(async move {
+                    response
+                        .bytes()
+                        .await
+                        .map(|body| body.to_vec())
+                        .map_err(|e| e.to_string())
+                }),
             })
         })
     }
@@ -123,7 +148,10 @@ impl RemoteExecutor {
         ) {
             return Outcome::Unknown(error);
         }
-        let Ok(status) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
+        let Ok(body) = response.body.await else {
+            return Outcome::Unknown("cancellation unavailable".into());
+        };
+        let Ok(status) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return Outcome::Unknown("invalid cancellation response".into());
         };
         if status.get("stopped").and_then(serde_json::Value::as_bool) != Some(true) {
@@ -241,8 +269,12 @@ impl RemoteExecutor {
         ) {
             return Outcome::Unknown(error);
         }
-        if response.status == 410 {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&response.body)
+        let status_code = response.status;
+        let Ok(body) = response.body.await else {
+            return Outcome::Unknown("submission response lost".into());
+        };
+        if status_code == 410 {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body)
                 && value["not_launched"] == true
                 && value["invocation"] == dispatch.key()
             {
@@ -250,14 +282,14 @@ impl RemoteExecutor {
             }
             return Outcome::Unknown("unbound no-launch response".into());
         }
-        if response.status != 202 {
+        if status_code != 202 {
             return Outcome::Unknown("worker did not acknowledge submission".into());
         }
         #[derive(Deserialize)]
         struct Accepted {
             execution_id: String,
         }
-        let Ok(accepted) = serde_json::from_slice::<Accepted>(&response.body) else {
+        let Ok(accepted) = serde_json::from_slice::<Accepted>(&body) else {
             return Outcome::Unknown("invalid submission acknowledgement".into());
         };
         if accepted.execution_id.is_empty()
@@ -313,7 +345,10 @@ impl RemoteExecutor {
             ) {
                 return Outcome::Unknown(error);
             }
-            let Ok(status) = serde_json::from_slice::<Status>(&response.body) else {
+            let Ok(body) = response.body.await else {
+                return Outcome::Unknown("execution status unavailable".into());
+            };
+            let Ok(status) = serde_json::from_slice::<Status>(&body) else {
                 return Outcome::Unknown("invalid execution status".into());
             };
             if status.execution_id != accepted.execution_id {

@@ -62,15 +62,23 @@ impl RemoteTransport for TurmoilTransport {
                 .write_all(request.as_bytes())
                 .await
                 .map_err(|e| e.to_string())?;
+            // Read headers only; the body read is deferred behind the
+            // executor's scheduler_read gate, like production reqwest.
             let mut raw = Vec::new();
-            stream
-                .read_to_end(&mut raw)
-                .await
-                .map_err(|e| e.to_string())?;
-            let text = String::from_utf8_lossy(&raw);
-            let (head, response_body) = text
-                .split_once("\r\n\r\n")
-                .ok_or_else(|| "missing HTTP body".to_owned())?;
+            let mut buf = [0u8; 4096];
+            let (head, mut response_body) = loop {
+                let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("missing HTTP body".to_owned());
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break (
+                        String::from_utf8_lossy(&raw[..pos]).into_owned(),
+                        raw[pos + 4..].to_vec(),
+                    );
+                }
+            };
             let status: u16 = head
                 .split_whitespace()
                 .nth(1)
@@ -78,7 +86,17 @@ impl RemoteTransport for TurmoilTransport {
                 .ok_or_else(|| format!("bad HTTP status line: {head}"))?;
             Ok(RemoteResponse {
                 status,
-                body: response_body.as_bytes().to_vec(),
+                body: Box::pin(async move {
+                    tokio::time::timeout(Duration::from_secs(10), async move {
+                        stream
+                            .read_to_end(&mut response_body)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(response_body)
+                    })
+                    .await
+                    .map_err(|_| "worker request timed out".to_owned())?
+                }),
             })
             })
             .await
