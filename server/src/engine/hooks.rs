@@ -803,6 +803,8 @@ fn js_hook_worker(
         return;
     }
     let mut runtime = deno_core::JsRuntime::new(deno_core::RuntimeOptions {
+        #[cfg(feature = "startup-snapshot")]
+        startup_snapshot: Some(super::STARTUP_SNAPSHOT),
         extensions,
         ..Default::default()
     });
