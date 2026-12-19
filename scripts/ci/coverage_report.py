@@ -15,7 +15,6 @@ SUITES = {
     # sources by path, so their files overlap the suites above; generate()
     # unions hits per line instead of double-counting or discarding them.
     "cluster-tests": "Cluster DST (turmoil)",
-    "engine-cluster-tests": "Engine cluster DST (scenario harness)",
 }
 
 
