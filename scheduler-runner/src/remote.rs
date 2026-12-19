@@ -4,7 +4,63 @@ use chrono::{DateTime, Utc};
 use mcp_js_scheduler_core::{Outcome, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::Duration;
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+/// One HTTP exchange with the worker, as seen by [`RemoteExecutor`].
+/// `Err` means the request or its response was lost in transport; the
+/// executor treats that as ambiguous, never as confirmation.
+pub struct RemoteResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Transport seam for worker HTTP. Production uses reqwest; deterministic
+/// simulation tests inject a transport over simulated TCP so cancellation
+/// classification runs under partitions and host crashes in-process (and
+/// therefore under llvm-cov) instead of only over loopback sockets.
+pub trait RemoteTransport: Send + Sync {
+    fn request<'a>(
+        &'a self,
+        method: &'a str,
+        url: String,
+        token: String,
+        body: Option<serde_json::Value>,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteResponse>> + Send + 'a>>;
+}
+
+struct ReqwestTransport {
+    client: reqwest::Client,
+}
+
+impl RemoteTransport for ReqwestTransport {
+    fn request<'a>(
+        &'a self,
+        method: &'a str,
+        url: String,
+        token: String,
+        body: Option<serde_json::Value>,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteResponse>> + Send + 'a>> {
+        Box::pin(async move {
+            let request = match method {
+                "POST" => self.client.post(&url),
+                "GET" => self.client.get(&url),
+                _ => return Err(format!("unsupported worker method {method}")),
+            }
+            .bearer_auth(token);
+            let request = match &body {
+                Some(body) => request.json(body),
+                None => request,
+            };
+            let response = request.send().await.map_err(|e| e.to_string())?;
+            let status = response.status().as_u16();
+            let body = response.bytes().await.map_err(|e| e.to_string())?;
+            Ok(RemoteResponse {
+                status,
+                body: body.to_vec(),
+            })
+        })
+    }
+}
 
 /// Operator-owned execution authority; only the credential reference is durable.
 /// The worker still validates its usual bearer credential and execution policies.
@@ -22,7 +78,7 @@ pub struct RemoteConfig {
 pub struct RemoteExecutor {
     io: ServiceIo,
     config: RemoteConfig,
-    client: reqwest::Client,
+    transport: Arc<dyn RemoteTransport>,
 }
 impl RemoteExecutor {
     /// Cancel by the durable invocation binding, including when the submit ACK
@@ -44,19 +100,21 @@ impl RemoteExecutor {
             return Outcome::Unknown(error);
         }
         let response = self
-            .client
-            .post(format!(
-                "{}/api/scheduled/v1/cancel",
-                self.config.url.trim_end_matches('/')
-            ))
-            .bearer_auth(token)
-            .json(&dispatch)
-            .send()
+            .transport
+            .request(
+                "POST",
+                format!(
+                    "{}/api/scheduled/v1/cancel",
+                    self.config.url.trim_end_matches('/')
+                ),
+                token,
+                Some(json!(dispatch)),
+            )
             .await;
         let Ok(response) = response else {
             return Outcome::Unknown("cancellation unavailable".into());
         };
-        if !response.status().is_success() {
+        if !(200..300).contains(&response.status) {
             return Outcome::Unknown("cancellation not confirmed".into());
         }
         if let Err(error) = self.io.check(
@@ -65,7 +123,7 @@ impl RemoteExecutor {
         ) {
             return Outcome::Unknown(error);
         }
-        let Ok(status) = response.json::<serde_json::Value>().await else {
+        let Ok(status) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
             return Outcome::Unknown("invalid cancellation response".into());
         };
         if status.get("stopped").and_then(serde_json::Value::as_bool) != Some(true) {
@@ -84,6 +142,22 @@ impl RemoteExecutor {
         Self::new_with_io(config, ServiceIo::default())
     }
     pub fn new_with_io(config: RemoteConfig, io: ServiceIo) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Self::new_with_transport(config, io, Arc::new(ReqwestTransport { client }))
+    }
+    /// Executor over a caller-supplied transport (simulation tests, embedded
+    /// hosts). Config validation is identical; the transport owns how the
+    /// configured origin is reached and must not retry submissions.
+    pub fn new_with_transport(
+        config: RemoteConfig,
+        io: ServiceIo,
+        transport: Arc<dyn RemoteTransport>,
+    ) -> Result<Self> {
         let url = reqwest::Url::parse(&config.url).map_err(|e| e.to_string())?;
         if url.scheme() != "https"
             && !(url.scheme() == "http"
@@ -110,13 +184,11 @@ impl RemoteExecutor {
         {
             return Err("invalid execution authority or limits".into());
         }
-        let client = reqwest::Client::builder()
-            .retry(reqwest::retry::never())
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Self { config, client, io })
+        Ok(Self {
+            config,
+            transport,
+            io,
+        })
     }
     pub async fn execute_authorized(&self, dispatch: Dispatch) -> Outcome {
         if dispatch.validate().is_err()
@@ -152,11 +224,13 @@ impl RemoteExecutor {
             return Outcome::Failed(error);
         }
         let response = self
-            .client
-            .post(format!("{origin}/api/scheduled/v1/exec"))
-            .bearer_auth(&token)
-            .json(&dispatch)
-            .send()
+            .transport
+            .request(
+                "POST",
+                format!("{origin}/api/scheduled/v1/exec"),
+                token.clone(),
+                Some(json!(dispatch)),
+            )
             .await;
         let Ok(response) = response else {
             return Outcome::Unknown("submission response lost".into());
@@ -167,8 +241,8 @@ impl RemoteExecutor {
         ) {
             return Outcome::Unknown(error);
         }
-        if response.status() == reqwest::StatusCode::GONE {
-            if let Ok(value) = response.json::<serde_json::Value>().await
+        if response.status == 410 {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&response.body)
                 && value["not_launched"] == true
                 && value["invocation"] == dispatch.key()
             {
@@ -176,14 +250,14 @@ impl RemoteExecutor {
             }
             return Outcome::Unknown("unbound no-launch response".into());
         }
-        if response.status() != reqwest::StatusCode::ACCEPTED {
+        if response.status != 202 {
             return Outcome::Unknown("worker did not acknowledge submission".into());
         }
         #[derive(Deserialize)]
         struct Accepted {
             execution_id: String,
         }
-        let Ok(accepted) = response.json::<Accepted>().await else {
+        let Ok(accepted) = serde_json::from_slice::<Accepted>(&response.body) else {
             return Outcome::Unknown("invalid submission acknowledgement".into());
         };
         if accepted.execution_id.is_empty()
@@ -209,18 +283,21 @@ impl RemoteExecutor {
                 return Outcome::Unknown(error);
             }
             let response = self
-                .client
-                .get(format!(
-                    "{origin}/api/scheduled/v1/executions/{}",
-                    accepted.execution_id
-                ))
-                .bearer_auth(&token)
-                .send()
+                .transport
+                .request(
+                    "GET",
+                    format!(
+                        "{origin}/api/scheduled/v1/executions/{}",
+                        accepted.execution_id
+                    ),
+                    token.clone(),
+                    None,
+                )
                 .await;
             let Ok(response) = response else {
                 return Outcome::Unknown("execution status unavailable".into());
             };
-            if !response.status().is_success() {
+            if !(200..300).contains(&response.status) {
                 return Outcome::Unknown("execution status lost or access revoked".into());
             }
             #[derive(Deserialize)]
@@ -236,7 +313,7 @@ impl RemoteExecutor {
             ) {
                 return Outcome::Unknown(error);
             }
-            let Ok(status) = response.json::<Status>().await else {
+            let Ok(status) = serde_json::from_slice::<Status>(&response.body) else {
                 return Outcome::Unknown("invalid execution status".into());
             };
             if status.execution_id != accepted.execution_id {

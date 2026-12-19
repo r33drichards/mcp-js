@@ -36,6 +36,8 @@ jobs:
             . -> target/llvm-cov-target
             scheduler-core -> target/llvm-cov-target
             scheduler-runner -> target/llvm-cov-target
+            server/cluster-tests -> target/llvm-cov-target
+            server/engine-cluster-tests -> target/llvm-cov-target
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-llvm-cov@0.9.4
@@ -83,7 +85,7 @@ jobs:
         with:
           use_oidc: true
           disable_search: true
-          files: target/coverage/lcov/workspace.lcov,target/coverage/lcov/scheduler-core.lcov,target/coverage/lcov/scheduler-runner.lcov
+          files: target/coverage/lcov/workspace.lcov,target/coverage/lcov/scheduler-core.lcov,target/coverage/lcov/scheduler-runner.lcov,target/coverage/lcov/cluster-tests.lcov,target/coverage/lcov/engine-cluster-tests.lcov
           fail_ci_if_error: false
 
   publish:
