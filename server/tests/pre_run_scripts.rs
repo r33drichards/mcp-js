@@ -83,6 +83,30 @@ fn run_stateful(
 
 // ── Stateless mode ──────────────────────────────────────────────────────
 
+/// Restoring a common startup snapshot must still give every execution a
+/// clean global object and only the operations configured for that execution.
+#[test]
+fn stateless_isolates_start_with_their_own_globals_and_ops() {
+    ensure_v8();
+    let fetch = server::engine::fetch::FetchConfig::new_with_chain(approval::policy());
+    for enabled in [true, false, true] {
+        let config = ExecutionConfig::new(HEAP_BYTES)
+            .io_hooks(approval::io())
+            .maybe_fetch_config(enabled.then_some(&fetch))
+            .maybe_init_script(Some(
+                "if ('previousRun' in globalThis) throw new Error('stale global');",
+            ));
+        let code = format!(
+            "if ((typeof globalThis.fetch === 'function') !== {enabled} ||
+                 (typeof Deno.core.ops.op_fetch === 'function') !== {enabled})
+                 throw new Error('unexpected fetch bindings');
+             globalThis.previousRun = true;"
+        );
+        let (result, oom) = execute_stateless(&code, config);
+        assert!(!oom && result.is_ok(), "fetch={enabled}: {result:?}");
+    }
+}
+
 /// In stateless mode every isolate is fresh, so both scripts run on every
 /// execution, in order: init → pre-run → user code.
 #[test]

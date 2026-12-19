@@ -1,5 +1,6 @@
 mod allocator;
 mod snapshot_profile;
+mod v8_flags;
 #[cfg(all(test, feature = "v8-sandbox"))]
 mod embedded_v8_sandbox;
 use allocator::create_params_with_heap_limit;
@@ -185,10 +186,17 @@ pub extern "C" fn mcp_js_v8_sandbox_enabled() -> bool {
     v8_sandbox_enabled()
 }
 
+// A trusted, extension-free seed for new isolates only. Keep the snapshot
+// aligned for V8 and entirely separate from caller-provided stateful heaps.
+#[cfg(feature = "startup-snapshot")]
+static STARTUP_SNAPSHOT: &[u8] = {
+    #[repr(C, align(8))]
+    struct Aligned<const N: usize>([u8; N]);
+    &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/startup.bin"))).0
+};
+
 fn initialize_platform() {
-    // Snapshot creators and live isolates share V8's read-only heap. Keep
-    // it sealed when producing a custom snapshot alongside live executions.
-    v8::V8::set_flags_from_string("--js-defer-import-eval --no-extensible-ro-snapshot");
+    v8_flags::configure();
 
     // The native bounded allocator needs V8's sandbox reservation before
     // CreateParams can be constructed. Ordinary builds retain lazy startup.
@@ -1477,6 +1485,8 @@ pub fn execute_stateless(
         };
 
         let mut runtime = JsRuntime::new(DenoRuntimeOptions {
+            #[cfg(feature = "startup-snapshot")]
+            startup_snapshot: Some(STARTUP_SNAPSHOT),
             create_params: Some(params),
             extensions,
             module_loader: Some(module_loader),

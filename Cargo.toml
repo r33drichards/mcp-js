@@ -12,6 +12,10 @@ default-members = ["server/metadata-store", "server", "mcp-v8-client"]
 exclude = [".v8-sandbox", ".v8-bundle", "sandbox-deps", "vendor/rmcp"]
 resolver = "2"
 
+[workspace.dependencies]
+# Snapshot producer and consumer must resolve to the same Deno and V8 revision.
+deno_core = { git = "https://github.com/r33drichards/deno_core", rev = "986c8b20c87024cc335cf18f6d14d55c0719a394" }
+
 # V8-linked binaries with full debug info are ~600MB each and slow to link;
 # line tables keep usable panic backtraces at a fraction of the size.
 [profile.dev]

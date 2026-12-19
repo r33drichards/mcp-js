@@ -1,5 +1,28 @@
 use std::{env, fs, path::Path, process::Command};
 
+#[cfg(feature = "startup-snapshot")]
+#[path = "src/engine/v8_flags.rs"]
+mod v8_flags;
+
+#[cfg(feature = "startup-snapshot")]
+fn build_startup_snapshot(out_dir: &Path) {
+    assert_eq!(
+        env::var("HOST").unwrap(),
+        env::var("TARGET").unwrap(),
+        "startup-snapshot requires a native build"
+    );
+    assert!(
+        !cfg!(any(feature = "v8-sandbox", feature = "legacy-v8")),
+        "startup-snapshot is only supported for standalone builds"
+    );
+    println!("cargo:rerun-if-changed=src/engine/v8_flags.rs");
+    v8_flags::configure();
+    // Only deno_core's built-ins. No server extensions, policies, modules or guest data.
+    let runtime = deno_core::JsRuntimeForSnapshot::new(Default::default());
+    fs::write(out_dir.join("startup.bin"), runtime.snapshot())
+        .expect("write Deno startup snapshot");
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=MCP_JS_V8_TARGET");
     if env::var_os("CARGO_FEATURE_V8_SANDBOX").is_some() {
@@ -59,6 +82,9 @@ fn main() {
     // endpoint will return 404 with a message explaining the binary is not
     // embedded in this build.
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
+
+    #[cfg(feature = "startup-snapshot")]
+    build_startup_snapshot(Path::new(&out_dir));
 
     for platform in &[
         "linux-x86_64",
