@@ -330,3 +330,209 @@ impl ServerHandler for SseService {
         Ok(self.get_info())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::artifacts::ArtifactContent;
+    use serde_json::Value;
+    use std::sync::Arc as StdArc;
+
+    fn schema() -> StdArc<rmcp::model::JsonObject> {
+        StdArc::new(
+            json!({"type": "object", "properties": {"x": {"type": "number"}}})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn legacy_tool_preserves_name_description_and_schema() {
+        let tool = rmcp::model::Tool::new("run_js", "Run JavaScript", schema());
+        let legacy = to_legacy_tool(&tool);
+        assert_eq!(legacy.name.as_ref(), "run_js");
+        assert_eq!(legacy.description.as_deref(), Some("Run JavaScript"));
+        assert_eq!(
+            serde_json::to_value(&*legacy.input_schema).unwrap(),
+            json!({"type": "object", "properties": {"x": {"type": "number"}}})
+        );
+        assert!(legacy.annotations.is_none());
+    }
+
+    #[test]
+    fn legacy_tool_without_description_stays_none() {
+        let tool = rmcp::model::Tool::new_with_raw("ping", None, schema());
+        let legacy = to_legacy_tool(&tool);
+        assert_eq!(legacy.name.as_ref(), "ping");
+        assert!(legacy.description.is_none());
+    }
+
+    #[test]
+    fn artifact_blocks_map_each_variant_to_its_content_type() {
+        let image = serde_json::to_value(artifact_block(ArtifactContent::Image {
+            data_base64: "aW1n".into(),
+            mime_type: "image/png".into(),
+        }))
+        .unwrap();
+        assert_eq!(image["type"], "image");
+        assert_eq!(image["data"], "aW1n");
+        assert_eq!(image["mimeType"], "image/png");
+
+        let audio = serde_json::to_value(artifact_block(ArtifactContent::Audio {
+            data_base64: "YXVk".into(),
+            mime_type: "audio/wav".into(),
+        }))
+        .unwrap();
+        assert_eq!(audio["type"], "audio");
+        assert_eq!(audio["data"], "YXVk");
+        assert_eq!(audio["mimeType"], "audio/wav");
+
+        let text =
+            serde_json::to_value(artifact_block(ArtifactContent::Text("hello".into()))).unwrap();
+        assert_eq!(text["type"], "text");
+        assert_eq!(text["text"], "hello");
+
+        // Binary payloads that are neither image nor audio ride as base64 text.
+        let base64 =
+            serde_json::to_value(artifact_block(ArtifactContent::Base64("AAEC".into()))).unwrap();
+        assert_eq!(base64["type"], "text");
+        assert_eq!(base64["text"], "AAEC");
+    }
+
+    #[test]
+    fn ok_result_puts_json_first_then_artifacts() {
+        let response = crate::mcp_dispatch::ToolResponse {
+            json: json!({"result": 42}),
+            artifacts: vec![
+                ArtifactContent::Text("note".into()),
+                ArtifactContent::Image {
+                    data_base64: "aW1n".into(),
+                    mime_type: "image/png".into(),
+                },
+            ],
+        };
+        let value = serde_json::to_value(ok_result(response)).unwrap();
+        assert_ne!(value["isError"], json!(true));
+        let content = value["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        // The JSON payload is carried as a text block containing the JSON.
+        assert_eq!(content[0]["type"], "text");
+        let payload: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload, json!({"result": 42}));
+        assert_eq!(content[1]["text"], "note");
+        assert_eq!(content[2]["type"], "image");
+    }
+
+    #[test]
+    fn ok_result_without_artifacts_has_only_the_json_block() {
+        let value = serde_json::to_value(ok_result(json!({"ok": true}).into())).unwrap();
+        let content = value["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        let payload: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload, json!({"ok": true}));
+    }
+
+    #[test]
+    fn doc_resources_list_the_four_docs_with_sizes_for_static_files() {
+        let resources = doc_resources();
+        let uris: Vec<&str> = resources.iter().map(|r| r.uri.as_str()).collect();
+        assert_eq!(
+            uris,
+            [
+                "docs://readme",
+                "docs://llms-txt",
+                "docs://openapi",
+                "docs://tools"
+            ]
+        );
+        let by_uri = |uri: &str| resources.iter().find(|r| r.uri == uri).unwrap();
+        assert_eq!(by_uri("docs://readme").name, "README");
+        assert_eq!(
+            by_uri("docs://readme").mime_type.as_deref(),
+            Some("text/markdown")
+        );
+        assert_eq!(by_uri("docs://readme").size, Some(README_MD.len() as u32));
+        assert_eq!(by_uri("docs://llms-txt").size, Some(LLMS_TXT.len() as u32));
+        // Generated docs have no fixed size to advertise.
+        assert_eq!(by_uri("docs://openapi").size, None);
+        assert_eq!(
+            by_uri("docs://openapi").mime_type.as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(by_uri("docs://tools").size, None);
+        for resource in &resources {
+            assert!(
+                resource
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| !d.is_empty())
+            );
+        }
+    }
+
+    fn read_text(uri: &str, heap: bool, fs: bool) -> (String, String) {
+        let result = read_doc_resource(uri, heap, fs).expect("known doc URI");
+        assert_eq!(result.contents.len(), 1);
+        match &result.contents[0] {
+            ResourceContents::TextResourceContents {
+                uri: got_uri,
+                mime_type,
+                text,
+            } => {
+                assert_eq!(got_uri, uri);
+                (text.clone(), mime_type.clone().unwrap())
+            }
+            other => panic!("expected text contents, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_doc_resource_serves_readme_and_llms_txt_verbatim() {
+        let (text, mime) = read_text("docs://readme", false, false);
+        assert_eq!(text, README_MD);
+        assert_eq!(mime, "text/markdown");
+
+        let (text, mime) = read_text("docs://llms-txt", true, true);
+        assert_eq!(text, LLMS_TXT);
+        assert_eq!(mime, "text/markdown");
+    }
+
+    #[test]
+    fn read_doc_resource_serves_parseable_openapi_json() {
+        let (text, mime) = read_text("docs://openapi", false, false);
+        assert_eq!(mime, "application/json");
+        let spec: Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            spec["openapi"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("3."))
+        );
+        assert!(spec["paths"].is_object());
+    }
+
+    #[test]
+    fn read_doc_resource_tools_catalog_reflects_heap_and_fs_mode() {
+        let (text, mime) = read_text("docs://tools", true, true);
+        assert_eq!(mime, "application/json");
+        let catalog: Value = serde_json::from_str(&text).unwrap();
+        let names: Vec<&str> = catalog["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(names.contains(&"run_js"), "tools: {names:?}");
+
+        // The catalog is mode-aware: heap/fs change what it advertises.
+        let (stateless, _) = read_text("docs://tools", false, false);
+        assert_ne!(text, stateless);
+    }
+
+    #[test]
+    fn read_doc_resource_rejects_unknown_uris() {
+        assert!(read_doc_resource("docs://nope", true, true).is_none());
+        assert!(read_doc_resource("", false, false).is_none());
+        assert!(read_doc_resource("file:///etc/passwd", false, false).is_none());
+    }
+}
