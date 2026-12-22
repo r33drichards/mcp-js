@@ -11,7 +11,6 @@ pub use managed::ExecutionTools;
 
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -29,7 +28,6 @@ use crate::policy::Policy;
 
 const MAX_URL: usize = 8192;
 const MAX_UPLOAD: usize = 256 * 1024;
-const MAX_REQUESTS: usize = 16;
 
 pub type Host = Network;
 
@@ -40,24 +38,7 @@ struct Settings {
     fetch: HashSet<Origin>,
     imports: HashSet<Origin>,
     policy: Policy,
-    budget: Arc<RequestBudget>,
     deadline: Instant,
-}
-
-/// Discovery, MCP calls and HTTP requests share the execution's budget.
-/// Release the lock before entering a transport or the host application.
-#[derive(Default)]
-struct RequestBudget(Mutex<usize>);
-
-impl RequestBudget {
-    fn reserve(&self) -> Result<(), &'static str> {
-        let mut used = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *used >= MAX_REQUESTS {
-            return Err("Network request limit exceeded");
-        }
-        *used += 1;
-        Ok(())
-    }
 }
 
 fn web_url(url: &Url) -> bool {
@@ -136,7 +117,6 @@ impl Network {
             fetch: origins("MCP_JS_FETCH", policy.settings.config.fetch.as_deref())?,
             imports: origins("MCP_JS_IMPORTS", policy.settings.config.imports.as_deref())?,
             policy,
-            budget: Arc::default(),
             deadline,
         })))
     }
@@ -159,7 +139,6 @@ impl Network {
         body: &[u8],
         deadline: Instant,
     ) -> Result<http_client::Response, String> {
-        self.0.budget.reserve()?;
         http_client::send(
             url,
             method,
