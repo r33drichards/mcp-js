@@ -1,5 +1,12 @@
 //! Per-execution limits shared by the native and WASI engines.
 
+// Server operator default/ceiling; embedded callers pass u64::MAX.
+// Unused in the runtime crate itself, hence the allow.
+#[allow(dead_code)]
+pub const DEFAULT_EXECUTION_TIMEOUT_SECS: u64 = 30;
+#[allow(dead_code)]
+pub(crate) const MAX_EXECUTION_TIMEOUT_SECS: u64 = 300;
+
 /// Minimum heap memory in MB. deno_core runs bootstrap JavaScript during
 /// JsRuntime creation (before our near-heap-limit callback is installed),
 /// and the web-compat layer (streams polyfill, fetch classes, URL,
