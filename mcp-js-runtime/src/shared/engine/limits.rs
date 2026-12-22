@@ -9,6 +9,9 @@ pub const DEFAULT_EXECUTION_TIMEOUT_SECS: u64 = 30;
 /// `FatalProcessOutOfMemory` → `abort()` or spurious OOM errors before
 /// user code runs.
 pub const MIN_HEAP_MEMORY_MB: usize = 16;
+/// Former request-validation ceiling, retained only as a named constant for
+/// callers that referenced it. It no longer bounds execution: stock Code
+/// Mode has no cell execution deadline, only yield/observation timing.
 pub(crate) const MAX_EXECUTION_TIMEOUT_SECS: u64 = 300;
 pub(crate) const BYTES_PER_MEGABYTE: usize = 1024 * 1024;
 
@@ -27,11 +30,12 @@ pub(crate) fn normalize_execution_limits(
             .min(heap_ceiling_bytes),
         None => heap_ceiling_bytes,
     };
+    // The ceiling argument is the operator-configured bound. Embedded
+    // callers pass u64::MAX for no deadline; an explicit request is honored
+    // up to that bound, with no separate validation maximum.
     let timeout = match requested_execution_timeout_secs {
-        Some(secs) if !(1..=MAX_EXECUTION_TIMEOUT_SECS).contains(&secs) => {
-            return Err(format!(
-                "execution_timeout_secs must be between 1 and {MAX_EXECUTION_TIMEOUT_SECS}"
-            ));
+        Some(0) => {
+            return Err("execution_timeout_secs must be at least 1".to_string());
         }
         Some(secs) => secs.min(execution_timeout_secs),
         None => execution_timeout_secs,
