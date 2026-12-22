@@ -168,23 +168,20 @@ fn policy_and_schema_block_calls_and_host_errors_are_private() {
 }
 
 #[test]
-fn a_script_cannot_renew_the_host_call_budget() {
+fn a_script_has_no_host_call_cap() {
     let host = Arc::new(Host::default());
     let engine = QuickJs::with_tools(config(""), host.clone()).unwrap();
     let result = engine
         .call_tool(
             "run_js",
             json!({"code":r#"
-        for (let i = 0; i < 17; ++i) {
+        for (let i = 0; i < 40; ++i) {
             await mcp.callTool("host", "echo", {text: String(i)});
         }
     "#}),
         )
         .unwrap();
-    assert!(
-        result.to_string().contains("request limit exceeded"),
-        "{result}"
-    );
+    assert_eq!(result["isError"], false, "{result}");
     assert_eq!(host.catalogs.load(Ordering::Relaxed), 1);
-    assert_eq!(host.calls.lock().unwrap().len(), 15);
+    assert_eq!(host.calls.lock().unwrap().len(), 40);
 }
