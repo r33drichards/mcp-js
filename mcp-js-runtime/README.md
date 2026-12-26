@@ -148,6 +148,8 @@ application supplies the secret. Guest code can call
 `await fetch("https://api.example.org/items")` without receiving the key.
 
 ```rust,no_run
+# #[cfg(feature = "network")]
+# {
 use mcp_js_runtime::{Config, FetchCredential, FetchHeader, Runtime};
 
 let origin = "https://api.example.org";
@@ -169,6 +171,7 @@ allow if { input.capability == "fetch"; input.method == "GET"; input.url_parsed.
     }],
     ..Config::default()
 }).unwrap();
+# }
 ```
 
 Only HTTPS and loopback HTTP origins accept credentials. Rules run in order
