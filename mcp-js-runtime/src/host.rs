@@ -11,9 +11,9 @@ use rquickjs::{
 #[cfg_attr(feature = "network", path = "net/mod.rs")]
 #[cfg_attr(not(feature = "network"), path = "portable.rs")]
 mod platform;
-#[cfg(feature = "network")]
-pub use platform::ExecutionTools;
 pub use platform::Host;
+#[cfg(feature = "network")]
+pub use platform::{ExecutionTools, FetchCredential, FetchHeader};
 
 pub trait Profile: Clone + 'static {
     fn open(policy: Policy, deadline: Instant) -> Result<Self, String>;

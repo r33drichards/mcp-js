@@ -1,5 +1,7 @@
 //! Opt-in networking and tool adapters. Capabilities are scoped to one invocation.
 //! Only the Rust adapter can open sockets. The guest sees only the configured APIs.
+mod credentials;
+pub use credentials::{FetchCredential, FetchHeader};
 mod guest;
 mod http_client;
 mod managed;
@@ -36,6 +38,7 @@ pub struct Network(Rc<Settings>);
 
 struct Settings {
     fetch: HashSet<Origin>,
+    rules: Vec<credentials::Rule>,
     imports: HashSet<Origin>,
     policy: Policy,
     deadline: Instant,
@@ -56,20 +59,18 @@ fn origins(var: &str, value: Option<&str>) -> Result<HashSet<Origin>, String> {
     };
     value
         .split(',')
-        .map(|item| {
-            let item = item.trim();
-            let url = Url::parse(item).map_err(|_| invalid())?;
-            if !web_url(&url)
-                || url.path() != "/"
-                || url.query().is_some()
-                || url.fragment().is_some()
-                || item.contains('*')
-            {
-                return Err(invalid());
-            }
-            Ok(url.origin())
-        })
+        .map(|item| origin(item.trim()).map(|u| u.origin()).ok_or_else(invalid))
         .collect()
+}
+
+fn origin(item: &str) -> Option<Url> {
+    let url = Url::parse(item).ok()?;
+    (web_url(&url)
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !item.contains('*'))
+    .then_some(url)
 }
 
 fn check_headers(json: &str) -> Result<Vec<(String, String)>, String> {
@@ -79,26 +80,31 @@ fn check_headers(json: &str) -> Result<Vec<(String, String)>, String> {
     let headers: Vec<(String, String)> =
         serde_json::from_str(json).map_err(|_| "Invalid request headers")?;
     for (name, value) in &headers {
-        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "Invalid header name")?;
-        HeaderValue::from_str(value).map_err(|_| "Invalid header value")?;
-        if matches!(
-            name.as_str(),
-            "host"
-                | "connection"
-                | "keep-alive"
-                | "content-length"
-                | "upgrade"
-                | "transfer-encoding"
-                | "trailer"
-                | "te"
-                | "expect"
-                | "accept-encoding"
-        ) || name.as_str().starts_with("proxy-")
-        {
-            return Err("Reserved HTTP request header".into());
-        }
+        check_header(name, value)?;
     }
     Ok(headers)
+}
+
+fn check_header(name: &str, value: &str) -> Result<(), String> {
+    let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "Invalid header name")?;
+    HeaderValue::from_str(value).map_err(|_| "Invalid header value")?;
+    if matches!(
+        name.as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "content-length"
+            | "upgrade"
+            | "transfer-encoding"
+            | "trailer"
+            | "te"
+            | "expect"
+            | "accept-encoding"
+    ) || name.as_str().starts_with("proxy-")
+    {
+        return Err("Reserved HTTP request header".into());
+    }
+    Ok(())
 }
 
 fn input(url: &Url, method: &str) -> Value {
@@ -113,8 +119,16 @@ fn input(url: &Url, method: &str) -> Value {
 
 impl Network {
     fn new(policy: Policy, deadline: Instant) -> Result<Self, String> {
+        let config = &policy.settings.config;
+        let fetch = origins("MCP_JS_FETCH", config.fetch.as_deref())?;
+        let rules = config
+            .fetch_headers
+            .iter()
+            .map(|rule| credentials::Rule::new(rule, &fetch))
+            .collect::<Result<_, _>>()?;
         Ok(Self(Rc::new(Settings {
-            fetch: origins("MCP_JS_FETCH", policy.settings.config.fetch.as_deref())?,
+            fetch,
+            rules,
             imports: origins("MCP_JS_IMPORTS", policy.settings.config.imports.as_deref())?,
             policy,
             deadline,
@@ -162,11 +176,14 @@ impl Network {
         {
             return Err("Unsupported HTTP method or body".into());
         }
-        let headers = check_headers(headers)?;
+        let mut headers = check_headers(headers)?;
         let mut details = input(&url, method);
         details["data_length"] = body.len().into();
         if !self.0.policy.allow("fetch", &details) {
             return Err("Fetch denied by policy".into());
+        }
+        for rule in &self.0.rules {
+            rule.apply(self, &url, method, &mut headers)?;
         }
         let response = self.send(&url, method, &headers, body)?;
         let status_text = StatusCode::from_u16(response.status)

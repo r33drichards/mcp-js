@@ -15,6 +15,8 @@
 //! await resp.json()    // parsed JSON (Promise)
 //! ```
 
+#[path = "../../../mcp-js-runtime/src/shared/engine/fetch_headers.rs"]
+pub(super) mod fetch_headers;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -248,28 +250,18 @@ impl HeaderRule {
         request_port: Option<u16>,
         request_method: &str,
     ) -> bool {
-        if !self.scheme.eq_ignore_ascii_case(request_scheme)
-            || effective_port(request_scheme, request_port) != Some(self.port)
-        {
-            return false;
+        fetch_headers::Target {
+            scheme: &self.scheme,
+            host: &self.host,
+            port: self.port,
+            methods: &self.methods,
         }
-
-        if !self.methods.is_empty() {
-            let method_upper = request_method.to_uppercase();
-            if !self.methods.iter().any(|m| m.eq_ignore_ascii_case(&method_upper)) {
-                return false;
-            }
-        }
-
-        let pattern = self.host.to_lowercase();
-        let host = request_host.to_lowercase();
-
-        if let Some(suffix) = pattern.strip_prefix('*') {
-            // "*.github.com" matches "api.github.com" and "github.com"
-            host == pattern[2..] || host.ends_with(suffix)
-        } else {
-            host == pattern
-        }
+        .matches(
+            request_scheme,
+            request_host,
+            effective_port(request_scheme, request_port),
+            request_method,
+        )
     }
 }
 
@@ -458,8 +450,7 @@ pub(super) fn credential_references(
         }
         let mut record = |name: &str, replace: bool| {
             let key = name.to_ascii_lowercase();
-            if replace || !headers.contains_key(&key) {
-                headers.insert(key.clone(), "[redacted]".into());
+            if fetch_headers::inject(headers, &key, "[redacted]", replace) {
                 names.push(key);
             }
         };
@@ -533,16 +524,7 @@ pub async fn apply_header_rules_tracked(
             HeaderInjection::Static { headers: rule_headers } => {
                 for (k, v) in rule_headers {
                     let key = k.to_ascii_lowercase();
-                    let inserted = if rule.override_existing {
-                        headers.insert(key.clone(), v.clone());
-                        true
-                    } else if headers.contains_key(&key) {
-                        false
-                    } else {
-                        headers.insert(key.clone(), v.clone());
-                        true
-                    };
-                    if inserted {
+                    if fetch_headers::inject(headers, &key, v, rule.override_existing) {
                         injected.push(InjectedHeader {
                             name: key,
                             value: v.clone(),
@@ -553,7 +535,7 @@ pub async fn apply_header_rules_tracked(
             }
             HeaderInjection::OAuthClientCredentials(config) => {
                 let key = config.header_name.to_ascii_lowercase();
-                if headers.contains_key(&key) {
+                if !fetch_headers::should_inject(headers, &key, false) {
                     continue;
                 }
 
@@ -564,7 +546,7 @@ pub async fn apply_header_rules_tracked(
                     .authorization_header_value()
                     .await
                     .map_err(|_| sanitized_dynamic_auth_error(&config.header_name, "token acquisition"))?;
-                headers.insert(key.clone(), value.clone());
+                fetch_headers::inject(headers, &key, &value, false);
                 injected.push(InjectedHeader {
                     name: key,
                     value,

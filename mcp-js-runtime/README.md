@@ -139,3 +139,48 @@ tool source for that execution. A saved heap never retains the host.
 AGPL-3.0-only. Review the [license](https://github.com/r33drichards/mcp-js/blob/main/LICENSE)
 and [third-party notices](https://docs.rs/crate/mcp-js-runtime/0.25.0/source/THIRD_PARTY_NOTICES.txt) before distributing
 the application or offering a network service.
+
+## Authenticated fetch in embedded QuickJS
+
+With the network feature, configure an exact origin grant and a separate header
+rule. This example uses the checkout containing the new API. The embedding
+application supplies the secret. Guest code can call
+`await fetch("https://api.example.org/items")` without receiving the key.
+
+```rust,no_run
+use mcp_js_runtime::{Config, FetchCredential, FetchHeader, Runtime};
+
+let origin = "https://api.example.org";
+let runtime = Runtime::quickjs(Config {
+    fetch: Some(origin.into()),
+    policy: Some(r#"package mcp.wasi
+default allow := false
+allow if { input.capability == "run_js" }
+allow if { input.capability == "fetch"; input.method == "GET"; input.url_parsed.path == "/items" }
+"#.into()),
+    fetch_headers: vec![FetchHeader {
+        origin: origin.into(),
+        methods: vec!["GET".into()],
+        header: "X-Api-Key".into(),
+        credential: FetchCredential::Static {
+            value: std::env::var("API_KEY").unwrap(),
+            override_existing: true,
+        },
+    }],
+    ..Config::default()
+}).unwrap();
+```
+
+Only HTTPS and loopback HTTP origins accept credentials. Rules run in order
+after policy approval. An empty methods list matches any supported method.
+Use policy to deny other operations. A rule by itself only determines when
+to inject a header. Static replacement clears all existing values for that
+name. Set `override_existing: false` to preserve a caller value.
+
+For OAuth, use header `Authorization` and
+`FetchCredential::OAuth { token_url, client_id, client_secret, scope }`.
+The host uses client credentials with `client_secret_post` and caches
+the bearer within the execution. A caller-supplied header suppresses OAuth.
+The token endpoint does not need a guest grant. Fetch rules never apply to
+token requests, imports or MCP calls. Redirects are never followed. Only grant
+access to trusted endpoints because a service can echo credentials back.
