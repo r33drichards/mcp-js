@@ -12,6 +12,11 @@ pub use executions::heap::MemoryHeapStorage;
 pub use executions::interactive::{
     Event, ExecutionContext, ExecutionHost, ExecutionRequest, ExecutionStatus, Observation,
 };
+#[cfg(feature = "network")]
+#[path = "shared/engine/fetch_headers.rs"]
+mod fetch_headers;
+#[cfg(feature = "network")]
+pub use host::{FetchCredential, FetchHeader};
 mod embedded;
 mod runtime;
 #[cfg(feature = "network")]
