@@ -153,12 +153,20 @@ impl Network {
         body: &[u8],
         deadline: Instant,
     ) -> Result<http_client::Response, String> {
+        let deadline = self.0.deadline.min(deadline);
+        if let Some(host) = &self.0.policy.settings.tool_host {
+            if Instant::now() >= deadline {
+                return Err("HTTP request timed out".into());
+            }
+            host.before_http_send(deadline)
+                .map_err(|_| "HTTP request refused by host")?;
+        }
         http_client::send(
             url,
             method,
             headers,
             body,
-            self.0.deadline.min(deadline),
+            deadline,
             self.0.policy.settings.config.ca_cert.as_deref(),
         )
     }
