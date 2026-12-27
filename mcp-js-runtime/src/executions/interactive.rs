@@ -73,6 +73,11 @@ pub trait ExecutionHost: Send + Sync {
         false
     }
 
+    /// Per-execution counterpart of [ToolHost::before_http_send].
+    fn before_http_send(&self, _context: &ExecutionContext) -> Result<(), String> {
+        Ok(())
+    }
+
     fn list_tools(&self, context: &ExecutionContext) -> Result<Vec<Value>, String>;
 
     fn call_tool(
@@ -107,6 +112,15 @@ impl Delegate {
 impl ToolHost for Delegate {
     fn name(&self) -> &str {
         self.host.name()
+    }
+
+    fn before_http_send(&self, deadline: Instant) -> Result<(), String> {
+        let context = self.context(deadline)?;
+        self.host.before_http_send(&context)?;
+        if context.is_cancelled() {
+            return Err("Execution cancelled".into());
+        }
+        Ok(())
     }
 
     fn list_tools(&self, deadline: Instant) -> Result<Vec<Value>, String> {

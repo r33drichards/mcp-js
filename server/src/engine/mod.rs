@@ -3928,7 +3928,7 @@ mod execution_limit_tests {
 
     #[test]
     fn invalid_requests_are_rejected_before_execution() {
-        for timeout in [0, MAX_EXECUTION_TIMEOUT_SECS + 1] {
+        for timeout in [0] {
             assert!(
                 normalize_execution_limits(
                     HEAP_CEILING_BYTES,

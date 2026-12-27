@@ -39,9 +39,7 @@ pub fn input_schema() -> Value {
             "execution_timeout_secs": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": limits::MAX_EXECUTION_TIMEOUT_SECS,
-                "default": limits::DEFAULT_EXECUTION_TIMEOUT_SECS,
-                "description": format!("Timeout in seconds, capped at {}.", limits::DEFAULT_EXECUTION_TIMEOUT_SECS)
+                "description": "Optional timeout in seconds. Omit for no execution deadline."
             }
         },
         "required": ["code"],
@@ -187,7 +185,9 @@ pub fn run_js(
 fn prepare(args: RunJs) -> Result<GuestProgram, String> {
     let limits = limits::normalize_execution_limits(
         MAX_HEAP_MB * limits::BYTES_PER_MEGABYTE,
-        limits::DEFAULT_EXECUTION_TIMEOUT_SECS,
+        // Embedded runtime has no operator ceiling: omit the request for
+        // no deadline, matching stock Code Mode.
+        u64::MAX,
         args.heap_memory_max_mb,
         args.execution_timeout_secs,
     )?;
@@ -269,7 +269,9 @@ fn execute(
     checkpoint: Option<Box<dyn Checkpoint>>,
 ) -> Result<Option<Image>, Failure> {
     let start = Instant::now();
-    let deadline = start + program.timeout;
+    let deadline = start
+        .checked_add(program.timeout)
+        .unwrap_or_else(|| start + std::time::Duration::from_secs(100 * 365 * 24 * 3600));
     let stages = Script::stages(
         program.code,
         &policy.settings.config,

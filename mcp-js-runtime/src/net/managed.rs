@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::{
-    MAX_UPLOAD, Network, RequestBudget,
+    MAX_UPLOAD, Network,
     session::{Credential, OAuth, Session, Transport, internal, secure_or_loopback},
 };
 use crate::{
@@ -133,9 +133,8 @@ impl Config {
 }
 
 /// Local calls share the same catalog checks, result filtering, deadline and
-/// request budget as HTTP calls. Private host errors never enter guest code.
+/// deadline as HTTP calls. Private host errors never enter guest code.
 struct Delegate {
-    budget: Arc<RequestBudget>,
     deadline: Instant,
     host: Arc<dyn ToolHost>,
 }
@@ -145,7 +144,6 @@ impl Delegate {
         &self,
         operation: impl FnOnce(&dyn ToolHost, Instant) -> Result<T, String>,
     ) -> Result<T, ErrorData> {
-        self.budget.reserve().map_err(internal)?;
         let deadline = self.deadline;
         let expired = || internal("Host tool deadline exceeded");
         if Instant::now() >= deadline {
@@ -306,7 +304,7 @@ impl<T: Transport + ?Sized> Source<T> {
 /// Create one per execution and apply the engine's policy to the effective
 /// server, tool and arguments before calling these methods. Discovery is
 /// lazy and shared across threads. Calls use the same descriptor checks,
-/// schema validation, request budget and result filtering as QuickJS.
+/// schema validation and result filtering as QuickJS.
 pub struct ExecutionTools {
     alias: String,
     context: ExecutionContext,
@@ -322,7 +320,6 @@ impl ExecutionTools {
         Ok(Self {
             alias: alias.to_owned(),
             source: Source::from_box(Box::new(Delegate {
-                budget: Arc::default(),
                 deadline: context.deadline,
                 host: context.dispatcher(host),
             })),
@@ -405,7 +402,6 @@ impl Client {
                 return Err("Invalid MCP host alias");
             }
             let delegate = Delegate {
-                budget: network.0.budget.clone(),
                 deadline: network.0.deadline,
                 host: host.clone(),
             };
@@ -605,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_host_calls_share_the_catalog_and_execution_budget() {
+    fn concurrent_host_calls_share_the_catalog_without_a_request_cap() {
         let host = Arc::new(Host::default());
         let context = ExecutionContext {
             execution_id: "id".into(),
@@ -628,17 +624,15 @@ mod tests {
                                 assert_eq!(reply["isError"], true);
                                 assert!(!reply.to_string().contains("private"));
                             }
-                            Err(error) => assert!(error.contains("request limit exceeded")),
+                            Err(error) => panic!("host call capped: {error}"),
                         }
                     }
                 });
             }
         });
         assert_eq!(host.catalogs.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            host.calls.load(Ordering::Relaxed),
-            super::super::MAX_REQUESTS - 1
-        );
+        // 4 threads x 5 calls: no per-execution host-operation cap.
+        assert_eq!(host.calls.load(Ordering::Relaxed), 20);
         assert!(tools.list("host").is_ok());
         context.cancelled.store(true, Ordering::Release);
         assert!(tools.list("host").is_err());

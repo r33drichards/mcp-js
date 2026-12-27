@@ -46,13 +46,20 @@ pub(super) enum Credential {
     OAuth(Rc<OAuth>),
 }
 
+enum TokenEndpoint {
+    Discover {
+        issuer: Url,
+        resolved: OnceCell<Result<Url, String>>,
+    },
+    Fixed(Url),
+}
+
 pub(super) struct OAuth {
-    issuer: Url,
+    endpoint: TokenEndpoint,
     client_id: String,
     client_secret: String,
     scope: Option<String>,
     resource: Option<String>,
-    token_endpoint: OnceCell<Result<Url, String>>,
     cached: RefCell<Option<(String, Instant)>>,
 }
 
@@ -67,18 +74,36 @@ impl OAuth {
         resource: Option<String>,
     ) -> Self {
         Self {
-            issuer,
+            endpoint: TokenEndpoint::Discover {
+                issuer,
+                resolved: OnceCell::new(),
+            },
             client_id,
             client_secret,
             scope,
             resource,
-            token_endpoint: OnceCell::new(),
             cached: RefCell::new(None),
         }
     }
 
-    fn discover(&self, network: &Network) -> Result<Url, String> {
-        let mut url = self.issuer.clone();
+    pub(super) fn at_endpoint(
+        endpoint: Url,
+        id: String,
+        secret: String,
+        scope: Option<String>,
+    ) -> Self {
+        Self {
+            endpoint: TokenEndpoint::Fixed(endpoint),
+            client_id: id,
+            client_secret: secret,
+            scope,
+            resource: None,
+            cached: RefCell::new(None),
+        }
+    }
+
+    fn discover(issuer_url: &Url, network: &Network) -> Result<Url, String> {
+        let mut url = issuer_url.clone();
         url.path_segments_mut()
             .map_err(|_| OAUTH_FAILED.to_owned())?
             .extend([".well-known", "openid-configuration"]);
@@ -96,7 +121,7 @@ impl OAuth {
         let doc: Value =
             serde_json::from_slice(&response.body).map_err(|_| OAUTH_FAILED.to_owned())?;
         let issuer = doc["issuer"].as_str().ok_or(OAUTH_FAILED)?;
-        if issuer.trim_end_matches('/') != self.issuer.as_str().trim_end_matches('/') {
+        if issuer.trim_end_matches('/') != issuer_url.as_str().trim_end_matches('/') {
             return Err(OAUTH_FAILED.into());
         }
         let endpoint = Url::parse(doc["token_endpoint"].as_str().ok_or(OAUTH_FAILED)?)
@@ -111,34 +136,46 @@ impl OAuth {
     }
 
     fn fetch(&self, network: &Network) -> Result<String, String> {
-        let endpoint = self
-            .token_endpoint
-            .get_or_init(|| self.discover(network))
-            .clone()?;
+        let endpoint = match &self.endpoint {
+            TokenEndpoint::Fixed(url) => url,
+            TokenEndpoint::Discover { issuer, resolved } => resolved
+                .get_or_init(|| Self::discover(issuer, network))
+                .as_ref()
+                .map_err(Clone::clone)?,
+        };
         let mut form = url::form_urlencoded::Serializer::new(String::new());
-        form.append_pair("grant_type", "client_credentials");
-        if let Some(scope) = &self.scope {
-            form.append_pair("scope", scope);
-        }
-        if let Some(resource) = &self.resource {
-            form.append_pair("resource", resource);
-        }
-        // RFC 6749 Appendix B: form-encode each half before Basic auth.
-        let basic = STANDARD.encode(format!(
-            "{}:{}",
-            url::form_urlencoded::byte_serialize(self.client_id.as_bytes()).collect::<String>(),
-            url::form_urlencoded::byte_serialize(self.client_secret.as_bytes()).collect::<String>()
-        ));
-        let headers = vec![
+        let mut headers = vec![
             ("accept".into(), "application/json".into()),
             (
                 "content-type".into(),
                 "application/x-www-form-urlencoded".into(),
             ),
-            ("authorization".into(), format!("Basic {basic}")),
         ];
+        if matches!(self.endpoint, TokenEndpoint::Discover { .. }) {
+            form.append_pair("grant_type", "client_credentials");
+            if let Some(scope) = &self.scope {
+                form.append_pair("scope", scope);
+            }
+            if let Some(resource) = &self.resource {
+                form.append_pair("resource", resource);
+            }
+            // RFC 6749 Appendix B: form-encode each half before Basic auth.
+            let basic = STANDARD.encode(format!(
+                "{}:{}",
+                url::form_urlencoded::byte_serialize(self.client_id.as_bytes()).collect::<String>(),
+                url::form_urlencoded::byte_serialize(self.client_secret.as_bytes())
+                    .collect::<String>()
+            ));
+            headers.push(("authorization".into(), format!("Basic {basic}")));
+        } else {
+            form.extend_pairs(crate::fetch_headers::client_credentials_form(
+                &self.client_id,
+                &self.client_secret,
+                self.scope.as_deref(),
+            ));
+        }
         let response = network
-            .send(&endpoint, "POST", &headers, form.finish().as_bytes())
+            .send(endpoint, "POST", &headers, form.finish().as_bytes())
             .map_err(|_| OAUTH_FAILED.to_owned())?;
         if response.status != 200 {
             return Err(OAUTH_FAILED.into());
@@ -167,7 +204,7 @@ impl OAuth {
         Ok(token.to_owned())
     }
 
-    fn token(&self, network: &Network) -> Result<String, String> {
+    pub(super) fn token(&self, network: &Network) -> Result<String, String> {
         if let Some((token, until)) = &*self.cached.borrow()
             && Instant::now() < *until
         {
@@ -190,7 +227,7 @@ impl OAuth {
 }
 
 pub(super) fn secure_or_loopback(url: &Url) -> bool {
-    url.scheme() == "https" || matches!(url.host_str(), Some("127.0.0.1" | "::1" | "localhost"))
+    url.scheme() == "https" || matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
 }
 
 impl Credential {

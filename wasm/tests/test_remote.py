@@ -98,15 +98,15 @@ class RemoteTest(unittest.TestCase):
             self.assertIn("invalid.js", errors[2]["error"])
             self.assertIn("1 MiB", errors[3]["error"])
 
-    def test_shared_budget_and_chunked_body(self):
+    def test_no_shared_request_cap_and_chunked_body(self):
         with fixture() as origin:
             budget, chunked = execute(
                 f'import "{origin}/nested.js";'
-                f'for(let i=0;i<16;i++) await fetch("{origin}/json");',
+                f'for(let i=0;i<40;i++) await fetch("{origin}/json"); console.log("fetched");',
                 f'console.log(await (await fetch("{origin}/chunked")).text())',
                 MCP_JS_FETCH=origin, MCP_JS_IMPORTS=origin,
             )
-            self.assertIn("request limit", budget["error"])
+            self.assertEqual(budget, {"output": "fetched"})
             self.assertEqual(chunked, {"output": "hello"})
 
     def test_portable_profile_ignores_network_settings(self):

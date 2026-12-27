@@ -222,19 +222,20 @@ impl OAuthClientCredentialsTokenSource {
         let attempt = super::hooks::io::Attempt::begin(self.hooks.clone(), "oauth", input)
             .await
             .map_err(|error| error.to_string())?;
-        let mut form = vec![
-            ("grant_type", grant.grant_type().to_string()),
-            ("client_id", self.config.client_id.clone()),
-            ("client_secret", self.config.client_secret.clone()),
-        ];
-        if let Some(refresh_token) = grant.refresh_token() {
-            form.push(("refresh_token", refresh_token.to_string()));
-        }
-        if matches!(grant, TokenGrant::ClientCredentials) {
-            if let Some(scope) = self.config.scope.as_ref() {
-                form.push(("scope", scope.clone()));
-            }
-        }
+        let form = if let Some(refresh_token) = grant.refresh_token() {
+            vec![
+                ("grant_type", grant.grant_type().to_string()),
+                ("client_id", self.config.client_id.clone()),
+                ("client_secret", self.config.client_secret.clone()),
+                ("refresh_token", refresh_token.to_string()),
+            ]
+        } else {
+            super::fetch::fetch_headers::client_credentials_form(
+                &self.config.client_id,
+                &self.config.client_secret,
+                self.config.scope.as_deref(),
+            )
+        };
 
         let response = self
             .client

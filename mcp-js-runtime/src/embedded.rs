@@ -20,7 +20,7 @@ use crate::{
 /// A trusted application's existing tool catalog and dispatcher.
 ///
 /// Expose only authorized tools and enforce the caller's permissions on
-/// every invocation. Both methods run synchronously on the interpreter's
+/// every invocation. These methods run synchronously on the interpreter's
 /// thread. Respect the supplied deadline, including when waiting for an
 /// asynchronous host. An in-flight host operation cannot be forcibly stopped.
 /// Error strings are private to the host. Return an MCP result with
@@ -30,6 +30,14 @@ pub trait ToolHost: Send + Sync {
     /// A stable server alias for policy, `mcp.servers` and direct forwarding.
     fn name(&self) -> &str {
         "host"
+    }
+
+    /// Admit one outgoing HTTP request, including credential requests and imports.
+    /// Called after policy checks but before opening the socket. No headers,
+    /// URLs, or credentials are exposed. An error refuses this request; the
+    /// guest can catch the generic failure, so latch terminal errors in the host.
+    fn before_http_send(&self, _deadline: Instant) -> Result<(), String> {
+        Ok(())
     }
 
     /// Return MCP tool descriptors, each with a name and object input schema.
@@ -53,6 +61,9 @@ pub struct Config {
     pub modules: Option<String>,
     /// Separate comma-separated origin grants for fetch and imports.
     pub fetch: Option<String>,
+    /// Exact-origin rules. Credentials are only applied to approved fetch requests.
+    #[cfg(feature = "network")]
+    pub fetch_headers: Vec<crate::FetchHeader>,
     pub imports: Option<String>,
     /// Optional trusted PEM certificate for outgoing TLS.
     pub ca_cert: Option<String>,
@@ -114,6 +125,8 @@ impl Settings {
                 pre_run_script: read("MCP_JS_PRE_RUN_SCRIPT")?,
                 modules: read("MCP_JS_MODULES")?,
                 fetch: read("MCP_JS_FETCH")?,
+                #[cfg(feature = "network")]
+                fetch_headers: Vec::new(),
                 imports: read("MCP_JS_IMPORTS")?,
                 ca_cert: read("MCP_JS_CA_CERT")?,
             },
