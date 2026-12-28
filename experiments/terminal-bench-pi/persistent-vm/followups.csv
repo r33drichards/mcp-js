@@ -1,0 +1,12 @@
+task,change,old_pass,new_pass,before_checks,after_checks,total,before_s,after_s,tool_wait_s,calls,caps,deadline,guest_mib,budget_s,tool_errors,model_errors,provider_stop
+build-cython-ext,tiering,0,0,2,2,11,897.65,893.49,137.43,64,0,0,1280,900,2,0,0
+compile-compcert,bounded,0,0,0,0,3,2400.13,2365.63,1035.581,94,1,0,1280,2400,4,1,0
+mailman,mail-large,0,1,2,3,3,1797.58,1800.11,999.924,31,0,1,1280,1800,2,0,0
+mteb-retrieve,transformers,0,0,1,1,2,287.19,1221.66,996.993,31,0,0,1280,1800,2,0,0
+qemu-alpine-ssh,tiering,0,1,0,1,1,884.41,897.22,475.538,46,0,0,1280,900,2,0,0
+qemu-startup,tiering,0,0,0,0,1,896.23,891.86,590.266,37,0,0,1280,900,0,0,0
+raman-fitting,scientific,1,1,3,3,3,574.93,213.42,103.233,11,0,0,768,900,0,0,0
+schemelike-metacircular-eval,bounded,0,1,0,1,1,2400.15,2211.01,467.36,53,2,0,224,2400,2,2,0
+sqlite-with-gcov,bounded,0,1,2,3,3,883.21,872.08,594.81,36,0,0,768,900,2,0,0
+tune-mjcf,mujoco,1,1,4,4,4,192.2,763.64,575.789,20,0,0,768,900,1,0,0
+video-processing,bounded,0,1,4,5,5,1585.56,979.56,566.71,25,0,0,1280,3600,0,0,0

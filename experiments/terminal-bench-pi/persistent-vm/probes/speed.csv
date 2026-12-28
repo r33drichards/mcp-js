@@ -1,0 +1,7 @@
+profile,workload,historical_median_ms,live_median_ms,speedup,live_guest_median_ms,sample_ms_1,sample_ms_2,sample_ms_3
+base,true,1985.645,251.72,7.89,22,335.11,145.12,251.72
+base,python,3666.061,1003.52,3.65,862,1047.83,943.82,1003.52
+numeric,true,5750.312,170.54,33.72,17,237.47,124.17,170.54
+numeric,python,5880.412,924.63,6.36,745,924.63,942.27,703.44
+build,true,4486.105,222.09,20.2,21,222.09,257.56,186.24
+build,python,7227.937,1061.63,6.81,788,1061.63,1156.44,752.9
