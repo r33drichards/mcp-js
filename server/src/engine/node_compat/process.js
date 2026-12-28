@@ -12,19 +12,23 @@ function onWarning(warning) {
 }
 
 const eventListeners = new Map([['warning', [onWarning]]]);
-const nextTickQueue = [];
+let nextTickHead = null;
+let nextTickTail = null;
 let nextTickDrainScheduled = false;
 let nextTickDeferrals = 0;
 
 function scheduleNextTickDrain() {
-    if (nextTickDrainScheduled || nextTickQueue.length === 0) return;
+    if (nextTickDrainScheduled || nextTickHead === null) return;
     nextTickDrainScheduled = true;
     queueMicrotask(() => {
         nextTickDrainScheduled = false;
         if (nextTickDeferrals > 0) return;
-        while (nextTickQueue.length > 0) {
-            const { callback, args } = nextTickQueue.shift();
-            callback(...args);
+        while (nextTickHead !== null) {
+            const { callback, args, next } = nextTickHead;
+            nextTickHead = next;
+            if (next === null) nextTickTail = null;
+            if (args === null) callback();
+            else callback(...args);
         }
     });
 }
@@ -117,7 +121,10 @@ const process = {
         if (typeof callback !== 'function') {
             throw new TypeError('Callback must be a function');
         }
-        nextTickQueue.push({ callback, args });
+        const entry = { callback, args: args.length ? args : null, next: null };
+        if (nextTickTail === null) nextTickHead = entry;
+        else nextTickTail.next = entry;
+        nextTickTail = entry;
         scheduleNextTickDrain();
     },
     emitWarning(warning, type = 'Warning', code) {
