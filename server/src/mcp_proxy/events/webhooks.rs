@@ -768,3 +768,238 @@ async fn accept(
     }
     Err(busy())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> WebhookConfig {
+        WebhookConfig {
+            receiver_origin: "https://proxy.example/".into(),
+            destinations: vec!["https://consumer.example/hook".into()],
+            key_env: "MCP_WEBHOOK_KEY_1".into(),
+            ca_pem: None,
+        }
+    }
+
+    fn record() -> Record {
+        serde_json::from_value(json!({
+            "id":"sub_east", "owner":{"transport":"http","subject":"owner"},
+            "identity":"stable-source", "receiver":"https://proxy.example/receiver",
+            "name":"east__issue", "args":{}, "input_schema":{}, "payload_schema":{},
+            "source_id":null, "source_secret":wire::new_secret(),
+            "url":"https://consumer.example/", "secret":wire::new_secret(),
+            "previous":null, "expires":9000, "renew":7000, "queue":[], "seen":[],
+            "phase":"Active", "busy_until":0, "failed_since":null, "error":null,
+            "last_delivery":null, "suspended":false, "retry_cleanup":0
+        }))
+        .unwrap()
+    }
+
+    fn granted(id: &str, refresh_before: Value) -> Granted {
+        Granted {
+            id: id.into(),
+            refresh_before,
+            cursor: Value::Null,
+            truncated: false,
+        }
+    }
+
+    fn rfc3339(millis: i64) -> String {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis)
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    #[test]
+    fn config_validate_accepts_an_https_origin_and_exact_destinations() {
+        assert!(config().validate().is_ok());
+        let mut many = config();
+        many.destinations = (0..64)
+            .map(|n| format!("https://consumer{n}.example/hook"))
+            .collect();
+        assert!(many.validate().is_ok());
+    }
+
+    #[test]
+    fn config_validate_rejects_a_receiver_that_is_not_a_bare_https_origin() {
+        for origin in [
+            "http://proxy.example/",
+            "https://proxy.example/callback",
+            "https://proxy.example/?tenant=1",
+            "https://user@proxy.example/",
+        ] {
+            let mut cfg = config();
+            cfg.receiver_origin = origin.into();
+            assert!(cfg.validate().is_err(), "{origin} should be rejected");
+        }
+    }
+
+    #[test]
+    fn config_validate_rejects_bad_destination_lists_and_keys() {
+        let mut cfg = config();
+        cfg.destinations = vec![];
+        assert!(cfg.validate().unwrap_err().contains("destinations"));
+
+        let mut cfg = config();
+        cfg.destinations = (0..65)
+            .map(|n| format!("https://consumer{n}.example/hook"))
+            .collect();
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = config();
+        cfg.destinations = vec!["http://consumer.example/hook".into()];
+        assert!(cfg.validate().is_err());
+
+        for key_env in ["", "BAD-KEY", "has space", "semi;colon"] {
+            let mut cfg = config();
+            cfg.key_env = key_env.into();
+            assert!(
+                cfg.validate().unwrap_err().contains("key_env"),
+                "{key_env:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn config_and_registry_debug_never_print_urls_or_secrets() {
+        let debug = format!("{:?}", config());
+        assert!(debug.contains("destinations: 1"), "{debug}");
+        assert!(!debug.contains("consumer.example"), "{debug}");
+        assert!(!debug.contains("proxy.example"), "{debug}");
+        assert!(format!("{:?}", Registry::default()).contains("active: false"));
+    }
+
+    #[test]
+    fn record_status_reports_activity_failures_and_delivery_time() {
+        let mut sub = record();
+        sub.error = Some("boom".into());
+        sub.failed_since = Some(1_740_852_000_000);
+        sub.last_delivery = Some(1_740_852_000_000);
+        let status = sub.status();
+        assert_eq!(status["active"], json!(true));
+        assert_eq!(status["lastError"], json!("boom"));
+        assert_eq!(status["lastDeliveryAt"], json!(rfc3339(1_740_852_000_000)));
+        assert_eq!(status["failedSince"], json!(rfc3339(1_740_852_000_000)));
+
+        let mut sub = record();
+        assert!(sub.status().get("failedSince").is_none());
+        assert_eq!(sub.status()["lastDeliveryAt"], Value::Null);
+        sub.suspended = true;
+        assert_eq!(sub.status()["active"], json!(false));
+        sub.suspended = false;
+        sub.phase = Phase::Registering;
+        assert_eq!(sub.status()["active"], json!(false));
+    }
+
+    #[test]
+    fn record_close_clears_the_queue_and_original_strips_the_alias_prefix() {
+        let mut sub = record();
+        sub.queue.push_back(Message::new(json!({"type": "gap"})));
+        sub.busy_until = 123;
+        sub.close();
+        assert!(matches!(sub.phase, Phase::Closing));
+        assert!(sub.queue.is_empty());
+        assert_eq!(sub.busy_until, 0);
+
+        assert_eq!(sub.original(), "issue");
+        sub.name = "a__b__c".into();
+        assert_eq!(sub.original(), "b__c");
+        sub.name = "plain".into();
+        assert_eq!(sub.original(), "");
+    }
+
+    #[test]
+    fn record_accept_binds_the_source_id_and_schedules_refresh() {
+        // No refresh hint: renewal falls back to the expiry.
+        let mut sub = record();
+        sub.expires = now() + 3_600_000;
+        sub.accept(&granted("source-1", Value::Null)).unwrap();
+        assert_eq!(sub.source_id.as_deref(), Some("source-1"));
+        assert_eq!(sub.renew, sub.expires);
+
+        // A refresh time at or after expiry is clamped to the expiry.
+        let mut sub = record();
+        sub.expires = now() + 3_600_000;
+        sub.accept(&granted("source-1", json!(rfc3339(sub.expires + 60_000))))
+            .unwrap();
+        assert_eq!(sub.renew, sub.expires);
+
+        // A refresh time in between renews part-way there, never immediately
+        // and never past the expiry.
+        let mut sub = record();
+        let before = now();
+        sub.expires = before + 3_600_000;
+        sub.accept(&granted("source-1", json!(rfc3339(before + 1_800_000))))
+            .unwrap();
+        assert!(sub.renew > before + 250, "renew={}", sub.renew);
+        assert!(sub.renew < sub.expires, "renew={}", sub.renew);
+    }
+
+    #[test]
+    fn record_accept_rejects_malformed_grants() {
+        let mut sub = record();
+        sub.expires = now() + 3_600_000;
+        assert!(sub.accept(&granted("", Value::Null)).is_err());
+        assert!(
+            sub.accept(&granted(&"x".repeat(1025), Value::Null))
+                .is_err()
+        );
+        assert!(
+            sub.accept(&granted("source-1", json!("not-a-date")))
+                .is_err()
+        );
+        assert!(sub.accept(&granted("source-1", json!(42))).is_err());
+        assert!(
+            sub.accept(&granted("source-1", json!(rfc3339(now() - 60_000))))
+                .is_err()
+        );
+
+        // A grant for a different source than the one already bound is refused.
+        let mut sub = record();
+        sub.expires = now() + 3_600_000;
+        sub.source_id = Some("source-1".into());
+        assert!(sub.accept(&granted("source-2", Value::Null)).is_err());
+        assert_eq!(sub.source_id.as_deref(), Some("source-1"));
+    }
+
+    #[test]
+    fn message_new_stamps_type_specific_ids_and_starts_unattempted() {
+        let before = now();
+        let msg = Message::new(json!({"type": "verification", "challenge": "x"}));
+        assert!(msg.id.starts_with("msg_verification_"), "{}", msg.id);
+        assert_eq!(msg.attempts, 0);
+        assert!(msg.due >= before && msg.due <= now());
+        assert!(
+            Message::new(json!({"type": "gap"}))
+                .id
+                .starts_with("msg_gap_")
+        );
+        let other = Message::new(json!({"type": "occurrence"}));
+        assert!(other.id.starts_with("msg_"));
+        assert!(!other.id.starts_with("msg_occurrence_"));
+    }
+
+    #[test]
+    fn hash_ignores_object_key_order_and_date_falls_back_at_epoch() {
+        assert_eq!(
+            hash(json!({"b": 1, "a": {"y": 2, "x": 3}})),
+            hash(json!({"a": {"x": 3, "y": 2}, "b": 1}))
+        );
+        assert_ne!(hash(json!({"a": 1})), hash(json!({"a": 2})));
+        assert_eq!(date(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(date(i64::MAX), date(0));
+    }
+
+    #[test]
+    fn error_helpers_carry_the_documented_codes_and_reasons() {
+        assert_eq!(not_found().code, ErrorCode(-32023));
+        assert_eq!(not_found().data.unwrap()["kind"], json!("subscription"));
+        assert_eq!(callback("challenge_failed").code, ErrorCode(-32027));
+        assert_eq!(
+            callback("challenge_failed").data.unwrap()["reason"],
+            json!("challenge_failed")
+        );
+        assert!(busy().message.contains("changed"));
+    }
+}

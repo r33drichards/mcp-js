@@ -172,6 +172,88 @@ mod tests {
         assert!(open(&original, "east_01", bytes).is_err());
     }
 
+    fn gateway(alias: &str) -> Gateway {
+        Gateway {
+            alias: alias.into(),
+            config: WebhookConfig {
+                receiver_origin: "https://proxy.example/".into(),
+                destinations: vec!["https://consumer.example/".into()],
+                key_env: "WEBHOOK_KEY".into(),
+                ca_pem: None,
+            },
+            key: key(&[7; 32]),
+            control: tokio::sync::Mutex::new(()),
+            wake: tokio::sync::Notify::new(),
+            incoming: tokio::sync::Semaphore::new(16),
+            verified: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn record(id: &str) -> Record {
+        serde_json::from_value(json!({
+            "id":id, "owner":{"transport":"http","subject":"owner"},
+            "identity":"stable-source", "receiver":"https://proxy.example/receiver",
+            "name":"east__issue", "args":{}, "input_schema":{}, "payload_schema":{},
+            "source_id":"private-id", "source_secret":wire::new_secret(),
+            "url":"https://consumer.example/", "secret":wire::new_secret(),
+            "expires":9000, "renew":7000, "queue":[], "seen":[], "phase":"Active",
+            "busy_until":0, "suspended":false, "retry_cleanup":0
+        }))
+        .unwrap()
+    }
+
+    fn row(gateway: &Gateway, slot: usize, sub: Option<Record>) -> Row {
+        Row {
+            key: format!("{}_{slot:02}", gateway.alias),
+            bytes: None,
+            sub,
+        }
+    }
+
+    #[test]
+    fn select_returns_the_row_holding_the_requested_subscription() {
+        let g = gateway("east");
+        let rows = vec![
+            row(&g, 0, Some(record("sub_other"))),
+            row(&g, 1, Some(record("sub_wanted"))),
+            row(&g, 2, None),
+        ];
+        let picked = select(&g, rows, "sub_wanted").unwrap();
+        assert_eq!(picked.key, "east_01");
+        assert_eq!(picked.sub.unwrap().id, "sub_wanted");
+    }
+
+    #[test]
+    fn select_reuses_the_first_empty_slot_before_creating_a_new_one() {
+        let g = gateway("east");
+        let rows = vec![row(&g, 0, Some(record("sub_other"))), row(&g, 1, None)];
+        let picked = select(&g, rows, "sub_new").unwrap();
+        assert_eq!(picked.key, "east_01");
+        assert!(picked.sub.is_none());
+    }
+
+    #[test]
+    fn select_creates_the_first_missing_slot_after_occupied_ones() {
+        let g = gateway("west");
+        let rows = vec![
+            row(&g, 0, Some(record("sub_a"))),
+            row(&g, 1, Some(record("sub_b"))),
+        ];
+        let picked = select(&g, rows, "sub_new").unwrap();
+        assert_eq!(picked.key, "west_02");
+        assert!(picked.sub.is_none());
+        assert!(picked.bytes.is_none());
+    }
+
+    #[test]
+    fn select_reports_exhaustion_when_every_slot_is_occupied() {
+        let g = gateway("full");
+        let rows = (0..LIMIT)
+            .map(|slot| row(&g, slot, Some(record(&format!("sub_{slot}")))))
+            .collect();
+        assert!(select(&g, rows, "sub_new").is_err());
+    }
+
     #[test]
     fn compound_key_canonicalizes_nested_arguments_and_binds_owner_and_destination() {
         let identity = |subject: &str, domain: &str, args: Value| {

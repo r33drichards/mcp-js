@@ -177,3 +177,65 @@ pub(super) async fn post(
         .await
         .map_err(|_| failure("timeout", true))?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_accepts_only_plain_https_destinations() {
+        for raw in [
+            "https://consumer.example/",
+            "https://consumer.example:8443/hook?source=proxy",
+            "https://127.0.0.1/hook",
+            "https://[::1]/hook",
+        ] {
+            let parsed = url(raw).unwrap_or_else(|_| panic!("{raw} should be accepted"));
+            assert_eq!(parsed.scheme(), "https");
+            assert!(parsed.host().is_some());
+        }
+        assert_eq!(
+            url("https://consumer.example:8443/hook").unwrap().port(),
+            Some(8443)
+        );
+    }
+
+    #[test]
+    fn url_rejects_credentials_fragments_and_smuggled_separators() {
+        for raw in [
+            "",
+            "not a url",
+            "http://consumer.example/",
+            "HTTPS://consumer.example/",
+            "https://user@consumer.example/",
+            "https://user:pass@consumer.example/",
+            "https://consumer.example/#fragment",
+            "https://consumer.example\\@evil.example/",
+            "https://consumer.example/\u{1}",
+            "ftp://consumer.example/",
+        ] {
+            assert!(url(raw).is_err(), "{raw:?} should be rejected");
+        }
+        let too_long = format!("https://consumer.example/{}", "a".repeat(2048));
+        assert!(too_long.len() > 2048);
+        assert!(url(&too_long).is_err());
+    }
+
+    #[test]
+    fn failure_classification_marks_only_denials_as_forbidden() {
+        let retryable = failure("timeout", true);
+        assert_eq!(retryable.reason, "timeout");
+        assert!(retryable.retry);
+        assert!(!retryable.denied);
+
+        let fatal = failure("tls_error", false);
+        assert_eq!(fatal.reason, "tls_error");
+        assert!(!fatal.retry);
+        assert!(!fatal.denied);
+
+        let denied = denied_delivery();
+        assert!(denied.denied);
+        assert_eq!(denied.reason, "connection_refused");
+        assert!(!denied.retry);
+    }
+}
