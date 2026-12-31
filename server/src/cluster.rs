@@ -1538,6 +1538,21 @@ impl ClusterNode {
                 state.election_proof = vote_proofs;
                 state.commit_proof.clear();
                 state.match_proofs.clear();
+                // Raft can only advance commit_index through a current-term
+                // entry. Otherwise an acknowledged prefix inherited from the
+                // previous leader can stay unapplied until another client write.
+                // KV puts (including companion writes) are idempotent: repeating
+                // the last entry provides a barrier without a new wire format.
+                if let Some(mut barrier) = state.log.last()
+                    .filter(|entry| entry.index > state.commit_index).cloned()
+                {
+                    barrier.term = term;
+                    barrier.index += 1;
+                    if self.persist_log_entry(&barrier).is_err() {
+                        return;
+                    }
+                    state.log.push(barrier);
+                }
                 let last_index = state.last_log_index();
                 for peer in &state.peers.clone() {
                     state.next_index.insert(peer.clone(), last_index + 1);

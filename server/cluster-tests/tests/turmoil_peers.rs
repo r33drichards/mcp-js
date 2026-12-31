@@ -149,6 +149,54 @@ fn fuzz_input_drives_full_peer_network() {
 }
 
 #[test]
+fn acknowledged_write_converges_after_failover_without_another_client_write() {
+    // Seed from fuzz_js_cluster's crash-7272e602. The leader acknowledges its
+    // commit before the followers learn the updated commit index.
+    for seed in [4_503_977_592_750_311, 31_472] {
+        run_cluster(seed, |shared| async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let nodes = shared.borrow().clone();
+            let leader = nodes["n0"].clone();
+            assert_eq!(leader.status().await.role, Role::Leader);
+            leader.put_with("acknowledged".into(), "before-failover".into(),
+                vec![("companion".into(), "same-commit".into())]).await?;
+            let acknowledged_term = leader.status().await.term;
+            let mut lagging = 0;
+            for name in ["n1", "n2"] {
+                if nodes[name].get("acknowledged").await?.is_none() {
+                    lagging += 1;
+                }
+                turmoil::partition("n0", name);
+            }
+            assert!(lagging > 0, "partition must precede the commit-index heartbeat");
+            turmoil::partition("observer", "n0");
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let mut elected = false;
+            for name in ["n1", "n2"] {
+                let status = nodes[name].status().await;
+                elected |= status.role == Role::Leader && status.term > acknowledged_term;
+            }
+            assert!(elected, "survivors must elect a replacement leader");
+            for name in ["n1", "n2", "observer"] {
+                turmoil::repair("n0", name);
+            }
+            // There are deliberately no new client writes after the election.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            for name in ["n0", "n1", "n2"] {
+                while nodes[name].get("acknowledged").await?.as_deref() != Some("before-failover") {
+                    assert!(tokio::time::Instant::now() < deadline,
+                        "{name}: acknowledged prefix did not commit after failover: {:?}",
+                        nodes[name].status().await);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(nodes[name].get("companion").await?.as_deref(), Some("same-commit"));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[test]
 fn follower_forwards_client_write_over_simulated_tcp() {
     run_cluster(9, move |shared| async move {
         tokio::time::sleep(Duration::from_millis(500)).await;

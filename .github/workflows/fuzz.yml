@@ -52,7 +52,7 @@ jobs:
         run: |
           nix develop ..#fuzz --command bash -euo pipefail -c '
             cargo install cargo-fuzz --version 0.13.2 --locked
-            cargo fuzz build --sanitizer=address --target x86_64-unknown-linux-gnu --target-dir fuzz/target
+            cargo fuzz build --sanitizer=address --target x86_64-unknown-linux-gnu --target-dir "$GITHUB_WORKSPACE/server/fuzz/target"
           '
       - uses: actions/upload-artifact@v4
         with:
@@ -267,7 +267,7 @@ jobs:
           if-no-files-found: ignore
 
   cluster-fuzz:
-    name: Fuzz Cluster Network
+    name: Fuzz Cluster Network (${{ matrix.target }})
     if: ${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'fuzz') && (github.event.action != 'labeled' || github.event.label.name == 'fuzz'))) && !inputs.v8_only }}
     runs-on: ubuntu-24.04
     # Allow a cold engine build followed by the five-minute fuzz run.
@@ -309,6 +309,21 @@ jobs:
 
       - name: Build fuzz target (${{ matrix.target }})
         run: nix develop .#fuzz --command bash -c "cd ${{ matrix.crate }} && cargo fuzz build --sanitizer=address ${{ matrix.target }}"
+
+      - name: Replay cluster convergence regressions
+        if: ${{ matrix.target == 'fuzz_js_cluster' }}
+        env:
+          ASAN_OPTIONS: quarantine_size_mb=64:malloc_context_size=5:allocator_may_return_null=1
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/server/fuzz/lsan-suppressions.txt:print_suppressions=0
+        run: |
+          nix develop .#fuzz --command bash -euo pipefail -c '
+            cd server/engine-cluster-tests/fuzz
+            for input in \
+              corpus/fuzz_js_cluster/crash-4587505c482891509cd2c70ec0ba64bd249949f4 \
+              corpus/fuzz_js_cluster/crash-7272e6026a9b2f12bbc534874b49cc394ff128ca; do
+              cargo fuzz run --sanitizer=address fuzz_js_cluster "$input"
+            done
+          '
 
       - name: Run fuzzer (${{ matrix.target }})
         env:
