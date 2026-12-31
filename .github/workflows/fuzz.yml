@@ -281,7 +281,7 @@ jobs:
             experimental-features = nix-command flakes
       - uses: ./.github/actions/use-nix-cache
       - name: Install cargo-fuzz
-        run: nix develop .#fuzz --command bash -c "cargo install cargo-fuzz"
+        run: nix develop .#fuzz --command cargo install cargo-fuzz --version 0.13.2 --locked
 
       - name: Build fuzz target (${{ matrix.target }})
         run: nix develop .#fuzz --command bash -c "cd ${{ matrix.crate }} && cargo fuzz build --sanitizer=address ${{ matrix.target }}"
