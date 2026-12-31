@@ -257,7 +257,8 @@ jobs:
     name: Fuzz Cluster Network
     if: ${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'fuzz') && (github.event.action != 'labeled' || github.event.label.name == 'fuzz'))) && !inputs.v8_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Allow a cold engine build followed by the five-minute fuzz run.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
