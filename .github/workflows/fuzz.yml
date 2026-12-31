@@ -41,17 +41,23 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - uses: ./.github/actions/use-nix-cache
+      - name: Cache V8 fuzz compilation
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: nix-fuzz-v8-asan-v1-${{ hashFiles('flake.lock', 'flake.nix', 'shell.nix') }}
+          workspaces: server/fuzz -> target
+          cmd-format: nix develop "${{ github.workspace }}#fuzz" --command {0}
       - name: Build all address-sanitized targets once
         working-directory: server
         run: |
           nix develop ..#fuzz --command bash -euo pipefail -c '
             cargo install cargo-fuzz --version 0.13.2 --locked
-            cargo fuzz build --sanitizer=address --target x86_64-unknown-linux-gnu --target-dir "$RUNNER_TEMP/fuzz-build"
+            cargo fuzz build --sanitizer=address --target x86_64-unknown-linux-gnu --target-dir "$GITHUB_WORKSPACE/server/fuzz/target"
           '
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_snapshot_deserialization
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_snapshot_deserialization
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_snapshot_deserialization
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -59,7 +65,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_execute_stateless
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_execute_stateless
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_execute_stateless
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -67,7 +73,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_execute_stateful
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_execute_stateful
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_execute_stateful
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -75,7 +81,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_wasm_compile
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_wasm_compile
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_wasm_compile
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -83,7 +89,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_fs_operations
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_fs_operations
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_fs_operations
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -91,7 +97,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_fetch_operations
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_fetch_operations
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_fetch_operations
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -99,7 +105,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_parameter_validation
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_parameter_validation
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_parameter_validation
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -107,7 +113,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_module_resolution
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_module_resolution
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_module_resolution
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -115,7 +121,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_fs_chunker
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_fs_chunker
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_fs_chunker
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -123,7 +129,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_fs_tree_codec
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_fs_tree_codec
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_fs_tree_codec
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -131,7 +137,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_fs_mount
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_fs_mount
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_fs_mount
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -139,7 +145,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_fs_merge
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_fs_merge
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_fs_merge
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -147,7 +153,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fuzz-bin-fuzz_fs_content_merge
-          path: ${{ runner.temp }}/fuzz-build/x86_64-unknown-linux-gnu/release/fuzz_fs_content_merge
+          path: server/fuzz/target/x86_64-unknown-linux-gnu/release/fuzz_fs_content_merge
           if-no-files-found: error
           overwrite: true
           compression-level: 1
@@ -188,6 +194,13 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - uses: ./.github/actions/use-nix-cache
+      - name: Cache V8 fuzz compilation
+        if: ${{ inputs.v8_build_strategy == 'per-target' }}
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: nix-fuzz-v8-asan-v1-${{ hashFiles('flake.lock', 'flake.nix', 'shell.nix') }}
+          workspaces: server/fuzz -> target
+          cmd-format: nix develop "${{ github.workspace }}#fuzz" --command {0}
       - name: Download this target's shared build
         if: ${{ inputs.v8_build_strategy != 'per-target' }}
         uses: actions/download-artifact@v4
@@ -254,22 +267,27 @@ jobs:
           if-no-files-found: ignore
 
   cluster-fuzz:
-    name: Fuzz Cluster Network
+    name: Fuzz Cluster Network (${{ matrix.target }})
     if: ${{ (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'fuzz') && (github.event.action != 'labeled' || github.event.label.name == 'fuzz'))) && !inputs.v8_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Allow a cold engine build followed by the five-minute fuzz run.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - crate: server/engine-cluster-tests/fuzz
             target: fuzz_js_cluster
+            workspace: server/engine-cluster-tests
           - crate: server/engine-cluster-tests/fuzz
             target: fuzz_js_scenario
+            workspace: server/engine-cluster-tests
           - crate: server/engine-cluster-tests/fuzz
             target: fuzz_js_unmodeled
+            workspace: server/engine-cluster-tests
           - crate: server/cluster-tests/fuzz
             target: peer_network
+            workspace: server/cluster-tests/fuzz
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -280,11 +298,32 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - uses: ./.github/actions/use-nix-cache
+      - name: Cache cluster fuzz compilation
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: nix-fuzz-asan-v1-${{ matrix.workspace }}-${{ hashFiles('flake.lock', 'flake.nix', 'shell.nix') }}
+          workspaces: ${{ matrix.workspace }} -> target
+          cmd-format: nix develop "${{ github.workspace }}#fuzz" --command {0}
       - name: Install cargo-fuzz
-        run: nix develop .#fuzz --command bash -c "cargo install cargo-fuzz"
+        run: nix develop .#fuzz --command cargo install cargo-fuzz --version 0.13.2 --locked
 
       - name: Build fuzz target (${{ matrix.target }})
         run: nix develop .#fuzz --command bash -c "cd ${{ matrix.crate }} && cargo fuzz build --sanitizer=address ${{ matrix.target }}"
+
+      - name: Replay cluster convergence regressions
+        if: ${{ matrix.target == 'fuzz_js_cluster' }}
+        env:
+          ASAN_OPTIONS: quarantine_size_mb=64:malloc_context_size=5:allocator_may_return_null=1
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/server/fuzz/lsan-suppressions.txt:print_suppressions=0
+        run: |
+          nix develop .#fuzz --command bash -euo pipefail -c '
+            cd server/engine-cluster-tests/fuzz
+            for input in \
+              corpus/fuzz_js_cluster/crash-4587505c482891509cd2c70ec0ba64bd249949f4 \
+              corpus/fuzz_js_cluster/crash-7272e6026a9b2f12bbc534874b49cc394ff128ca; do
+              cargo fuzz run --sanitizer=address fuzz_js_cluster "$input"
+            done
+          '
 
       - name: Run fuzzer (${{ matrix.target }})
         env:

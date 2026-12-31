@@ -29,6 +29,7 @@ for name, old, new, test in mutations:
         for crate in ['server/cluster-tests', 'server/metadata-store']:
             shutil.copytree(ROOT/crate, target/crate, ignore=shutil.ignore_patterns('target', '.git'))
         for file in [
+            'mcp-js-runtime/src/shared/engine/blob.rs',
             'scheduler-runner/src/service_io.rs',
             'server/src/cluster.rs',
             'server/src/cluster_regressions.rs',
